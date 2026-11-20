@@ -262,3 +262,20 @@ async def test_feedback_fork_seals_native_results_before_new_user_input(fake_llm
     assert child.messages[1].tool_calls[0]["id"] == child.messages[2].tool_call_id
     assert child.messages[1].id != request.id and child.messages[2].id != reply.id
     assert (await llm.get_session(initial.id)).messages[-1].id == request.id
+
+
+async def test_feedback_fork_rejects_invalid_or_partial_echo_without_pending_request(fake_llm):
+    llm, _ = fake_llm
+    session = await llm.create_session(name="worker")
+    request, reply = _extra_feedback_messages()
+    bad_call = {**request.tool_calls[0], "function": {"name": "", "arguments": "{}"}}
+    invalid = request.model_copy(update={"tool_calls": [bad_call]})
+    partial = request.model_copy(update={"tool_calls": [
+        *request.tool_calls, {**request.tool_calls[0], "id": "missing-reply"}
+    ]})
+    for echo in (invalid, partial):
+        with pytest.raises(ValueError, match="Feedback"):
+            await llm.fork_session(session.id, feedback_messages=[echo, reply])
+    assert len(await llm.list_sessions()) == 1
+    saved_id = await llm.fork_session(session.id, feedback_messages=[request, reply])
+    assert (await llm.get_session(saved_id)).messages[-1].tool_call_id == reply.tool_call_id

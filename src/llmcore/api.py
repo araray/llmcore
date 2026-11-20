@@ -3287,9 +3287,14 @@ class LLMCore:
 
             if not feedback_messages:
                 raise ValueError("A feedback fork requires tool results")
-            replies = feedback_messages[1:] if feedback_messages[0].role == Role.ASSISTANT else feedback_messages
+            echo = feedback_messages[0].role == Role.ASSISTANT
+            replies = feedback_messages[1:] if echo else feedback_messages
             if not replies or any(m.role != Role.TOOL for m in replies):
                 raise ValueError("A feedback fork requires one group of tool results")
+            if echo:
+                if not feedback_messages[0].tool_calls:
+                    raise ValueError("A feedback echo requires native tool calls")
+                reconcile_feedback([feedback_messages[0]], replies)
             appended = reconcile_feedback(messages_to_copy, feedback_messages)
             group = [*messages_to_copy, *appended]
             if sanitize_tool_message_pairs(group) != group:
