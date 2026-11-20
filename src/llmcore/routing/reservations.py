@@ -1,0 +1,185 @@
+"""Price a bounded text completion and admit each paid dispatch against a caller-owned ledger."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from dataclasses import dataclass
+from decimal import ROUND_CEILING, Decimal
+from typing import Any, Protocol
+
+from llmcore.model_cards.schema import ModelCard
+
+
+class SpendError(ValueError):
+    """The request cannot proceed under the caller's spending contract."""
+
+
+@dataclass(frozen=True)
+class SpendQuote:
+    provider: str
+    model: str
+    price_revision: str
+    input_limit: int
+    output_limit: int
+    input_nusd: int  # Upper tariff per token in billionths of a US dollar.
+    output_nusd: int
+
+    @property
+    def ceiling_nusd(self) -> int:
+        return self.input_limit * self.input_nusd + self.output_limit * self.output_nusd
+
+    @classmethod
+    def from_card(
+        cls, provider: str, model: str, card: ModelCard | None, output_limit: int
+    ) -> SpendQuote:
+        pricing = card.pricing if card else None
+        if (
+            not pricing
+            or card.provider != provider
+            or model not in (card.model_id, *(card.aliases or ()))
+            or pricing.currency != "USD"
+            or not pricing.per_million_tokens
+            or pricing.per_unit
+        ):
+            raise SpendError(f"No supported USD text tariff for {provider}:{model}")
+        context = card.context
+        if (
+            not context
+            or context.max_input_tokens <= 0
+            or (context.max_output_tokens or 0) <= 0
+            or type(output_limit) is not int
+            or output_limit <= 0
+        ):
+            raise SpendError("Shared spending requires finite model input and output ceilings")
+
+        # Use the largest applicable tariff across every context bracket. A local
+        # token estimate can omit serialized tool schemas and provider framing.
+        rates = [pricing.per_million_tokens]
+        rates.extend(pricing.rates_for(t.threshold_tokens) for t in pricing.context_tiers or [])
+
+        def ceiling(fields: tuple[str, ...]) -> int:
+            values = [
+                Decimal(str(v))
+                for rate in rates
+                for field in fields
+                if (v := getattr(rate, field)) is not None
+            ]
+            if any(not v.is_finite() or v < 0 for v in values):
+                raise SpendError("Invalid model tariff")
+            return int((max(values) * 1000).to_integral_value(rounding=ROUND_CEILING))
+
+        revision = json.dumps(
+            {
+                "context": context.model_dump(mode="json"),
+                "pricing": pricing.model_dump(mode="json"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return cls(
+            provider,
+            model,
+            hashlib.sha256(revision.encode()).hexdigest(),
+            context.max_input_tokens,
+            min(context.max_output_tokens, output_limit),
+            ceiling(("input", "cached_input", "cache_write")),
+            ceiling(("output", "reasoning_output")),
+        )
+
+
+class SpendGuard(Protocol):
+    """A successful admit authorizes one send. Reused attempt IDs must refuse dispatch."""
+
+    output_limit: int
+
+    async def admit(self, attempt: str, quote: SpendQuote) -> None: ...
+    async def finish(
+        self, attempt: str, *, usage: dict[str, int] | None, model: str | None
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class GuardedAttempt:
+    guard: SpendGuard
+    quote: SpendQuote
+
+    async def create(
+        self, client: Any, messages: list[dict], params: dict, *, output_key: str
+    ) -> Any:
+        # Qualify the actual serialized shape at the SDK call site. Gate built-in
+        # paid tools, media, extra completions and wire overrides before admission.
+        if any(
+            m.get("content") is not None and not isinstance(m["content"], str) for m in messages
+        ):
+            raise SpendError("Shared spending requires text-only messages")
+        if any(t.get("type") != "function" for t in params.get("tools", [])):
+            raise SpendError("Shared spending supports local function tools")
+        if params.get("n", 1) != 1 or set(params.get("extra_body", {})) - {
+            "thinking",
+            "reasoning_effort",
+        }:
+            raise SpendError("Unpriced provider options in guarded request")
+        allowed = {
+            output_key,
+            "extra_body",
+            "tools",
+            "tool_choice",
+            "n",
+            "temperature",
+            "top_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "stop",
+            "seed",
+            "response_format",
+            "parallel_tool_calls",
+            "logprobs",
+            "top_logprobs",
+            "logit_bias",
+        }
+        if set(params) - allowed:
+            raise SpendError("Unpriced transport options in guarded request")
+        limit = params.get(output_key, self.quote.output_limit)
+        if type(limit) is not int or limit <= 0:
+            raise SpendError("Invalid output limit")
+        params = {**params, output_key: min(limit, self.quote.output_limit)}
+        send = client.with_options(max_retries=0).chat.completions.create
+        attempt = uuid.uuid4().hex
+        try:
+            await self.guard.admit(attempt, self.quote)
+        except Exception as exc:
+            raise SpendError(f"Shared budget admission failed: {exc}") from exc
+        try:
+            response = await send(model=self.quote.model, messages=messages, stream=False, **params)
+            raw = response.model_dump(exclude_none=True)
+            model = raw.get("model")
+            counts = raw.get("usage") or {}
+            usage = None
+            if (
+                model == self.quote.model
+                and isinstance(counts, dict)
+                and all(
+                    type(counts.get(k)) is int and counts[k] >= 0
+                    for k in ("prompt_tokens", "completion_tokens")
+                )
+                and counts.get(
+                    "total_tokens", counts["prompt_tokens"] + counts["completion_tokens"]
+                )
+                == counts["prompt_tokens"] + counts["completion_tokens"]
+            ):
+                usage = {k: counts[k] for k in ("prompt_tokens", "completion_tokens")}
+        except BaseException:
+            try:
+                await self.guard.finish(attempt, usage=None, model=None)
+            except Exception as exc:
+                raise SpendError("Dispatched attempt has unconfirmed settlement") from exc
+            raise
+        try:
+            await self.guard.finish(
+                attempt, usage=usage, model=model if isinstance(model, str) else None
+            )
+        except Exception as exc:
+            raise SpendError("Dispatched attempt could not be settled") from exc
+        return response

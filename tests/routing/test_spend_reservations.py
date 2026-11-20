@@ -1,0 +1,89 @@
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from llmcore.model_cards.schema import ModelCard
+from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendQuote
+
+
+def card():
+    return ModelCard(
+        provider="deepseek",
+        model_id="review",
+        model_type="chat",
+        context={"max_input_tokens": 10, "max_output_tokens": 4},
+        pricing={
+            "per_million_tokens": {"input": 0.0011, "output": 0.0022, "reasoning_output": 0.0091},
+            "context_tiers": [
+                {"threshold_tokens": 5, "input_price": 0.0041, "output_price": 0.005}
+            ],
+        },
+    )
+
+
+def quote():
+    return SpendQuote.from_card("deepseek", "review", card(), 2)
+
+
+def test_quotes_use_upper_tariff_and_pin_card_contents():
+    q = quote()
+    assert (q.input_nusd, q.output_nusd, q.ceiling_nusd) == (5, 10, 70)
+    c = card()
+    c.pricing.per_million_tokens.output = 3
+    newer = SpendQuote.from_card("deepseek", "review", c, 20)
+    assert newer.price_revision != q.price_revision and newer.output_limit == 4
+    for provider, model, candidate in [
+        ("kimi", "review", c),
+        ("deepseek", "unknown", c),
+        ("deepseek", "review", None),
+    ]:
+        with pytest.raises(SpendError):
+            SpendQuote.from_card(provider, model, candidate, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "timeout", "incomplete", "wrong-model", "denied"])
+async def test_admission_and_usage_around_wire_send(outcome):
+    guard, sdk, response = AsyncMock(), MagicMock(), MagicMock()
+    send = sdk.with_options.return_value.chat.completions.create = AsyncMock(return_value=response)
+    counts = {"prompt_tokens": 2, "completion_tokens": 1}
+    response.model_dump.return_value = {
+        "model": "alternate" if outcome == "wrong-model" else "review",
+        "usage": {} if outcome == "incomplete" else counts,
+    }
+    dispatch = GuardedAttempt(guard, quote())
+    if outcome == "denied":
+        guard.admit.side_effect = ValueError("insufficient")
+        with pytest.raises(SpendError):
+            await dispatch.create(sdk, [], {}, output_key="max_tokens")
+        send.assert_not_awaited()
+        guard.finish.assert_not_awaited()
+        return
+    if outcome == "timeout":
+        send.side_effect = TimeoutError
+        with pytest.raises(TimeoutError):
+            await dispatch.create(sdk, [], {}, output_key="max_tokens")
+    else:
+        await dispatch.create(sdk, [], {"max_tokens": 8}, output_key="max_tokens")
+    sdk.with_options.assert_called_once_with(max_retries=0)
+    assert send.await_args.kwargs["max_tokens"] == 2
+    attempt, received_quote = guard.admit.await_args.args
+    assert received_quote == quote()
+    guard.finish.assert_awaited_once_with(
+        attempt,
+        usage=counts if outcome == "success" else None,
+        model=None if outcome == "timeout" else response.model_dump.return_value["model"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params", [{"made_up": 1}, {"tools": [{"type": "hosted_search"}]}, {"n": 2}]
+)
+async def test_unpriced_wire_option_denied_before_admission(params):
+    guard = AsyncMock()
+    with pytest.raises(SpendError):
+        await GuardedAttempt(guard, quote()).create(
+            MagicMock(), [], params, output_key="max_tokens"
+        )
+    guard.admit.assert_not_awaited()

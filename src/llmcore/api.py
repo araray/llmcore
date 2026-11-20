@@ -82,6 +82,7 @@ except ImportError:
 # safe and keeps a missing-routing failure from silently reconfiguring
 # ConfyConfig above.
 from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
+from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendGuard, SpendQuote
 
 try:
     import tomllib
@@ -1269,6 +1270,7 @@ class LLMCore:
         complexity: str | None = None,
         effort: str | None = None,
         routing: dict[str, Any] | None = None,
+        spend_guard: SpendGuard | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1472,6 +1474,9 @@ class LLMCore:
                 on the resolved model card to decide whether to set it. Defaults
                 to ``False`` (today's behaviour, byte-identical).
 
+            spend_guard: Atomically admit each non-streaming text dispatch against
+                a caller-owned budget. Requires a priced card and a provider that
+                implements guarded transport. Unconfirmed usage retains its allocation.
             **provider_kwargs: Additional provider-specific parameters (e.g., temperature=0.7,
                 max_tokens=1000). These vary by provider - see provider documentation.
 
@@ -1516,20 +1521,33 @@ class LLMCore:
         # the way: with no routing argument and no pool, lane or classifier
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
-        routing_settings, routing_plan, routing_params = await self._resolve_routing(
-            message,
-            system_message=system_message,
-            session_id=session_id,
-            tools=tools,
-            target=target,
-            pool=pool,
-            lane=lane,
-            profile=profile,
-            complexity=complexity,
-            effort=effort,
-            routing=routing,
-            provider_kwargs=provider_kwargs,
-        )
+        if spend_guard is not None:
+            if stream or native_search or enable_rag or any((pool, lane, profile, complexity, routing)):
+                raise SpendError("A shared spending guard requires an exact non-streaming text route")
+            if target is not None:
+                pinned = Target.parse(target)
+                if not pinned.model or (model_name and pinned.model != model_name):
+                    raise SpendError("Shared spending requires one explicit model")
+
+        if spend_guard is not None and target is None:
+            # Preserve the configured provider instance, including its endpoint
+            # and credentials, while bypassing pool fallback and classification.
+            routing_settings, routing_plan, routing_params = self._routing_manager.settings, None, {}
+        else:
+            routing_settings, routing_plan, routing_params = await self._resolve_routing(
+                message,
+                system_message=system_message,
+                session_id=session_id,
+                tools=tools,
+                target=target,
+                pool=pool,
+                lane=lane,
+                profile=profile,
+                complexity=complexity,
+                effort=effort,
+                routing=routing,
+                provider_kwargs=provider_kwargs,
+            )
 
         if routing_plan is not None and routing_plan.chosen is not None:
             active_provider = self._provider_manager.resolve_target(
@@ -1556,6 +1574,19 @@ class LLMCore:
             settings=routing_settings,
             from_pool=bool(routing_plan is not None and routing_plan.pool),
         )
+
+        guarded_attempt = None
+        if spend_guard is not None:
+            if "guarded_attempt" not in inspect.signature(active_provider.chat_completion).parameters:
+                raise SpendError(f"Provider {active_provider.get_name()} lacks guarded transport")
+            # Price by the configured provider and selected model. A missing card
+            # is an admission failure, including on alias/instance lookups.
+            card = self.get_model_card(active_provider.get_name(), actual_model)
+            limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
+            if type(limit) is not int or type(spend_guard.output_limit) is not int:
+                raise SpendError("Invalid shared output-token limit")
+            quote = SpendQuote.from_card(active_provider.get_name(), actual_model, card, min(limit, spend_guard.output_limit))
+            guarded_attempt = GuardedAttempt(spend_guard, quote)
 
         # Load or create session
         chat_session = await self._session_manager.load_or_create_session(
@@ -1709,6 +1740,7 @@ class LLMCore:
                 stream=stream,
                 tools=tools,
                 tool_choice=tool_choice,
+                **({"guarded_attempt": guarded_attempt} if guarded_attempt else {}),
                 **native_search_call_kwargs,
                 **provider_kwargs,
             )

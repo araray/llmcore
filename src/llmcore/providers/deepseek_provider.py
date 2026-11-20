@@ -86,6 +86,7 @@ from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
 from ..tokens import EstimateCounter as _EstimateCounter
 from . import openai_responses as rsp
+from llmcore.routing.reservations import GuardedAttempt, SpendError
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 
 logger = logging.getLogger(__name__)
@@ -602,6 +603,7 @@ class DeepSeekProvider(BaseProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        guarded_attempt: GuardedAttempt | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the DeepSeek API.
@@ -652,6 +654,8 @@ class DeepSeekProvider(BaseProvider):
         thinking_obj, effort = self._resolve_thinking_params(kwargs)
 
         if self.responses_api == "always":
+            if guarded_attempt is not None:
+                raise SpendError("Guarded transport requires the chat completions API")
             return await self._responses_completion(
                 context, model_name, stream=stream, tools=tools, tool_choice=tool_choice,
                 builtin_tools=builtin_tools, thinking=thinking_obj, effort=effort, params=kwargs,
@@ -734,12 +738,15 @@ class DeepSeekProvider(BaseProvider):
 
         # --- API call ---
         try:
-            resp = await client.chat.completions.create(
-                model=model_name,
-                messages=messages_payload,
-                stream=stream,
-                **api_kwargs,
-            )  # type: ignore
+            if guarded_attempt is not None:
+                resp = await guarded_attempt.create(client, messages_payload, api_kwargs, output_key="max_tokens")
+            else:
+                resp = await client.chat.completions.create(
+                    model=model_name,
+                    messages=messages_payload,
+                    stream=stream,
+                    **api_kwargs,
+                )  # type: ignore
 
             if stream:
 
@@ -786,6 +793,8 @@ class DeepSeekProvider(BaseProvider):
                 # boundary so no consumer ever sees the raw markup.
                 return self._normalize_dsml_tool_calls(response_dict)
 
+        except SpendError:
+            raise
         except OpenAIError as e:
             raise self._map_error(e, model_name) from e
         except Exception as e:

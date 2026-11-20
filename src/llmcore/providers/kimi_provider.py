@@ -136,6 +136,7 @@ from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
 from . import openai_responses as rsp
+from llmcore.routing.reservations import GuardedAttempt, SpendError
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 from .openai_provider import nearest_effort
 
@@ -778,6 +779,7 @@ class KimiProvider(BaseProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        guarded_attempt: GuardedAttempt | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the Kimi (Moonshot) API.
@@ -829,6 +831,8 @@ class KimiProvider(BaseProvider):
         self._apply_effort(model_name, kwargs)
 
         if self.responses_api == "always":
+            if guarded_attempt is not None:
+                raise SpendError("Guarded transport requires the chat completions API")
             return await self._responses_completion(
                 context, model_name, stream=stream, tools=tools, tool_choice=tool_choice, params=kwargs
             )
@@ -894,16 +898,23 @@ class KimiProvider(BaseProvider):
         # --- API call (a parameter the model fixes is dropped and retried) ---
         while True:
             try:
-                resp = await self._client.chat.completions.create(
-                    model=model_name,
-                    messages=messages_payload,
-                    stream=stream,
-                    **api_kwargs,
-                )  # type: ignore[arg-type]
+                if guarded_attempt is not None:
+                    if "max_completion_tokens" in self._REJECTED_PARAMS.get(model_name, set()):
+                        raise SpendError("Selected model rejects the required output cap")
+                    resp = await guarded_attempt.create(self._client, messages_payload, api_kwargs, output_key="max_completion_tokens")
+                else:
+                    resp = await self._client.chat.completions.create(
+                        model=model_name,
+                        messages=messages_payload,
+                        stream=stream,
+                        **api_kwargs,
+                    )  # type: ignore[arg-type]
                 break
             except OpenAIAPIStatusError as e:
                 if not self._learn_rejection(e, api_kwargs, model_name):
                     raise self._map_error(e, model_name) from e
+            except SpendError:
+                raise
             except OpenAIError as e:
                 raise self._map_error(e, model_name) from e
             except Exception as e:
