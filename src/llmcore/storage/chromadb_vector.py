@@ -95,7 +95,7 @@ try:
 
 except ImportError:
     # This block is hit if 'import chromadb' or 'from chromadb.api.models.Collection import Collection' fails.
-    logger.error(
+    logger.debug(
         "Failed to import core 'chromadb' library or 'Collection' model. "
         "ChromaDB functionality will be unavailable."
     )
