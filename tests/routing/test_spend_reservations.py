@@ -44,8 +44,9 @@ def test_quotes_use_upper_tariff_and_pin_card_contents():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "timeout", "incomplete", "wrong-model", "denied"])
 async def test_admission_and_usage_around_wire_send(outcome):
+    pytest.importorskip("openai")
     guard, sdk, response = AsyncMock(), MagicMock(), MagicMock()
-    send = sdk.with_options.return_value.chat.completions.create = AsyncMock(return_value=response)
+    send = sdk.with_options.return_value.post = AsyncMock(return_value=response)
     counts = {"prompt_tokens": 2, "completion_tokens": 1}
     response.model_dump.return_value = {
         "model": "alternate" if outcome == "wrong-model" else "review",
@@ -69,7 +70,8 @@ async def test_admission_and_usage_around_wire_send(outcome):
     else:
         await dispatch.create(sdk, [], {"max_tokens": 8}, output_key="max_tokens")
     sdk.with_options.assert_called_once_with(max_retries=0)
-    assert send.await_args.kwargs["max_tokens"] == 2
+    assert send.await_args.kwargs["body"]["max_tokens"] == 2
+    assert send.await_args.kwargs["options"]["follow_redirects"] is False
     attempt, received_quote = guard.admit.await_args.args
     assert received_quote == quote()
     guard.finish.assert_awaited_once_with(

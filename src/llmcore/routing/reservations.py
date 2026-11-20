@@ -149,14 +149,32 @@ class GuardedAttempt:
         if type(limit) is not int or limit <= 0:
             raise SpendError("Invalid output limit")
         params = {**params, output_key: min(limit, self.quote.output_limit)}
-        send = client.with_options(max_retries=0).chat.completions.create
+        from openai.types.chat import ChatCompletion
+
+        # The generated create method inherits the HTTP client's redirect policy.
+        # Use the SDK's typed request API to prohibit transparent 307/308 replays
+        # for just this dispatch without mutating the shared client's settings.
+        send = client.with_options(max_retries=0).post
+        extensions = params.pop("extra_body", {})
+        body = {
+            "model": self.quote.model,
+            "messages": messages,
+            "stream": False,
+            **params,
+            **extensions,
+        }
         attempt = uuid.uuid4().hex
         try:
             await self.guard.admit(attempt, self.quote)
         except Exception as exc:
             raise SpendError(f"Shared budget admission failed: {exc}") from exc
         try:
-            response = await send(model=self.quote.model, messages=messages, stream=False, **params)
+            response = await send(
+                "/chat/completions",
+                cast_to=ChatCompletion,
+                body=body,
+                options={"follow_redirects": False},
+            )
             raw = response.model_dump(exclude_none=True)
             model = raw.get("model")
             counts = raw.get("usage") or {}
