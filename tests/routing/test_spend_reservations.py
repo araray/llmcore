@@ -92,3 +92,15 @@ async def test_unpriced_wire_option_denied_before_admission(params):
             MagicMock(), [], params, output_key="max_tokens"
         )
     guard.admit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("invalid", [True, 1.0, 2, None])
+def test_invalid_reported_total_is_uncertain(invalid):
+    from llmcore.routing.reservations import reported_token_counts
+
+    assert (
+        reported_token_counts(
+            {"usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": invalid}}
+        )
+        is None
+    )

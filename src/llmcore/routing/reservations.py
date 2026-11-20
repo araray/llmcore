@@ -104,6 +104,21 @@ class SpendGuard(Protocol):
     ) -> None: ...
 
 
+def reported_token_counts(response: dict[str, Any]) -> dict[str, int] | None:
+    """Return complete provider counts that agree with any supplied total."""
+    counts = response.get("usage")
+    fields = ("prompt_tokens", "completion_tokens")
+    if not isinstance(counts, dict) or any(
+        type(counts.get(k)) is not int or counts[k] < 0 for k in fields
+    ):
+        return None
+    result = {key: counts[key] for key in fields}
+    total = counts.get("total_tokens", sum(result.values()))
+    if type(total) is not int or total != sum(result.values()):
+        return None
+    return result
+
+
 @dataclass(frozen=True)
 class GuardedAttempt:
     guard: SpendGuard
@@ -177,21 +192,7 @@ class GuardedAttempt:
             )
             raw = response.model_dump(exclude_none=True)
             model = raw.get("model")
-            counts = raw.get("usage") or {}
-            usage = None
-            if (
-                model == self.quote.model
-                and isinstance(counts, dict)
-                and all(
-                    type(counts.get(k)) is int and counts[k] >= 0
-                    for k in ("prompt_tokens", "completion_tokens")
-                )
-                and counts.get(
-                    "total_tokens", counts["prompt_tokens"] + counts["completion_tokens"]
-                )
-                == counts["prompt_tokens"] + counts["completion_tokens"]
-            ):
-                usage = {k: counts[k] for k in ("prompt_tokens", "completion_tokens")}
+            usage = reported_token_counts(raw) if model == self.quote.model else None
         except BaseException:
             try:
                 await self.guard.finish(attempt, usage=None, model=None)

@@ -82,7 +82,7 @@ except ImportError:
 # safe and keeps a missing-routing failure from silently reconfiguring
 # ConfyConfig above.
 from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
-from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendGuard, SpendQuote
+from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendGuard, SpendQuote, reported_token_counts
 from llmcore.tokens import EstimateCounter
 
 try:
@@ -1770,12 +1770,9 @@ class LLMCore:
             if guarded_attempt:
                 # The SDK receipt is the settlement authority. When usage is
                 # missing keep local introspection estimates, never a remote count.
-                usage = response_data.get("usage") or {}
+                usage = reported_token_counts(response_data)
                 completion_tokens = EstimateCounter().count(full_content)
-                if isinstance(usage, dict) and all(
-                    type(usage.get(k)) is int and usage[k] >= 0
-                    for k in ("prompt_tokens", "completion_tokens")
-                ):
+                if usage is not None:
                     context_details.prompt_tokens = usage["prompt_tokens"]
                     completion_tokens = usage["completion_tokens"]
             else:
@@ -1796,6 +1793,8 @@ class LLMCore:
                 "completion_tokens": completion_tokens,
                 "total_tokens": context_details.total_tokens,
             }
+            if guarded_attempt:
+                assistant_metadata["token_usage_source"] = "provider" if usage is not None else "local_estimate"
             if context_details.rag_used:
                 assistant_metadata["rag_used"] = True
                 if context_details.rag_documents_retrieved:
@@ -2231,6 +2230,16 @@ class LLMCore:
             # stream=False guarantees a str, but coerce defensively.
             text = result if isinstance(result, str) else str(result)
             details = self.get_last_interaction_context_info(effective_session_id)
+            if spend_guard is not None:
+                # Context sizing tolerates local estimates. A metered caller
+                # needs to distinguish those from an authoritative wire receipt.
+                counts = reported_token_counts(self.get_last_raw_response(effective_session_id) or {})
+                return text, ChatUsage(
+                    provider=details.provider if details else None,
+                    model=details.model if details else None,
+                    total_tokens=sum(counts.values()) if counts is not None else None,
+                    **(counts or {}),
+                )
             return text, ChatUsage.from_context_details(details)
         finally:
             if ephemeral:
