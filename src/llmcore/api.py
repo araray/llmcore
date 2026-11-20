@@ -83,6 +83,7 @@ except ImportError:
 # ConfyConfig above.
 from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
 from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendGuard, SpendQuote
+from llmcore.tokens import EstimateCounter
 
 try:
     import tomllib
@@ -1627,7 +1628,10 @@ class LLMCore:
         # Add user message to session with metadata
         chat_session.add_message(message, Role.USER, metadata=user_message_metadata)
 
-        tool_schema_tokens = estimate_tool_schema_tokens(tools, model=actual_model)
+        tool_schema_tokens = (
+            estimate_tool_schema_tokens(tools, model=actual_model, counter=EstimateCounter())
+            if guarded_attempt else estimate_tool_schema_tokens(tools, model=actual_model)
+        )
 
         # Prepare context (includes history, RAG, context management)
         context_details = await self._memory_manager.prepare_context(
@@ -1642,6 +1646,7 @@ class LLMCore:
             explicitly_staged_items=explicitly_staged_items,
             prompt_template_values=prompt_template_values,
             tool_schema_tokens=tool_schema_tokens,
+            **({"local_context_limit": guarded_attempt.quote.input_limit} if guarded_attempt else {}),
         )
         context_payload = context_details.prepared_messages
 
@@ -1762,9 +1767,21 @@ class LLMCore:
             self._transient_last_raw_response_cache[chat_session.id] = response_data
 
             # Post-completion: Update token counts from actual response
-            completion_tokens = await self._count_completion_tokens(
-                full_content, active_provider, actual_model
-            )
+            if guarded_attempt:
+                # The SDK receipt is the settlement authority. When usage is
+                # missing keep local introspection estimates, never a remote count.
+                usage = response_data.get("usage") or {}
+                completion_tokens = EstimateCounter().count(full_content)
+                if isinstance(usage, dict) and all(
+                    type(usage.get(k)) is int and usage[k] >= 0
+                    for k in ("prompt_tokens", "completion_tokens")
+                ):
+                    context_details.prompt_tokens = usage["prompt_tokens"]
+                    completion_tokens = usage["completion_tokens"]
+            else:
+                completion_tokens = await self._count_completion_tokens(
+                    full_content, active_provider, actual_model
+                )
             context_details.completion_tokens = completion_tokens
             context_details.total_tokens = context_details.prompt_tokens + completion_tokens
 

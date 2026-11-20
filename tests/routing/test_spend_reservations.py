@@ -63,6 +63,9 @@ async def test_admission_and_usage_around_wire_send(outcome):
         send.side_effect = TimeoutError
         with pytest.raises(TimeoutError):
             await dispatch.create(sdk, [], {}, output_key="max_tokens")
+    elif outcome == "wrong-model":
+        with pytest.raises(SpendError, match="selected model"):
+            await dispatch.create(sdk, [], {}, output_key="max_tokens")
     else:
         await dispatch.create(sdk, [], {"max_tokens": 8}, output_key="max_tokens")
     sdk.with_options.assert_called_once_with(max_retries=0)

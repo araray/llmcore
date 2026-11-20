@@ -31,6 +31,7 @@ from ..models import (
 from ..models import Role as LLMCoreRole
 from ..providers.manager import ProviderManager
 from ..storage.manager import StorageManager
+from ..tokens import LocalMessageCounter
 from . import context_builder, rag_utils
 
 if TYPE_CHECKING:
@@ -236,6 +237,7 @@ class MemoryManager:
         rag_metadata_filter: dict[str, Any] | None = None,
         prompt_template_values: dict[str, str] | None = None,
         tool_schema_tokens: int = 0,
+        local_context_limit: int | None = None,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -250,12 +252,18 @@ class MemoryManager:
         Returns:
             A `ContextPreparationDetails` object with the final context.
         """
-        provider = self._provider_manager.get_provider(provider_name)
-        target_model = model_name or provider.default_model
-        if not target_model:
-            raise ConfigError(f"Target model not determined for provider '{provider.get_name()}'.")
+        if local_context_limit is not None:
+            if not model_name or local_context_limit <= 0:
+                raise ConfigError("Local context preparation requires a model and a positive context limit")
+            provider = LocalMessageCounter()
+            target_model, max_model_tokens = model_name, local_context_limit
+        else:
+            provider = self._provider_manager.get_provider(provider_name)
+            target_model = model_name or provider.default_model
+            if not target_model:
+                raise ConfigError(f"Target model not determined for provider '{provider.get_name()}'.")
 
-        max_model_tokens = await self._get_precise_context_length(provider, target_model)
+            max_model_tokens = await self._get_precise_context_length(provider, target_model)
 
         last_user_message = next(
             (msg for msg in reversed(session.messages) if msg.role == LLMCoreRole.USER), None

@@ -16,6 +16,10 @@ class SpendError(ValueError):
     """The request cannot proceed under the caller's spending contract."""
 
 
+class SpendUnconfirmed(SpendError):
+    """A dispatched attempt cannot supply a confirmed receipt or exact-route answer."""
+
+
 @dataclass(frozen=True)
 class SpendQuote:
     provider: str
@@ -174,12 +178,14 @@ class GuardedAttempt:
             try:
                 await self.guard.finish(attempt, usage=None, model=None)
             except Exception as exc:
-                raise SpendError("Dispatched attempt has unconfirmed settlement") from exc
+                raise SpendUnconfirmed("Dispatched attempt has unconfirmed settlement") from exc
             raise
         try:
             await self.guard.finish(
                 attempt, usage=usage, model=model if isinstance(model, str) else None
             )
         except Exception as exc:
-            raise SpendError("Dispatched attempt could not be settled") from exc
+            raise SpendUnconfirmed("Dispatched attempt could not be settled") from exc
+        if model != self.quote.model:
+            raise SpendUnconfirmed("Provider response did not confirm the selected model")
         return response

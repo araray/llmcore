@@ -16,14 +16,14 @@ from ..context.budgeting import build_context_budget
 from ..context.messages import sanitize_tool_message_pairs
 from ..models import ChatSession, ContextItem, ContextItemType, ContextPreparationDetails, Message
 from ..models import Role as LLMCoreRole
-from ..providers.base import BaseProvider
+from ..tokens import MessageTokenCounter
 
 logger = logging.getLogger(__name__)
 
 
 async def build_context_payload(
     session: ChatSession,
-    provider: BaseProvider,
+    provider: MessageTokenCounter,
     target_model: str,
     max_model_tokens: int,
     config: dict[str, Any],
@@ -223,7 +223,7 @@ async def build_context_payload(
 
 async def _format_and_tokenize_item_as_message(
     item: Message | ContextItem,
-    provider: BaseProvider,
+    provider: MessageTokenCounter,
     target_model: str,
     item_category: str,
     config: dict[str, Any],
@@ -267,7 +267,7 @@ async def _format_and_tokenize_item_as_message(
 
 async def _build_history_messages(
     history_messages: list[Message],
-    provider: BaseProvider,
+    provider: MessageTokenCounter,
     target_model: str,
     budget: int,
     config: dict[str, Any],

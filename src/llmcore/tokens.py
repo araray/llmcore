@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import importlib
 import logging
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from llmcore.models import Message
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,24 @@ class EstimateCounter:
         if not text:
             return 0
         return (len(text) + self.chars_per_token - 1) // self.chars_per_token
+
+
+class MessageTokenCounter(Protocol):
+    async def count_message_tokens(self, messages: list[Message], model: str | None = None) -> int: ...
+
+
+class LocalMessageCounter:
+    """Size context without submitting conversation data to a provider tokenizer."""
+
+    async def count_message_tokens(self, messages: list[Message], model: str | None = None) -> int:
+        counter = EstimateCounter()
+        return sum(
+            counter.count(message.model_dump_json(
+                include={"role", "content", "tool_calls", "tool_call_id", "reasoning_content"},
+                exclude_none=True,
+            ))
+            for message in messages
+        )
 
 
 class TiktokenCounter:
