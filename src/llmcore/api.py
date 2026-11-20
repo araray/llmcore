@@ -16,7 +16,7 @@ import pathlib
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -4824,7 +4824,9 @@ class LLMCore:
                 }
                 if msg.tool_call_id:
                     msg_data["tool_call_id"] = msg.tool_call_id
-                if msg.tokens:
+                if msg.tool_calls is not None:
+                    msg_data["tool_calls"] = msg.model_dump(mode="json", include={"tool_calls"})["tool_calls"]
+                if msg.tokens is not None:
                     msg_data["tokens"] = msg.tokens
                 if include_metadata and msg.metadata:
                     msg_data["metadata"] = msg.metadata
@@ -5077,125 +5079,86 @@ class LLMCore:
         messages_data = parsed_data.get("messages", [])
         context_items_data = parsed_data.get("context_items", [])
 
-        if self._storage_manager is None:
-            raise LLMCoreError("Storage manager not initialized")
+        if self._session_manager is None:
+            raise LLMCoreError("Session manager not initialized")
 
+        # Validate the complete import in memory. A rejected archive cannot leave
+        # an empty named session or a partially modified merge target on disk.
         if merge_into:
-            # Merge into existing session
-            existing_session = self._storage_manager.get_session(merge_into)
-            if existing_session is None:
-                raise LLMCoreError(f"Target session '{merge_into}' not found for merge")
-
-            # Add messages to existing session
-            for msg_data in messages_data:
-                role_str = msg_data.get("role", "user")
-                try:
-                    role = Role(role_str)
-                except ValueError:
-                    role = Role.USER
-
-                message = Message(
-                    id=str(uuid.uuid4()),  # Generate new ID to avoid conflicts
-                    session_id=merge_into,
-                    role=role,
-                    content=msg_data.get("content", ""),
-                    timestamp=datetime.fromisoformat(
-                        msg_data.get("timestamp", datetime.now(UTC).isoformat()).replace(
-                            "Z", "+00:00"
-                        )
-                    ),
-                    tool_call_id=msg_data.get("tool_call_id"),
-                    tokens=msg_data.get("tokens"),
-                    metadata=msg_data.get("metadata", {}),
-                )
-                existing_session.messages.append(message)
-
-            # Add context items
-            for item_data in context_items_data:
-                type_str = item_data.get("type", "user_text")
-                try:
-                    item_type = ContextItemType(type_str)
-                except ValueError:
-                    item_type = ContextItemType.USER_TEXT
-
-                context_item = ContextItem(
-                    id=str(uuid.uuid4()),  # Generate new ID
-                    type=item_type,
-                    source_id=item_data.get("source_id"),
-                    content=item_data.get("content", ""),
-                    tokens=item_data.get("tokens"),
-                    original_tokens=item_data.get("original_tokens"),
-                    is_truncated=item_data.get("is_truncated", False),
-                    metadata=item_data.get("metadata", {}),
-                    timestamp=datetime.fromisoformat(
-                        item_data.get("timestamp", datetime.now(UTC).isoformat()).replace(
-                            "Z", "+00:00"
-                        )
-                    ),
-                )
-                existing_session.add_context_item(context_item)
-
-            existing_session.updated_at = datetime.now(UTC)
-            self._storage_manager.save_session(existing_session)
-            return merge_into
-
+            existing = await self._session_manager.get_session(merge_into)
+            session = existing.model_copy(deep=True)
         else:
-            # Create new session
-            final_name = new_name or original_name
-            new_session = await self.create_session(name=final_name)
+            session = ChatSession(name=new_name or original_name)
 
-            # Add messages
-            for msg_data in messages_data:
-                role_str = msg_data.get("role", "user")
-                try:
-                    role = Role(role_str)
-                except ValueError:
-                    role = Role.USER
+        existing_ids = {
+            call["id"]
+            for message in session.messages
+            for call in message.tool_calls or []
+            if isinstance(call.get("id"), str)
+        }
+        existing_ids.update(
+            message.tool_call_id for message in session.messages if message.tool_call_id
+        )
+        renamed: dict[str, str] = {}
 
-                message = Message(
-                    id=str(uuid.uuid4()),
-                    session_id=new_session.id,
-                    role=role,
-                    content=msg_data.get("content", ""),
-                    timestamp=datetime.fromisoformat(
-                        msg_data.get("timestamp", datetime.now(UTC).isoformat()).replace(
-                            "Z", "+00:00"
-                        )
-                    ),
-                    tool_call_id=msg_data.get("tool_call_id"),
-                    tokens=msg_data.get("tokens"),
-                    metadata=msg_data.get("metadata", {}),
+        def imported_call_id(value: str | None) -> str | None:
+            if value is None or value not in existing_ids:
+                return value
+            if value not in renamed:
+                renamed[value] = str(uuid.uuid4())
+            return renamed[value]
+
+        # A merged transcript is appended. Earlier source timestamps would otherwise
+        # interleave unrelated native call groups in timestamp-ordered storage.
+        append_after = max((msg.timestamp for msg in session.messages), default=None)
+        for raw in messages_data:
+            try:
+                role = Role(raw.get("role", "user"))
+            except ValueError:
+                role = Role.USER
+            fields = {
+                key: raw[key]
+                for key in ("timestamp", "tokens", "metadata", "tool_call_id", "tool_calls")
+                if key in raw
+            }
+            message = Message(
+                session_id=session.id, role=role, content=raw.get("content", ""), **fields
+            )
+            if merge_into and append_after is not None and message.timestamp <= append_after:
+                message.metadata["llmcore_archive_timestamp"] = message.timestamp.isoformat()
+                message.timestamp = append_after + timedelta(microseconds=1)
+            if merge_into:
+                append_after = message.timestamp
+            for call in message.tool_calls or []:
+                if isinstance(call.get("id"), str):
+                    call["id"] = imported_call_id(call["id"])
+            message.tool_call_id = imported_call_id(message.tool_call_id)
+            session.messages.append(message)
+
+        for raw in context_items_data:
+            try:
+                item_type = ContextItemType(raw.get("type", "user_text"))
+            except ValueError:
+                item_type = ContextItemType.USER_TEXT
+            fields = {
+                key: raw[key]
+                for key in (
+                    "source_id",
+                    "tokens",
+                    "original_tokens",
+                    "is_truncated",
+                    "metadata",
+                    "timestamp",
                 )
-                new_session.messages.append(message)
+                if key in raw
+            }
+            session.add_context_item(
+                ContextItem(type=item_type, content=raw.get("content", ""), **fields)
+            )
 
-            # Add context items
-            for item_data in context_items_data:
-                type_str = item_data.get("type", "user_text")
-                try:
-                    item_type = ContextItemType(type_str)
-                except ValueError:
-                    item_type = ContextItemType.USER_TEXT
-
-                context_item = ContextItem(
-                    id=str(uuid.uuid4()),
-                    type=item_type,
-                    source_id=item_data.get("source_id"),
-                    content=item_data.get("content", ""),
-                    tokens=item_data.get("tokens"),
-                    original_tokens=item_data.get("original_tokens"),
-                    is_truncated=item_data.get("is_truncated", False),
-                    metadata=item_data.get("metadata", {}),
-                    timestamp=datetime.fromisoformat(
-                        item_data.get("timestamp", datetime.now(UTC).isoformat()).replace(
-                            "Z", "+00:00"
-                        )
-                    ),
-                )
-                new_session.add_context_item(context_item)
-
-            new_session.updated_at = datetime.now(UTC)
-            self._storage_manager.save_session(new_session)
-            return new_session.id
+        session.updated_at = datetime.now(UTC)
+        await self._session_manager.save_session(session)
+        return session.id
 
     def export_context_items(
         self,
