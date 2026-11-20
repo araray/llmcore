@@ -27,6 +27,7 @@ Exception Hierarchy:
         └── SandboxCleanupError - Failed to cleanup resources
 """
 
+import math
 import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -179,7 +180,7 @@ class ProviderError(LLMCoreError):
         value = value.strip()
         try:
             seconds = float(value)
-            return max(0.0, seconds)
+            return max(0.0, seconds) if math.isfinite(seconds) else None
         except ValueError:
             pass
 

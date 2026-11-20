@@ -852,7 +852,8 @@ class DeepSeekProvider(BaseProvider):
                 retryable=False,
             )
         return ProviderError(
-            self.get_name(), f"API Error ({status}): {msg}", model_name=model_name, status_code=status
+            self.get_name(), f"API Error ({status}): {msg}", model_name=model_name,
+            status_code=status, original_exception=e,
         )
 
     # =========================================================================
