@@ -17,6 +17,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import (
     TYPE_CHECKING,
@@ -70,8 +71,17 @@ from .sessions.manager import SessionManager
 from .storage.manager import StorageManager
 from .usage import ChatUsage
 
-# Per-task receipt for chat_with_usage, independent of the session's latest-call cache.
-_completion_receipt: ContextVar[tuple | None] = ContextVar("llmcore_completion_receipt", default=None)
+@dataclass
+class _CompletionReceipt:
+    session_id: str
+    details: ContextPreparationDetails | None = None
+    raw: Any = None
+
+
+# A caller-owned slot is also visible when a wrapper awaits chat in a child task.
+_completion_receipt: ContextVar[_CompletionReceipt | None] = ContextVar(
+    "llmcore_completion_receipt", default=None
+)
 
 if TYPE_CHECKING:
     from .model_cards import ModelCard, ModelCardSummary
@@ -1810,8 +1820,10 @@ class LLMCore:
             chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
             if save_session:
                 await self._session_manager.save_session(chat_session)
-            if _completion_receipt.get() is not None:
-                _completion_receipt.set((context_details, response_data))
+            receipt = _completion_receipt.get()
+            if receipt is not None and receipt.session_id == chat_session.id:
+                receipt.details = context_details
+                receipt.raw = response_data
             return full_content
 
     # =========================================================================
@@ -2239,7 +2251,8 @@ class LLMCore:
 
         ephemeral = session_id is None
         effective_session_id = session_id or f"_usage_{uuid.uuid4().hex}"
-        receipt_token = _completion_receipt.set(())
+        receipt = _CompletionReceipt(effective_session_id)
+        receipt_token = _completion_receipt.set(receipt)
         try:
             result = await self.chat(
                 message,
@@ -2267,8 +2280,11 @@ class LLMCore:
             )
             # stream=False guarantees a str, but coerce defensively.
             text = result if isinstance(result, str) else str(result)
-            receipt = _completion_receipt.get()
-            details, raw = receipt or (None, None)
+            details, raw = receipt.details, receipt.raw
+            if details is None and target is None and spend_guard is None:
+                # Compatibility for chat overrides that only implement the original
+                # introspection hook. A pinned or billed route needs call-local evidence.
+                details = self.get_last_interaction_context_info(effective_session_id)
             reported = raw.get("model") if isinstance(raw, dict) else None
             reported = reported if isinstance(reported, str) and reported.strip() else None
             if spend_guard is not None:

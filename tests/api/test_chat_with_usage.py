@@ -353,3 +353,29 @@ async def test_concurrent_calls_keep_their_own_usage_receipts(fake_llm, monkeypa
         _, original = await first
     assert (original.model, original.reported_model) == ("first", "first-revision")
     assert (second.model, second.reported_model) == ("second", "second-revision")
+
+
+async def test_usage_through_task_spawning_chat_wrapper(fake_llm, monkeypatch):
+    llm, _ = fake_llm
+    original = llm.chat
+
+    async def wrapped(*args, **kwargs):
+        return await asyncio.wait_for(original(*args, **kwargs), timeout=5)
+
+    monkeypatch.setattr(llm, "chat", wrapped)
+    _, usage = await llm.chat_with_usage("hello", target="fake:wrapped#fake", save_session=False)
+    assert usage.model == "wrapped" and usage.tokens_in > 0
+
+
+async def test_legacy_introspection_override_only_supplies_unpinned_usage(fake_llm, monkeypatch):
+    llm, _ = fake_llm
+    await llm.chat("old", session_id="custom", provider_name="fake", save_session=False)
+
+    async def custom(*args, **kwargs):
+        return "from an override"
+
+    monkeypatch.setattr(llm, "chat", custom)
+    _, ordinary = await llm.chat_with_usage("next", session_id="custom", save_session=False)
+    _, pinned = await llm.chat_with_usage("next", session_id="custom", target="fake:another#fake", save_session=False)
+    assert ordinary.model == "fake-model-1" and ordinary.reported_model is None
+    assert pinned.model is None and pinned.reported_model is None
