@@ -76,6 +76,7 @@ class _CompletionReceipt:
     session_id: str
     details: ContextPreparationDetails | None = None
     raw: Any = None
+    configured_instance: str | None = None
 
 
 # A caller-owned slot is also visible when a wrapper awaits chat in a child task.
@@ -1583,6 +1584,10 @@ class LLMCore:
             active_provider = self._provider_manager.get_provider(provider_name)
             actual_model = model_name or active_provider.default_model
 
+        chosen = routing_plan.chosen if routing_plan else None
+        preferred = (chosen.instance or chosen.provider) if chosen else provider_name
+        active_instance = self._provider_manager.configured_name(active_provider, preferred)
+
         # Routing parameters sit *under* an explicit keyword argument, so a
         # caller's own value always wins (spec 6.1).
         if routing_params:
@@ -1651,7 +1656,7 @@ class LLMCore:
         # Prepare context (includes history, RAG, context management)
         context_details = await self._memory_manager.prepare_context(
             session=chat_session,
-            provider_name=active_provider.get_name(),
+            provider_name=active_instance or active_provider.get_name(),
             model_name=actual_model,
             rag_enabled=enable_rag,
             rag_k=rag_retrieval_k,
@@ -1729,7 +1734,7 @@ class LLMCore:
         # fail over to. A stream that fails before its first chunk is still
         # covered, because that failure happens inside this await.
         if routing_plan is not None and routing_plan.pool and not stream:
-            response_data, active_provider, actual_model = await self._call_with_failover(
+            response_data, active_provider, actual_model, active_instance = await self._call_with_failover(
                 plan=routing_plan,
                 request_schedule=request_schedule,
                 settings=routing_settings,
@@ -1756,7 +1761,7 @@ class LLMCore:
             )
         else:
             response_data = await call_provider(
-                active_provider, schedule=request_schedule,
+                active_provider, schedule=request_schedule, instance=active_instance,
                 context=context_payload,
                 model=actual_model,
                 stream=stream,
@@ -1824,6 +1829,7 @@ class LLMCore:
             if receipt is not None and receipt.session_id == chat_session.id:
                 receipt.details = context_details
                 receipt.raw = response_data
+                receipt.configured_instance = active_instance
             return full_content
 
     # =========================================================================
@@ -1844,7 +1850,8 @@ class LLMCore:
         provider = self._provider_manager.resolve_target(pinned, autoprovision=False)
         if guarded_output_tokens is not None:
             self._quote_chat_request(provider, requested.model, guarded_output_tokens)
-        return Target(provider=provider.get_name(), model=requested.model, instance=instance)
+        return Target(provider=provider.get_name(), model=requested.model,
+                      instance=self._provider_manager.configured_name(provider, instance))
 
     def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int) -> SpendQuote:
         name = provider.get_name()
@@ -2002,7 +2009,7 @@ class LLMCore:
         provider_kwargs: dict[str, Any],
         request_schedule: RequestSchedule | None = None,
         **context_kwargs: Any,
-    ) -> tuple[Any, BaseProvider, str]:
+    ) -> tuple[Any, BaseProvider, str, str | None]:
         """Call the chosen target, moving to a peer where that makes sense.
 
         The context payload is re-prepared whenever the target changes, which
@@ -2031,8 +2038,11 @@ class LLMCore:
             attempt_provider: BaseProvider, attempt_target: Target, params: dict[str, Any]
         ) -> Any:
             attempt_model = attempt_target.model or attempt_provider.default_model
+            instance = self._provider_manager.configured_name(
+                attempt_provider, attempt_target.instance or attempt_target.provider
+            )
             same = (
-                attempt_provider.get_name() == runner_state["provider"].get_name()
+                attempt_provider is runner_state["provider"]
                 and attempt_model == runner_state["model"]
             )
             if same:
@@ -2042,7 +2052,7 @@ class LLMCore:
                 # A different model means a different budget and tokenizer.
                 details = await self._memory_manager.prepare_context(
                     session=chat_session,
-                    provider_name=attempt_provider.get_name(),
+                    provider_name=instance or attempt_provider.get_name(),
                     model_name=attempt_model,
                     **context_kwargs,
                 )
@@ -2063,8 +2073,9 @@ class LLMCore:
             if native_search and attempt_provider.supports_native_search(attempt_model):
                 search_kwargs["native_search"] = True
 
+            runner_state["instance"] = instance
             return await call_provider(
-                attempt_provider, schedule=request_schedule,
+                attempt_provider, schedule=request_schedule, instance=instance,
                 context=payload,
                 model=attempt_model,
                 stream=False,
@@ -2088,6 +2099,7 @@ class LLMCore:
         if result.failed_over:
             served = result.target.spec()
             logger.info("routing: %s served this request after %d attempt(s)", served, len(result.attempts))
+        if result.failed_over or runner_state.get("details") is not None:
             details = runner_state.get("details")
             if details is not None:
                 # Keep the caller's introspection honest about who answered.
@@ -2111,7 +2123,7 @@ class LLMCore:
                 getattr(details, "max_tokens_for_model", None)
                 or final_provider.get_max_context_length(final_model)
             )
-        return result.value, final_provider, final_model
+        return result.value, final_provider, final_model, runner_state["instance"]
 
     async def _routing_ask(self, prompt: str, *, target: str | None = None) -> str:
         """Single-shot completion for the ``llm`` classifier and verifier.
@@ -2295,10 +2307,13 @@ class LLMCore:
                     provider=details.provider if details else None,
                     model=details.model if details else None,
                     reported_model=reported,
+                    configured_instance=receipt.configured_instance,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),
                 )
-            return text, ChatUsage.from_context_details(details, reported_model=reported)
+            return text, ChatUsage.from_context_details(
+                details, reported_model=reported, configured_instance=receipt.configured_instance
+            )
         finally:
             _completion_receipt.reset(receipt_token)
             if ephemeral:

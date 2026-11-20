@@ -379,3 +379,48 @@ async def test_legacy_introspection_override_only_supplies_unpinned_usage(fake_l
     _, pinned = await llm.chat_with_usage("next", session_id="custom", target="fake:another#fake", save_session=False)
     assert ordinary.model == "fake-model-1" and ordinary.reported_model is None
     assert pinned.model is None and pinned.reported_model is None
+
+
+async def test_receipt_distinguishes_two_configured_instances_of_the_same_adapter(fake_llm):
+    llm, first = fake_llm
+    second = FakeProvider()
+    llm._provider_manager._providers["second"] = second
+    _, usage = await llm.chat_with_usage("inspect", target="fake:same#second", save_session=False)
+    assert (usage.provider, usage.model, usage.configured_instance) == ("fake", "same", "second")
+    assert first.chat_completion_calls == 0 and second.chat_completion_calls == 1
+
+
+async def test_failover_between_instances_with_the_same_adapter_and_model(fake_llm, monkeypatch):
+    from contextlib import asynccontextmanager
+    from llmcore.exceptions import ProviderError
+    from llmcore.routing.pools import Pool
+
+    llm, first = fake_llm
+    second = FakeProvider()
+    llm._provider_manager._providers["backup"] = second
+    llm._routing_manager._pools["configured"] = Pool.from_config("configured", {
+        "strategy": "priority", "targets": ["fake:same#fake", "fake:same#backup"]
+    })
+    attempts, contexts = [], []
+    prepare = llm._memory_manager.prepare_context
+
+    async def observe_context(**kwargs):
+        contexts.append(kwargs["provider_name"])
+        return await prepare(**kwargs)
+
+    async def busy(**kwargs):
+        raise ProviderError("fake", "busy", status_code=429)
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, provider, model):
+            attempts.append((provider, model))
+            yield
+
+    monkeypatch.setattr(first, "chat_completion", busy)
+    monkeypatch.setattr(llm._memory_manager, "prepare_context", observe_context)
+    text, usage = await llm.chat_with_usage("hello", pool="configured", request_schedule=Schedule(), save_session=False)
+    assert text == _FAKE_REPLY and usage.configured_instance == "backup"
+    assert (usage.provider, usage.model) == ("fake", "same")
+    assert contexts == ["fake", "backup"]
+    assert attempts == [("fake", "same"), ("backup", "same")]

@@ -20,7 +20,7 @@ class RequestSchedule(Protocol):
 
 
 async def call_provider(
-    provider: Any, *, schedule: RequestSchedule | None, model: str, **kwargs: Any
+    provider: Any, *, schedule: RequestSchedule | None, model: str, instance: str | None = None, **kwargs: Any
 ) -> Any:
     """Hold the slot through the complete provider reply, including mapped errors."""
     if schedule is None:
@@ -30,7 +30,7 @@ async def call_provider(
         kwargs["disable_sdk_retries"] = True
     provider_error = None
     try:
-        async with schedule.slot(provider.get_name(), model):
+        async with schedule.slot(instance or provider.get_name(), model):
             try:
                 return await method(model=model, **kwargs)
             except Exception as exc:

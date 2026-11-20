@@ -1099,6 +1099,13 @@ class ProviderManager:
         """Gets the instance of the configured default provider."""
         return self.get_provider(self._default_provider_name)
 
+    def configured_name(self, provider: BaseProvider, preferred: str | None = None) -> str | None:
+        """Return a dispatchable configured name for this exact adapter object, if available."""
+        name = (preferred or provider.get_name()).lower()
+        if self._providers.get(name) is provider:
+            return name
+        return next((key for key, adapter in self._providers.items() if adapter is provider), None)
+
     def get_available_providers(self) -> list[str]:
         """Lists the names of all successfully loaded provider instances."""
         return list(self._providers.keys())

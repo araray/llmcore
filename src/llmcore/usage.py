@@ -82,6 +82,7 @@ class ChatUsage:
             ``"openai"``), or ``None``.
         model: The selected model identifier, or ``None``.
         reported_model: Model string from this response payload when supplied by the adapter.
+        configured_instance: Configured dispatch name of the serving adapter, when addressable.
     """
 
     prompt_tokens: int | None = None
@@ -90,6 +91,7 @@ class ChatUsage:
     provider: str | None = None
     model: str | None = None
     reported_model: str | None = None
+    configured_instance: str | None = None
 
     @property
     def tokens_in(self) -> int | None:
@@ -112,7 +114,8 @@ class ChatUsage:
 
     @classmethod
     def from_context_details(
-        cls, details: ContextPreparationDetails | None, *, reported_model: str | None = None
+        cls, details: ContextPreparationDetails | None, *, reported_model: str | None = None,
+        configured_instance: str | None = None,
     ) -> "ChatUsage":
         """Build a :class:`ChatUsage` from per-call introspection details.
 
@@ -126,7 +129,7 @@ class ChatUsage:
             an all-``None`` instance (graceful no-op) when it is ``None``.
         """
         if details is None:
-            return cls(reported_model=reported_model)
+            return cls(reported_model=reported_model, configured_instance=configured_instance)
         provider = getattr(details, "provider", None)
         model = getattr(details, "model", None)
         return cls(
@@ -138,4 +141,5 @@ class ChatUsage:
             provider=provider or None,
             model=model or None,
             reported_model=reported_model,
+            configured_instance=configured_instance,
         )
