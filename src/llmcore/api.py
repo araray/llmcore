@@ -3004,6 +3004,7 @@ class LLMCore:
         message_ids: list[str] | None = None,
         message_range: tuple[int, int] | None = None,
         include_context_items: bool = True,
+        system_message: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> str:
         """
@@ -3027,6 +3028,8 @@ class LLMCore:
             message_ids: List of specific message IDs to include
             message_range: Tuple of (start_index, end_index), 0-based inclusive
             include_context_items: Whether to copy workspace items to fork
+            system_message: Replace inherited system messages with this instruction.
+                An empty string strips inherited system messages. None preserves them.
             metadata: Additional metadata to add to forked session
 
         Returns:
@@ -3114,6 +3117,9 @@ class LLMCore:
             messages_to_copy = source_messages
             fork_type = "full"
 
+        if system_message is not None:
+            messages_to_copy = [msg for msg in messages_to_copy if msg.role != Role.SYSTEM]
+
         # Generate name if not provided
         if not new_name:
             timestamp = dt.now().strftime("%Y%m%d_%H%M%S")
@@ -3140,6 +3146,13 @@ class LLMCore:
         # Create new session
         new_session = await self.create_session(name=new_name)
         new_session.metadata = fork_metadata
+
+        if system_message:
+            instruction = Message(session_id=new_session.id, role=Role.SYSTEM, content=system_message)
+            if messages_to_copy:
+                # Keep the instruction first even for consumers sorting by timestamp.
+                instruction.timestamp = messages_to_copy[0].timestamp
+            new_session.messages.append(instruction)
 
         # Copy messages with new IDs
         for msg in messages_to_copy:

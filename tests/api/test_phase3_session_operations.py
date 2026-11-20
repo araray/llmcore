@@ -788,3 +788,22 @@ async def test_explicit_empty_message_selection_does_not_copy_parent_history():
     llm.create_session = AsyncMock(return_value=child)
     await llm.fork_session("source", message_ids=[], include_context_items=False)
     assert child.messages == []
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement,expected", [(None, ["parent", "question"]), ("", ["question"]),
+                                                 ("worker", ["worker", "question"])])
+async def test_history_fork_can_install_an_independent_system_instruction(replacement, expected):
+    from llmcore.api import LLMCore
+    from unittest.mock import AsyncMock
+
+    llm = LLMCore.__new__(LLMCore)
+    llm._session_manager = MockSessionManager()
+    source = create_mock_session("source", num_messages=0)
+    source.messages = [create_mock_message(role="system", content="parent"),
+                       create_mock_message(role="user", content="question")]
+    llm._session_manager.sessions["source"] = source
+    child = create_mock_session("child", num_messages=0)
+    llm.create_session = AsyncMock(return_value=child)
+    await llm.fork_session("source", system_message=replacement, include_context_items=False)
+    assert [m.content for m in sorted(child.messages, key=lambda item: item.timestamp)] == expected
+    assert [m.content for m in source.messages] == ["parent", "question"]
