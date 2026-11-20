@@ -780,6 +780,7 @@ class KimiProvider(BaseProvider):
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
         guarded_attempt: GuardedAttempt | None = None,
+        disable_sdk_retries: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the Kimi (Moonshot) API.
@@ -834,7 +835,8 @@ class KimiProvider(BaseProvider):
             if guarded_attempt is not None:
                 raise SpendError("Guarded transport requires the chat completions API")
             return await self._responses_completion(
-                context, model_name, stream=stream, tools=tools, tool_choice=tool_choice, params=kwargs
+                context, model_name, stream=stream, tools=tools, tool_choice=tool_choice, params=kwargs,
+                disable_sdk_retries=disable_sdk_retries,
             )
 
         # --- Build API kwargs ---
@@ -903,7 +905,8 @@ class KimiProvider(BaseProvider):
                         raise SpendError("Selected model rejects the required output cap")
                     resp = await guarded_attempt.create(self._client, messages_payload, api_kwargs, output_key="max_completion_tokens")
                 else:
-                    resp = await self._client.chat.completions.create(
+                    client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+                    resp = await client.chat.completions.create(
                         model=model_name,
                         messages=messages_payload,
                         stream=stream,
@@ -911,7 +914,7 @@ class KimiProvider(BaseProvider):
                     )  # type: ignore[arg-type]
                 break
             except OpenAIAPIStatusError as e:
-                if not self._learn_rejection(e, api_kwargs, model_name):
+                if e.status_code not in (400, 422) or not self._learn_rejection(e, api_kwargs, model_name):
                     raise self._map_error(e, model_name) from e
             except SpendError:
                 raise
@@ -1069,6 +1072,7 @@ class KimiProvider(BaseProvider):
         tools: list[Tool] | None,
         tool_choice: Any,
         params: dict[str, Any],
+        disable_sdk_retries: bool = False,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Chat through Moonshot's ``/v1/responses`` (Chat Completions shape out)."""
         params = dict(params)
@@ -1083,7 +1087,8 @@ class KimiProvider(BaseProvider):
         if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
             logger.debug("RAW KIMI RESPONSES REQUEST: %s", json.dumps(body, default=str))
         try:
-            result = await rsp.sdk_create(self._client, body, stream=stream)
+            client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+            result = await rsp.sdk_create(client, body, stream=stream)
         except OpenAIError as e:
             raise self._map_error(e, model_name) from e
         except rsp.ResponsesFailed as exc:

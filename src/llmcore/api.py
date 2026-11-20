@@ -83,6 +83,7 @@ except ImportError:
 # ConfyConfig above.
 from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
 from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendGuard, SpendQuote, reported_token_counts
+from llmcore.routing.scheduling import RequestSchedule, call_provider
 from llmcore.tokens import EstimateCounter
 
 try:
@@ -1272,6 +1273,7 @@ class LLMCore:
         effort: str | None = None,
         routing: dict[str, Any] | None = None,
         spend_guard: SpendGuard | None = None,
+        request_schedule: RequestSchedule | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1475,6 +1477,8 @@ class LLMCore:
                 on the resolved model card to decide whether to set it. Defaults
                 to ``False`` (today's behaviour, byte-identical).
 
+            request_schedule: Acquire a caller-owned slot for the actual provider
+                and model on each non-streaming generation attempt, including failover.
             spend_guard: Atomically admit each non-streaming text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
                 implements guarded transport. Unconfirmed usage retains its allocation.
@@ -1522,6 +1526,8 @@ class LLMCore:
         # the way: with no routing argument and no pool, lane or classifier
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
+        if request_schedule is not None and stream:
+            raise ValueError("Request scheduling requires a non-streaming completion")
         if spend_guard is not None:
             if stream or native_search or enable_rag or any((pool, lane, profile, complexity, routing)):
                 raise SpendError("A shared spending guard requires an exact non-streaming text route")
@@ -1716,6 +1722,7 @@ class LLMCore:
         if routing_plan is not None and routing_plan.pool and not stream:
             response_data, active_provider, actual_model = await self._call_with_failover(
                 plan=routing_plan,
+                request_schedule=request_schedule,
                 settings=routing_settings,
                 provider=active_provider,
                 model=actual_model,
@@ -1739,7 +1746,8 @@ class LLMCore:
                 tool_schema_tokens=tool_schema_tokens,
             )
         else:
-            response_data = await active_provider.chat_completion(
+            response_data = await call_provider(
+                active_provider, schedule=request_schedule,
                 context=context_payload,
                 model=actual_model,
                 stream=stream,
@@ -1957,6 +1965,7 @@ class LLMCore:
         native_search: bool,
         native_search_call_kwargs: dict[str, Any],
         provider_kwargs: dict[str, Any],
+        request_schedule: RequestSchedule | None = None,
         **context_kwargs: Any,
     ) -> tuple[Any, BaseProvider, str]:
         """Call the chosen target, moving to a peer where that makes sense.
@@ -2019,7 +2028,8 @@ class LLMCore:
             if native_search and attempt_provider.supports_native_search(attempt_model):
                 search_kwargs["native_search"] = True
 
-            return await attempt_provider.chat_completion(
+            return await call_provider(
+                attempt_provider, schedule=request_schedule,
                 context=payload,
                 model=attempt_model,
                 stream=False,
@@ -2107,6 +2117,7 @@ class LLMCore:
         extra_messages: list[Message] | None = None,
         native_search: bool = False,
         spend_guard: SpendGuard | None = None,
+        request_schedule: RequestSchedule | None = None,
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
         """Send a message and return both the response text and its usage.
@@ -2225,6 +2236,7 @@ class LLMCore:
                 extra_messages=extra_messages,
                 native_search=native_search,
                 **({"spend_guard": spend_guard} if spend_guard is not None else {}),
+                **({"request_schedule": request_schedule} if request_schedule is not None else {}),
                 **provider_kwargs,
             )
             # stream=False guarantees a str, but coerce defensively.

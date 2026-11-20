@@ -604,6 +604,7 @@ class DeepSeekProvider(BaseProvider):
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
         guarded_attempt: GuardedAttempt | None = None,
+        disable_sdk_retries: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the DeepSeek API.
@@ -659,6 +660,7 @@ class DeepSeekProvider(BaseProvider):
             return await self._responses_completion(
                 context, model_name, stream=stream, tools=tools, tool_choice=tool_choice,
                 builtin_tools=builtin_tools, thinking=thinking_obj, effort=effort, params=kwargs,
+                disable_sdk_retries=disable_sdk_retries,
             )
 
         # --- Tool schema ---
@@ -741,6 +743,8 @@ class DeepSeekProvider(BaseProvider):
             if guarded_attempt is not None:
                 resp = await guarded_attempt.create(client, messages_payload, api_kwargs, output_key="max_tokens")
             else:
+                if disable_sdk_retries:
+                    client = client.with_options(max_retries=0)
                 resp = await client.chat.completions.create(
                     model=model_name,
                     messages=messages_payload,
@@ -1069,6 +1073,7 @@ class DeepSeekProvider(BaseProvider):
         thinking: dict[str, Any] | None,
         effort: str | None,
         params: dict[str, Any],
+        disable_sdk_retries: bool = False,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Chat through DeepSeek's native ``/responses`` (Codex-compatible).
 
@@ -1096,7 +1101,8 @@ class DeepSeekProvider(BaseProvider):
         if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
             logger.debug("RAW DEEPSEEK RESPONSES REQUEST: %s", json.dumps(body, default=str))
         try:
-            result = await rsp.sdk_create(self._client, body, stream=stream)
+            client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+            result = await rsp.sdk_create(client, body, stream=stream)
         except OpenAIError as e:
             raise self._map_error(e, model_name) from e
         except rsp.ResponsesFailed as exc:
