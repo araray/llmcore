@@ -3071,7 +3071,7 @@ class LLMCore:
         # Determine which messages to include (sorted by timestamp)
         source_messages = sorted(source_session.messages, key=lambda m: m.timestamp)
 
-        if message_ids:
+        if message_ids is not None:
             # Mode 1: Specific message IDs
             id_set = set(message_ids)
             messages_to_copy = [m for m in source_messages if m.id in id_set]
@@ -3143,15 +3143,8 @@ class LLMCore:
 
         # Copy messages with new IDs
         for msg in messages_to_copy:
-            new_message = Message(
-                id=str(uuid.uuid4()),  # New ID for independence
-                session_id=new_session.id,
-                role=msg.role,
-                content=msg.content,
-                timestamp=msg.timestamp,  # Preserve original timestamp
-                tool_call_id=msg.tool_call_id,
-                tokens=msg.tokens,
-                metadata=msg.metadata.copy() if msg.metadata else {},
+            new_message = msg.model_copy(
+                deep=True, update={"id": str(uuid.uuid4()), "session_id": new_session.id}
             )
             new_session.messages.append(new_message)
 
@@ -3249,15 +3242,8 @@ class LLMCore:
         # Copy messages if requested
         if include_messages:
             for msg in source_session.messages:
-                new_message = Message(
-                    id=str(uuid.uuid4()),
-                    session_id=new_session.id,
-                    role=msg.role,
-                    content=msg.content,
-                    timestamp=msg.timestamp,
-                    tool_call_id=msg.tool_call_id,
-                    tokens=msg.tokens,
-                    metadata=msg.metadata.copy() if msg.metadata else {},
+                new_message = msg.model_copy(
+                    deep=True, update={"id": str(uuid.uuid4()), "session_id": new_session.id}
                 )
                 new_session.messages.append(new_message)
 
@@ -3371,19 +3357,16 @@ class LLMCore:
         new_ids: list[str] = []
         for msg in messages_to_copy:
             new_id = str(uuid.uuid4())
-            new_message = Message(
-                id=new_id,
-                session_id=target_session_id,
-                role=msg.role,
-                content=msg.content,
-                timestamp=msg.timestamp if preserve_timestamps else dt.now(UTC),
-                tool_call_id=msg.tool_call_id,
-                tokens=msg.tokens,
-                metadata={
-                    **msg.metadata,
-                    "copied_from_session": source_session_id,
-                    "copied_from_message": msg.id,
+            new_message = msg.model_copy(
+                deep=True,
+                update={
+                    "id": new_id,
+                    "session_id": target_session_id,
+                    "timestamp": msg.timestamp if preserve_timestamps else dt.now(UTC),
                 },
+            )
+            new_message.metadata.update(
+                copied_from_session=source_session_id, copied_from_message=msg.id
             )
             target_session.messages.append(new_message)
             new_ids.append(new_id)
