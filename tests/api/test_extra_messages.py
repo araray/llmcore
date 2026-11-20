@@ -182,3 +182,64 @@ class TestExtraMessagesPlumbing:
         assert text == _FAKE_REPLY
         payload = fake.received_contexts[-1]
         assert any(str(getattr(m.role, "value", m.role)) == "tool" for m in payload)
+
+
+@pytest.mark.parametrize(("retain", "results_only"), [(True, False), (True, True), (False, False)])
+async def test_native_request_keeps_one_assistant_and_its_original_receipt(
+    fake_llm, monkeypatch, retain, results_only
+):
+    from llmcore.models import Tool
+
+    llm, fake = fake_llm
+    ordinary = fake.chat_completion
+    native = [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{ "city" : "NYC" }'},
+        }
+    ]
+
+    async def generate(*, context, tools=None, **kwargs):
+        if not tools:
+            return await ordinary(context, **kwargs)
+        fake.received_contexts.append(list(context))
+        return {
+            "content": "I will check the weather.",
+            "choices": [{"message": {"role": "assistant", "tool_calls": native}}],
+        }
+
+    monkeypatch.setattr(fake, "chat_completion", generate)
+    settings = dict(session_id="s-echo", enable_rag=False, retain_tool_requests=retain)
+    await llm.chat_with_usage(
+        "Weather?",
+        tools=[Tool(name="get_weather", description="Weather", parameters={"type": "object"})],
+        **settings,
+    )
+    initial = (await llm.get_session("s-echo")).messages[-1]
+    assert initial.tool_calls == (native if retain else None)
+    if retain:
+        bad = _extra_feedback_messages()
+        bad[0] = bad[0].model_copy(deep=True)
+        bad[0].tool_calls[0]["function"]["arguments"] = '{"city":"SF"}'
+        for feedback in [bad, _extra_feedback_messages()[:1], _extra_feedback_messages() * 2]:
+            with pytest.raises(ValueError, match="Feedback"):
+                await llm.chat("Continue", extra_messages=feedback, **settings)
+        assert len(fake.received_contexts) == 1
+        assert (await llm.get_session("s-echo")).messages[-1] == initial
+
+    extras = _extra_feedback_messages()
+    await llm.chat("Continue", extra_messages=extras[1:] if results_only else extras, **settings)
+    wire = [m for m in fake.received_contexts[-1] if m.role != "system"]
+    if retain:
+        assert [m.role for m in wire] == ["user", "assistant", "tool", "user"]
+        assert wire[1].id == initial.id and wire[1].timestamp == initial.timestamp
+        assert wire[1].content == "I will check the weather."
+        assert wire[1].metadata == initial.metadata
+        assert wire[1].tool_calls == native
+    else:
+        assert [m.role for m in wire] == ["user", "assistant", "assistant", "tool", "user"]
+    assert wire[-2].tool_call_id == "call_1"
+    if results_only:
+        with pytest.raises(ValueError, match="no pending"):
+            await llm.chat("Continue", extra_messages=extras[1:], **settings)

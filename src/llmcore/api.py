@@ -29,6 +29,7 @@ from typing import (
 )
 
 from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
+from .context.tool_feedback import reconcile_feedback, response_tool_calls
 from .embedding.manager import EmbeddingManager
 from .exceptions import (
     ConfigError,
@@ -1289,6 +1290,7 @@ class LLMCore:
         routing: dict[str, Any] | None = None,
         spend_guard: SpendGuard | None = None,
         request_schedule: RequestSchedule | None = None,
+        retain_tool_requests: bool = False,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1452,6 +1454,10 @@ class LLMCore:
             tools: Optional list of tools available to the LLM for function calling.
 
             tool_choice: Optional tool choice strategy ('auto', 'required', or specific tool name).
+
+            retain_tool_requests: Persist a recognized nonstreaming function request with the
+                actual assistant message. On feedback, supply one tool result per call, optionally
+                preceded by an echo of the saved request. Defaults to additive history.
 
             extra_messages: Optional list of fully-formed Message objects appended to the
                 session history *before* this turn's user message. This is the additive
@@ -1639,6 +1645,8 @@ class LLMCore:
         # results) to the session before this turn's user message. They are
         # stored — and persisted via save_session — like any other message.
         if extra_messages:
+            if retain_tool_requests:
+                extra_messages = reconcile_feedback(chat_session.messages, extra_messages)
             for extra in extra_messages:
                 if extra.session_id != chat_session.id:
                     extra = extra.model_copy(update={"session_id": chat_session.id})
@@ -1827,7 +1835,9 @@ class LLMCore:
                 if context_details.rag_documents_retrieved:
                     assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
 
-            chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
+            assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
+            if retain_tool_requests and tools:
+                assistant.tool_calls = response_tool_calls(response_data)
             if save_session:
                 await self._session_manager.save_session(chat_session)
             receipt = _completion_receipt.get()
@@ -2171,6 +2181,7 @@ class LLMCore:
         target: str | None = None,
         spend_guard: SpendGuard | None = None,
         request_schedule: RequestSchedule | None = None,
+        retain_tool_requests: bool = False,
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
         """Send a message and return both the response text and its usage.
@@ -2226,6 +2237,10 @@ class LLMCore:
             prompt_template_values: Custom RAG prompt template values.
             tools: Optional tools available to the LLM for function calling.
             tool_choice: Optional tool choice strategy.
+            retain_tool_requests: Persist a recognized nonstreaming function request with the
+                actual assistant message. On feedback, supply one tool result per call, optionally
+                preceded by an echo of the saved request. Defaults to additive history.
+
             extra_messages: Optional fully-formed Message objects appended
                 before this turn's user message (tool-calling feedback turns;
                 see :meth:`chat`).
@@ -2293,6 +2308,7 @@ class LLMCore:
                 **({"target": target} if target is not None else {}),
                 **({"spend_guard": spend_guard} if spend_guard is not None else {}),
                 **({"request_schedule": request_schedule} if request_schedule is not None else {}),
+                **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )
             # stream=False guarantees a str, but coerce defensively.
