@@ -55,6 +55,7 @@ from .models import (
     classify_failure,
 )
 from .pools import Pool, select
+from .scheduling import RequestScheduleError
 from .settings import ClassifierBias, RoutingSettings, UnknownVerdictPolicy
 from .state import InMemoryRoutingState
 from .transforms import TransformChain, build_transform
@@ -879,7 +880,11 @@ class RoutingManager:
             try:
                 async with self._state.in_flight(target.key):
                     value = await runner(provider, target, params)
-            except BaseException as exc:
+            except RequestScheduleError:
+                # A host refusing a slot or losing its ledger does not authorize
+                # a peer attempt. Task cancellation also propagates unchanged.
+                raise
+            except Exception as exc:
                 elapsed = time.perf_counter() - started
                 kind, retry_after = classify_failure(exc)
                 last_error = exc

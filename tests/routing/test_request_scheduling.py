@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from llmcore.routing.scheduling import call_provider
+from llmcore.routing.scheduling import RequestScheduleError, call_provider
 
 
 @pytest.mark.asyncio
@@ -53,5 +53,6 @@ async def test_schedule_denial_precedes_adapter_entry():
         async def chat_completion(self, *, model):
             pytest.fail("unadmitted call")
 
-    with pytest.raises(TimeoutError, match="no time"):
+    with pytest.raises(RequestScheduleError, match="no time") as caught:
         await call_provider(Adapter(), schedule=Schedule(), model="fixture")
+    assert isinstance(caught.value.__cause__, TimeoutError)

@@ -145,3 +145,20 @@ class TestErrorsDiscoveryResponses:
         assert {"type": "deepseek_web_search"} in body["tools"]
         assert p.extract_response_content(out) == "hi"
         assert p.assistant_replay_metadata(out)["reasoning_items"][0]["encrypted_content"] == "enc"
+
+
+@pytest.mark.parametrize("use_responses", [False, True])
+async def test_scheduled_429_reaches_host_before_sdk_retry(use_responses):
+    from llmcore.exceptions import ProviderError
+    path = "/responses" if use_responses else "/chat/completions"
+    wire = Wire().on(path, R(429, headers={"Retry-After": "41"},
+                            json={"error": {"message": "requests per minute exceeded"}}))
+    provider = _provider(wire, responses_api="always" if use_responses else "never")
+    provider._client = provider._client.with_options(max_retries=2)
+    try:
+        with pytest.raises(ProviderError) as caught:
+            await provider.chat_completion(CTX, "deepseek-flash", disable_sdk_retries=True)
+        assert caught.value.status_code == 429 and caught.value.retry_after_seconds == 41
+        assert len(wire.requests) == 1
+    finally:
+        await provider.close()

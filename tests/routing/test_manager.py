@@ -819,3 +819,22 @@ pool = "local_only"
         result = await mgr.execute(RoutingRequest(prompt=self.PROMPT), runner)
         assert result.target.key == "ollama:llama3.3:70b"
         assert providers["gamma"].calls == 0, "a remote target was called with PII"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_host_denial_and_cancellation_leave_pool_peers_and_health_untouched(provider_manager,make_config,cancelled):
+    import asyncio
+    from llmcore.routing.scheduling import RequestScheduleError
+
+    mgr = manager(provider_manager,make_config(BASIC))
+    attempts = []
+    failure = asyncio.CancelledError() if cancelled else RequestScheduleError("host storage unavailable")
+    async def runner(provider,target,params):
+        attempts.append(target.key)
+        raise failure
+
+    with pytest.raises(type(failure)):
+        await mgr.execute(RoutingRequest(prompt="fixture"),runner,pool="main")
+    assert attempts == ["alpha:big"]
+    assert mgr.health()["alpha:big"]["failures"] == mgr.health()["alpha:big"]["in_flight"] == 0
