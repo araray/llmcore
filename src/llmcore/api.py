@@ -16,6 +16,7 @@ import pathlib
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import (
     TYPE_CHECKING,
@@ -68,6 +69,9 @@ from .search.models import (
 from .sessions.manager import SessionManager
 from .storage.manager import StorageManager
 from .usage import ChatUsage
+
+# Per-task receipt for chat_with_usage, independent of the session's latest-call cache.
+_completion_receipt: ContextVar[tuple | None] = ContextVar("llmcore_completion_receipt", default=None)
 
 if TYPE_CHECKING:
     from .model_cards import ModelCard, ModelCardSummary
@@ -1584,15 +1588,10 @@ class LLMCore:
 
         guarded_attempt = None
         if spend_guard is not None:
-            if "guarded_attempt" not in inspect.signature(active_provider.chat_completion).parameters:
-                raise SpendError(f"Provider {active_provider.get_name()} lacks guarded transport")
-            # Price by the configured provider and selected model. A missing card
-            # is an admission failure, including on alias/instance lookups.
-            card = self.get_model_card(active_provider.get_name(), actual_model)
             limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
             if type(limit) is not int or type(spend_guard.output_limit) is not int:
                 raise SpendError("Invalid shared output-token limit")
-            quote = SpendQuote.from_card(active_provider.get_name(), actual_model, card, min(limit, spend_guard.output_limit))
+            quote = self._quote_chat_request(active_provider, actual_model, min(limit, spend_guard.output_limit))
             guarded_attempt = GuardedAttempt(spend_guard, quote)
 
         # Load or create session
@@ -1811,11 +1810,35 @@ class LLMCore:
             chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
             if save_session:
                 await self._session_manager.save_session(chat_session)
+            if _completion_receipt.get() is not None:
+                _completion_receipt.set((context_details, response_data))
             return full_content
 
     # =========================================================================
     # Routing helpers
     # =========================================================================
+
+    def preview_chat_target(self, target: str, *, guarded_output_tokens: int | None = None) -> Target:
+        """Resolve a configured, exact text route locally. An optional cap validates its tariff.
+
+        The returned provider is the adapter identity used in usage reports. The instance
+        pins dispatch to the selected configuration. This makes no network or ledger calls.
+        """
+        requested = Target.parse(target)
+        if not requested.model or requested.params:
+            raise ValueError("An exact chat target requires a model and no routing parameters")
+        instance = requested.instance or requested.provider
+        pinned = Target(provider=requested.provider, model=requested.model, instance=instance)
+        provider = self._provider_manager.resolve_target(pinned, autoprovision=False)
+        if guarded_output_tokens is not None:
+            self._quote_chat_request(provider, requested.model, guarded_output_tokens)
+        return Target(provider=provider.get_name(), model=requested.model, instance=instance)
+
+    def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int) -> SpendQuote:
+        name = provider.get_name()
+        if "guarded_attempt" not in inspect.signature(provider.chat_completion).parameters:
+            raise SpendError(f"Provider {name} lacks guarded transport")
+        return SpendQuote.from_card(name, model, self.get_model_card(name, model), limit)
 
     def _build_routing_request(
         self,
@@ -2116,6 +2139,7 @@ class LLMCore:
         tool_choice: str | None = None,
         extra_messages: list[Message] | None = None,
         native_search: bool = False,
+        target: str | None = None,
         spend_guard: SpendGuard | None = None,
         request_schedule: RequestSchedule | None = None,
         **provider_kwargs,
@@ -2215,6 +2239,7 @@ class LLMCore:
 
         ephemeral = session_id is None
         effective_session_id = session_id or f"_usage_{uuid.uuid4().hex}"
+        receipt_token = _completion_receipt.set(())
         try:
             result = await self.chat(
                 message,
@@ -2235,25 +2260,31 @@ class LLMCore:
                 tool_choice=tool_choice,
                 extra_messages=extra_messages,
                 native_search=native_search,
+                **({"target": target} if target is not None else {}),
                 **({"spend_guard": spend_guard} if spend_guard is not None else {}),
                 **({"request_schedule": request_schedule} if request_schedule is not None else {}),
                 **provider_kwargs,
             )
             # stream=False guarantees a str, but coerce defensively.
             text = result if isinstance(result, str) else str(result)
-            details = self.get_last_interaction_context_info(effective_session_id)
+            receipt = _completion_receipt.get()
+            details, raw = receipt or (None, None)
+            reported = raw.get("model") if isinstance(raw, dict) else None
+            reported = reported if isinstance(reported, str) and reported.strip() else None
             if spend_guard is not None:
                 # Context sizing tolerates local estimates. A metered caller
                 # needs to distinguish those from an authoritative wire receipt.
-                counts = reported_token_counts(self.get_last_raw_response(effective_session_id) or {})
+                counts = reported_token_counts(raw or {})
                 return text, ChatUsage(
                     provider=details.provider if details else None,
                     model=details.model if details else None,
+                    reported_model=reported,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),
                 )
-            return text, ChatUsage.from_context_details(details)
+            return text, ChatUsage.from_context_details(details, reported_model=reported)
         finally:
+            _completion_receipt.reset(receipt_token)
             if ephemeral:
                 # The session id was synthesised for this call only; drop the
                 # per-call transient caches it populated so they do not

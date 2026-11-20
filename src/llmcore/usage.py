@@ -80,7 +80,8 @@ class ChatUsage:
             ``llmcore``, or ``None``.
         provider: The provider name that served the call (e.g.
             ``"openai"``), or ``None``.
-        model: The model identifier that served the call, or ``None``.
+        model: The selected model identifier, or ``None``.
+        reported_model: Model string from this response payload when supplied by the adapter.
     """
 
     prompt_tokens: int | None = None
@@ -88,6 +89,7 @@ class ChatUsage:
     total_tokens: int | None = None
     provider: str | None = None
     model: str | None = None
+    reported_model: str | None = None
 
     @property
     def tokens_in(self) -> int | None:
@@ -110,7 +112,7 @@ class ChatUsage:
 
     @classmethod
     def from_context_details(
-        cls, details: ContextPreparationDetails | None
+        cls, details: ContextPreparationDetails | None, *, reported_model: str | None = None
     ) -> "ChatUsage":
         """Build a :class:`ChatUsage` from per-call introspection details.
 
@@ -124,7 +126,7 @@ class ChatUsage:
             an all-``None`` instance (graceful no-op) when it is ``None``.
         """
         if details is None:
-            return cls()
+            return cls(reported_model=reported_model)
         provider = getattr(details, "provider", None)
         model = getattr(details, "model", None)
         return cls(
@@ -135,4 +137,5 @@ class ChatUsage:
             total_tokens=_as_int_or_none(getattr(details, "total_tokens", None)),
             provider=provider or None,
             model=model or None,
+            reported_model=reported_model,
         )

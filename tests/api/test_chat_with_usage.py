@@ -21,6 +21,7 @@ Phase: v0.9 — llmcore usage surface (Convergence Spec Part 3 §3.2, gate #10).
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from typing import Any
 
@@ -304,3 +305,51 @@ class TestChatWithUsageBehaviour:
         _, usage = await llm.chat_with_usage(message="abc def", save_session=False)
         assert hasattr(usage, "tokens_in") and hasattr(usage, "tokens_out")
         assert isinstance(usage.tokens_in, int) and isinstance(usage.tokens_out, int)
+
+
+async def test_configured_target_preview_and_dispatch(fake_llm, monkeypatch):
+    from llmcore.exceptions import ConfigError
+    from llmcore.routing.reservations import SpendError
+
+    llm, fake = fake_llm
+    with pytest.raises(ConfigError, match="not configured"):
+        llm.preview_chat_target("missing:model")
+    with pytest.raises(SpendError, match="lacks guarded transport"):
+        llm.preview_chat_target("fake:model", guarded_output_tokens=8)
+    target = llm.preview_chat_target("fake:org/model:latest")
+    assert target.spec() == "fake:org/model:latest#fake"
+    assert fake.chat_completion_calls == 0
+    _, usage = await llm.chat_with_usage("one", target=target.spec(), save_session=False)
+    assert (usage.provider, usage.model, usage.reported_model) == ("fake", "org/model:latest", None)
+
+    async def reply(*args, **kwargs):
+        return {"content": _FAKE_REPLY, "model": "org/model-2026-01"}
+
+    monkeypatch.setattr(fake, "chat_completion", reply)
+    _, usage = await llm.chat_with_usage("two", target=target.spec(), save_session=False)
+    assert (usage.model, usage.reported_model) == ("org/model:latest", "org/model-2026-01")
+
+async def test_concurrent_calls_keep_their_own_usage_receipts(fake_llm, monkeypatch):
+    llm, fake = fake_llm
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def reply(*args, model=None, **kwargs):
+        return {"content": _FAKE_REPLY, "model": f"{model}-revision"}
+
+    async def save(session):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr(fake, "chat_completion", reply)
+    monkeypatch.setattr(llm._session_manager, "save_session", save)
+    first = asyncio.create_task(llm.chat_with_usage("a", session_id="same", model_name="first"))
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            _, second = await llm.chat_with_usage("b", session_id="same", model_name="second")
+    finally:
+        release.set()
+        _, original = await first
+    assert (original.model, original.reported_model) == ("first", "first-revision")
+    assert (second.model, second.reported_model) == ("second", "second-revision")
