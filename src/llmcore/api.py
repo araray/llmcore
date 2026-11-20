@@ -3162,6 +3162,7 @@ class LLMCore:
         include_context_items: bool = True,
         system_message: str | None = None,
         metadata: dict[str, Any] | None = None,
+        feedback_messages: list[Message] | None = None,
     ) -> str:
         """
         Fork a session to create an independent copy with selected messages.
@@ -3169,6 +3170,11 @@ class LLMCore:
         Fork creates a new session with selected messages from the source.
         The forked session is completely independent - changes to either
         session do not affect the other.
+
+        A caller can supply a settled native tool group in `feedback_messages`.
+        The fork then includes the matching results before the next user message.
+        Validation happens before creating the copy. The source retains its own
+        original request until its caller settles it.
 
         Fork modes (mutually exclusive, checked in order of priority):
         1. message_ids: Include only these specific messages
@@ -3275,6 +3281,24 @@ class LLMCore:
 
         if system_message is not None:
             messages_to_copy = [msg for msg in messages_to_copy if msg.role != Role.SYSTEM]
+
+        if feedback_messages is not None:
+            from .context.messages import sanitize_tool_message_pairs
+
+            if not feedback_messages:
+                raise ValueError("A feedback fork requires tool results")
+            replies = feedback_messages[1:] if feedback_messages[0].role == Role.ASSISTANT else feedback_messages
+            if not replies or any(m.role != Role.TOOL for m in replies):
+                raise ValueError("A feedback fork requires one group of tool results")
+            appended = reconcile_feedback(messages_to_copy, feedback_messages)
+            group = [*messages_to_copy, *appended]
+            if sanitize_tool_message_pairs(group) != group:
+                raise ValueError("A feedback fork requires a complete native tool group")
+            if messages_to_copy and any(m.timestamp < messages_to_copy[-1].timestamp for m in appended):
+                raise ValueError("Feedback predates the selected history")
+            if any(left.timestamp > right.timestamp for left, right in zip(appended, appended[1:])):
+                raise ValueError("Feedback is out of timestamp order")
+            messages_to_copy = group
 
         # Generate name if not provided
         if not new_name:

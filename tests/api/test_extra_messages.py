@@ -243,3 +243,22 @@ async def test_native_request_keeps_one_assistant_and_its_original_receipt(
     if results_only:
         with pytest.raises(ValueError, match="no pending"):
             await llm.chat("Continue", extra_messages=extras[1:], **settings)
+
+
+async def test_feedback_fork_seals_native_results_before_new_user_input(fake_llm):
+    llm, _ = fake_llm
+    initial = await llm.create_session(name="worker", system_message="review role")
+    request, reply = _extra_feedback_messages()
+    initial.messages.append(request)
+    await llm._session_manager.save_session(initial)
+    bad = reply.model_copy(update={"tool_call_id": "wrong"})
+    with pytest.raises(ValueError, match="Feedback"):
+        await llm.fork_session(initial.id, feedback_messages=[bad])
+    assert len(await llm.list_sessions()) == 1
+    child_id = await llm.fork_session(initial.id, feedback_messages=[request, reply],
+                                      system_message="review role", include_context_items=False)
+    child = await llm.get_session(child_id)
+    assert [m.role for m in child.messages] == ["system", "assistant", "tool"]
+    assert child.messages[1].tool_calls[0]["id"] == child.messages[2].tool_call_id
+    assert child.messages[1].id != request.id and child.messages[2].id != reply.id
+    assert (await llm.get_session(initial.id)).messages[-1].id == request.id
