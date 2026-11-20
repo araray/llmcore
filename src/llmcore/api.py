@@ -1815,6 +1815,11 @@ class LLMCore:
                 "completion_tokens": completion_tokens,
                 "total_tokens": context_details.total_tokens,
             }
+            if active_instance:
+                assistant_metadata["configured_instance"] = active_instance
+            reported = response_data.get("model") if isinstance(response_data, dict) else None
+            if isinstance(reported, str) and reported.strip():
+                assistant_metadata["reported_model"] = reported
             if guarded_attempt:
                 assistant_metadata["token_usage_source"] = "provider" if usage is not None else "local_estimate"
             if context_details.rag_used:

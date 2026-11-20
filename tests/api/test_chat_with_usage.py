@@ -424,3 +424,19 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
     assert (usage.provider, usage.model) == ("fake", "same")
     assert contexts == ["fake", "backup"]
     assert attempts == [("fake", "same"), ("backup", "same")]
+
+async def test_saved_answer_retains_its_configured_service(fake_llm, monkeypatch):
+    llm, _ = fake_llm
+    second = FakeProvider()
+    llm._provider_manager._providers["private"] = second
+
+    async def reply(**kwargs):
+        return {"content": _FAKE_REPLY, "model": "build-17"}
+
+    monkeypatch.setattr(second, "chat_completion", reply)
+    await llm.chat_with_usage("remember", target="fake:review#private", session_id="saved-review")
+    stored = await llm.get_session("saved-review")
+    answer = stored.messages[-1].metadata
+    assert {k: answer[k] for k in ("model", "provider", "configured_instance", "reported_model")} == {
+        "model": "review", "provider": "fake", "configured_instance": "private", "reported_model": "build-17"
+    }
