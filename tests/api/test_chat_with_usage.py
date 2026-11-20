@@ -336,7 +336,11 @@ async def test_concurrent_calls_keep_their_own_usage_receipts(fake_llm, monkeypa
     async def reply(*args, model=None, **kwargs):
         return {"content": _FAKE_REPLY, "model": f"{model}-revision"}
 
+    saved = {}
+
     async def save(session):
+        answer = session.messages[-1]
+        saved[answer.metadata["model"]] = answer.id
         if not entered.is_set():
             entered.set()
             await release.wait()
@@ -353,6 +357,9 @@ async def test_concurrent_calls_keep_their_own_usage_receipts(fake_llm, monkeypa
         _, original = await first
     assert (original.model, original.reported_model) == ("first", "first-revision")
     assert (second.model, second.reported_model) == ("second", "second-revision")
+    assert original.assistant_message_id == saved["first"]
+    assert second.assistant_message_id == saved["second"]
+    assert original.assistant_message_id != second.assistant_message_id
 
 
 async def test_usage_through_task_spawning_chat_wrapper(fake_llm, monkeypatch):
@@ -379,6 +386,7 @@ async def test_legacy_introspection_override_only_supplies_unpinned_usage(fake_l
     _, pinned = await llm.chat_with_usage("next", session_id="custom", target="fake:another#fake", save_session=False)
     assert ordinary.model == "fake-model-1" and ordinary.reported_model is None
     assert pinned.model is None and pinned.reported_model is None
+    assert ordinary.assistant_message_id is pinned.assistant_message_id is None
 
 
 async def test_receipt_distinguishes_two_configured_instances_of_the_same_adapter(fake_llm):
@@ -386,6 +394,7 @@ async def test_receipt_distinguishes_two_configured_instances_of_the_same_adapte
     second = FakeProvider()
     llm._provider_manager._providers["second"] = second
     _, usage = await llm.chat_with_usage("inspect", target="fake:same#second", save_session=False)
+    assert usage.assistant_message_id is None
     assert (usage.provider, usage.model, usage.configured_instance) == ("fake", "same", "second")
     assert first.chat_completion_calls == 0 and second.chat_completion_calls == 1
 
@@ -434,8 +443,9 @@ async def test_saved_answer_retains_its_configured_service(fake_llm, monkeypatch
         return {"content": _FAKE_REPLY, "model": "build-17"}
 
     monkeypatch.setattr(second, "chat_completion", reply)
-    await llm.chat_with_usage("remember", target="fake:review#private", session_id="saved-review")
+    _, receipt = await llm.chat_with_usage("remember", target="fake:review#private", session_id="saved-review")
     stored = await llm.get_session("saved-review")
+    assert receipt.assistant_message_id == stored.messages[-1].id
     answer = stored.messages[-1].metadata
     assert {k: answer[k] for k in ("model", "provider", "configured_instance", "reported_model")} == {
         "model": "review", "provider": "fake", "configured_instance": "private", "reported_model": "build-17"

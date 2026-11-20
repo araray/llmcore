@@ -83,6 +83,7 @@ class ChatUsage:
         model: The selected model identifier, or ``None``.
         reported_model: Model string from this response payload when supplied by the adapter.
         configured_instance: Configured dispatch name of the serving adapter, when addressable.
+        assistant_message_id: ID of the assistant message saved by this particular call.
     """
 
     prompt_tokens: int | None = None
@@ -92,6 +93,7 @@ class ChatUsage:
     model: str | None = None
     reported_model: str | None = None
     configured_instance: str | None = None
+    assistant_message_id: str | None = None
 
     @property
     def tokens_in(self) -> int | None:
@@ -115,7 +117,7 @@ class ChatUsage:
     @classmethod
     def from_context_details(
         cls, details: ContextPreparationDetails | None, *, reported_model: str | None = None,
-        configured_instance: str | None = None,
+        configured_instance: str | None = None, assistant_message_id: str | None = None,
     ) -> "ChatUsage":
         """Build a :class:`ChatUsage` from per-call introspection details.
 
@@ -129,7 +131,8 @@ class ChatUsage:
             an all-``None`` instance (graceful no-op) when it is ``None``.
         """
         if details is None:
-            return cls(reported_model=reported_model, configured_instance=configured_instance)
+            return cls(reported_model=reported_model, configured_instance=configured_instance,
+                       assistant_message_id=assistant_message_id)
         provider = getattr(details, "provider", None)
         model = getattr(details, "model", None)
         return cls(
@@ -142,4 +145,5 @@ class ChatUsage:
             model=model or None,
             reported_model=reported_model,
             configured_instance=configured_instance,
+            assistant_message_id=assistant_message_id,
         )

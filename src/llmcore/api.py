@@ -77,6 +77,7 @@ class _CompletionReceipt:
     session_id: str
     details: ContextPreparationDetails | None = None
     raw: Any = None
+    assistant_message_id: str | None = None
     configured_instance: str | None = None
 
 
@@ -1845,6 +1846,7 @@ class LLMCore:
                 receipt.details = context_details
                 receipt.raw = response_data
                 receipt.configured_instance = active_instance
+                receipt.assistant_message_id = assistant.id if save_session else None
             return full_content
 
     # =========================================================================
@@ -2329,11 +2331,13 @@ class LLMCore:
                     model=details.model if details else None,
                     reported_model=reported,
                     configured_instance=receipt.configured_instance,
+                    assistant_message_id=receipt.assistant_message_id,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),
                 )
             return text, ChatUsage.from_context_details(
-                details, reported_model=reported, configured_instance=receipt.configured_instance
+                details, reported_model=reported, configured_instance=receipt.configured_instance,
+                assistant_message_id=receipt.assistant_message_id,
             )
         finally:
             _completion_receipt.reset(receipt_token)
