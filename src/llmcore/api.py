@@ -2107,6 +2107,7 @@ class LLMCore:
         tool_choice: str | None = None,
         extra_messages: list[Message] | None = None,
         native_search: bool = False,
+        spend_guard: SpendGuard | None = None,
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
         """Send a message and return both the response text and its usage.
@@ -2168,6 +2169,7 @@ class LLMCore:
             native_search: Forwarded verbatim to :meth:`chat`; requests
                 provider-native web-search/grounding when supported and is a
                 silent no-op otherwise. Defaults to ``False``.
+            spend_guard: The admission and settlement contract used by :meth:`chat`.
             **provider_kwargs: Additional provider-specific parameters
                 (e.g. ``temperature``). ``stream`` is not accepted here.
 
@@ -2223,6 +2225,7 @@ class LLMCore:
                 tool_choice=tool_choice,
                 extra_messages=extra_messages,
                 native_search=native_search,
+                **({"spend_guard": spend_guard} if spend_guard is not None else {}),
                 **provider_kwargs,
             )
             # stream=False guarantees a str, but coerce defensively.

@@ -52,7 +52,7 @@ class SpendQuote:
         if (
             not context
             or context.max_input_tokens <= 0
-            or (context.max_output_tokens or 0) <= 0
+            or (context.max_output_tokens is not None and context.max_output_tokens <= 0)
             or type(output_limit) is not int
             or output_limit <= 0
         ):
@@ -87,7 +87,7 @@ class SpendQuote:
             model,
             hashlib.sha256(revision.encode()).hexdigest(),
             context.max_input_tokens,
-            min(context.max_output_tokens, output_limit),
+            min(context.max_output_tokens or output_limit, output_limit),
             ceiling(("input", "cached_input", "cache_write")),
             ceiling(("output", "reasoning_output")),
         )
