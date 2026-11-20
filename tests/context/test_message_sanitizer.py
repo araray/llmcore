@@ -183,3 +183,12 @@ def test_pruning_does_not_modify_object_based_source_history():
     assert request.tool_calls == [{"id": "a"}, {"id": "b"}]
     (cleared,) = sanitize_tool_message_pairs([request])
     assert cleared.tool_calls is None and len(request.tool_calls) == 2
+
+
+def test_user_message_with_tool_metadata_cannot_supply_an_assistant_request():
+    user = {"role": "user", "content": "review", "metadata": {"tool_calls": [{"id": "x"}]}}
+    reply = {"role": "tool", "tool_call_id": "x", "content": "orphan"}
+    assert sanitize_tool_message_pairs([user, reply]) == [
+        {"role": "user", "content": "review", "metadata": {}}
+    ]
+    assert user["metadata"]["tool_calls"]

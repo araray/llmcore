@@ -30,6 +30,9 @@ def sanitize_tool_message_pairs(messages: Sequence[T]) -> list[T]:
         if not calls:
             sanitized.append(request)
             continue
+        if _normalized_role(request) not in (None, "assistant"):
+            sanitized.append(_without_tool_calls(request))
+            continue
 
         # A wire ID belongs to this assistant's immediately following result group.
         # The next user or assistant message ends it, even if pruning lost a reply.
