@@ -41,7 +41,10 @@ import os
 from collections.abc import AsyncGenerator
 from typing import Any
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +207,9 @@ class PoeProvider(OpenAIProvider):
                 "Poe API key not found. Set POE_API_KEY environment variable "
                 "or configure api_key in [providers.poe]."
             )
+
+        if httpx is None:
+            raise ImportError("Install llmcore[poe] to use the poe HTTP transport.")
 
         self._poe_api_key = api_key
         self._backend = config.get("backend", "openai")

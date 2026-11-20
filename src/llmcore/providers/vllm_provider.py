@@ -77,7 +77,10 @@ import os
 from collections.abc import AsyncGenerator
 from typing import Any
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 
 from ..exceptions import ConfigError, ProviderError
 from ..models import Message, ModelDetails, Tool
@@ -297,6 +300,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                 "'http://localhost:8000/v1'). There is no default because "
                 "vLLM is self-hosted."
             )
+
+        if httpx is None:
+            raise ImportError("Install llmcore[vllm] to use the vllm HTTP transport.")
 
         if OpenAIProvider is None or not openai_available:
             raise ImportError(

@@ -38,7 +38,10 @@ import os
 from collections.abc import AsyncGenerator
 from typing import Any
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +144,9 @@ class OpenRouterProvider(OpenAIProvider):
                 "OpenRouter API key not found. Set OPENROUTER_API_KEY "
                 "environment variable or configure api_key in config."
             )
+
+        if httpx is None:
+            raise ImportError("Install llmcore[openrouter] to use the openrouter HTTP transport.")
 
         # Store OpenRouter-specific config before calling super
         self._app_url = config.get("app_url")
