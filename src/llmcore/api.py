@@ -3183,6 +3183,7 @@ class LLMCore:
         system_message: str | None = None,
         metadata: dict[str, Any] | None = None,
         feedback_messages: list[Message] | None = None,
+        destination_id: str | None = None,
     ) -> str:
         """
         Fork a session to create an independent copy with selected messages.
@@ -3213,6 +3214,9 @@ class LLMCore:
             system_message: Replace inherited system messages with this instruction.
                 An empty string strips inherited system messages. None preserves them.
             metadata: Additional metadata to add to forked session
+            destination_id: Optional canonical UUID reserved by the caller. The
+                caller must serialize use of this destination and can inspect it
+                after interruption. An existing session cannot be replaced.
 
         Returns:
             ID of the newly created session
@@ -3247,6 +3251,12 @@ class LLMCore:
             ValueError: If specified message IDs or range are invalid
         """
         from datetime import datetime as dt
+
+        if destination_id is not None:
+            if str(uuid.UUID(destination_id)) != destination_id:
+                raise ValueError("Fork destination must be a canonical UUID")
+            if await self._session_manager.get_session_if_exists(destination_id) is not None:
+                raise ValueError("Fork destination already exists")
 
         # Get source session
         source_session = await self._session_manager.get_session(session_id)
@@ -3348,8 +3358,11 @@ class LLMCore:
         if metadata:
             fork_metadata.update(metadata)
 
-        # Create new session
-        new_session = await self.create_session(name=new_name)
+        # A reserved destination is published only after the copy is complete.
+        if destination_id is None:
+            new_session = await self.create_session(name=new_name)
+        else:
+            new_session = ChatSession(id=destination_id, name=new_name)
         new_session.metadata = fork_metadata
 
         if system_message:

@@ -1,13 +1,56 @@
 """Round-trip provider-native tool history through the public facade and real stores."""
 
+from uuid import uuid4
+
 import pytest
 
 from llmcore.api import LLMCore
 from llmcore.context.messages import sanitize_tool_message_pairs
+from llmcore.exceptions import SessionNotFoundError, SessionStorageError
 from llmcore.models import ChatSession, Message
 from llmcore.sessions.manager import SessionManager
 from llmcore.storage.json_session import JsonSessionStorage
 from llmcore.storage.sqlite_session import SqliteSessionStorage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["json", "sqlite"])
+async def test_reserved_fork_publishes_only_a_complete_copy(tmp_path, monkeypatch, backend):
+    store = JsonSessionStorage() if backend == "json" else SqliteSessionStorage()
+    await store.initialize({"path": str(tmp_path / "sessions")})
+    client = LLMCore.__new__(LLMCore)
+    client._session_manager = SessionManager(store)
+    try:
+        source = ChatSession(name="Parent")
+        source.messages.append(Message(session_id=source.id, role="user", content="Reviewed"))
+        await client._session_manager.save_session(source)
+        destination_id = str(uuid4())
+        options = {
+            "destination_id": destination_id,
+            "message_ids": [source.messages[0].id],
+            "include_context_items": False,
+        }
+        if backend == "json":
+            def interrupted_replace(*args):
+                raise OSError("interrupted before publication")
+
+            with monkeypatch.context() as patch:
+                patch.setattr("llmcore.storage.json_session.os.replace", interrupted_replace)
+                with pytest.raises(SessionStorageError, match="interrupted"):
+                    await client.fork_session(source.id, **options)
+            with pytest.raises(SessionNotFoundError):
+                await client.get_session(destination_id)
+
+        assert await client.fork_session(source.id, **options) == destination_id
+        fork = await client.get_session(destination_id)
+        assert fork.metadata["forked_from"] == source.id
+        assert fork.messages[0].id != source.messages[0].id
+        assert fork.messages[0].content == "Reviewed"
+        with pytest.raises(ValueError, match="already exists"):
+            await client.fork_session(source.id, **options)
+        assert (await client.get_session(destination_id)) == fork
+    finally:
+        await store.close()
 
 
 @pytest.mark.asyncio

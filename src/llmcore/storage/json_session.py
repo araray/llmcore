@@ -8,6 +8,7 @@ context preset in a 'context_presets' subdirectory.
 It uses aiofiles for asynchronous file operations.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -130,8 +131,7 @@ class JsonSessionStorage(BaseSessionStorage):
         session_file_path = self._get_session_path(session.id)
         try:
             session_json = session.model_dump_json(indent=2)
-            async with aiofiles.open(session_file_path, mode="w", encoding="utf-8") as f:
-                await f.write(session_json)
+            await asyncio.to_thread(self._replace_session_file, session_file_path, session_json)
             logger.debug(
                 f"Session '{session.id}' with {len(session.messages)} messages and {len(session.context_items)} context items saved to {session_file_path}"
             )
@@ -147,6 +147,22 @@ class JsonSessionStorage(BaseSessionStorage):
                 exc_info=True,
             )
             raise SessionStorageError(f"Unexpected error saving session '{session.id}': {e}")
+
+    @staticmethod
+    def _replace_session_file(path: pathlib.Path, content: str) -> None:
+        # Readers and a successor process see the previous or complete new file.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
+        ) as file:
+            temporary = pathlib.Path(file.name)
+            try:
+                file.write(content)
+                file.flush()
+                os.fsync(file.fileno())
+                file.close()
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     async def get_session(self, session_id: str) -> ChatSession | None:
         """
