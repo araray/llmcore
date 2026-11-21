@@ -49,6 +49,7 @@ from .compression import (
 from .guidance import MAX_REQUEST_GUIDANCE_BYTES
 from .history_handoff import HistoryHandoff, history_handoff_digest
 from .messages import sanitize_tool_message_pairs
+from .recovery import ChatInputRejection, ContextRecovery, ContextRequestRejected, ContextRetryRefused
 
 # Prioritization (Phase 3)
 from .prioritization import (
@@ -67,12 +68,16 @@ from .synthesis import (
 )
 
 __all__ = [
+    "ChatInputRejection",
     "CompressionResult",
     "CompressionStrategy",
     "ContentPrioritizer",
     "ContextBudget",
     "ContextChunk",
     "ContextCompressor",
+    "ContextRecovery",
+    "ContextRequestRejected",
+    "ContextRetryRefused",
     "ContextSource",
     "ContextSynthesizer",
     "EstimateCounter",

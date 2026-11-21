@@ -8,6 +8,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from typing import Any, Protocol
 
+from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch, ContextRetryRefused
 from llmcore.exceptions import LLMCoreError
 from llmcore.providers.base import adapter_name
 from llmcore.routing.observations import ObservationRequest
@@ -26,12 +27,23 @@ class RequestSchedule(Protocol):
 
 async def call_provider(
     provider: Any, *, schedule: RequestSchedule | None, model: str, instance: str | None = None,
-    observations: ObservationRequest | None = None, observed_context: Any = None, **kwargs: Any
+    observations: ObservationRequest | None = None, observed_context: Any = None,
+    context_recovery: ContextRecovery | None = None, **kwargs: Any,
 ) -> Any:
     """Hold the slot through the complete provider reply, including mapped errors."""
-    if schedule is None and observations is None:
-        return await provider.chat_completion(model=model, **kwargs)
     method = provider.chat_completion
+    if context_recovery is not None:
+        native = instance and "context_recovery" in inspect.signature(method).parameters
+        if native:
+            kwargs["context_recovery"] = ContextRecoveryDispatch(
+                context_recovery, adapter_name(provider), instance, model,
+                observed_context.max_tokens_for_model,
+                (observed_context.reserved_response_tokens or 0) + (observed_context.safety_margin_tokens or 0),
+            )
+        elif context_recovery.retry_after:
+            raise ContextRetryRefused("The rejected route can no longer supply native retry evidence")
+    if schedule is None and observations is None:
+        return await method(model=model, **kwargs)
     if schedule is not None and "disable_sdk_retries" in inspect.signature(method).parameters:
         kwargs["disable_sdk_retries"] = True
     stream = bool(kwargs.get("stream"))

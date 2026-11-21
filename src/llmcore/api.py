@@ -32,10 +32,12 @@ from typing import (
 from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
 from .context.guidance import validate_request_guidance
 from .context.history_handoff import HistoryHandoff, resolve_history_handoff
+from .context.recovery import ContextRecovery, ContextRequestRejected
 from .context.tool_feedback import reconcile_feedback, response_tool_calls
 from .embedding.manager import EmbeddingManager
 from .exceptions import (
     ConfigError,
+    ContextLengthError,
     LLMCoreError,
     NoTargetAvailableError,
     ProviderError,
@@ -1305,6 +1307,7 @@ class LLMCore:
         required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
+        context_recovery: ContextRecovery | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1575,6 +1578,12 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        if context_recovery is not None:
+            if not isinstance(context_recovery, ContextRecovery) or stream or spend_guard is not None:
+                raise ValueError("Context recovery requires an unguarded non-streaming chat")
+            if prior := context_recovery.retry_after:
+                target = Target(provider=prior.provider, instance=prior.instance, model=prior.model).spec()
+                model_name = prior.model
         if request_schedule is not None and stream:
             raise ValueError("Request scheduling requires a non-streaming completion")
         if spend_guard is not None:
@@ -1804,6 +1813,7 @@ class LLMCore:
                 plan=routing_plan,
                 request_schedule=request_schedule,
                 observations=observations,
+                **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 initial_rejection=initial_rejection,
                 settings=routing_settings,
                 provider=active_provider,
@@ -1832,6 +1842,7 @@ class LLMCore:
             response_data = await call_provider(
                 active_provider, schedule=request_schedule, instance=active_instance,
                 observations=observations, observed_context=context_details,
+                **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 context=context_payload,
                 model=actual_model,
                 stream=stream,
@@ -2091,6 +2102,7 @@ class LLMCore:
         request_schedule: RequestSchedule | None = None,
         observations: ObservationRequest | None = None,
         initial_rejection: RequiredContextOverflow | None = None,
+        context_recovery: ContextRecovery | None = None,
         **context_kwargs: Any,
     ) -> tuple[Any, BaseProvider, str, str | None]:
         """Call the chosen target, moving to a peer where that makes sense.
@@ -2116,12 +2128,12 @@ class LLMCore:
             "payload": context_payload,
             "kwargs": dict(provider_kwargs),
         }
-        adapter_attempted = False
+        adapter_attempts = 0
 
         async def runner(
             attempt_provider: BaseProvider, attempt_target: Target, params: dict[str, Any]
         ) -> Any:
-            nonlocal adapter_attempted
+            nonlocal adapter_attempts
             attempt_model = attempt_target.model or attempt_provider.default_model
             instance = self._provider_manager.configured_name(
                 attempt_provider, attempt_target.instance or attempt_target.provider
@@ -2179,10 +2191,11 @@ class LLMCore:
                 search_kwargs["native_search"] = True
 
             runner_state["instance"] = instance
-            adapter_attempted = True
+            adapter_attempts += 1
             return await call_provider(
                 attempt_provider, schedule=request_schedule, instance=instance,
                 observations=observations, observed_context=details,
+                **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 context=payload,
                 model=attempt_model,
                 stream=False,
@@ -2201,11 +2214,19 @@ class LLMCore:
                 lane=plan.lane,
                 call_params=provider_kwargs,
             )
-        except (RequiredContextOverflow, NoTargetAvailableError) as exc:
+        except (RequiredContextOverflow, ContextRequestRejected, NoTargetAvailableError) as exc:
             overflow = exc.last_error if isinstance(exc, NoTargetAvailableError) else exc
+            if isinstance(overflow, ContextRequestRejected):
+                if adapter_attempts == 1:
+                    if overflow is exc:
+                        raise
+                    raise overflow from exc
+                if overflow is exc:
+                    raise ContextLengthError(overflow.model_name, overflow.limit, overflow.actual) from exc
+                raise
             if not isinstance(overflow, RequiredContextOverflow):
                 raise
-            overflow.request_not_sent = not adapter_attempted
+            overflow.request_not_sent = not adapter_attempts
             if exc is overflow:
                 raise
             raise overflow from exc
@@ -2291,6 +2312,7 @@ class LLMCore:
         required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
+        context_recovery: ContextRecovery | None = None,
         observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
@@ -2438,6 +2460,7 @@ class LLMCore:
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
+                **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )

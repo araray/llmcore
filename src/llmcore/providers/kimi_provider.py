@@ -131,6 +131,7 @@ except ImportError:
     tiktoken_available = False
     tiktoken = None  # type: ignore
 
+from ..context.recovery import ContextRecoveryDispatch, ContextRequestRejected, ContextRetryRefused
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
@@ -783,6 +784,7 @@ class KimiProvider(BaseProvider):
         tool_choice: str | None = None,
         guarded_attempt: GuardedAttempt | None = None,
         disable_sdk_retries: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the Kimi (Moonshot) API.
@@ -836,6 +838,8 @@ class KimiProvider(BaseProvider):
         if self.responses_api == "always":
             if guarded_attempt is not None:
                 raise SpendError("Guarded transport requires the chat completions API")
+            if context_recovery and context_recovery.policy.retry_after:
+                raise ContextRetryRefused("The context retry requires the native chat completions API")
             return await self._responses_completion(
                 context, model_name, stream=stream, tools=tools, tool_choice=tool_choice, params=kwargs,
                 disable_sdk_retries=disable_sdk_retries,
@@ -906,6 +910,8 @@ class KimiProvider(BaseProvider):
                     if "max_completion_tokens" in self._REJECTED_PARAMS.get(model_name, set()):
                         raise SpendError("Selected model rejects the required output cap")
                     resp = await guarded_attempt.create(self._client, messages_payload, api_kwargs, output_key="max_completion_tokens")
+                elif context_recovery:
+                    resp = await context_recovery.send(self._client, messages_payload, api_kwargs)
                 else:
                     client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
                     resp = await client.chat.completions.create(
@@ -916,9 +922,9 @@ class KimiProvider(BaseProvider):
                     )  # type: ignore[arg-type]
                 break
             except OpenAIAPIStatusError as e:
-                if e.status_code not in (400, 422) or not self._learn_rejection(e, api_kwargs, model_name):
+                if context_recovery or e.status_code not in (400, 422) or not self._learn_rejection(e, api_kwargs, model_name):
                     raise self._map_error(e, model_name) from e
-            except SpendError:
+            except (SpendError, ContextRequestRejected, ContextRetryRefused):
                 raise
             except OpenAIError as e:
                 raise self._map_error(e, model_name) from e

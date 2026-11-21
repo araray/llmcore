@@ -80,6 +80,7 @@ except ImportError:
     tiktoken_available = False
     tiktoken = None  # type: ignore
 
+from ..context.recovery import ContextRecoveryDispatch, ContextRequestRejected, ContextRetryRefused
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
@@ -607,6 +608,7 @@ class DeepSeekProvider(BaseProvider):
         tool_choice: str | None = None,
         guarded_attempt: GuardedAttempt | None = None,
         disable_sdk_retries: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the DeepSeek API.
@@ -659,6 +661,8 @@ class DeepSeekProvider(BaseProvider):
         if self.responses_api == "always":
             if guarded_attempt is not None:
                 raise SpendError("Guarded transport requires the chat completions API")
+            if context_recovery and context_recovery.policy.retry_after:
+                raise ContextRetryRefused("The context retry requires the native chat completions API")
             return await self._responses_completion(
                 context, model_name, stream=stream, tools=tools, tool_choice=tool_choice,
                 builtin_tools=builtin_tools, thinking=thinking_obj, effort=effort, params=kwargs,
@@ -744,6 +748,8 @@ class DeepSeekProvider(BaseProvider):
         try:
             if guarded_attempt is not None:
                 resp = await guarded_attempt.create(client, messages_payload, api_kwargs, output_key="max_tokens")
+            elif context_recovery:
+                resp = await context_recovery.send(client, messages_payload, api_kwargs)
             else:
                 if disable_sdk_retries:
                     client = client.with_options(max_retries=0)
@@ -799,7 +805,7 @@ class DeepSeekProvider(BaseProvider):
                 # boundary so no consumer ever sees the raw markup.
                 return self._normalize_dsml_tool_calls(response_dict)
 
-        except SpendError:
+        except (SpendError, ContextRequestRejected, ContextRetryRefused):
             raise
         except OpenAIError as e:
             raise self._map_error(e, model_name) from e
