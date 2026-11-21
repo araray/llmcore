@@ -296,6 +296,8 @@ class DeepSeekProvider(BaseProvider):
     # BaseProvider interface
     # =========================================================================
 
+    model_card_provider = "deepseek"
+
     def get_name(self) -> str:
         return self._provider_instance_name or "deepseek"
 

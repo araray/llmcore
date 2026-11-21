@@ -56,7 +56,7 @@ from .models import (
     SessionTokenStats,
     Tool,
 )
-from .providers.base import BaseProvider
+from .providers.base import BaseProvider, adapter_name
 from .providers.manager import ProviderManager
 from .search.base import BaseSearchProvider
 from .search.manager import SearchProviderManager
@@ -79,6 +79,7 @@ class _CompletionReceipt:
     raw: Any = None
     assistant_message_id: str | None = None
     configured_instance: str | None = None
+    adapter_provider: str | None = None
 
 
 # A caller-owned slot is also visible when a wrapper awaits chat in a child task.
@@ -1846,6 +1847,7 @@ class LLMCore:
                 receipt.details = context_details
                 receipt.raw = response_data
                 receipt.configured_instance = active_instance
+                receipt.adapter_provider = adapter_name(active_provider)
                 receipt.assistant_message_id = assistant.id if save_session else None
             return full_content
 
@@ -1856,7 +1858,7 @@ class LLMCore:
     def preview_chat_target(self, target: str, *, guarded_output_tokens: int | None = None) -> Target:
         """Resolve a configured, exact text route locally. An optional cap validates its tariff.
 
-        The returned provider is the adapter identity used in usage reports. The instance
+        The returned provider is the native adapter identity in ChatUsage.adapter_provider. The instance
         pins dispatch to the selected configuration. This makes no network or ledger calls.
         """
         requested = Target.parse(target)
@@ -1867,14 +1869,15 @@ class LLMCore:
         provider = self._provider_manager.resolve_target(pinned, autoprovision=False)
         if guarded_output_tokens is not None:
             self._quote_chat_request(provider, requested.model, guarded_output_tokens)
-        return Target(provider=provider.get_name(), model=requested.model,
+        return Target(provider=adapter_name(provider), model=requested.model,
                       instance=self._provider_manager.configured_name(provider, instance))
 
     def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int) -> SpendQuote:
         name = provider.get_name()
         if "guarded_attempt" not in inspect.signature(provider.chat_completion).parameters:
             raise SpendError(f"Provider {name} lacks guarded transport")
-        return SpendQuote.from_card(name, model, self.get_model_card(name, model), limit)
+        card = self.get_chat_model_card(provider, model)
+        return SpendQuote.from_card(card.provider if card else name, model, card, limit)
 
     def _build_routing_request(
         self,
@@ -2340,13 +2343,14 @@ class LLMCore:
                     reported_model=reported,
                     configured_instance=receipt.configured_instance,
                     assistant_message_id=receipt.assistant_message_id,
+                    adapter_provider=receipt.adapter_provider,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),
                 )
             else:
                 usage = ChatUsage.from_context_details(
                     details, reported_model=reported, configured_instance=receipt.configured_instance,
-                    assistant_message_id=receipt.assistant_message_id,
+                    assistant_message_id=receipt.assistant_message_id, adapter_provider=receipt.adapter_provider,
                 )
             if requested_results:
                 usage = replace(usage, tool_results=observed_tool_results(receipt.details, requested_results))
@@ -3985,6 +3989,26 @@ class LLMCore:
     # ==========================================================================
     # Model Card Library Methods
     # ==========================================================================
+
+    def get_chat_model_card(self, provider: BaseProvider, model: str) -> Optional["ModelCard"]:
+        """Find an instance-local card first, then the native adapter's card."""
+        name = provider.get_name()
+        card = self.get_model_card(name, model)
+        namespace = adapter_name(provider)
+        if card is None and namespace != name:
+            card = self.get_model_card(namespace, model)
+        return card
+
+    def list_chat_model_cards(self, provider: BaseProvider) -> list["ModelCardSummary"]:
+        """List locally known models for one instance, retaining its overrides."""
+        name = provider.get_name()
+        namespace = adapter_name(provider)
+        cards = self.list_model_cards(provider_name=namespace)
+        if name == namespace:
+            return cards
+        merged = {card.model_id: card for card in cards}
+        merged.update({card.model_id: card for card in self.list_model_cards(provider_name=name)})
+        return list(merged.values())
 
     def get_model_card(
         self,

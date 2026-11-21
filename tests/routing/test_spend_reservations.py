@@ -104,3 +104,33 @@ def test_invalid_reported_total_is_uncertain(invalid):
         )
         is None
     )
+
+
+def test_named_native_deployment_prefers_its_own_card_and_preserves_instance_identity(monkeypatch):
+    pytest.importorskip("openai")
+    from llmcore.api import LLMCore
+    from llmcore.model_cards.schema import ModelCardSummary
+    from llmcore.providers.base import adapter_name
+    from llmcore.providers.deepseek_provider import DeepSeekProvider
+
+    llm = object.__new__(LLMCore)
+    deployment = DeepSeekProvider({"_instance_name": "private", "api_key": "offline"})
+    standard = card()
+    override = standard.model_copy(update={"provider": "private"}, deep=True)
+    override.pricing.per_million_tokens.input = 5
+    cards = {"deepseek": {standard.model_id: standard}, "private": {}}
+    monkeypatch.setattr(llm, "get_model_card", lambda name, model: cards[name].get(model))
+    monkeypatch.setattr(llm, "list_model_cards", lambda provider_name: [
+        ModelCardSummary.from_card(c) for c in cards[provider_name].values()
+    ])
+    assert deployment.get_name() == "private" and adapter_name(deployment) == "deepseek"
+    baseline = llm._quote_chat_request(deployment, "review", 2)
+    assert baseline.provider == "deepseek"
+    cards["private"]["review"] = override
+    custom = llm._quote_chat_request(deployment, "review", 2)
+    assert custom.provider == "private" and custom.ceiling_nusd > baseline.ceiling_nusd
+    assert custom.price_revision != baseline.price_revision
+    assert [(c.provider, c.model_id) for c in llm.list_chat_model_cards(deployment)] == [("private", "review")]
+    override.pricing.currency = "EUR"
+    with pytest.raises(SpendError, match="No supported USD"):
+        llm._quote_chat_request(deployment, "review", 2)

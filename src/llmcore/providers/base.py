@@ -14,7 +14,7 @@ UPDATED: Added tools and tool_choice parameters to chat_completion() for unified
 import abc
 import time
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import Any, ClassVar
 
 # Import models for type hinting
 from ..models import Message, ModelDetails, Role, Tool
@@ -57,6 +57,11 @@ def flatten_tool_messages_for_text_protocol(messages: list[Message]) -> list[Mes
     return flattened
 
 
+def adapter_name(provider: "BaseProvider") -> str:
+    """Return the native model namespace, preserving custom adapter identities."""
+    return getattr(type(provider), "model_card_provider", None) or provider.get_name()
+
+
 class BaseProvider(abc.ABC):
     """
     Abstract Base Class for LLM provider integrations.
@@ -72,6 +77,8 @@ class BaseProvider(abc.ABC):
     UPDATED: Enhanced chat_completion() method signature with unified tool-calling support.
     """
 
+    # Fixed card namespace for a native adapter whose get_name() can be a deployment alias.
+    model_card_provider: ClassVar[str | None] = None
     log_raw_payloads_enabled: bool
 
     @abc.abstractmethod

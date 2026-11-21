@@ -398,6 +398,8 @@ class KimiProvider(BaseProvider):
     # BaseProvider interface
     # =========================================================================
 
+    model_card_provider = "kimi"
+
     def get_name(self) -> str:
         return self._provider_instance_name or "kimi"
 

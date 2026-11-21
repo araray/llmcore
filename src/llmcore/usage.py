@@ -128,6 +128,7 @@ class ChatUsage:
         reported_model: Model string from this response payload when supplied by the adapter.
         configured_instance: Configured dispatch name of the serving adapter, when addressable.
         assistant_message_id: ID of the assistant message saved by this particular call.
+        adapter_provider: Native model namespace of the serving adapter when reported.
     """
 
     prompt_tokens: int | None = None
@@ -139,6 +140,7 @@ class ChatUsage:
     configured_instance: str | None = None
     assistant_message_id: str | None = None
     tool_results: tuple[ObservedToolResult, ...] = ()
+    adapter_provider: str | None = None
 
     @property
     def tokens_in(self) -> int | None:
@@ -163,6 +165,7 @@ class ChatUsage:
     def from_context_details(
         cls, details: ContextPreparationDetails | None, *, reported_model: str | None = None,
         configured_instance: str | None = None, assistant_message_id: str | None = None,
+        adapter_provider: str | None = None,
     ) -> "ChatUsage":
         """Build a :class:`ChatUsage` from per-call introspection details.
 
@@ -177,7 +180,7 @@ class ChatUsage:
         """
         if details is None:
             return cls(reported_model=reported_model, configured_instance=configured_instance,
-                       assistant_message_id=assistant_message_id)
+                       assistant_message_id=assistant_message_id, adapter_provider=adapter_provider)
         provider = getattr(details, "provider", None)
         model = getattr(details, "model", None)
         return cls(
@@ -191,4 +194,5 @@ class ChatUsage:
             reported_model=reported_model,
             configured_instance=configured_instance,
             assistant_message_id=assistant_message_id,
+            adapter_provider=adapter_provider,
         )
