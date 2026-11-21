@@ -1550,7 +1550,7 @@ class LLMCore:
 
             request_schedule: Acquire a caller-owned slot for the actual provider
                 and model on each non-streaming generation attempt, including failover.
-                Guarded exact-route text streams acquire on first pull and hold the
+                Guarded text streams acquire on first pull and hold the selected
                 slot through provider close and budget settlement.
             attempt_observer: Optional synchronous sink for call-local provider
                 metadata. Returning False records a dropped observation. The
@@ -1568,6 +1568,7 @@ class LLMCore:
             session_input_pin: Require the saved session to match before routing.
             completion_key: Save a verified completion with this attempt on buffered chats
                 or on a supported native stream with a confirmed terminal frame.
+                A guarded pool records the serving member's separate reservation ID.
             observe_tool_results: Fingerprint requested tool-result message IDs actually sent
                 in a pinned guarded stream. Read the evidence from the saved completion.
             context_recovery: Opt in to a native context rejection receipt.
@@ -1576,10 +1577,12 @@ class LLMCore:
                 path and pins any bound follow-up calls to that route.
             spend_guard: Atomically admit each text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
-                implements guarded transport. A guarded stream requires an explicit
-                native Chat Completions target and a provider usage trailer. A guarded
-                tool stream also requires a pinned completion with retained tools.
-                Unconfirmed usage retains its allocation.
+                implements guarded transport. A guarded stream uses an explicit
+                native Chat Completions target or named pool and requires a provider
+                usage trailer. Each pool member reserves at its own tariff. A verified
+                HTTP 429 before response opening can select a separately reserved peer.
+                A guarded tool stream also requires a pinned completion with retained
+                tools. Unconfirmed usage retains its allocation.
             **provider_kwargs: Additional provider-specific parameters (e.g., temperature=0.7,
                 max_tokens=1000). These vary by provider - see provider documentation.
 
@@ -2709,8 +2712,8 @@ class LLMCore:
                 silent no-op otherwise. Defaults to ``False``.
             spend_guard: The admission and settlement contract used by :meth:`chat`.
             stream: Drain a guarded native text stream into one result. This
-                requires an exact target and a spending guard. Text remains local
-                until the stream has fully drained and usage is settled.
+                requires an exact target or explicit pool, and a spending guard.
+                Text remains local until the stream has drained and usage is settled.
             **provider_kwargs: Additional provider-specific parameters
                 (e.g. ``temperature``).
 
