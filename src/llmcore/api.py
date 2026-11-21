@@ -91,6 +91,7 @@ from .usage import ChatUsage, NativeToolResultCapture, ObservedToolResult, obser
 @dataclass
 class _CompletionReceipt:
     session_id: str
+    requested_buffered_results: frozenset[str] = frozenset()
     details: ContextPreparationDetails | None = None
     raw: Any = None
     assistant_message_id: str | None = None
@@ -271,6 +272,7 @@ class LLMCore:
     supports_saved_guarded_streams = True
     supports_guarded_chat_pools = True
     supports_saved_stream_tool_results = True
+    supports_saved_buffered_tool_results = True
 
     config: ConfyConfig
     _storage_manager: StorageManager
@@ -2099,15 +2101,25 @@ class LLMCore:
             assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
             if retain_tool_requests and tools:
                 assistant.tool_calls = response_tool_calls(response_data)
+            receipt = _completion_receipt.get()
+            if receipt is not None and receipt.session_id != chat_session.id:
+                receipt = None
+            observed = (
+                observed_tool_results(context_details, receipt.requested_buffered_results)
+                if receipt is not None and receipt.requested_buffered_results else None
+            )
             if save_session:
                 if completion_key is not None and session_input_pin is not None and (
                     not tools or not response_message(response_data).get("tool_calls") or assistant.tool_calls
                 ):
-                    seal_completion(chat_session, session_input_pin, completion_key, adapter_name(active_provider))
+                    seal_completion(
+                        chat_session, session_input_pin, completion_key, adapter_name(active_provider),
+                        tool_results=observed,
+                    )
                 await self._session_manager.save_session(chat_session)
-            receipt = _completion_receipt.get()
-            if receipt is not None and receipt.session_id == chat_session.id:
+            if receipt is not None:
                 receipt.details = context_details
+                receipt.tool_results = observed or ()
                 receipt.raw = response_data
                 receipt.configured_instance = active_instance
                 receipt.adapter_provider = adapter_name(active_provider)
@@ -2707,8 +2719,8 @@ class LLMCore:
             session_input_pin: Require the saved session to match before routing.
             completion_key: With a pin, record this buffered response for local recovery.
             observe_tool_results: Text tool-result message IDs to fingerprint. Buffered chat
-                checks its completing adapter context. Pinned guarded streams verify the request
-                body and save the observations with the completing assistant.
+                checks its completing adapter context. Pinned buffered calls save those observations;
+                pinned guarded streams verify and save observations from the native request body.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
                 actual assistant message. On feedback, supply one tool result per call, optionally
                 preceded by an echo of the saved request. Defaults to additive history.
@@ -2758,7 +2770,9 @@ class LLMCore:
 
         ephemeral = session_id is None
         effective_session_id = session_id or f"_usage_{uuid.uuid4().hex}"
-        receipt = _CompletionReceipt(effective_session_id)
+        receipt = _CompletionReceipt(
+            effective_session_id, requested_buffered_results=requested_results if not stream else frozenset(),
+        )
         receipt_token = _completion_receipt.set(receipt)
         try:
             result = await self.chat(
@@ -2833,8 +2847,7 @@ class LLMCore:
                     assistant_message_id=receipt.assistant_message_id, adapter_provider=receipt.adapter_provider,
                 )
             if requested_results:
-                results = receipt.tool_results if stream else observed_tool_results(receipt.details, requested_results)
-                usage = replace(usage, tool_results=results)
+                usage = replace(usage, tool_results=receipt.tool_results)
             return text, usage
         finally:
             _completion_receipt.reset(receipt_token)

@@ -572,8 +572,12 @@ async def test_saved_answer_retains_its_configured_service(fake_llm, monkeypatch
     }
 
 
-async def test_observes_only_requested_tool_messages_from_this_completion(fake_llm, monkeypatch):
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_observes_only_requested_tool_messages_from_this_completion(fake_llm, monkeypatch, pinned):
     import hashlib
+    from uuid import uuid4
+
+    from llmcore.exceptions import SessionInputChanged
 
     llm, _ = fake_llm
     first = Message(role="tool", content="évidence", tool_call_id="reused")
@@ -584,15 +588,29 @@ async def test_observes_only_requested_tool_messages_from_this_completion(fake_l
     ])
     question = Message(role="user", content="user supplied")
     ids = (first.id, question.id, "absent")
+    options = {}
+    if pinned:
+        pin = await llm.get_session_input_pin("worker")
+        key = uuid4().hex
+        options = {"session_input_pin": pin, "completion_key": key}
     _, usage = await llm.chat_with_usage(
         "answer", session_id="worker", extra_messages=[request, first, second, question],
-        observe_tool_results=ids,
+        observe_tool_results=ids, **options,
     )
     [result] = usage.tool_results
     assert result.request_id == request.id
     assert (result.message_id, result.call_id, result.content_sha256) == (
         first.id, "reused", hashlib.sha256(first.content.encode()).hexdigest()
     )
+    if pinned:
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.usage.tool_results == (result,)
+        assert saved.stream_finish_reason is saved.spend_attempt_id is saved.pool is None
+        session = await llm.get_session("worker")
+        session.messages[-1].metadata["llmcore_saved_completion"]["tool_results"][0]["content_sha256"] = "0" * 64
+        await llm._session_manager.save_session(session)
+        with pytest.raises(SessionInputChanged):
+            await llm.get_saved_chat_completion(pin, key)
 
     async def previous_cache_only(*args, **kwargs):
         return "custom reply"
@@ -603,6 +621,8 @@ async def test_observes_only_requested_tool_messages_from_this_completion(fake_l
 
 
 async def test_observation_respects_pruning_and_ambiguous_ids(fake_llm, monkeypatch):
+    from uuid import uuid4
+
     llm, provider = fake_llm
     prepare = llm._memory_manager.prepare_context
     dropped = Message(role="tool", content="trimmed", tool_call_id="one")
@@ -616,10 +636,14 @@ async def test_observation_respects_pruning_and_ambiguous_ids(fake_llm, monkeypa
         return details
 
     monkeypatch.setattr(llm._memory_manager, "prepare_context", trimmed)
+    pin = await llm.get_session_input_pin("trimmed")
+    key = uuid4().hex
     _, receipt = await llm.chat_with_usage(
-        "answer", extra_messages=[dropped, repeated], observe_tool_results=(dropped.id, repeated.id)
+        "answer", session_id="trimmed", extra_messages=[dropped, repeated],
+        observe_tool_results=(dropped.id, repeated.id), session_input_pin=pin, completion_key=key,
     )
     assert receipt.tool_results == ()
+    assert (await llm.get_saved_chat_completion(pin, key)).usage.tool_results == ()
     with pytest.raises(ValueError, match="message IDs"):
         await llm.chat_with_usage("invalid", observe_tool_results="all")
     assert provider.chat_completion_calls == 1
