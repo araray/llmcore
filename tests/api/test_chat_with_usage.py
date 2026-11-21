@@ -423,7 +423,7 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
     llm._routing_manager._pools["configured"] = Pool.from_config("configured", {
         "strategy": "priority", "targets": ["fake:same#fake", "fake:same#backup"]
     })
-    attempts, contexts = [], []
+    attempts, contexts, observations = [], [], []
     prepare = llm._memory_manager.prepare_context
 
     result = Message(role="tool", tool_call_id="read", content="first attempt only")
@@ -454,13 +454,96 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
     monkeypatch.setattr(llm._memory_manager, "prepare_context", observe_context)
     text, usage = await llm.chat_with_usage(
         "hello", pool="configured", request_schedule=Schedule(), save_session=False,
-        extra_messages=[request, result], observe_tool_results=(result.id,),
+        extra_messages=[request, result], observe_tool_results=(result.id,), attempt_observer=observations.append,
     )
     assert usage.tool_results == ()
     assert text == _FAKE_REPLY and usage.configured_instance == "backup"
     assert (usage.provider, usage.model) == ("fake", "same")
     assert contexts == ["fake", "backup"]
     assert attempts == [("fake", "same"), ("backup", "same")]
+    assert len({event.request_id for event in observations}) == 1
+    assert len({event.attempt_id for event in observations}) == 2
+    assert [(e.ordinal, e.phase, e.configured_instance) for e in observations] == [
+        (1, "resolved", "fake"), (1, "adapter_entered", "fake"), (1, "finished", "fake"),
+        (2, "resolved", "backup"), (2, "adapter_entered", "backup"), (2, "finished", "backup"),
+    ]
+    prepared = [event.messages for event in observations if event.phase == "adapter_entered"]
+    assert prepared[0] - prepared[1] == 2
+    failed, returned = [e for e in observations if e.phase == "finished"]
+    assert failed.outcome == "failed" and failed.status_code == 429
+    assert returned.outcome == "returned" and returned.requested_pool == "configured"
+    assert returned.prompt_tokens is None and usage.tokens_in > 0
+
+
+async def test_attempt_sinks_are_call_local_and_fail_without_changing_provider_input(fake_llm, monkeypatch):
+    llm, fake = fake_llm
+    replies = []
+    ready = asyncio.Event()
+    first, second = [], []
+
+    async def send(*, context, model, tools, **kwargs):
+        replies.append(([m.content for m in context], model, [t.name for t in tools]))
+        if len(replies) == 2:
+            ready.set()
+        await ready.wait()
+        return {"content": _FAKE_REPLY, "model": "revision-2",
+                "usage": {"prompt_tokens": 90, "completion_tokens": 7,
+                          "prompt_tokens_details": {"cached_tokens": 64}},
+                "secret_body": "full response contents"}
+
+    def record_first(observation):
+        if observation.phase == "resolved":
+            raise RuntimeError("sink diagnostics are private")
+        first.append(observation)
+        return observation.phase == "finished"
+
+    monkeypatch.setattr(fake, "chat_completion", send)
+    inputs = dict(message="Never record the prompt",
+                  tools=[Tool(name="lookup", description="secret tool", parameters={"type": "object"})],
+                  target="fake:same#fake", save_session=False)
+    original, observed = await asyncio.gather(
+        llm.chat_with_usage(**inputs, attempt_observer=record_first),
+        llm.chat_with_usage(**inputs, attempt_observer=second.append),
+    )
+    assert original == observed and replies[0] == replies[1]
+    assert (await llm.chat_with_usage(**inputs)) == observed
+    assert replies[1] == replies[2]
+    assert first[0].request_id != second[0].request_id
+    assert first[0].attempt_id != second[0].attempt_id
+    assert first[-1].sequence == 3 and first[-1].dropped_before == 2
+    assert second[-1].sequence == 3 and second[-1].dropped_before == 0
+    assert second[-1].reported_model == "revision-2"
+    assert (second[-1].prompt_tokens, second[-1].completion_tokens, second[-1].cached_prompt_tokens) == (90, 7, 64)
+    assert "secret" not in repr(second) and "Never record" not in repr(first)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        first[-1].outcome = "failed"
+
+
+@pytest.mark.parametrize("close_early", [False, True])
+async def test_stream_attempt_only_finishes_when_consumed(fake_llm, monkeypatch, close_early):
+    llm, fake = fake_llm
+    observations = []
+
+    async def chunks():
+        yield {"content": "first"}
+        yield {"usage": {"prompt_tokens": 12, "completion_tokens": 5}, "model": "actual"}
+
+    async def send(**kwargs):
+        return chunks()
+
+    monkeypatch.setattr(fake, "chat_completion", send)
+    stream = await llm.chat("warm up", stream=True, save_session=False, attempt_observer=observations.append)
+    assert [event.phase for event in observations] == ["resolved", "adapter_entered", "stream_opened"]
+    assert await anext(stream) == "first"
+    assert observations[-1].phase == "stream_consumed"
+    if close_early:
+        await stream.aclose()
+    else:
+        assert [part async for part in stream] == []
+    final = observations[-1]
+    assert final.phase == "finished" and final.outcome == ("closed" if close_early else "returned")
+    assert final.chunks == (1 if close_early else 2)
+    assert final.completion_tokens == (None if close_early else 5)
 
 async def test_saved_answer_retains_its_configured_service(fake_llm, monkeypatch):
     llm, _ = fake_llm

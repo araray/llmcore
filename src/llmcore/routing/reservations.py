@@ -10,6 +10,7 @@ from decimal import ROUND_CEILING, Decimal
 from typing import Any, Protocol
 
 from llmcore.model_cards.schema import ModelCard
+from llmcore.routing.observations import ResolvedObservation
 
 
 class SpendError(ValueError):
@@ -123,6 +124,7 @@ def reported_token_counts(response: dict[str, Any]) -> dict[str, int] | None:
 class GuardedAttempt:
     guard: SpendGuard
     quote: SpendQuote
+    observation: ResolvedObservation | None = None
 
     async def create(
         self, client: Any, messages: list[dict], params: dict, *, output_key: str
@@ -182,7 +184,11 @@ class GuardedAttempt:
         try:
             await self.guard.admit(attempt, self.quote)
         except Exception as exc:
+            if self.observation is not None:
+                self.observation.reserve(attempt, denied=True)
             raise SpendError(f"Shared budget admission failed: {exc}") from exc
+        if self.observation is not None:
+            self.observation.reserve(attempt)
         try:
             response = await send(
                 "/chat/completions",
@@ -191,6 +197,8 @@ class GuardedAttempt:
                 options={"follow_redirects": False},
             )
             raw = response.model_dump(exclude_none=True)
+            if self.observation is not None:
+                self.observation.received(raw, sdk=True)
             model = raw.get("model")
             usage = reported_token_counts(raw) if model == self.quote.model else None
         except BaseException:

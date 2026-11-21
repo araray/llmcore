@@ -16,6 +16,7 @@ import pathlib
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -100,6 +101,7 @@ except ImportError:
 # safe and keeps a missing-routing failure from silently reconfiguring
 # ConfyConfig above.
 from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
+from llmcore.routing.observations import AttemptObserver, ObservationRequest, ResolvedObservation
 from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendGuard, SpendQuote, reported_token_counts
 from llmcore.routing.scheduling import RequestSchedule, call_provider
 from llmcore.tokens import EstimateCounter
@@ -1292,6 +1294,7 @@ class LLMCore:
         routing: dict[str, Any] | None = None,
         spend_guard: SpendGuard | None = None,
         request_schedule: RequestSchedule | None = None,
+        attempt_observer: AttemptObserver | None = None,
         retain_tool_requests: bool = False,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
@@ -1502,6 +1505,9 @@ class LLMCore:
 
             request_schedule: Acquire a caller-owned slot for the actual provider
                 and model on each non-streaming generation attempt, including failover.
+            attempt_observer: Optional synchronous sink for call-local provider
+                metadata. Returning False records a dropped observation. The
+                sink receives no prompt, tool arguments or transport bodies.
             spend_guard: Atomically admit each non-streaming text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
                 implements guarded transport. Unconfirmed usage retains its allocation.
@@ -1743,10 +1749,15 @@ class LLMCore:
         # caller the call cannot be retracted, so there is nothing honest to
         # fail over to. A stream that fails before its first chunk is still
         # covered, because that failure happens inside this await.
+        observations = (
+            ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None)
+            if attempt_observer is not None else None
+        )
         if routing_plan is not None and routing_plan.pool and not stream:
             response_data, active_provider, actual_model, active_instance = await self._call_with_failover(
                 plan=routing_plan,
                 request_schedule=request_schedule,
+                observations=observations,
                 settings=routing_settings,
                 provider=active_provider,
                 model=actual_model,
@@ -1772,6 +1783,7 @@ class LLMCore:
         else:
             response_data = await call_provider(
                 active_provider, schedule=request_schedule, instance=active_instance,
+                observations=observations,
                 context=context_payload,
                 model=actual_model,
                 stream=stream,
@@ -1791,6 +1803,7 @@ class LLMCore:
                 save_session,
                 context_details,  # Pass context_details for post-stream update
                 actual_model,
+                observation=observations.latest if observations else None,
             )
         else:
             full_content = self._extract_full_content(response_data, active_provider)
@@ -2028,6 +2041,7 @@ class LLMCore:
         native_search_call_kwargs: dict[str, Any],
         provider_kwargs: dict[str, Any],
         request_schedule: RequestSchedule | None = None,
+        observations: ObservationRequest | None = None,
         **context_kwargs: Any,
     ) -> tuple[Any, BaseProvider, str, str | None]:
         """Call the chosen target, moving to a peer where that makes sense.
@@ -2096,6 +2110,7 @@ class LLMCore:
             runner_state["instance"] = instance
             return await call_provider(
                 attempt_provider, schedule=request_schedule, instance=instance,
+                observations=observations,
                 context=payload,
                 model=attempt_model,
                 stream=False,
@@ -2186,6 +2201,7 @@ class LLMCore:
         target: str | None = None,
         spend_guard: SpendGuard | None = None,
         request_schedule: RequestSchedule | None = None,
+        attempt_observer: AttemptObserver | None = None,
         retain_tool_requests: bool = False,
         observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
@@ -2243,6 +2259,7 @@ class LLMCore:
             prompt_template_values: Custom RAG prompt template values.
             tools: Optional tools available to the LLM for function calling.
             tool_choice: Optional tool choice strategy.
+            attempt_observer: Optional provider attempt metadata sink, as in :meth:`chat`.
             observe_tool_results: Text tool-result message IDs to fingerprint in the completing
                 adapter context. Pruned results and cache-only introspection supply no observations.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
@@ -2321,6 +2338,7 @@ class LLMCore:
                 **({"target": target} if target is not None else {}),
                 **({"spend_guard": spend_guard} if spend_guard is not None else {}),
                 **({"request_schedule": request_schedule} if request_schedule is not None else {}),
+                **({"attempt_observer": attempt_observer} if attempt_observer is not None else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )
@@ -2415,6 +2433,8 @@ class LLMCore:
         do_save: bool,
         context_details: ContextPreparationDetails,
         model: str,
+        *,
+        observation: ResolvedObservation | None = None,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -2433,11 +2453,14 @@ class LLMCore:
         """
         full_response = ""
         try:
-            async for chunk in provider_stream:
-                text_delta = self._extract_delta_content(chunk, provider)
-                if text_delta:
-                    full_response += text_delta
-                    yield text_delta
+            with observation.consume_stream() if observation is not None else nullcontext():
+                async for chunk in provider_stream:
+                    if observation is not None:
+                        observation.observe_chunk(chunk)
+                    text_delta = self._extract_delta_content(chunk, provider)
+                    if text_delta:
+                        full_response += text_delta
+                        yield text_delta
         finally:
             if full_response:
                 # Update completion tokens after stream completes

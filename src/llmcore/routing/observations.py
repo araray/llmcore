@@ -1,0 +1,189 @@
+"""Call-local metadata for resolved provider attempts and visible SDK dispatches."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import re
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Literal
+
+from llmcore.exceptions import ProviderError
+
+Phase = Literal[
+    "resolved", "adapter_entered", "budget_denied", "sdk_entered", "sdk_returned",
+    "stream_opened", "stream_consumed", "finished",
+]
+Outcome = Literal[
+    "returned", "failed", "cancelled", "closed", "schedule_denied", "schedule_release_failed",
+    "budget_denied", "unconfirmed",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptObservation:
+    """Metadata from a named boundary, without prompts, tool arguments or wire bodies."""
+
+    request_id: str
+    attempt_id: str
+    ordinal: int
+    sequence: int
+    phase: Phase
+    elapsed_ns: int
+    provider: str | None
+    configured_instance: str | None
+    model: str | None
+    requested_pool: str | None
+    streaming: bool
+    dropped_before: int
+    messages: int | None = None
+    tools: int | None = None
+    reported_model: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    cached_prompt_tokens: int | None = None
+    reservation_id: str | None = None
+    status_code: int | None = None
+    chunks: int | None = None
+    outcome: Outcome | None = None
+
+
+AttemptObserver = Callable[[AttemptObservation], bool | None]
+
+
+def _label(value):
+    # These are configured route identifiers, not URLs or arbitrary provider text.
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}", value) and "://" not in value:
+        return value
+    return None
+
+
+def _count(value):
+    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+
+class ObservationRequest:
+    """Owned by one public call, with no registration or cross-call caches."""
+
+    def __init__(self, observer: AttemptObserver, pool: str | None):
+        self.observer = observer
+        self.pool = _label(pool)
+        self.id = uuid.uuid4().hex
+        self.started_ns = time.monotonic_ns()
+        self.sequence = self.ordinal = self.dropped = 0
+        self.latest: ResolvedObservation | None = None
+
+    def begin(self, provider, instance, model, *, streaming):
+        self.ordinal += 1
+        self.latest = ResolvedObservation(
+            self, self.ordinal, _label(provider), _label(instance), _label(model), streaming,
+        )
+        self.latest.emit("resolved")
+        return self.latest
+
+    def publish(self, phase, attempt, **fields):
+        self.sequence += 1
+        event = AttemptObservation(
+            self.id, attempt.id, attempt.ordinal, self.sequence, phase,
+            time.monotonic_ns() - self.started_ns, attempt.provider, attempt.instance, attempt.model,
+            self.pool, attempt.streaming, self.dropped, **fields,
+        )
+        try:
+            accepted = self.observer(event)
+            if inspect.iscoroutine(accepted):
+                accepted.close()
+                self.dropped += 1
+            elif accepted is False:
+                self.dropped += 1
+        except (Exception, asyncio.CancelledError):
+            # The synchronous consumer cannot alter a result or a provider error.
+            self.dropped += 1
+
+
+class ResolvedObservation:
+    def __init__(self, request, ordinal, provider, instance, model, streaming):
+        self.request = request
+        self.id = uuid.uuid4().hex
+        self.ordinal = ordinal
+        self.provider, self.instance, self.model = provider, instance, model
+        self.streaming = streaming
+        self.chunks = 0
+        self.reservation_id = None
+        self.denied = False
+        self.reported_model = None
+        self.prompt_tokens = self.completion_tokens = self.cached_prompt_tokens = None
+
+    def emit(self, phase, **fields):
+        self.request.publish(phase, self, **fields)
+
+    def enter_adapter(self, context, tools):
+        self.emit(
+            "adapter_entered",
+            messages=len(context) if isinstance(context, (list, tuple)) else None,
+            tools=len(tools) if isinstance(tools, (list, tuple)) else 0 if tools is None else None,
+        )
+
+    def reserve(self, reservation_id, *, denied=False):
+        self.reservation_id = reservation_id
+        self.denied = denied
+        self.emit("budget_denied" if denied else "sdk_entered", reservation_id=reservation_id)
+
+    def received(self, response, *, sdk=False):
+        if isinstance(response, dict):
+            if reported := _label(response.get("model")):
+                self.reported_model = reported
+            usage = response.get("usage")
+            if isinstance(usage, dict):
+                details = usage.get("prompt_tokens_details")
+                cached = details.get("cached_tokens") if isinstance(details, dict) else None
+                if cached is None:
+                    cached = usage.get("prompt_cache_hit_tokens", usage.get("cache_read_input_tokens"))
+                for name, value in (
+                    ("prompt_tokens", usage.get("prompt_tokens", usage.get("input_tokens"))),
+                    ("completion_tokens", usage.get("completion_tokens", usage.get("output_tokens"))),
+                    ("cached_prompt_tokens", cached),
+                ):
+                    if (count := _count(value)) is not None:
+                        setattr(self, name, count)
+        if sdk:
+            self.emit("sdk_returned", reservation_id=self.reservation_id, **self._response_fields())
+
+    def _response_fields(self):
+        return {
+            "reported_model": self.reported_model, "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens, "cached_prompt_tokens": self.cached_prompt_tokens,
+        }
+
+    def finish(self, outcome: Outcome, error: BaseException | None = None):
+        status = error.status_code if isinstance(error, ProviderError) else None
+        self.emit(
+            "finished", outcome=outcome, reservation_id=self.reservation_id,
+            status_code=status if type(status) is int and 100 <= status <= 599 else None,
+            chunks=self.chunks if self.streaming else None,
+            **self._response_fields(),
+        )
+
+    def observe_chunk(self, chunk):
+        self.chunks += 1
+        self.received(chunk)
+
+    @contextmanager
+    def consume_stream(self) -> Iterator[None]:
+        self.emit("stream_consumed")
+        try:
+            yield
+        except GeneratorExit:
+            self.finish("closed")
+            raise
+        except asyncio.CancelledError:
+            self.finish("cancelled")
+            raise
+        except BaseException as exc:
+            self.finish("failed", exc)
+            raise
+        else:
+            self.finish("returned")

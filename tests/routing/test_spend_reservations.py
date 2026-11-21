@@ -3,7 +3,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from llmcore.model_cards.schema import ModelCard
+from llmcore.routing.observations import ObservationRequest
 from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendQuote
+from llmcore.routing.scheduling import call_provider
 
 
 def card():
@@ -53,22 +55,41 @@ async def test_admission_and_usage_around_wire_send(outcome):
         "usage": {} if outcome == "incomplete" else counts,
     }
     dispatch = GuardedAttempt(guard, quote())
+    observations = []
+
+    class Adapter:
+        model_card_provider = "deepseek"
+
+        async def chat_completion(self, *, model, guarded_attempt, context, **params):
+            return await guarded_attempt.create(sdk, context, params, output_key="max_tokens")
+
+    async def invoke(**params):
+        return await call_provider(
+            Adapter(), schedule=None, model="review", instance="review-seat",
+            context=[], guarded_attempt=dispatch,
+            observations=ObservationRequest(observations.append, None),
+            **params,
+        )
+
     if outcome == "denied":
         guard.admit.side_effect = ValueError("insufficient")
         with pytest.raises(SpendError):
-            await dispatch.create(sdk, [], {}, output_key="max_tokens")
+            await invoke()
         send.assert_not_awaited()
         guard.finish.assert_not_awaited()
+        assert [event.phase for event in observations] == ["resolved", "adapter_entered", "budget_denied", "finished"]
+        assert observations[-1].outcome == "budget_denied"
+        assert observations[-1].reservation_id == guard.admit.await_args.args[0]
         return
     if outcome == "timeout":
         send.side_effect = TimeoutError
         with pytest.raises(TimeoutError):
-            await dispatch.create(sdk, [], {}, output_key="max_tokens")
+            await invoke()
     elif outcome == "wrong-model":
         with pytest.raises(SpendError, match="selected model"):
-            await dispatch.create(sdk, [], {}, output_key="max_tokens")
+            await invoke()
     else:
-        await dispatch.create(sdk, [], {"max_tokens": 8}, output_key="max_tokens")
+        await invoke(max_tokens=8)
     sdk.with_options.assert_called_once_with(max_retries=0)
     assert send.await_args.kwargs["body"]["max_tokens"] == 2
     assert send.await_args.kwargs["options"]["follow_redirects"] is False
@@ -78,6 +99,12 @@ async def test_admission_and_usage_around_wire_send(outcome):
         attempt,
         usage=counts if outcome == "success" else None,
         model=None if outcome == "timeout" else response.model_dump.return_value["model"],
+    )
+    assert observations[2].phase == "sdk_entered" and observations[2].reservation_id == attempt
+    assert observations[-1].configured_instance == "review-seat" and observations[-1].provider == "deepseek"
+    assert observations[-1].outcome == ("unconfirmed" if outcome in {"timeout", "wrong-model"} else "returned")
+    assert (observations[-1].prompt_tokens, observations[-1].completion_tokens) == (
+        (None, None) if outcome in {"timeout", "incomplete"} else (2, 1)
     )
 
 

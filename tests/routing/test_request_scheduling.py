@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from llmcore.routing.observations import ObservationRequest
 from llmcore.routing.scheduling import RequestScheduleError, call_provider
 
 
@@ -40,6 +41,7 @@ async def test_resolved_slot_observes_adapter_error_and_disables_internal_retrie
 
 @pytest.mark.asyncio
 async def test_schedule_denial_precedes_adapter_entry():
+    events = []
     class Schedule:
         @asynccontextmanager
         async def slot(self, provider, model):
@@ -54,5 +56,9 @@ async def test_schedule_denial_precedes_adapter_entry():
             pytest.fail("unadmitted call")
 
     with pytest.raises(RequestScheduleError, match="no time") as caught:
-        await call_provider(Adapter(), schedule=Schedule(), model="fixture")
+        await call_provider(
+            Adapter(), schedule=Schedule(), model="fixture", observations=ObservationRequest(events.append, None),
+        )
     assert isinstance(caught.value.__cause__, TimeoutError)
+    assert [e.phase for e in events] == ["resolved", "finished"]
+    assert events[-1].outcome == "schedule_denied"
