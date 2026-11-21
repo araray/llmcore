@@ -272,6 +272,7 @@ class KimiProvider(BaseProvider):
     #: Parameters a model refused ("only X is allowed"), learned per model.
     _REJECTED_PARAMS: dict[str, set[str]] = {}
     supports_stream_completion_receipts = True
+    supports_guarded_chat_stream = True
 
     default_model: str
     _client: AsyncOpenAI | None
@@ -910,6 +911,11 @@ class KimiProvider(BaseProvider):
                 if guarded_attempt is not None:
                     if "max_completion_tokens" in self._REJECTED_PARAMS.get(model_name, set()):
                         raise SpendError("Selected model rejects the required output cap")
+                    if stream:
+                        return guarded_attempt.stream(
+                            self._client, messages_payload, api_kwargs, output_key="max_completion_tokens",
+                            chunks=self._stream_chunks, extract_text=self.extract_delta_content,
+                        )
                     resp = await guarded_attempt.create(self._client, messages_payload, api_kwargs, output_key="max_completion_tokens")
                 elif context_recovery:
                     resp = await context_recovery.send(self._client, messages_payload, api_kwargs)

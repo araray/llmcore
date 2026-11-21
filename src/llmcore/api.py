@@ -1549,9 +1549,11 @@ class LLMCore:
                 A prior receipt permits a smaller retry on the original route.
                 A canonical configured recovery target enables the larger-window
                 path and pins any bound follow-up calls to that route.
-            spend_guard: Atomically admit each non-streaming text dispatch against
+            spend_guard: Atomically admit each text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
-                implements guarded transport. Unconfirmed usage retains its allocation.
+                implements guarded transport. A guarded stream requires an explicit
+                native Chat Completions target, no tools, and a provider usage trailer.
+                Unconfirmed usage retains its allocation.
             **provider_kwargs: Additional provider-specific parameters (e.g., temperature=0.7,
                 max_tokens=1000). These vary by provider - see provider documentation.
 
@@ -1598,6 +1600,7 @@ class LLMCore:
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
         keyed_tool_stream = bool(completion_key is not None and stream and tools)
+        guarded_stream = stream and spend_guard is not None
         if completion_key is not None:
             validate_completion_key(completion_key)
             if (
@@ -1639,8 +1642,10 @@ class LLMCore:
         if request_schedule is not None and stream:
             raise ValueError("Request scheduling requires a non-streaming completion")
         if spend_guard is not None:
-            if stream or native_search or enable_rag or any((pool, lane, profile, complexity, routing)):
-                raise SpendError("A shared spending guard requires an exact non-streaming text route")
+            if native_search or enable_rag or any((pool, lane, profile, complexity, routing)):
+                raise SpendError("A shared spending guard requires an exact text route")
+            if guarded_stream and (target is None or tools or tool_choice is not None):
+                raise SpendError("Guarded streams require an explicit text target without tools")
             if target is not None:
                 pinned = Target.parse(target)
                 if not pinned.model or (model_name and pinned.model != model_name):
@@ -1670,7 +1675,7 @@ class LLMCore:
             try:
                 active_provider = self._provider_manager.resolve_target(
                     routing_plan.chosen,
-                    autoprovision=routing_settings.autoprovision and not bound_recovery,
+                    autoprovision=routing_settings.autoprovision and not (bound_recovery or guarded_stream),
                     cache=routing_settings.autoprovision_cache,
                 )
             except ConfigError as exc:
@@ -1687,6 +1692,11 @@ class LLMCore:
         stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider)
         if keyed_tool_stream and not stream_receipt:
             raise ValueError("A recorded tool stream requires a native Chat Completions adapter")
+        if guarded_stream and (
+            getattr(active_provider, "supports_guarded_chat_stream", False) is not True
+            or not self._can_seal_native_stream(active_provider)
+        ):
+            raise SpendError("Guarded streams require a native Chat Completions adapter")
 
         chosen = routing_plan.chosen if routing_plan else None
         preferred = (chosen.instance or chosen.provider) if chosen else provider_name
@@ -1944,6 +1954,7 @@ class LLMCore:
                 context_details,  # Pass context_details for post-stream update
                 actual_model,
                 observation=observations.latest if observations else None,
+                guarded=guarded_stream,
                 **({
                     "completion": stream_completion, "instance": active_instance,
                     "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
@@ -2683,6 +2694,7 @@ class LLMCore:
         instance: str | None = None,
         retain_stream_replay: bool = False,
         allow_stream_tools: bool = False,
+        guarded: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -2705,9 +2717,10 @@ class LLMCore:
         tool_calls = None
         replay_metadata = {}
         stream_usage = None
+        drained = False
         try:
             with observation.consume_stream() if observation is not None else nullcontext():
-                async with aclosing(provider_stream) if evidence is not None else nullcontext():
+                async with aclosing(provider_stream) if evidence is not None or guarded else nullcontext():
                     async for chunk in provider_stream:
                         if observation is not None:
                             observation.observe_chunk(chunk)
@@ -2716,6 +2729,7 @@ class LLMCore:
                             terminal = evidence.observe(chunk, text_delta)
                             if terminal and retain_stream_replay:
                                 replay_metadata = provider.assistant_replay_metadata(chunk)
+                        if evidence is not None or guarded:
                             if counts := reported_token_counts(chunk):
                                 stream_usage = counts
                         if text_delta:
@@ -2723,8 +2737,10 @@ class LLMCore:
                             yield text_delta
                 if evidence is not None:
                     finish_reason, tool_calls = evidence.require_terminal()
+                drained = True
         finally:
-            if finish_reason is not None or (evidence is None and full_response):
+            legacy_partial = evidence is None and not guarded and bool(full_response)
+            if finish_reason is not None or (guarded and drained) or legacy_partial:
                 if stream_usage is not None:
                     context_details.prompt_tokens = stream_usage["prompt_tokens"]
                     completion_tokens = stream_usage["completion_tokens"]
@@ -2754,12 +2770,13 @@ class LLMCore:
                         assistant_metadata["rag_docs_count"] = (
                             context_details.rag_documents_retrieved
                         )
-                if evidence is not None:
+                if evidence is not None or guarded:
                     assistant_metadata["token_usage_source"] = "provider" if stream_usage is not None else "local_estimate"
                     if instance:
                         assistant_metadata["configured_instance"] = instance
-                    if evidence.reported_model:
-                        assistant_metadata["reported_model"] = evidence.reported_model
+                    reported = model if guarded else evidence.reported_model
+                    if reported:
+                        assistant_metadata["reported_model"] = reported
 
                 assistant = session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
                 if tool_calls:

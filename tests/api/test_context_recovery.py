@@ -1,5 +1,6 @@
 """Verify definitive rejection evidence at the native SDK boundary."""
 
+import asyncio
 import importlib.util
 import json
 import socket
@@ -17,7 +18,9 @@ from llmcore.context import (
 )
 from llmcore.exceptions import LLMCoreError, ProviderError, SessionInputChanged, StreamCompletionUnconfirmed
 from llmcore.memory.manager import MemoryManager
+from llmcore.model_cards.schema import ModelCard
 from llmcore.models import ChatSession, Message, Tool
+from llmcore.routing.reservations import SpendError, SpendUnconfirmed
 from llmcore.sessions import SessionInputPin
 
 
@@ -96,15 +99,26 @@ async def native(tmp_path, monkeypatch, request):
                 if scenario == "extra-text":
                     choices.append(text)
             chunks = [{**body, "choices": [item]} for item in choices]
-            chunks.append({**body, "choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2,
-                                                              "total_tokens": 13}})
+            receipt = {**body, "choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2,
+                                                        "total_tokens": 13}}
+            if scenario == "bad-usage":
+                receipt["usage"]["total_tokens"] = 12
+            if scenario == "wrong-model":
+                receipt["model"] = "unquoted-model"
+            if scenario == "other-id":
+                receipt["id"] = "other-reply"
+            if scenario != "no-usage":
+                chunks.append(receipt)
             frames = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
             headers = {"Content-Type": "text/event-stream"}
-            if scenario == "transport-failure":
+            if scenario in ("transport-failure", "waiting-for-tail"):
                 byte_stream, failure = transports[type(request)]
 
                 class InterruptedBody(byte_stream):
                     async def __aiter__(self):
+                        if scenario == "waiting-for-tail":
+                            yield f"data: {json.dumps(chunks[0])}\n\n".encode()
+                            await asyncio.Future()
                         yield frames.encode()
                         raise failure("Scripted transport interruption after finish")
 
@@ -336,6 +350,109 @@ async def test_stream_without_receipt_keeps_legacy_partial_history(native):
     )
     assert "".join([part async for part in stream]) == "Saved stream."
     assert (await llm.get_session("legacy-stream")).messages[-1].content == "Saved stream."
+
+
+@pytest.fixture
+def priced_guard(native, monkeypatch):
+    llm, _, _ = native
+
+    def card(provider, model):
+        return ModelCard(
+            provider=provider.get_name(), model_id=model, model_type="chat",
+            context={"max_input_tokens": 8192, "max_output_tokens": 256},
+            pricing={"per_million_tokens": {"input": 0.002, "output": 0.003}},
+        )
+
+    monkeypatch.setattr(llm, "get_chat_model_card", card)
+    guard = AsyncMock()
+    guard.output_limit = 40
+    return guard
+
+
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+async def test_guarded_stream_dispatch_and_persistent_provider_counts(native, priced_guard, provider):
+    llm, sent, _ = native
+    events = []
+    stream = await llm.chat(
+        "complete", stream=True, session_id="charged", target=f"{provider}:{provider}-fixture",
+        spend_guard=priced_guard, attempt_observer=events.append,
+    )
+    assert not sent
+    priced_guard.admit.assert_not_awaited()
+    assert await anext(stream) == "Saved stream."
+    priced_guard.finish.assert_not_awaited()
+    assert [part async for part in stream] == []
+    attempt, quote = priced_guard.admit.await_args.args
+    assert len(sent) == 1
+    cap = "max_completion_tokens" if provider == "kimi" else "max_tokens"
+    assert sent[0][cap] == quote.output_limit == 40
+    assert sent[0]["stream_options"] == {"include_usage": True}
+    priced_guard.finish.assert_awaited_once_with(
+        attempt, model=f"{provider}-fixture", usage={"prompt_tokens": 11, "completion_tokens": 2},
+    )
+    assistant = (await llm.get_session("charged")).messages[-1]
+    assert assistant.content == "Saved stream."
+    assert assistant.metadata["token_usage_source"] == "provider"
+    assert assistant.metadata["total_tokens"] == 13
+    assert events[-1].outcome == "returned" and events[-1].reservation_id == attempt
+
+
+@pytest.mark.parametrize("scenario", [
+    "no-usage", "bad-usage", "wrong-model", "other-id", "missing-finish", "transport-failure", "redirect",
+])
+async def test_unconfirmed_guarded_stream_does_not_persist_or_retry(native, priced_guard, scenario):
+    llm, sent, failures = native
+    if scenario == "redirect":
+        failures.append((307, "redirect"))
+    pin = await llm.get_session_input_pin("charged")
+    events = []
+    stream = await llm.chat(
+        scenario, stream=True, session_id="charged", target="kimi:kimi-fixture",
+        spend_guard=priced_guard, attempt_observer=events.append,
+    )
+    with pytest.raises(SpendUnconfirmed):
+        async for _ in stream:
+            pass
+    priced_guard.finish.assert_awaited_once_with(priced_guard.admit.await_args.args[0], model=None, usage=None)
+    assert await llm.get_session_input_pin("charged") == pin
+    assert len(sent) == 1 and events[-1].outcome == "unconfirmed"
+
+
+@pytest.mark.parametrize("action", ["unread", "denied", "closed", "cancelled"])
+async def test_guarded_stream_retains_only_started_liability(native, priced_guard, action):
+    llm, sent, _ = native
+    pin = await llm.get_session_input_pin("charged")
+    events = []
+    stream = await llm.chat(
+        "waiting-for-tail", stream=True, session_id="charged", target="deepseek:deepseek-fixture",
+        spend_guard=priced_guard, attempt_observer=events.append,
+    )
+    if action == "unread":
+        await stream.aclose()
+        priced_guard.admit.assert_not_awaited()
+    elif action == "denied":
+        priced_guard.admit.side_effect = ValueError("insufficient")
+        with pytest.raises(SpendError, match="admission failed"):
+            await anext(stream)
+        assert events[-1].outcome == "budget_denied"
+    else:
+        assert await anext(stream) == "Saved stream."
+        if action == "cancelled":
+            consumer = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await consumer
+        else:
+            await stream.aclose()
+        priced_guard.finish.assert_awaited_once_with(priced_guard.admit.await_args.args[0], model=None, usage=None)
+        assert events[-1].outcome == action
+    if action in ("unread", "denied"):
+        assert not sent
+        priced_guard.finish.assert_not_awaited()
+    else:
+        assert len(sent) == 1
+    assert await llm.get_session_input_pin("charged") == pin
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

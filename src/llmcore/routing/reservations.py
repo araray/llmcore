@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from typing import Any, Protocol
 
 from llmcore.model_cards.schema import ModelCard
 from llmcore.routing.observations import ResolvedObservation
+from llmcore.sessions.completion import NativeStreamEvidence
 
 
 class SpendError(ValueError):
@@ -126,9 +130,7 @@ class GuardedAttempt:
     quote: SpendQuote
     observation: ResolvedObservation | None = None
 
-    async def create(
-        self, client: Any, messages: list[dict], params: dict, *, output_key: str
-    ) -> Any:
+    def _body(self, messages: list[dict], params: dict, output_key: str, *, stream: bool) -> dict:
         # Qualify the actual serialized shape at the SDK call site. Gate built-in
         # paid tools, media, extra completions and wire overrides before admission.
         if any(
@@ -166,20 +168,16 @@ class GuardedAttempt:
         if type(limit) is not int or limit <= 0:
             raise SpendError("Invalid output limit")
         params = {**params, output_key: min(limit, self.quote.output_limit)}
-        from openai.types.chat import ChatCompletion
-
-        # The generated create method inherits the HTTP client's redirect policy.
-        # Use the SDK's typed request API to prohibit transparent 307/308 replays
-        # for just this dispatch without mutating the shared client's settings.
-        send = client.with_options(max_retries=0).post
         extensions = params.pop("extra_body", {})
-        body = {
+        return {
             "model": self.quote.model,
             "messages": messages,
-            "stream": False,
+            "stream": stream,
             **params,
             **extensions,
         }
+
+    async def _admit(self) -> str:
         attempt = uuid.uuid4().hex
         try:
             await self.guard.admit(attempt, self.quote)
@@ -189,6 +187,24 @@ class GuardedAttempt:
             raise SpendError(f"Shared budget admission failed: {exc}") from exc
         if self.observation is not None:
             self.observation.reserve(attempt)
+        return attempt
+
+    async def _finish(self, attempt: str, *, usage: dict[str, int] | None, model: str | None) -> None:
+        try:
+            await self.guard.finish(attempt, usage=usage, model=model)
+        except Exception as exc:
+            raise SpendUnconfirmed("Dispatched attempt could not be settled") from exc
+
+    async def create(
+        self, client: Any, messages: list[dict], params: dict, *, output_key: str
+    ) -> Any:
+        body = self._body(messages, params, output_key, stream=False)
+        from openai.types.chat import ChatCompletion
+
+        # The SDK's typed request API prohibits redirects per dispatch without
+        # changing the shared HTTP client or its ordinary retry policy.
+        send = client.with_options(max_retries=0).post
+        attempt = await self._admit()
         try:
             response = await send(
                 "/chat/completions",
@@ -202,17 +218,80 @@ class GuardedAttempt:
             model = raw.get("model")
             usage = reported_token_counts(raw) if model == self.quote.model else None
         except BaseException:
-            try:
-                await self.guard.finish(attempt, usage=None, model=None)
-            except Exception as exc:
-                raise SpendUnconfirmed("Dispatched attempt has unconfirmed settlement") from exc
+            await self._finish(attempt, usage=None, model=None)
             raise
-        try:
-            await self.guard.finish(
-                attempt, usage=usage, model=model if isinstance(model, str) else None
-            )
-        except Exception as exc:
-            raise SpendUnconfirmed("Dispatched attempt could not be settled") from exc
+        await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
         return response
+
+    def stream(
+        self,
+        client: Any,
+        messages: list[dict],
+        params: dict,
+        *,
+        output_key: str,
+        chunks: Callable[[Any, str], AsyncGenerator[dict[str, Any], None]],
+        extract_text: Callable[[dict[str, Any]], str],
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Open on first pull and settle only after the verified usage trailer drains."""
+        stream_options = params.get("stream_options", {"include_usage": True})
+        if (
+            not isinstance(stream_options, dict) or set(stream_options) != {"include_usage"}
+            or stream_options["include_usage"] is not True or params.get("tools") or "tool_choice" in params
+        ):
+            raise SpendError("Guarded streams require text and a provider usage trailer")
+        body = self._body(
+            messages, {key: value for key, value in params.items() if key != "stream_options"},
+            output_key, stream=True,
+        )
+        body["stream_options"] = {"include_usage": True}
+
+        async def consume() -> AsyncGenerator[dict[str, Any], None]:
+            from openai import AsyncStream
+            from openai.types.chat import ChatCompletionChunk
+
+            send = client.with_options(max_retries=0).post
+            evidence = NativeStreamEvidence(allow_tools=False)
+            usage = None
+            attempt = await self._admit()
+            try:
+                response = await send(
+                    "/chat/completions",
+                    cast_to=ChatCompletionChunk,
+                    body=body,
+                    options={"follow_redirects": False},
+                    stream=True,
+                    stream_cls=AsyncStream[ChatCompletionChunk],
+                )
+                async with aclosing(chunks(response, self.quote.model)) as source:
+                    async for chunk in source:
+                        if (
+                            usage is not None or not chunk.get("id")
+                            or chunk.get("model") != self.quote.model
+                        ):
+                            raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
+                        evidence.observe(chunk, extract_text(chunk))
+                        if evidence.invalid:
+                            raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
+                        if "usage" in chunk:
+                            usage = reported_token_counts(chunk)
+                            if usage is None or not evidence.finish_reason:
+                                raise SpendUnconfirmed("Stream did not supply a valid terminal usage receipt")
+                        yield chunk
+                evidence.require_terminal()
+                if usage is None:
+                    raise SpendUnconfirmed("Stream ended without a provider usage receipt")
+            except BaseException as exc:
+                await self._finish(attempt, usage=None, model=None)
+                if isinstance(exc, (GeneratorExit, asyncio.CancelledError, SpendUnconfirmed)):
+                    raise
+                if not isinstance(exc, Exception):
+                    raise
+                raise SpendUnconfirmed("Dispatched stream could not confirm its outcome") from exc
+            if self.observation is not None:
+                self.observation.received({"model": self.quote.model, "usage": usage}, sdk=True)
+            await self._finish(attempt, usage=usage, model=self.quote.model)
+
+        return consume()

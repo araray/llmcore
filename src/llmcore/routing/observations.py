@@ -208,7 +208,8 @@ class ResolvedObservation:
             self.finish("cancelled")
             raise
         except BaseException as exc:
-            self.finish("failed", exc)
+            outcome = "budget_denied" if self.denied else "unconfirmed" if self.reservation_id else "failed"
+            self.finish(outcome, exc)
             raise
         else:
             self.finish("returned")

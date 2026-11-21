@@ -196,6 +196,7 @@ class DeepSeekProvider(BaseProvider):
     """
 
     supports_stream_completion_receipts = True
+    supports_guarded_chat_stream = True
 
     default_model: str
     _client: AsyncOpenAI | None
@@ -749,6 +750,11 @@ class DeepSeekProvider(BaseProvider):
         # --- API call ---
         try:
             if guarded_attempt is not None:
+                if stream:
+                    return guarded_attempt.stream(
+                        client, messages_payload, api_kwargs, output_key="max_tokens",
+                        chunks=self._stream_chunks, extract_text=self.extract_delta_content,
+                    )
                 resp = await guarded_attempt.create(client, messages_payload, api_kwargs, output_key="max_tokens")
             elif context_recovery:
                 resp = await context_recovery.send(client, messages_payload, api_kwargs)
@@ -763,41 +769,7 @@ class DeepSeekProvider(BaseProvider):
                 )  # type: ignore
 
             if stream:
-
-                async def stream_wrapper() -> AsyncGenerator[dict[str, Any], None]:
-                    # The thinking arrives in pieces; the chunk with the
-                    # finish reason gets the whole of it as
-                    # ``replay_reasoning_content``, which a tool loop has to
-                    # send back (assistant_replay_metadata).
-                    reasoning: list[str] = []
-                    try:
-                        _replay_tail: dict[str, Any] = {}
-                        async for chunk in resp:  # type: ignore
-                            chunk_dict = chunk.model_dump(exclude_none=True)
-                            if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
-                                logger.debug(
-                                    "RAW DEEPSEEK STREAM CHUNK: %s",
-                                    json.dumps(chunk_dict, default=str),
-                                )
-                            for choice in chunk_dict.get("choices") or []:
-                                if choice.get("index", 0) != 0:
-                                    continue
-                                delta = choice.get("delta") or {}
-                                if delta.get("reasoning_content"):
-                                    reasoning.append(delta["reasoning_content"])
-                                if choice.get("finish_reason") and reasoning:
-                                    choice.setdefault("delta", delta)["replay_reasoning_content"] = (
-                                        "".join(reasoning)
-                                    )
-                            carry_replay_to_tail(chunk_dict, _replay_tail)
-                            yield chunk_dict
-                    except OpenAIError as e:
-                        raise self._map_error(e, model_name) from e
-                    finally:
-                        if close := getattr(resp, "close", None):
-                            await close()
-
-                return stream_wrapper()
+                return self._stream_chunks(resp, model_name)
             else:
                 response_dict = resp.model_dump(exclude_none=True)  # type: ignore
                 if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
@@ -817,6 +789,39 @@ class DeepSeekProvider(BaseProvider):
         except Exception as e:
             logger.error("Unexpected DeepSeek error: %s", e, exc_info=True)
             raise ProviderError(self.get_name(), f"Unexpected error: {e}") from e
+
+    async def _stream_chunks(self, resp: Any, model_name: str) -> AsyncGenerator[dict[str, Any], None]:
+        # The thinking arrives in pieces; the chunk with the
+        # finish reason gets the whole of it as
+        # ``replay_reasoning_content``, which a tool loop has to
+        # send back (assistant_replay_metadata).
+        reasoning: list[str] = []
+        try:
+            _replay_tail: dict[str, Any] = {}
+            async for chunk in resp:  # type: ignore
+                chunk_dict = chunk.model_dump(exclude_none=True)
+                if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "RAW DEEPSEEK STREAM CHUNK: %s",
+                        json.dumps(chunk_dict, default=str),
+                    )
+                for choice in chunk_dict.get("choices") or []:
+                    if choice.get("index", 0) != 0:
+                        continue
+                    delta = choice.get("delta") or {}
+                    if delta.get("reasoning_content"):
+                        reasoning.append(delta["reasoning_content"])
+                    if choice.get("finish_reason") and reasoning:
+                        choice.setdefault("delta", delta)["replay_reasoning_content"] = (
+                            "".join(reasoning)
+                        )
+                carry_replay_to_tail(chunk_dict, _replay_tail)
+                yield chunk_dict
+        except OpenAIError as e:
+            raise self._map_error(e, model_name) from e
+        finally:
+            if close := getattr(resp, "close", None):
+                await close()
 
     def _map_error(self, e: Exception, model_name: str) -> ProviderError:
         """An SDK error as a ProviderError, with DeepSeek's specific cases."""
