@@ -7,6 +7,11 @@ from dataclasses import dataclass
 from ..models import ChatSession
 
 
+def session_digest(payload: dict) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class SessionInputPin:
     """Bind one session ID and its stored state. An absent session has no digest."""
@@ -27,7 +32,4 @@ class SessionInputPin:
     def from_session(cls, session_id: str, session: ChatSession | None) -> "SessionInputPin":
         if session is None:
             return cls(session_id, None)
-        encoded = json.dumps(
-            session.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-        )
-        return cls(session_id, hashlib.sha256(encoded.encode()).hexdigest())
+        return cls(session_id, session_digest(session.model_dump(mode="json")))

@@ -33,7 +33,7 @@ from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
 from .context.guidance import validate_request_guidance
 from .context.history_handoff import HistoryHandoff, resolve_history_handoff
 from .context.recovery import ContextRecovery, ContextRequestRejected, ContextRetryRefused, verify_recovery_input
-from .context.tool_feedback import reconcile_feedback, response_tool_calls
+from .context.tool_feedback import reconcile_feedback, response_message, response_tool_calls
 from .embedding.manager import EmbeddingManager
 from .exceptions import (
     ConfigError,
@@ -75,6 +75,7 @@ from .search.models import (
     ScrapeResult,
     WebSearchResult,
 )
+from .sessions.completion import SavedChatCompletion, read_completion, seal_completion, validate_completion_key
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
 from .storage.manager import StorageManager
@@ -1310,6 +1311,7 @@ class LLMCore:
         request_guidance: str | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
+        completion_key: str | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1532,6 +1534,8 @@ class LLMCore:
                 The original interval remains in the stored transcript.
             request_guidance: User-role guidance prepended only to the prepared
                 query. It is required on every route and stays out of saved messages.
+            session_input_pin: Require the saved session to match before routing.
+            completion_key: Save a verified buffered completion for this caller's attempt.
             context_recovery: Opt in to a native context rejection receipt.
                 A prior receipt permits a smaller retry on the original route.
                 A canonical configured recovery target enables the larger-window
@@ -1584,6 +1588,13 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        if completion_key is not None:
+            validate_completion_key(completion_key)
+            if (
+                session_input_pin is None or stream or not save_session or spend_guard is not None
+                or (tools and not retain_tool_requests)
+            ):
+                raise ValueError("Saved completions require a pinned, persistent, unguarded buffered chat")
         chat_session = None
         if session_input_pin is not None:
             if not isinstance(session_input_pin, SessionInputPin) or session_input_pin.session_id != session_id:
@@ -1958,6 +1969,10 @@ class LLMCore:
             if retain_tool_requests and tools:
                 assistant.tool_calls = response_tool_calls(response_data)
             if save_session:
+                if completion_key is not None and session_input_pin is not None and (
+                    not tools or not response_message(response_data).get("tool_calls") or assistant.tool_calls
+                ):
+                    seal_completion(chat_session, session_input_pin, completion_key, adapter_name(active_provider))
                 await self._session_manager.save_session(chat_session)
             receipt = _completion_receipt.get()
             if receipt is not None and receipt.session_id == chat_session.id:
@@ -2370,6 +2385,7 @@ class LLMCore:
         request_guidance: str | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
+        completion_key: str | None = None,
         observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
@@ -2435,6 +2451,8 @@ class LLMCore:
                 to :meth:`chat`.
             request_guidance: Pass required guidance for the current query to :meth:`chat`.
             context_recovery: Forward native input rejection and retry policy to :meth:`chat`.
+            session_input_pin: Require the saved session to match before routing.
+            completion_key: With a pin, record this buffered response for local recovery.
             observe_tool_results: Text tool-result message IDs to fingerprint in the completing
                 adapter context. Pruned results and cache-only introspection supply no observations.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
@@ -2520,6 +2538,7 @@ class LLMCore:
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
+                **({"completion_key": completion_key} if completion_key is not None else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )
@@ -3310,6 +3329,19 @@ class LLMCore:
         """Inspect the stored input without creating a session or sending a model request."""
         session = await self._session_manager.get_session_if_exists(session_id)
         return SessionInputPin.from_session(session_id, session)
+
+    async def get_saved_chat_completion(
+        self, input_pin: SessionInputPin, completion_key: str,
+    ) -> SavedChatCompletion | None:
+        """Read the matching session head, or return None for the unchanged input.
+
+        A changed head without a verifiable completion raises SessionInputChanged.
+        Lookup does not call a provider, create a session or update the history.
+        """
+        if not isinstance(input_pin, SessionInputPin):
+            raise ValueError("Reading a saved completion requires a session input pin")
+        session = await self._session_manager.get_session_if_exists(input_pin.session_id)
+        return read_completion(session, input_pin, completion_key)
 
     async def delete_session(self, session_id: str) -> None:
         """

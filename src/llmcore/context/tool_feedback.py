@@ -50,16 +50,22 @@ def _canonical_calls(raw: Any) -> list[dict] | None:
     return calls
 
 
-def response_tool_calls(response: Any) -> list[dict] | None:
-    """Read the ordinary function envelope. Other response formats use caller-built feedback."""
+def response_message(response: Any) -> dict:
+    """Return the assistant envelope as received, including malformed tool groups."""
     if not isinstance(response, dict):
-        return None
+        return {}
     message = response.get("message")
-    if not message:
+    if not isinstance(message, dict) or not message:
         choices = response.get("choices")
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             message = choices[0].get("message")
-    if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+    return message if isinstance(message, dict) else {}
+
+
+def response_tool_calls(response: Any) -> list[dict] | None:
+    """Read the ordinary function envelope. Other response formats use caller-built feedback."""
+    message = response_message(response)
+    if message.get("role", "assistant") != "assistant":
         return None
     raw = message.get("tool_calls")
     normalized = _canonical_calls(raw)

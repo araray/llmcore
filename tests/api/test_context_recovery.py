@@ -17,12 +17,12 @@ from llmcore.context import (
 )
 from llmcore.exceptions import LLMCoreError, SessionInputChanged
 from llmcore.memory.manager import MemoryManager
-from llmcore.models import ChatSession, Message
+from llmcore.models import ChatSession, Message, Tool
 from llmcore.sessions import SessionInputPin
 
 
 @pytest.fixture
-async def native(tmp_path, monkeypatch):
+async def native(tmp_path, monkeypatch, request):
     pytest.importorskip("openai")
     httpx = pytest.importorskip("httpx")
     from llmcore.providers.deepseek_provider import DeepSeekProvider
@@ -89,11 +89,12 @@ async def native(tmp_path, monkeypatch):
     monkeypatch.setattr(ProviderManager, "_load_configured_providers", configure)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
     monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    backend = getattr(request, "param", "json")
     core = await LLMCore.create(
         config_overrides={
             "storage": {
                 "vector": {"type": ""},
-                "session": {"type": "json", "path": str(tmp_path / "sessions")},
+                "session": {"type": backend, "path": str(tmp_path / "sessions")},
             },
             "embedding": {"enabled": False},
             "routing": {
@@ -145,6 +146,55 @@ async def test_session_input_pin_preserves_system_seed_and_blocks_resend_after_s
     assert [message.content for message in (await llm.get_session("starting")).messages] == [
         "Original system.", "Original user.", "Done.",
     ]
+
+
+@pytest.mark.parametrize("native", ["json", "sqlite"], indirect=True)
+async def test_saved_completion_binds_the_attempt_and_complete_session_head(native):
+    llm, sent, _ = native
+    pin = await llm.get_session_input_pin("saved")
+    key = "1" * 32
+    assert await llm.get_saved_chat_completion(pin, key) is None
+    with pytest.raises(ValueError, match="pinned, persistent"):
+        await llm.chat("Invalid call", session_id="saved", completion_key=key)
+    assert not sent
+    text, usage = await llm.chat_with_usage(
+        "Original user.", session_id="saved", target="kimi:kimi-fixture", session_input_pin=pin, completion_key=key,
+    )
+    recovered = await llm.get_saved_chat_completion(pin, key)
+    assert recovered.assistant.content == text
+    assert recovered.output_pin == await llm.get_session_input_pin("saved")
+    assert recovered.usage == usage
+    with pytest.raises(SessionInputChanged):
+        await llm.get_saved_chat_completion(pin, "2" * 32)
+
+    session = await llm.get_session("saved")
+    session.messages[0].content = "Modified input"
+    await llm._session_manager.save_session(session)
+    with pytest.raises(SessionInputChanged):
+        await llm.get_saved_chat_completion(pin, key)
+    assert len(sent) == 1
+
+
+async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, monkeypatch):
+    llm, _, _ = native
+    adapter = llm.get_provider("kimi")
+    completion = AsyncMock(return_value={
+        "model": "kimi-fixture", "message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "wire_call", "type": "function", "function": {"name": "read", "arguments": "not JSON"}},
+        ]},
+    })
+    monkeypatch.setattr(adapter, "chat_completion", completion)
+    pin = await llm.get_session_input_pin("invalid")
+    tool = Tool(name="read", description="Read a file.", parameters={"type": "object", "properties": {}})
+    key = "3" * 32
+    await llm.chat(
+        "Read it.", target="kimi:kimi-fixture", session_id="invalid", tools=[tool],
+        retain_tool_requests=True, session_input_pin=pin, completion_key=key,
+    )
+    assert (await llm.get_session("invalid")).messages[-1].tool_calls is None
+    with pytest.raises(SessionInputChanged):
+        await llm.get_saved_chat_completion(pin, key)
+    completion.assert_awaited_once()
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
