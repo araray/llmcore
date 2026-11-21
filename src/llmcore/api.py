@@ -77,7 +77,7 @@ from .search.models import (
 )
 from .sessions.completion import (
     SavedChatCompletion,
-    TextStreamEvidence,
+    NativeStreamEvidence,
     read_completion,
     seal_completion,
     validate_completion_key,
@@ -1544,7 +1544,7 @@ class LLMCore:
                 query. It is required on every route and stays out of saved messages.
             session_input_pin: Require the saved session to match before routing.
             completion_key: Save a verified completion with this attempt on buffered chats
-                or on a supported text stream with a confirmed terminal frame.
+                or on a supported native stream with a confirmed terminal frame.
             context_recovery: Opt in to a native context rejection receipt.
                 A prior receipt permits a smaller retry on the original route.
                 A canonical configured recovery target enables the larger-window
@@ -1597,14 +1597,20 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        keyed_tool_stream = bool(completion_key is not None and stream and tools)
         if completion_key is not None:
             validate_completion_key(completion_key)
             if (
                 session_input_pin is None or not save_session or spend_guard is not None
                 or (tools and not retain_tool_requests)
-                or (stream and (tools or native_search))
+                or (stream and native_search)
             ):
                 raise ValueError("Saved completions require a pinned, persistent, unguarded chat with retained tools")
+        if keyed_tool_stream and (
+            any(value is not None for value in (pool, lane, profile, complexity, effort, routing))
+            or (target is None and self._uses_default_routing(self._routing_manager.settings))
+        ):
+            raise ValueError("A recorded tool stream requires a direct configured route")
         chat_session = None
         if session_input_pin is not None:
             if not isinstance(session_input_pin, SessionInputPin) or session_input_pin.session_id != session_id:
@@ -1677,6 +1683,10 @@ class LLMCore:
         else:
             active_provider = self._provider_manager.get_provider(provider_name)
             actual_model = model_name or active_provider.default_model
+
+        stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider)
+        if keyed_tool_stream and not stream_receipt:
+            raise ValueError("A recorded tool stream requires a native Chat Completions adapter")
 
         chosen = routing_plan.chosen if routing_plan else None
         preferred = (chosen.instance or chosen.provider) if chosen else provider_name
@@ -1924,8 +1934,7 @@ class LLMCore:
             stream_completion = (
                 (session_input_pin, completion_key)
                 if session_input_pin is not None and completion_key is not None
-                and active_provider.supports_stream_completion_receipts is True
-                and getattr(active_provider, "responses_api", None) != "always" else None
+                and stream_receipt else None
             )
             return self._stream_response_wrapper_with_introspection(
                 response_data,
@@ -1935,7 +1944,10 @@ class LLMCore:
                 context_details,  # Pass context_details for post-stream update
                 actual_model,
                 observation=observations.latest if observations else None,
-                **({"completion": stream_completion, "instance": active_instance} if stream_completion else {}),
+                **({
+                    "completion": stream_completion, "instance": active_instance,
+                    "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
+                } if stream_completion else {}),
             )
         else:
             full_content = self._extract_full_content(response_data, active_provider)
@@ -2064,6 +2076,24 @@ class LLMCore:
             hints={key: value for key, value in (hints or {}).items() if value is not None},
         )
 
+    @staticmethod
+    def _can_seal_native_stream(provider: BaseProvider) -> bool:
+        return (
+            getattr(provider, "supports_stream_completion_receipts", False) is True
+            and getattr(provider, "responses_api", None) != "always"
+        )
+
+    @staticmethod
+    def _uses_default_routing(settings: RoutingSettings) -> bool:
+        return bool(settings.enabled and (settings.default_pool or settings.default_lane or settings.classifier_chain))
+
+    def can_record_tool_stream(self, provider_name: str | None = None) -> bool:
+        """Check the direct route used by ordinary chat, without planning or dispatching."""
+        return (
+            not self._uses_default_routing(self._routing_manager.settings)
+            and self._can_seal_native_stream(self._provider_manager.get_provider(provider_name))
+        )
+
     async def _resolve_routing(
         self,
         message: str,
@@ -2094,10 +2124,7 @@ class LLMCore:
         asked = any(
             value is not None for value in (target, pool, lane, profile, complexity, effort)
         )
-        configured = bool(
-            settings.enabled
-            and (settings.default_pool or settings.default_lane or settings.classifier_chain)
-        )
+        configured = self._uses_default_routing(settings)
         if not asked and not configured:
             return settings, None, {}
 
@@ -2654,6 +2681,8 @@ class LLMCore:
         observation: ResolvedObservation | None = None,
         completion: tuple[SessionInputPin, str] | None = None,
         instance: str | None = None,
+        retain_stream_replay: bool = False,
+        allow_stream_tools: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -2671,8 +2700,10 @@ class LLMCore:
             Text chunks from the LLM response
         """
         full_response = ""
-        evidence = TextStreamEvidence() if completion else None
+        evidence = NativeStreamEvidence(allow_tools=allow_stream_tools) if completion else None
         finish_reason = None
+        tool_calls = None
+        replay_metadata = {}
         stream_usage = None
         try:
             with observation.consume_stream() if observation is not None else nullcontext():
@@ -2682,14 +2713,16 @@ class LLMCore:
                             observation.observe_chunk(chunk)
                         text_delta = self._extract_delta_content(chunk, provider)
                         if evidence is not None:
-                            evidence.observe(chunk, text_delta)
+                            terminal = evidence.observe(chunk, text_delta)
+                            if terminal and retain_stream_replay:
+                                replay_metadata = provider.assistant_replay_metadata(chunk)
                             if counts := reported_token_counts(chunk):
                                 stream_usage = counts
                         if text_delta:
                             full_response += text_delta
                             yield text_delta
                 if evidence is not None:
-                    finish_reason = evidence.require_terminal()
+                    finish_reason, tool_calls = evidence.require_terminal()
         finally:
             if finish_reason is not None or (evidence is None and full_response):
                 if stream_usage is not None:
@@ -2708,6 +2741,7 @@ class LLMCore:
 
                 # Build assistant message metadata (Issue 3 fix: track provider/model)
                 assistant_metadata: dict[str, Any] = {
+                    **replay_metadata,
                     "provider": provider.get_name(),
                     "model": model,
                     "prompt_tokens": context_details.prompt_tokens,
@@ -2727,7 +2761,9 @@ class LLMCore:
                     if evidence.reported_model:
                         assistant_metadata["reported_model"] = evidence.reported_model
 
-                session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
+                assistant = session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
+                if tool_calls:
+                    assistant.tool_calls = tool_calls
                 if do_save:
                     if completion is not None and finish_reason is not None:
                         pin, key = completion

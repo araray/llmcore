@@ -21,6 +21,37 @@ from llmcore.models import ChatSession, Message, Tool
 from llmcore.sessions import SessionInputPin
 
 
+def _tool_stream_choices(scenario):
+    def choice(**delta):
+        return {"index": 0, "delta": delta}
+
+    def fragment(index, arguments, **fields):
+        return {"index": index, "function": {"arguments": arguments}, **fields}
+
+    index_one = fragment(1, '{"co', type="function")
+    if scenario == "tool-conflict":
+        index_one["function"]["name"] = "different"
+    index_zero = fragment(0, '{ "key": ', id="second" if scenario == "tool-collision" else "first")
+    index_zero["function"]["name"] = "read"
+    end_index_one = fragment(1, 'lor": "green"}', id="second")
+    end_index_one["function"]["name"] = "read"
+    chunks = [
+        choice(content="Two reads.", reasoning_content="Fixture replay state."),
+        choice(tool_calls=[index_one]),
+    ]
+    if scenario != "tool-sparse":
+        chunks.append(choice(tool_calls=[index_zero]))
+    chunks.append(choice(tool_calls=[end_index_one]))
+    if scenario != "tool-sparse":
+        end = '"value", "key": 2}' if scenario == "tool-json" else '"value" }'
+        chunks.append(choice(tool_calls=[fragment(0, end)]))
+    reason = "length" if scenario == "tool-cap" else "tool_calls"
+    chunks.append({**choice(), "finish_reason": reason})
+    if scenario == "tool-after":
+        chunks.append(choice(tool_calls=[fragment(0, " ")]))
+    return chunks
+
+
 @pytest.fixture
 async def native(tmp_path, monkeypatch, request):
     pytest.importorskip("openai")
@@ -53,14 +84,18 @@ async def native(tmp_path, monkeypatch, request):
             text = {"index": 0, "delta": {"content": "Saved stream."}, "finish_reason": None}
             if scenario == "finish-with-text":
                 text["finish_reason"] = "stop"
-            chunks = [{**body, "choices": [text]}] if scenario != "empty" else []
-            if scenario not in ("missing-finish", "finish-with-text"):
-                if scenario == "tool-finish":
-                    terminal["finish_reason"] = "tool_calls"
-                    terminal["delta"] = {"tool_calls": [{"index": 0, "id": "tool", "function": {"name": "read"}}]}
-                chunks.append({**body, "choices": [terminal]})
-            if scenario == "extra-text":
-                chunks.append({**body, "choices": [text]})
+            if payload.get("tools"):
+                choices = _tool_stream_choices(scenario)
+            else:
+                choices = [text] if scenario != "empty" else []
+                if scenario not in ("missing-finish", "finish-with-text"):
+                    if scenario == "tool-finish":
+                        terminal["finish_reason"] = "tool_calls"
+                        terminal["delta"] = {"tool_calls": [{"index": 0, "id": "tool", "function": {"name": "read"}}]}
+                    choices.append(terminal)
+                if scenario == "extra-text":
+                    choices.append(text)
+            chunks = [{**body, "choices": [item]} for item in choices]
             chunks.append({**body, "choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2,
                                                               "total_tokens": 13}})
             frames = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
@@ -301,6 +336,68 @@ async def test_stream_without_receipt_keeps_legacy_partial_history(native):
     )
     assert "".join([part async for part in stream]) == "Saved stream."
     assert (await llm.get_session("legacy-stream")).messages[-1].content == "Saved stream."
+
+
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+async def test_native_tool_stream_retains_order_bytes_and_reasoning_for_dependent_feedback(native, provider):
+    llm, sent, _ = native
+    key = "7" * 32
+    pin = await llm.get_session_input_pin("stream-tools")
+    tool = Tool(name="read", description="Read a value.", parameters={"type": "object"})
+    target = f"{provider}:{provider}-fixture"
+    parts = await llm.chat(
+        "tool-native", stream=True, session_id=pin.session_id, target=target,
+        completion_key=key, session_input_pin=pin, tools=[tool], retain_tool_requests=True,
+    )
+    assert [part async for part in parts] == ["Two reads."]
+    recovered = await llm.get_saved_chat_completion(pin, key)
+    assert recovered.stream_finish_reason == "tool_calls"
+    calls = recovered.assistant.tool_calls
+    assert [call["id"] for call in calls] == ["first", "second"]
+    assert [call["function"]["arguments"] for call in calls] == ['{ "key": "value" }', '{"color": "green"}']
+    assert recovered.assistant.metadata["reasoning_content"] == "Fixture replay state."
+
+    results = [Message(role="tool", tool_call_id=call["id"], content="Value read") for call in calls]
+    await llm.chat(
+        "Continue.", session_id=pin.session_id, target=target, tools=[tool],
+        extra_messages=results, retain_tool_requests=True, required_tool_result_ids=tuple(r.id for r in results),
+    )
+    kept = next(msg for msg in sent[-1]["messages"] if msg.get("tool_calls"))
+    assert kept["tool_calls"] == calls and kept["reasoning_content"] == "Fixture replay state."
+    assert [msg["tool_call_id"] for msg in sent[-1]["messages"] if msg["role"] == "tool"] == ["first", "second"]
+
+
+@pytest.mark.parametrize("scenario", ["tool-conflict", "tool-collision", "tool-sparse", "tool-json", "tool-cap", "tool-after"])
+async def test_ambiguous_native_stream_never_saves_call_fragments(native, scenario):
+    llm, sent, _ = native
+    key = "8" * 32
+    pin = await llm.get_session_input_pin("invalid-tool-stream")
+    tool = Tool(name="read", description="Read a value.", parameters={"type": "object"})
+    parts = await llm.chat(
+        scenario, stream=True, session_id=pin.session_id, target="kimi:kimi-fixture",
+        completion_key=key, session_input_pin=pin, tools=[tool], retain_tool_requests=True,
+    )
+    assert await anext(parts) == "Two reads."
+    with pytest.raises(StreamCompletionUnconfirmed):
+        await anext(parts)
+    assert await llm.get_saved_chat_completion(pin, key) is None and len(sent) == 1
+
+
+async def test_streamed_native_tool_receipts_require_direct_chat_completions(native, monkeypatch):
+    llm, sent, _ = native
+    pin = await llm.get_session_input_pin("stream-routes")
+    tool = Tool(name="read", description="Read a value.", parameters={"type": "object"})
+    call = {
+        "stream": True, "session_id": pin.session_id, "completion_key": "9" * 32,
+        "session_input_pin": pin, "tools": [tool], "retain_tool_requests": True,
+    }
+    assert llm.can_record_tool_stream("kimi") is False  # Fixture config uses a default pool.
+    with pytest.raises(ValueError, match="direct configured"):
+        await llm.chat("Read.", **call)
+    monkeypatch.setattr(llm.get_provider("kimi"), "responses_api", "always")
+    with pytest.raises(ValueError, match="native Chat Completions"):
+        await llm.chat("Read.", **call, target="kimi:kimi-fixture")
+    assert not sent
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

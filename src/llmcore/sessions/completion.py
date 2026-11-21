@@ -1,7 +1,8 @@
 """Verify a completion saved with its persistent chat session."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from ..context.tool_feedback import response_tool_calls
 from ..exceptions import SessionInputChanged, StreamCompletionUnconfirmed
 from ..models import ChatSession, Message, Role
 from ..usage import ChatUsage
@@ -20,18 +21,51 @@ class SavedChatCompletion:
     stream_finish_reason: str | None = None
 
 
-class TextStreamEvidence:
-    """Check one terminal provider choice and retain safe stream metadata."""
+@dataclass(slots=True)
+class _StreamCall:
+    call_id: str | None = None
+    name: str | None = None
+    arguments: list[str] = field(default_factory=list)
 
-    _TERMINAL = frozenset({"stop", "length"})
+    def append(self, fragment: dict) -> bool:
+        provided_id = fragment.get("id")
+        function = fragment.get("function", {})
+        if (
+            fragment.get("type", "function") != "function" or not isinstance(function, dict)
+            or (provided_id is not None and (
+                not isinstance(provided_id, str) or not provided_id.strip()
+                or (self.call_id is not None and provided_id != self.call_id)
+            ))
+        ):
+            return False
+        name, piece = function.get("name"), function.get("arguments")
+        if (
+            (name is not None and (
+                not isinstance(name, str) or not name.strip() or (self.name is not None and name != self.name)
+            ))
+            or (piece is not None and not isinstance(piece, str))
+        ):
+            return False
+        self.call_id = provided_id or self.call_id
+        self.name = name or self.name
+        if piece:
+            self.arguments.append(piece)
+        return True
 
-    def __init__(self) -> None:
+
+class NativeStreamEvidence:
+    """Verify the terminal choice and assemble native function calls by index."""
+
+    def __init__(self, *, allow_tools: bool) -> None:
+        self._allow_tools = allow_tools
+        self._calls: dict[int, _StreamCall] = {}
         self.finish_reason: str | None = None
         self.reported_model: str | None = None
         self.response_id: str | None = None
         self.invalid = False
 
-    def observe(self, chunk: dict, text: str) -> None:
+    def observe(self, chunk: dict, text: str) -> bool:
+        """Return true at a recognized terminal frame."""
         ident = chunk.get("id")
         if isinstance(ident, str) and ident:
             if self.response_id is not None and self.response_id != ident:
@@ -46,30 +80,59 @@ class TextStreamEvidence:
             self.invalid = True
         choices = chunk.get("choices")
         if choices is None or choices == []:
-            return
+            return False
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             self.invalid = True
-            return
+            return False
         choice = choices[0]
         delta = choice.get("delta") or {}
         if (
             choice.get("index", 0) != 0 or choice.get("message") or not isinstance(delta, dict)
-            or delta.get("tool_calls") or delta.get("function_call") or delta.get("refusal")
+            or delta.get("role") not in (None, "assistant")
+            or delta.get("function_call") or delta.get("refusal")
         ):
             self.invalid = True
-            return
+            return False
+        fragments = delta.get("tool_calls")
+        if fragments is not None and fragments != []:
+            if self.finish_reason is not None or not self._append_calls(fragments):
+                self.invalid = True
         reason = choice.get("finish_reason")
         if reason is None:
-            return
-        if self.finish_reason is not None or not isinstance(reason, str) or reason not in self._TERMINAL:
+            return False
+        if self.finish_reason is not None or reason not in ("stop", "length", "tool_calls"):
             self.invalid = True
-        else:
-            self.finish_reason = reason
+            return False
+        self.finish_reason = reason
+        return True
 
-    def require_terminal(self) -> str:
-        if self.invalid or self.finish_reason is None:
-            raise StreamCompletionUnconfirmed("The stream ended without a verified text completion")
-        return self.finish_reason
+    def _append_calls(self, fragments: object) -> bool:
+        if not self._allow_tools or not isinstance(fragments, list):
+            return False
+        seen = set()
+        for fragment in fragments:
+            index = fragment.get("index") if isinstance(fragment, dict) else None
+            if type(index) is not int or index < 0 or index in seen:
+                return False
+            seen.add(index)
+            if not self._calls.setdefault(index, _StreamCall()).append(fragment):
+                return False
+        return True
+
+    def require_terminal(self) -> tuple[str, list[dict] | None]:
+        reason = self.finish_reason
+        if not self.invalid and reason is not None:
+            if reason in ("stop", "length") and not self._calls:
+                return reason, None
+            if reason == "tool_calls" and sorted(self._calls) == list(range(len(self._calls))):
+                calls = [
+                    {"id": call.call_id, "type": "function",
+                     "function": {"name": call.name, "arguments": "".join(call.arguments)}}
+                    for _, call in sorted(self._calls.items())
+                ]
+                if verified := response_tool_calls({"message": {"tool_calls": calls}}):
+                    return reason, verified
+        raise StreamCompletionUnconfirmed("The stream ended without a verified text or tool completion")
 
 
 def validate_completion_key(key: str) -> None:
@@ -112,7 +175,9 @@ def read_completion(
             and isinstance(marker, dict) and marker.get("version") == 1
             and marker.get("key") == key and "input_digest" in marker and marker["input_digest"] == pin.digest
             and isinstance(marker.get("adapter_provider"), str)
-            and marker.get("stream_finish_reason") in (None, "stop", "length")
+            and marker.get("stream_finish_reason") in (None, "stop", "length", "tool_calls")
+            and (marker.get("stream_finish_reason") is None
+                 or (marker.get("stream_finish_reason") == "tool_calls") == bool(assistant.tool_calls))
             and marker.get("output_digest") == _output_digest(session)
         ):
             usage = ChatUsage(
