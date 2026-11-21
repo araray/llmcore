@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..context.history_handoff import ResolvedHistoryHandoff
 from ..embedding.manager import EmbeddingManager
 from ..exceptions import ConfigError, ContextError
 from ..models import (
@@ -240,6 +241,7 @@ class MemoryManager:
         local_context_limit: int | None = None,
         observe_preparation: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
+        history_handoff: ResolvedHistoryHandoff | None = None,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -316,6 +318,7 @@ class MemoryManager:
             observe_preparation=observe_preparation,
             rendered_retrieval=bool(rag_documents_used),
             required_tool_result_ids=required_tool_result_ids,
+            **({"history_handoff": history_handoff} if history_handoff is not None else {}),
         )
 
         # Augment details with RAG info

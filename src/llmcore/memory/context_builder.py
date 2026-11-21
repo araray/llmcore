@@ -15,6 +15,7 @@ from itertools import groupby
 from typing import Any
 
 from ..context.budgeting import build_context_budget
+from ..context.history_handoff import ResolvedHistoryHandoff
 from ..context.messages import (
     ToolPairRepair,
     is_native_tool_message,
@@ -22,7 +23,7 @@ from ..context.messages import (
     tool_exchange_spans,
 )
 from ..context.tool_feedback import required_tool_exchange
-from ..exceptions import ContextError, RequiredFeedbackOverflow
+from ..exceptions import ContextError, RequiredContextOverflow, RequiredFeedbackOverflow
 from ..models import (
     ChatSession,
     ContextItem,
@@ -53,6 +54,7 @@ async def build_context_payload(
     observe_preparation: bool = False,
     rendered_retrieval: bool = False,
     required_tool_result_ids: tuple[str, ...] = (),
+    history_handoff: ResolvedHistoryHandoff | None = None,
 ) -> ContextPreparationDetails:
     """
     Assembles and truncates the context payload, returning detailed information.
@@ -71,6 +73,7 @@ async def build_context_payload(
         explicitly_staged_items: Items to include with high priority.
         message_inclusion_map: A map to filter chat history messages.
         final_user_query_content: The final, potentially RAG-formatted, user query.
+        history_handoff: A verified interval replacement in the prepared history.
 
     Returns:
         A `ContextPreparationDetails` object containing the final messages,
@@ -82,15 +85,18 @@ async def build_context_payload(
     inclusion_priority = config.get("inclusion_priority_order", [])
     truncation_priority = config.get("truncation_priority_order", [])
     required = required_tool_exchange(session.messages, required_tool_result_ids)
-    protected = frozenset(map(id, required))
+    history, required_history, note, covered = _project_history(session, required, history_handoff)
+    protected = frozenset(map(id, required_history))
     if protected:
         required_categories = {"history_chat", "final_user_query"}
-        if any(message.role == LLMCoreRole.SYSTEM for message in session.messages):
+        if any(message.role == LLMCoreRole.SYSTEM for message in history):
             required_categories.add("system_history")
         if not required_categories.issubset(inclusion_priority) or any(
-            message_inclusion_map and not message_inclusion_map.get(message.id, True) for message in required
+            message_inclusion_map and not message_inclusion_map.get(message.id, True) for message in required_history
         ):
-            raise ContextError("Context policy excludes mandatory tool feedback or instructions")
+            raise ContextError("Context policy excludes mandatory history or instructions")
+        if note is not None and any(inclusion_priority.count(category) != 1 for category in required_categories):
+            raise ContextError("Context policy repeats a required handoff component")
 
     budget = build_context_budget(
         context_window_tokens=max_model_tokens,
@@ -119,6 +125,8 @@ async def build_context_payload(
         if category == "system_history":
             return "system"
         if category == "history_chat":
+            if message is note:
+                return "compacted_history"
             if label := history_sources.get(id(message)):
                 return label
             return "tool_exchange" if is_native_tool_message(message) else "history"
@@ -149,8 +157,13 @@ async def build_context_payload(
         ]
 
     # 1. Gather and Prepare All Potential Components
+    if covered:
+        truncation_actions["details"].append(f"History handoff replaced {len(covered)} message(s).")
+        truncation_applied = True
+        if observe_preparation:
+            changes.update(("history_handoff", source("history_chat", message)) for message in covered)
     # System messages from session history
-    for msg in session.messages:
+    for msg in history:
         if msg.role == LLMCoreRole.SYSTEM:
             if msg.tokens is None:
                 msg.tokens = await provider.count_message_tokens([msg], target_model)
@@ -187,7 +200,7 @@ async def build_context_payload(
 
     # Final User Query
     last_user_message_obj = next(
-        (msg for msg in reversed(session.messages) if msg.role == LLMCoreRole.USER), None
+        (msg for msg in reversed(history) if msg.role == LLMCoreRole.USER), None
     )
     final_query_message = Message(
         role=LLMCoreRole.USER,
@@ -206,18 +219,19 @@ async def build_context_payload(
     if protected:
         essential_by_category = {
             "system_history": components.get("system_history", []),
-            "history_chat": required,
+            "history_chat": required_history,
             "final_user_query": [final_query_message],
         }
         essential = [message for category in inclusion_priority for message in essential_by_category.get(category, ())]
         essential_count = await provider.count_message_tokens(essential, target_model)
         if essential_count > available_tokens_for_prompt:
-            raise RequiredFeedbackOverflow(
+            overflow = RequiredFeedbackOverflow if required else RequiredContextOverflow
+            raise overflow(
                 target_model, max_model_tokens, essential_count, available_tokens_for_prompt,
                 reserved_response_tokens + tool_schema_tokens + safety_margin_tokens,
             )
         # The previous attempt may have used a different tokenizer.
-        for message in required:
+        for message in required_history:
             message.tokens = await provider.count_message_tokens([message], target_model)
 
     # 2. Initial Assembly & Budget for History
@@ -231,7 +245,7 @@ async def build_context_payload(
     if "history_chat" in inclusion_priority:
         # Validate stored request/reply boundaries before excluding or joining ranges.
         # Otherwise a removed separator could attach an orphan to a reused wire ID.
-        for included, original in groupby(session.messages, key=belongs_to_history):
+        for included, original in groupby(history, key=belongs_to_history):
             if included:
                 run = list(original)
                 labels = [source("history_chat", message) for message in run] if observe_preparation else []
@@ -255,8 +269,8 @@ async def build_context_payload(
     budget_for_history = available_tokens_for_prompt - tokens_for_non_history
     if protected:
         if not protected.issubset(map(id, history_messages)):
-            raise ContextError("Preparation could not retain the required tool exchange")
-        budget_for_history = max(budget_for_history, sum(message.tokens or 0 for message in required))
+            raise ContextError("Preparation could not retain the required history")
+        budget_for_history = max(budget_for_history, sum(message.tokens or 0 for message in required_history))
         # All other components can yield to the bound query and exchange.
         truncation_priority = [
             category for category in dict.fromkeys([*truncation_priority, *inclusion_priority])
@@ -342,7 +356,7 @@ async def build_context_payload(
     final_token_count = await provider.count_message_tokens(final_payload_messages, target_model)
     if protected:
         if not protected.issubset(map(id, final_payload_messages)):
-            raise ContextError("Prepared context lost a required native tool exchange")
+            raise ContextError("Prepared context lost required history")
         if final_token_count > available_tokens_for_prompt:
             # Aggregate tokenization can differ from the sum of isolated counts.
             # Use the measured mandatory input when optional content cannot fit.
@@ -381,6 +395,35 @@ async def build_context_payload(
         context_truncation_applied=truncation_applied,
         **({"preparation_evidence": evidence} if evidence is not None else {}),
     )
+
+
+def _project_history(
+    session: ChatSession,
+    required: tuple[Message, ...],
+    handoff: ResolvedHistoryHandoff | None,
+) -> tuple[list[Message], tuple[Message, ...], Message | None, list[Message]]:
+    if handoff is None:
+        return session.messages, required, None, []
+
+    messages = session.messages
+    covered = messages[handoff.start:handoff.end]
+    current = next((message for message in reversed(messages) if message.role == LLMCoreRole.USER), None)
+    mandatory_ids = {message.id for message in required}
+    if any(message is current or message.id in mandatory_ids for message in covered):
+        raise ContextError("History handoff overlaps the current request or required tool exchange")
+    if any(message.id == handoff.message.id for message in messages):
+        raise ContextError("History handoff message identity already exists in the transcript")
+
+    # Token estimates and adapter preparation belong to the current attempt.
+    # Leave the saved transcript and the handoff object shared by the pool intact.
+    note = handoff.message.model_copy(deep=True)
+    projected = [
+        *(message.model_copy(deep=True) for message in messages[:handoff.start]),
+        note,
+        *(message.model_copy(deep=True) for message in messages[handoff.end:]),
+    ]
+    mandatory = tuple(message for message in projected if message is note or message.id in mandatory_ids)
+    return projected, mandatory, note, covered
 
 
 async def _format_and_tokenize_item_as_message(

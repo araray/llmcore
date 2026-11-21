@@ -46,6 +46,7 @@ from .compression import (
     ObjectiveAwareLLMSummarizer,
     SummaryObjective,
 )
+from .history_handoff import HistoryHandoff, history_handoff_digest
 from .messages import sanitize_tool_message_pairs
 
 # Prioritization (Phase 3)
@@ -74,6 +75,7 @@ __all__ = [
     "ContextSource",
     "ContextSynthesizer",
     "EstimateCounter",
+    "HistoryHandoff",
     "ObjectiveAwareLLMSummarizer",
     "PriorityWeights",
     "ScoredChunk",
@@ -83,6 +85,7 @@ __all__ = [
     "TokenCounter",
     "build_context_budget",
     "estimate_tool_schema_tokens",
+    "history_handoff_digest",
     "sanitize_tool_message_pairs",
     "should_compress_prompt",
 ]

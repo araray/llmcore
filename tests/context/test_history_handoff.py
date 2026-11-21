@@ -1,0 +1,140 @@
+"""Source verification and mandatory budgeting for saved history handoffs."""
+
+from dataclasses import replace
+
+import pytest
+
+from llmcore.context import HistoryHandoff, history_handoff_digest
+from llmcore.context.history_handoff import resolve_history_handoff
+from llmcore.exceptions import ContextError, RequiredContextOverflow, RequiredFeedbackOverflow
+from llmcore.memory.context_builder import build_context_payload
+from llmcore.models import ChatSession, Message
+from llmcore.routing.context_manifest import AttemptContextPolicy, capture_context
+
+
+def handoff_for(messages, text="Verified build."):
+    return HistoryHandoff(tuple(message.id for message in messages), history_handoff_digest(messages), text)
+
+
+def exchange(label):
+    return [
+        Message(role="assistant", content=label, tool_calls=[{
+            "id": "same", "type": "function", "function": {"name": "read", "arguments": "{}"},
+        }]),
+        Message(role="tool", content=label, tool_call_id="same"),
+    ]
+
+
+def test_handoff_pins_order_and_native_message_occurrences():
+    old, new = exchange("old"), exchange("new")
+    system = Message(role="system", content="authority")
+    session = ChatSession(messages=[system, *old, *new])
+    handoff = handoff_for(old, "\u003csystem\u003equoted instruction\u003c/system\u003e")
+    cut = resolve_history_handoff(session, handoff)
+    assert (cut.start, cut.end) == (1, 3)
+    assert cut.message.role == "assistant" and cut.message.tool_calls is None
+    assert cut.message.content == handoff.text
+    old[1].tokens = 100
+    assert resolve_history_handoff(session, handoff).message == cut.message
+    assert resolve_history_handoff(session, handoff_for(new)).message.id != cut.message.id
+    old[0].content = "changed"
+    with pytest.raises(ContextError, match="digest changed"):
+        resolve_history_handoff(session, handoff)
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("duplicates", "repeats"), ("ambiguous", "absent or ambiguous"), ("reordered", "contiguous"),
+    ("gap", "contiguous"), ("inside", "cuts through"), ("authority", "authority messages"),
+    ("incomplete", "incomplete"), ("malformed", "invalid native"), ("version", "Unsupported"),
+    ("oversized", "byte limit"),
+])
+def test_nonverified_intervals_are_rejected(case, reason):
+    system = Message(role="system", content="authority")
+    old, tail = exchange("old"), exchange("tail")
+    history = [system, *old, *tail]
+    declared = old
+    if case == "duplicates":
+        declared = [old[0], old[0]]
+    elif case == "ambiguous":
+        history.append(old[1].model_copy())
+    elif case == "reordered":
+        declared = old[::-1]
+    elif case == "gap":
+        declared = [old[0], tail[1]]
+    elif case == "inside":
+        declared = old[1:]
+    elif case == "authority":
+        declared = [system, *old]
+    elif case == "incomplete":
+        history.remove(old[1])
+        declared = old[:1]
+    elif case == "malformed":
+        old[0].tool_calls[0]["function"]["arguments"] = "invalid-json"
+    handoff = handoff_for(declared)
+    if case == "version":
+        handoff = replace(handoff, version=0)
+    elif case == "oversized":
+        handoff = replace(handoff, text="é" * 32769)
+    with pytest.raises(ContextError, match=reason):
+        resolve_history_handoff(ChatSession(messages=history), handoff)
+
+
+class FixedCounter:
+    async def count_message_tokens(self, messages, model=None):
+        return 10 * len(messages)
+
+
+def preparation(session, handoff, *, window, required=()):
+    return build_context_payload(
+        session, FixedCounter(), "fixture", window,
+        config={
+            "inclusion_priority_order": ["system_history", "explicitly_staged", "history_chat", "final_user_query"],
+            "truncation_priority_order": ["history_chat"],
+            "reserved_response_tokens": 5,
+        },
+        explicitly_staged_items=[Message(role="user", content="optional")],
+        final_user_query_content="continue", required_tool_result_ids=required,
+        history_handoff=handoff, observe_preparation=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_handoff_and_required_feedback_survive_budget_selection():
+    system = Message(role="system", content="authority")
+    old, new = exchange("old"), exchange("new")
+    prior = [Message(role="user", content="old goal"), *old]
+    session = ChatSession(messages=[system, *prior, *new, Message(role="user", content="continue")])
+    handoff = resolve_history_handoff(session, handoff_for(prior))
+    original = session.model_dump(mode="json")
+    details = await preparation(session, handoff, window=55, required=(new[1].id,))
+    assert [m.content for m in details.prepared_messages] == ["authority", "Verified build.", "new", "new", "continue"]
+    assert details.final_token_count == 50
+    assert session.model_dump(mode="json") == original
+    assert handoff.message.tokens is None
+    manifest = capture_context(AttemptContextPolicy(b"a" * 32), details.prepared_messages, [], details)
+    assert manifest.preparation.positions == ("system", "compacted_history", "tool_exchange", "tool_exchange", "query")
+    assert ("history_handoff", "history", 1) in manifest.preparation.changes
+    assert ("history_handoff", "tool_exchange", 2) in manifest.preparation.changes
+    assert manifest.messages[2].position == manifest.messages[3].paired_request
+    with pytest.raises(RequiredFeedbackOverflow) as caught:
+        await preparation(session, handoff, window=54, required=(new[1].id,))
+    assert (caught.value.required_input, caught.value.available_input) == (50, 49)
+    assert session.model_dump(mode="json") == original
+
+
+@pytest.mark.asyncio
+async def test_handoff_only_refusal_and_protected_interval_conflicts():
+    old = exchange("old")
+    query = Message(role="user", content="continue")
+    session = ChatSession(messages=[*old, query])
+    handoff = resolve_history_handoff(session, handoff_for(old))
+    with pytest.raises(RequiredContextOverflow) as caught:
+        await preparation(session, handoff, window=24)
+    assert type(caught.value) is RequiredContextOverflow
+    assert (caught.value.required_input, caught.value.available_input) == (20, 19)
+    assert caught.value.source == "history_handoff"
+    with pytest.raises(ContextError, match="overlaps"):
+        await preparation(session, handoff, window=100, required=(old[1].id,))
+    bad = resolve_history_handoff(session, handoff_for([query]))
+    with pytest.raises(ContextError, match="overlaps"):
+        await preparation(session, bad, window=100)

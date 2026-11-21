@@ -15,6 +15,8 @@ from typing import Any
 import pytest
 
 from llmcore import LLMCore
+from llmcore.context import HistoryHandoff, history_handoff_digest
+from llmcore.exceptions import ContextError
 from llmcore.models import Message, Role
 from llmcore.providers.base import BaseProvider
 
@@ -104,6 +106,43 @@ def _extra_feedback_messages() -> list[Message]:
         Message(role=Role.ASSISTANT, content="", tool_calls=_TOOL_CALLS),
         Message(role=Role.TOOL, content='{"temp": 72}', tool_call_id="call_1"),
     ]
+
+
+async def test_history_handoff_is_call_local_and_preserves_saved_prefix(fake_llm):
+    llm, fake = fake_llm
+    session_id = "history-handoff"
+    await llm.chat("old question", session_id=session_id, system_message="authority")
+    await llm.chat("kept question", session_id=session_id)
+    before = (await llm.get_session(session_id)).messages
+    replaced = before[1:3]
+    handoff = HistoryHandoff(tuple(m.id for m in replaced), history_handoff_digest(replaced), "Saved decision")
+
+    assert await llm.chat("continue", session_id=session_id, history_handoff=handoff) == _FAKE_REPLY
+    assert [m.content for m in fake.received_contexts[-1]] == [
+        "authority", "Saved decision", "kept question", _FAKE_REPLY, "continue",
+    ]
+    note_id = fake.received_contexts[-1][1].id
+    await llm.chat_with_usage("again", session_id=session_id, history_handoff=handoff)
+    assert fake.received_contexts[-1][1].id == note_id
+    saved = (await llm.get_session(session_id)).messages
+    assert saved[:len(before)] == before
+    assert all(message.id != note_id for message in saved)
+    await llm.chat("unprojected", session_id=session_id, save_session=False)
+    assert [m.content for m in fake.received_contexts[-1]][:3] == ["authority", "old question", _FAKE_REPLY]
+
+
+async def test_history_handoff_cannot_claim_newly_supplied_extras_as_saved_sources(fake_llm):
+    llm, fake = fake_llm
+    session_id = "handoff-uncommitted"
+    await llm.chat("original", session_id=session_id)
+    stored = await llm.get_session(session_id)
+    extra = Message(role=Role.ASSISTANT, content="unsaved", session_id=session_id)
+    fake.received_contexts.clear()
+    handoff = HistoryHandoff((extra.id,), history_handoff_digest([extra]), "False handoff")
+    with pytest.raises(ContextError, match="absent or ambiguous"):
+        await llm.chat_with_usage("current", session_id=session_id, extra_messages=[extra], history_handoff=handoff)
+    assert not fake.received_contexts
+    assert await llm.get_session(session_id) == stored
 
 
 class TestExtraMessagesPlumbing:

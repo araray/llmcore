@@ -30,6 +30,7 @@ from typing import (
 )
 
 from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
+from .context.history_handoff import HistoryHandoff, resolve_history_handoff
 from .context.tool_feedback import reconcile_feedback, response_tool_calls
 from .embedding.manager import EmbeddingManager
 from .exceptions import (
@@ -37,7 +38,7 @@ from .exceptions import (
     LLMCoreError,
     NoTargetAvailableError,
     ProviderError,
-    RequiredFeedbackOverflow,
+    RequiredContextOverflow,
     SessionNotFoundError,
     VectorStorageError,
 )
@@ -1301,6 +1302,7 @@ class LLMCore:
         attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
+        history_handoff: HistoryHandoff | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1518,6 +1520,9 @@ class LLMCore:
             required_tool_result_ids: Exact result-message IDs for one complete
                 native feedback exchange that must fit before dispatch. IDs refer
                 to llmcore messages in the reconciled session.
+            history_handoff: Optional literal replacement for a verified interval
+                of saved messages. Preparation pins the handoff on each route.
+                The original interval remains in the stored transcript.
             spend_guard: Atomically admit each non-streaming text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
                 implements guarded transport. Unconfirmed usage retains its allocation.
@@ -1637,6 +1642,10 @@ class LLMCore:
         chat_session = await self._session_manager.load_or_create_session(
             session_id, system_message
         )
+        handoff = None
+        if history_handoff is not None:
+            handoff = resolve_history_handoff(chat_session, history_handoff)
+            chat_session = chat_session.model_copy(update={"messages": list(chat_session.messages)})
         if not session_id:  # If it was a temporary session, cache it
             self._transient_sessions_cache[chat_session.id] = chat_session
 
@@ -1685,6 +1694,8 @@ class LLMCore:
         )
         if required_tool_result_ids:
             preparation_options["required_tool_result_ids"] = required_tool_result_ids
+        if handoff is not None:
+            preparation_options["history_handoff"] = handoff
         observations = (
             ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
             if attempt_observer is not None else None
@@ -1707,12 +1718,12 @@ class LLMCore:
                 **preparation_options,
                 **({"local_context_limit": guarded_attempt.quote.input_limit} if guarded_attempt else {}),
             )
-        except RequiredFeedbackOverflow as error:
+        except RequiredContextOverflow as error:
             if not pooled:
                 error.request_not_sent = True
                 if observations is not None:
-                    observations.reject_required_feedback(adapter_name(active_provider), active_instance, actual_model,
-                                                          streaming=stream, error=error)
+                    observations.reject_required_context(adapter_name(active_provider), active_instance, actual_model,
+                                                         streaming=stream, error=error)
                 raise
             initial_rejection = error
             context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
@@ -2072,7 +2083,7 @@ class LLMCore:
         provider_kwargs: dict[str, Any],
         request_schedule: RequestSchedule | None = None,
         observations: ObservationRequest | None = None,
-        initial_rejection: RequiredFeedbackOverflow | None = None,
+        initial_rejection: RequiredContextOverflow | None = None,
         **context_kwargs: Any,
     ) -> tuple[Any, BaseProvider, str, str | None]:
         """Call the chosen target, moving to a peer where that makes sense.
@@ -2116,8 +2127,8 @@ class LLMCore:
                 if initial_rejection is not None and runner_state["payload"] is context_payload:
                     # The initial context was never admitted to the adapter.
                     if observations is not None:
-                        observations.reject_required_feedback(adapter_name(attempt_provider), instance, attempt_model,
-                                                              streaming=False, error=initial_rejection)
+                        observations.reject_required_context(adapter_name(attempt_provider), instance, attempt_model,
+                                                             streaming=False, error=initial_rejection)
                     raise initial_rejection
                 payload = runner_state["payload"]
                 call_kwargs = runner_state["kwargs"]
@@ -2126,7 +2137,7 @@ class LLMCore:
                 # A different model means a different budget and tokenizer.
                 try:
                     attempt_context_kwargs = context_kwargs
-                    if context_kwargs.get("required_tool_result_ids"):
+                    if context_kwargs.get("required_tool_result_ids") or context_kwargs.get("history_handoff"):
                         attempt_context_kwargs = {
                             **context_kwargs, "tool_schema_tokens": estimate_tool_schema_tokens(tools, model=attempt_model),
                         }
@@ -2136,10 +2147,10 @@ class LLMCore:
                         model_name=attempt_model,
                         **attempt_context_kwargs,
                     )
-                except RequiredFeedbackOverflow as error:
+                except RequiredContextOverflow as error:
                     if observations is not None:
-                        observations.reject_required_feedback(adapter_name(attempt_provider), instance, attempt_model,
-                                                              streaming=False, error=error)
+                        observations.reject_required_context(adapter_name(attempt_provider), instance, attempt_model,
+                                                             streaming=False, error=error)
                     raise
                 payload = details.prepared_messages
                 call_kwargs = self._filter_provider_kwargs(
@@ -2181,9 +2192,9 @@ class LLMCore:
                 lane=plan.lane,
                 call_params=provider_kwargs,
             )
-        except (RequiredFeedbackOverflow, NoTargetAvailableError) as exc:
+        except (RequiredContextOverflow, NoTargetAvailableError) as exc:
             overflow = exc.last_error if isinstance(exc, NoTargetAvailableError) else exc
-            if not isinstance(overflow, RequiredFeedbackOverflow):
+            if not isinstance(overflow, RequiredContextOverflow):
                 raise
             overflow.request_not_sent = not adapter_attempted
             if exc is overflow:
@@ -2269,6 +2280,7 @@ class LLMCore:
         attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
+        history_handoff: HistoryHandoff | None = None,
         observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
@@ -2330,6 +2342,8 @@ class LLMCore:
             required_tool_result_ids: Pass a mandatory native exchange to
                 :meth:`chat`. A resolved route that cannot fit it is refused
                 before adapter entry.
+            history_handoff: Pass a verified preparation-only history replacement
+                to :meth:`chat`.
             observe_tool_results: Text tool-result message IDs to fingerprint in the completing
                 adapter context. Pruned results and cache-only introspection supply no observations.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
@@ -2411,6 +2425,7 @@ class LLMCore:
                 **({"attempt_observer": attempt_observer} if attempt_observer is not None else {}),
                 **({"attempt_context": attempt_context} if attempt_context is not None else {}),
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
+                **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )

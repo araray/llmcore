@@ -360,9 +360,11 @@ class ContextDocument(BaseModel):
 
 PreparationSource = Literal[
     "system", "history", "tool_exchange", "staged", "active_item", "retrieval", "query", "retrieval_query",
+    "compacted_history",
 ]
 PreparationAction = Literal[
     "history_policy", "history_budget", "late_budget", "item_clipped", "orphan_result", "request_repaired",
+    "history_handoff",
 ]
 
 
