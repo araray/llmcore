@@ -6,6 +6,8 @@ import json
 from copy import deepcopy
 from typing import Any
 
+from llmcore.context.messages import tool_exchange_spans
+from llmcore.exceptions import ContextError
 from llmcore.models import Message
 
 
@@ -100,3 +102,27 @@ def reconcile_feedback(history: list[Message], extras: list[Message]) -> list[Me
     if len(replies) != len(expected) or received != expected:
         raise ValueError("Feedback requires one result for each saved native tool call")
     return replies
+
+
+def required_tool_exchange(messages: list[Message], result_ids: tuple[str, ...]) -> tuple[Message, ...]:
+    """Locate one complete exchange by its result-message occurrences."""
+    if not result_ids:
+        return ()
+    if not isinstance(result_ids, tuple) or any(not isinstance(key, str) or not key for key in result_ids):
+        raise ContextError("Required feedback needs a tuple of result message IDs")
+    required = set(result_ids)
+    if len(required) != len(result_ids) or sum(message.id in required for message in messages) != len(required):
+        raise ContextError("Required feedback messages are absent or ambiguous")
+    for start, end in tool_exchange_spans(messages):
+        request, *replies = messages[start:end]
+        if {reply.id for reply in replies} != required:
+            continue
+        calls = _canonical_calls(request.tool_calls)
+        if (
+            request.role == "assistant" and calls and len(calls) == len(replies)
+            and sum(message.id == request.id for message in messages) == 1
+            and {reply.tool_call_id for reply in replies if reply.role == "tool"} == {call["id"] for call in calls}
+        ):
+            return tuple(messages[start:end])
+        break
+    raise ContextError("Required feedback does not identify a complete native exchange")

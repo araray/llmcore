@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from llmcore.exceptions import ContextError, RequiredFeedbackOverflow
 from llmcore.memory.context_builder import build_context_payload
 from llmcore.models import ChatSession, ContextItem, Message, Role
 from llmcore.routing.context_manifest import AttemptContextPolicy, capture_context
@@ -232,3 +233,37 @@ async def test_filtering_a_separator_cannot_attach_an_orphan_to_an_older_request
     assert details.preparation_evidence.changes[-2:] == (
         ("orphan_result", "tool_exchange", 1), ("request_repaired", "tool_exchange", 1),
     )
+
+
+@pytest.mark.asyncio
+async def test_required_feedback_reserves_mandatory_input_before_optional_components() -> None:
+    def exchange(label):
+        return [
+            Message(role="assistant", content=label, tokens=10, tool_calls=[
+                {"id": "same", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+            ]),
+            Message(role="tool", content=label, tokens=10, tool_call_id="same"),
+        ]
+    old, current = exchange("old"), exchange("current")
+    system = Message(role="system", content="authority", tokens=10)
+    session = ChatSession(messages=[system, *old, *current, Message(role="user", content="continue")])
+    config = {
+        "inclusion_priority_order": ["system_history", "explicitly_staged", "history_chat", "final_user_query"],
+        "truncation_priority_order": ["system_history"],
+        "reserved_response_tokens": 5,
+    }
+    options = {
+        "session": session, "provider": FixedTokenProvider(), "target_model": "fixture", "config": config,
+        "final_user_query_content": "continue",
+        "explicitly_staged_items": [Message(role="user", content="optional", tokens=20)],
+        "required_tool_result_ids": (current[1].id,),
+    }
+    fit = await build_context_payload(max_model_tokens=45, **options)
+    assert [message.content for message in fit.prepared_messages] == ["authority", "current", "current", "continue"]
+    assert fit.context_truncation_applied and fit.final_token_count == 40
+    with pytest.raises(RequiredFeedbackOverflow) as denied:
+        await build_context_payload(max_model_tokens=44, **options)
+    assert denied.value.required_input == 40 and denied.value.available_input == 39
+    assert denied.value.actual == 45
+    with pytest.raises(ContextError, match="absent or ambiguous"):
+        await build_context_payload(max_model_tokens=45, **{**options, "required_tool_result_ids": ("same",)})

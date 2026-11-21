@@ -52,6 +52,8 @@ class AttemptObservation:
     chunks: int | None = None
     outcome: Outcome | None = None
     context_manifest: ContextManifest | None = None
+    required_input_tokens: int | None = None
+    available_input_tokens: int | None = None
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
@@ -90,6 +92,13 @@ class ObservationRequest:
         )
         self.latest.emit("resolved")
         return self.latest
+
+    def reject_required_feedback(self, provider, instance, model, *, streaming, error):
+        attempt = self.begin(provider, instance, model, streaming=streaming)
+        attempt.emit(
+            "finished", outcome="failed",
+            required_input_tokens=_count(error.required_input), available_input_tokens=_count(error.available_input),
+        )
 
     def publish(self, phase, attempt, **fields):
         self.sequence += 1

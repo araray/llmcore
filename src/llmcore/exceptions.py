@@ -644,6 +644,20 @@ class ContextLengthError(ContextError):
         )
 
 
+class RequiredFeedbackOverflow(ContextLengthError):
+    """A resolved route could not fit the current tool exchange before dispatch."""
+
+    def __init__(self, model_name: str, window: int, required_input: int, available_input: int, reserves: int):
+        self.required_input = required_input
+        self.available_input = available_input
+        # The facade proves this at the preparation boundary.
+        self.request_not_sent = False
+        super().__init__(
+            model_name, window, required_input + reserves,
+            "Required tool feedback exceeds the prepared input budget.",
+        )
+
+
 # =============================================================================
 # EMBEDDING EXCEPTIONS
 # =============================================================================

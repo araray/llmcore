@@ -21,6 +21,8 @@ from ..context.messages import (
     sanitize_tool_message_pairs,
     tool_exchange_spans,
 )
+from ..context.tool_feedback import required_tool_exchange
+from ..exceptions import ContextError, RequiredFeedbackOverflow
 from ..models import (
     ChatSession,
     ContextItem,
@@ -50,6 +52,7 @@ async def build_context_payload(
     *,
     observe_preparation: bool = False,
     rendered_retrieval: bool = False,
+    required_tool_result_ids: tuple[str, ...] = (),
 ) -> ContextPreparationDetails:
     """
     Assembles and truncates the context payload, returning detailed information.
@@ -78,6 +81,16 @@ async def build_context_payload(
     safety_margin_tokens = config.get("safety_margin_tokens", 0)
     inclusion_priority = config.get("inclusion_priority_order", [])
     truncation_priority = config.get("truncation_priority_order", [])
+    required = required_tool_exchange(session.messages, required_tool_result_ids)
+    protected = frozenset(map(id, required))
+    if protected:
+        required_categories = {"history_chat", "final_user_query"}
+        if any(message.role == LLMCoreRole.SYSTEM for message in session.messages):
+            required_categories.add("system_history")
+        if not required_categories.issubset(inclusion_priority) or any(
+            message_inclusion_map and not message_inclusion_map.get(message.id, True) for message in required
+        ):
+            raise ContextError("Context policy excludes mandatory tool feedback or instructions")
 
     budget = build_context_budget(
         context_window_tokens=max_model_tokens,
@@ -188,6 +201,25 @@ async def build_context_payload(
     components["final_user_query"] = [final_query_message]
     component_tokens["final_user_query"] = final_query_message.tokens or 0
 
+    essential = []
+    essential_count = 0
+    if protected:
+        essential_by_category = {
+            "system_history": components.get("system_history", []),
+            "history_chat": required,
+            "final_user_query": [final_query_message],
+        }
+        essential = [message for category in inclusion_priority for message in essential_by_category.get(category, ())]
+        essential_count = await provider.count_message_tokens(essential, target_model)
+        if essential_count > available_tokens_for_prompt:
+            raise RequiredFeedbackOverflow(
+                target_model, max_model_tokens, essential_count, available_tokens_for_prompt,
+                reserved_response_tokens + tool_schema_tokens + safety_margin_tokens,
+            )
+        # The previous attempt may have used a different tokenizer.
+        for message in required:
+            message.tokens = await provider.count_message_tokens([message], target_model)
+
     # 2. Initial Assembly & Budget for History
     def belongs_to_history(message: Message) -> bool:
         return (
@@ -221,9 +253,18 @@ async def build_context_payload(
         component_tokens.get(cat, 0) for cat in inclusion_priority if cat != "history_chat"
     )
     budget_for_history = available_tokens_for_prompt - tokens_for_non_history
+    if protected:
+        if not protected.issubset(map(id, history_messages)):
+            raise ContextError("Preparation could not retain the required tool exchange")
+        budget_for_history = max(budget_for_history, sum(message.tokens or 0 for message in required))
+        # All other components can yield to the bound query and exchange.
+        truncation_priority = [
+            category for category in dict.fromkeys([*truncation_priority, *inclusion_priority])
+            if category not in ("system_history", "final_user_query")
+        ]
 
     built_history, built_tokens = await _build_history_messages(
-        history_messages, provider, target_model, budget_for_history, config
+        history_messages, provider, target_model, budget_for_history, config, protected=protected,
     )
     components["history_chat"] = built_history
     component_tokens["history_chat"] = built_tokens
@@ -255,12 +296,12 @@ async def build_context_payload(
                 continue
             tokens_to_free = current_tokens - available_tokens_for_prompt
             original = components[category_to_truncate]
-            truncated_list, freed_tokens = _truncate_message_list_from_start(
-                original, (tokens_to_free + occurrences - 1) // occurrences,
+            truncated_list, removed, freed_tokens = _truncate_message_list_from_start(
+                original, (tokens_to_free + occurrences - 1) // occurrences, protected=protected,
             )
 
             if freed_tokens > 0:
-                removed_count = len(original) - len(truncated_list)
+                removed_count = len(removed)
                 truncation_actions["details"].append(
                     f"Truncated '{category_to_truncate}': removed "
                     f"{removed_count} item(s), freed {freed_tokens} tokens."
@@ -269,7 +310,7 @@ async def build_context_payload(
                 current_tokens -= freed_tokens * occurrences
                 truncation_applied = True
                 if observe_preparation:
-                    for message in original[:removed_count]:
+                    for message in removed:
                         changes["late_budget", source(category_to_truncate, message)] += occurrences
 
     assembled = [message for category in inclusion_priority for message in components[category]]
@@ -299,6 +340,27 @@ async def build_context_payload(
         # For now, we'll let the caller handle the oversized payload.
 
     final_token_count = await provider.count_message_tokens(final_payload_messages, target_model)
+    if protected:
+        if not protected.issubset(map(id, final_payload_messages)):
+            raise ContextError("Prepared context lost a required native tool exchange")
+        if final_token_count > available_tokens_for_prompt:
+            # Aggregate tokenization can differ from the sum of isolated counts.
+            # Use the measured mandatory input when optional content cannot fit.
+            mandatory = set(map(id, essential))
+            if observe_preparation:
+                changes.update(
+                    ("late_budget", label)
+                    for message, label in zip(final_payload_messages, sources, strict=True)
+                    if id(message) not in mandatory
+                )
+                sources = [
+                    label for message, label in zip(final_payload_messages, sources, strict=True)
+                    if id(message) in mandatory
+                ]
+            final_payload_messages = essential
+            final_token_count = essential_count
+            truncation_actions["details"].append("Kept mandatory input after counting the complete context.")
+            truncation_applied = True
     evidence = None
     if observe_preparation:
         evidence = ContextPreparationEvidence(
@@ -371,9 +433,11 @@ async def _build_history_messages(
     target_model: str,
     budget: int,
     config: dict[str, Any],
+    *,
+    protected: frozenset[int] = frozenset(),
 ) -> tuple[list[Message], int]:
     """Builds the chat history part of the context within a given token budget."""
-    if budget <= 0 or not history_messages:
+    if not history_messages or (budget <= 0 and not protected):
         return [], 0
 
     user_retained_count = config.get("user_retained_messages_count", 5)
@@ -386,12 +450,16 @@ async def _build_history_messages(
         (start, end, sum(message.tokens or 0 for message in history_messages[start:end]))
         for start, end in tool_exchange_spans(history_messages)
     ]
-    selected: set[int] = set()
-    current_tokens = 0
+    selected = {
+        index for index, (start, _, _) in enumerate(units) if id(history_messages[start]) in protected
+    }
+    current_tokens = sum(units[index][2] for index in selected)
     num_user_retained = 0
 
     # Select complete units, then render them in original transcript order.
     for index in range(len(units) - 1, -1, -1):
+        if index in selected:
+            continue
         start, _, tokens = units[index]
         if current_tokens + tokens > budget:
             break
@@ -423,14 +491,19 @@ async def _build_history_messages(
 
 
 def _truncate_message_list_from_start(
-    messages: list[Message], tokens_to_free: int
-) -> tuple[list[Message], int]:
+    messages: list[Message], tokens_to_free: int, *, protected: frozenset[int] = frozenset()
+) -> tuple[list[Message], list[Message], int]:
     """Evict whole native exchanges from the beginning of a component."""
     freed_so_far = 0
-    cut = 0
+    kept, removed = [], []
     for start, end in tool_exchange_spans(messages):
         if freed_so_far >= tokens_to_free:
+            kept.extend(messages[start:])
             break
-        cut = end
-        freed_so_far += sum(message.tokens or 0 for message in messages[start:end])
-    return messages[cut:], freed_so_far
+        group = messages[start:end]
+        if id(group[0]) in protected:
+            kept.extend(group)
+        else:
+            removed.extend(group)
+            freed_so_far += sum(message.tokens or 0 for message in group)
+    return kept, removed, freed_so_far

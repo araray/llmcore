@@ -35,7 +35,9 @@ from .embedding.manager import EmbeddingManager
 from .exceptions import (
     ConfigError,
     LLMCoreError,
+    NoTargetAvailableError,
     ProviderError,
+    RequiredFeedbackOverflow,
     SessionNotFoundError,
     VectorStorageError,
 )
@@ -1298,6 +1300,7 @@ class LLMCore:
         attempt_observer: AttemptObserver | None = None,
         attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
+        required_tool_result_ids: tuple[str, ...] = (),
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1512,6 +1515,9 @@ class LLMCore:
                 sink receives no prompt, tool arguments or transport bodies.
             attempt_context: Optional policy for a bounded prepared-context
                 manifest delivered to the observer. The equality key is private.
+            required_tool_result_ids: Exact result-message IDs for one complete
+                native feedback exchange that must fit before dispatch. IDs refer
+                to llmcore messages in the reconciled session.
             spend_guard: Atomically admit each non-streaming text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
                 implements guarded transport. Unconfirmed usage retains its allocation.
@@ -1673,25 +1679,43 @@ class LLMCore:
             if guarded_attempt else estimate_tool_schema_tokens(tools, model=actual_model)
         )
 
-        # Prepare context (includes history, RAG, context management)
-        preparation_options = (
+        # Prepare context (includes history, RAG, context management).
+        preparation_options: dict[str, Any] = (
             {"observe_preparation": True} if attempt_observer is not None and attempt_context is not None else {}
         )
-        context_details = await self._memory_manager.prepare_context(
-            session=chat_session,
-            provider_name=active_instance or active_provider.get_name(),
-            model_name=actual_model,
-            rag_enabled=enable_rag,
-            rag_k=rag_retrieval_k,
-            rag_collection=rag_collection_name,
-            rag_metadata_filter=rag_metadata_filter,
-            active_context_item_ids=active_context_item_ids,
-            explicitly_staged_items=explicitly_staged_items,
-            prompt_template_values=prompt_template_values,
-            tool_schema_tokens=tool_schema_tokens,
-            **preparation_options,
-            **({"local_context_limit": guarded_attempt.quote.input_limit} if guarded_attempt else {}),
+        if required_tool_result_ids:
+            preparation_options["required_tool_result_ids"] = required_tool_result_ids
+        observations = (
+            ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
+            if attempt_observer is not None else None
         )
+        pooled = routing_plan is not None and routing_plan.pool and not stream
+        initial_rejection = None
+        try:
+            context_details = await self._memory_manager.prepare_context(
+                session=chat_session,
+                provider_name=active_instance or active_provider.get_name(),
+                model_name=actual_model,
+                rag_enabled=enable_rag,
+                rag_k=rag_retrieval_k,
+                rag_collection=rag_collection_name,
+                rag_metadata_filter=rag_metadata_filter,
+                active_context_item_ids=active_context_item_ids,
+                explicitly_staged_items=explicitly_staged_items,
+                prompt_template_values=prompt_template_values,
+                tool_schema_tokens=tool_schema_tokens,
+                **preparation_options,
+                **({"local_context_limit": guarded_attempt.quote.input_limit} if guarded_attempt else {}),
+            )
+        except RequiredFeedbackOverflow as error:
+            if not pooled:
+                error.request_not_sent = True
+                if observations is not None:
+                    observations.reject_required_feedback(adapter_name(active_provider), active_instance, actual_model,
+                                                          streaming=stream, error=error)
+                raise
+            initial_rejection = error
+            context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
         context_payload = context_details.prepared_messages
 
         # Pre-populate introspection fields that are known before the LLM call
@@ -1757,15 +1781,12 @@ class LLMCore:
         # caller the call cannot be retracted, so there is nothing honest to
         # fail over to. A stream that fails before its first chunk is still
         # covered, because that failure happens inside this await.
-        observations = (
-            ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
-            if attempt_observer is not None else None
-        )
-        if routing_plan is not None and routing_plan.pool and not stream:
+        if pooled:
             response_data, active_provider, actual_model, active_instance = await self._call_with_failover(
                 plan=routing_plan,
                 request_schedule=request_schedule,
                 observations=observations,
+                initial_rejection=initial_rejection,
                 settings=routing_settings,
                 provider=active_provider,
                 model=actual_model,
@@ -2051,6 +2072,7 @@ class LLMCore:
         provider_kwargs: dict[str, Any],
         request_schedule: RequestSchedule | None = None,
         observations: ObservationRequest | None = None,
+        initial_rejection: RequiredFeedbackOverflow | None = None,
         **context_kwargs: Any,
     ) -> tuple[Any, BaseProvider, str, str | None]:
         """Call the chosen target, moving to a peer where that makes sense.
@@ -2076,10 +2098,12 @@ class LLMCore:
             "payload": context_payload,
             "kwargs": dict(provider_kwargs),
         }
+        adapter_attempted = False
 
         async def runner(
             attempt_provider: BaseProvider, attempt_target: Target, params: dict[str, Any]
         ) -> Any:
+            nonlocal adapter_attempted
             attempt_model = attempt_target.model or attempt_provider.default_model
             instance = self._provider_manager.configured_name(
                 attempt_provider, attempt_target.instance or attempt_target.provider
@@ -2089,17 +2113,34 @@ class LLMCore:
                 and attempt_model == runner_state["model"]
             )
             if same:
+                if initial_rejection is not None and runner_state["payload"] is context_payload:
+                    # The initial context was never admitted to the adapter.
+                    if observations is not None:
+                        observations.reject_required_feedback(adapter_name(attempt_provider), instance, attempt_model,
+                                                              streaming=False, error=initial_rejection)
+                    raise initial_rejection
                 payload = runner_state["payload"]
                 call_kwargs = runner_state["kwargs"]
                 details = runner_state.get("details", context_details)
             else:
                 # A different model means a different budget and tokenizer.
-                details = await self._memory_manager.prepare_context(
-                    session=chat_session,
-                    provider_name=instance or attempt_provider.get_name(),
-                    model_name=attempt_model,
-                    **context_kwargs,
-                )
+                try:
+                    attempt_context_kwargs = context_kwargs
+                    if context_kwargs.get("required_tool_result_ids"):
+                        attempt_context_kwargs = {
+                            **context_kwargs, "tool_schema_tokens": estimate_tool_schema_tokens(tools, model=attempt_model),
+                        }
+                    details = await self._memory_manager.prepare_context(
+                        session=chat_session,
+                        provider_name=instance or attempt_provider.get_name(),
+                        model_name=attempt_model,
+                        **attempt_context_kwargs,
+                    )
+                except RequiredFeedbackOverflow as error:
+                    if observations is not None:
+                        observations.reject_required_feedback(adapter_name(attempt_provider), instance, attempt_model,
+                                                              streaming=False, error=error)
+                    raise
                 payload = details.prepared_messages
                 call_kwargs = self._filter_provider_kwargs(
                     attempt_provider,
@@ -2118,6 +2159,7 @@ class LLMCore:
                 search_kwargs["native_search"] = True
 
             runner_state["instance"] = instance
+            adapter_attempted = True
             return await call_provider(
                 attempt_provider, schedule=request_schedule, instance=instance,
                 observations=observations, observed_context=details,
@@ -2130,14 +2172,23 @@ class LLMCore:
                 **call_kwargs,
             )
 
-        result = await self._routing_manager.execute(
-            request,
-            runner,
-            settings=settings,
-            pool=plan.pool,
-            lane=plan.lane,
-            call_params=provider_kwargs,
-        )
+        try:
+            result = await self._routing_manager.execute(
+                request,
+                runner,
+                settings=settings,
+                pool=plan.pool,
+                lane=plan.lane,
+                call_params=provider_kwargs,
+            )
+        except (RequiredFeedbackOverflow, NoTargetAvailableError) as exc:
+            overflow = exc.last_error if isinstance(exc, NoTargetAvailableError) else exc
+            if not isinstance(overflow, RequiredFeedbackOverflow):
+                raise
+            overflow.request_not_sent = not adapter_attempted
+            if exc is overflow:
+                raise
+            raise overflow from exc
 
         final_provider = runner_state["provider"]
         final_model = runner_state["model"]
@@ -2161,7 +2212,10 @@ class LLMCore:
                 )
                 context_details.prompt_tokens = (
                     getattr(details, "final_token_count", 0) or 0
-                ) + (context_kwargs.get("tool_schema_tokens") or 0)
+                ) + (
+                    details.tool_schema_tokens if "tool_schema_tokens" in details.model_fields_set
+                    else context_kwargs.get("tool_schema_tokens", 0)
+                )
             context_details.provider = final_provider.get_name()
             context_details.model = final_model
             context_details.max_context_length = (
@@ -2214,6 +2268,7 @@ class LLMCore:
         attempt_observer: AttemptObserver | None = None,
         attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
+        required_tool_result_ids: tuple[str, ...] = (),
         observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
@@ -2272,6 +2327,9 @@ class LLMCore:
             tool_choice: Optional tool choice strategy.
             attempt_observer: Optional provider attempt metadata sink, as in :meth:`chat`.
             attempt_context: Optional equality policy for adapter input manifests.
+            required_tool_result_ids: Pass a mandatory native exchange to
+                :meth:`chat`. A resolved route that cannot fit it is refused
+                before adapter entry.
             observe_tool_results: Text tool-result message IDs to fingerprint in the completing
                 adapter context. Pruned results and cache-only introspection supply no observations.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
@@ -2352,6 +2410,7 @@ class LLMCore:
                 **({"request_schedule": request_schedule} if request_schedule is not None else {}),
                 **({"attempt_observer": attempt_observer} if attempt_observer is not None else {}),
                 **({"attempt_context": attempt_context} if attempt_context is not None else {}),
+                **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )

@@ -239,6 +239,7 @@ class MemoryManager:
         tool_schema_tokens: int = 0,
         local_context_limit: int | None = None,
         observe_preparation: bool = False,
+        required_tool_result_ids: tuple[str, ...] = (),
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -314,6 +315,7 @@ class MemoryManager:
             final_user_query_content=final_user_query_content,
             observe_preparation=observe_preparation,
             rendered_retrieval=bool(rag_documents_used),
+            required_tool_result_ids=required_tool_result_ids,
         )
 
         # Augment details with RAG info
