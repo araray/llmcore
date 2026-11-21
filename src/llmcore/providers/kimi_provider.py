@@ -933,7 +933,8 @@ class KimiProvider(BaseProvider):
                     )  # type: ignore[arg-type]
                 break
             except OpenAIAPIStatusError as e:
-                if (guarded_attempt or context_recovery or e.status_code not in (400, 422)
+                pooled = guarded_attempt is not None and guarded_attempt.quote.configured_instance is not None
+                if (pooled or context_recovery or e.status_code not in (400, 422)
                         or not self._learn_rejection(e, api_kwargs, model_name)):
                     raise self._map_error(e, model_name) from e
             except (SpendError, ContextRequestRejected, ContextRetryRefused):
