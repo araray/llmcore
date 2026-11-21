@@ -267,8 +267,9 @@ class GuardedAttempt:
                 )
                 async with aclosing(chunks(response, self.quote.model)) as source:
                     async for chunk in source:
+                        response_id = chunk.get("id")
                         if (
-                            usage is not None or not chunk.get("id")
+                            usage is not None or not isinstance(response_id, str) or not response_id.strip()
                             or chunk.get("model") != self.quote.model
                         ):
                             raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")

@@ -107,6 +107,8 @@ async def native(tmp_path, monkeypatch, request):
                 receipt["model"] = "unquoted-model"
             if scenario == "other-id":
                 receipt["id"] = "other-reply"
+            if scenario == "bad-id":
+                receipt["id"] = 8
             if scenario != "no-usage":
                 chunks.append(receipt)
             frames = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
@@ -398,7 +400,7 @@ async def test_guarded_stream_dispatch_and_persistent_provider_counts(native, pr
 
 
 @pytest.mark.parametrize("scenario", [
-    "no-usage", "bad-usage", "wrong-model", "other-id", "missing-finish", "transport-failure", "redirect",
+    "no-usage", "bad-usage", "wrong-model", "other-id", "bad-id", "missing-finish", "transport-failure", "redirect",
 ])
 async def test_unconfirmed_guarded_stream_does_not_persist_or_retry(native, priced_guard, scenario):
     llm, sent, failures = native
