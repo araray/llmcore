@@ -29,7 +29,10 @@ class SpendUnconfirmed(SpendError):
 
     retryable = False
 
-    def __init__(self, message: str, *, provider_error: ProviderError | None = None):
+    def __init__(
+        self, message: str = "Dispatched attempt could not be confirmed.",
+        *, provider_error: ProviderError | None = None,
+    ):
         super().__init__(message)
         self.provider_error = provider_error
 

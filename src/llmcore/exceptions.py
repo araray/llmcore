@@ -50,7 +50,7 @@ class RequestScheduleError(LLMCoreError):
 
     retryable = False
 
-    def __init__(self, message: str, *, during_release: bool = False):
+    def __init__(self, message: str = "Request scheduling failed.", *, during_release: bool = False):
         super().__init__(message)
         self.during_release = during_release
 
