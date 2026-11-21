@@ -200,3 +200,35 @@ async def test_same_length_native_repair_retains_source_and_records_pruning() ->
     assert details.preparation_evidence is not None
     assert details.preparation_evidence.sources == ("tool_exchange", "query")
     assert details.preparation_evidence.changes == (("request_repaired", "tool_exchange", 1),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator_role", ["user", "system"])
+async def test_filtering_a_separator_cannot_attach_an_orphan_to_an_older_request(separator_role) -> None:
+    request = Message(role="assistant", content="old text", tool_calls=[
+        {"id": "reused", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+    ])
+    separator = Message(role=separator_role, content="ends the old exchange")
+    orphan = Message(role="tool", content="unpaired result", tool_call_id="reused")
+    query = Message(role="user", content="current")
+    details = await build_context_payload(
+        session=ChatSession(messages=[request, separator, orphan, query]),
+        provider=FixedTokenProvider(),  # type: ignore[arg-type]
+        target_model="fixture",
+        max_model_tokens=80,
+        config={
+            "reserved_response_tokens": 0,
+            "inclusion_priority_order": ["system_history", "history_chat", "final_user_query"],
+        },
+        message_inclusion_map={separator.id: False},
+        final_user_query_content=query.content,
+        observe_preparation=True,
+    )
+    assistant, current = details.prepared_messages[-2:]
+    assert assistant.content == "old text" and assistant.tool_calls is None
+    assert current.content == "current"
+    assert all(message.role != Role.TOOL for message in details.prepared_messages)
+    assert details.preparation_evidence is not None
+    assert details.preparation_evidence.changes[-2:] == (
+        ("orphan_result", "tool_exchange", 1), ("request_repaired", "tool_exchange", 1),
+    )

@@ -11,6 +11,7 @@ payload exceeds the model's token limit.
 
 import logging
 from collections import Counter
+from itertools import groupby
 from typing import Any
 
 from ..context.budgeting import build_context_budget
@@ -98,11 +99,15 @@ async def build_context_payload(
     component_tokens: dict[str, int] = dict.fromkeys(all_categories, 0)
     retrieval_items: set[int] = set()
     changes: Counter[tuple[PreparationAction, PreparationSource]] = Counter()
+    repairs: Counter[ToolPairRepair] = Counter()
+    history_sources: dict[int, PreparationSource] = {}
 
     def source(category: str, message: Message) -> PreparationSource:
         if category == "system_history":
             return "system"
         if category == "history_chat":
+            if label := history_sources.get(id(message)):
+                return label
             return "tool_exchange" if is_native_tool_message(message) else "history"
         if category == "final_user_query":
             return "retrieval_query" if rendered_retrieval else "query"
@@ -115,6 +120,20 @@ async def build_context_payload(
             retrieval_items.add(id(message))
         if item.is_truncated and category in inclusion_priority:
             changes["item_clipped", source(category, message)] += 1
+
+    def repair(messages: list[Message], labels: list[PreparationSource]):
+        removed: set[int] = set()
+
+        def record(index: int, action: ToolPairRepair) -> None:
+            repairs[action] += 1
+            if action == "orphan_result":
+                removed.add(index)
+            if observe_preparation:
+                changes[action, labels[index]] += 1
+
+        return sanitize_tool_message_pairs(messages, on_repair=record), [
+            label for index, label in enumerate(labels) if index not in removed
+        ]
 
     # 1. Gather and Prepare All Potential Components
     # System messages from session history
@@ -170,12 +189,24 @@ async def build_context_payload(
     component_tokens["final_user_query"] = final_query_message.tokens or 0
 
     # 2. Initial Assembly & Budget for History
-    history_messages = [
-        msg
-        for msg in session.messages
-        if msg.role != LLMCoreRole.SYSTEM
-        and (not last_user_message_obj or msg.id != last_user_message_obj.id)
-    ]
+    def belongs_to_history(message: Message) -> bool:
+        return (
+            message.role != LLMCoreRole.SYSTEM
+            and (last_user_message_obj is None or message.id != last_user_message_obj.id)
+        )
+
+    history_messages = []
+    if "history_chat" in inclusion_priority:
+        # Validate stored request/reply boundaries before excluding or joining ranges.
+        # Otherwise a removed separator could attach an orphan to a reused wire ID.
+        for included, original in groupby(session.messages, key=belongs_to_history):
+            if included:
+                run = list(original)
+                labels = [source("history_chat", message) for message in run] if observe_preparation else []
+                repaired, labels = repair(run, labels)
+                history_messages.extend(repaired)
+                if observe_preparation:
+                    history_sources.update(zip(map(id, repaired), labels, strict=True))
     if message_inclusion_map:
         included_history = []
         for start, end in tool_exchange_spans(history_messages):
@@ -245,26 +276,14 @@ async def build_context_payload(
     sources = [
         source(category, message) for category in inclusion_priority for message in components[category]
     ] if observe_preparation else []
-    removed_positions: set[int] = set()
-    request_repaired = False
-
-    def record_repair(index: int, action: ToolPairRepair) -> None:
-        nonlocal request_repaired
-        if action == "orphan_result":
-            removed_positions.add(index)
-        else:
-            request_repaired = True
-        if observe_preparation:
-            changes[action, sources[index]] += 1
-
-    final_payload_messages = sanitize_tool_message_pairs(assembled, on_repair=record_repair)
-    if removed_positions:
+    final_payload_messages, sources = repair(assembled, sources)
+    if repairs["orphan_result"]:
         truncation_actions["details"].append(
-            "Removed orphan tool result message(s) after context pruning."
+            "Removed orphan tool result message(s) during context preparation."
         )
         truncation_applied = True
-    if request_repaired:
-        truncation_actions["details"].append("Repaired dangling tool declarations after context pruning.")
+    if repairs["request_repaired"]:
+        truncation_actions["details"].append("Repaired dangling tool declarations during context preparation.")
         truncation_applied = True
     current_tokens = sum(msg.tokens or 0 for msg in final_payload_messages)
 
@@ -283,10 +302,10 @@ async def build_context_payload(
     evidence = None
     if observe_preparation:
         evidence = ContextPreparationEvidence(
-            sources=tuple(label for index, label in enumerate(sources) if index not in removed_positions),
+            sources=tuple(sources),
             changes=tuple((action, label, count) for (action, label), count in sorted(changes.items())),
         )
-        evidence._message_objects = tuple(map(id, final_payload_messages))
+        evidence._message_objects = tuple(final_payload_messages)
 
     return ContextPreparationDetails(
         prepared_messages=final_payload_messages,

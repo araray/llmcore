@@ -372,7 +372,7 @@ class ContextPreparationEvidence(BaseModel):
     model_config = ConfigDict(frozen=True)
     sources: tuple[PreparationSource, ...]
     changes: tuple[tuple[PreparationAction, PreparationSource, int], ...]
-    _message_objects: tuple[int, ...] = PrivateAttr(default=())
+    _message_objects: tuple[Message, ...] = PrivateAttr(default=())
 
 
 class ContextPreparationDetails(BaseModel):

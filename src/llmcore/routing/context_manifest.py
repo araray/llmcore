@@ -240,8 +240,8 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
         evidence = details.preparation_evidence
         if (
             evidence is not None and context is details.prepared_messages
-            and len(evidence.sources) == message_count
-            and evidence._message_objects == tuple(map(id, context))
+            and len(evidence.sources) == len(evidence._message_objects) == message_count
+            and all(original is current for original, current in zip(evidence._message_objects, context, strict=True))
         ):
             preparation = PreparationShape(
                 tuple(sorted(Counter(evidence.sources).items())),
