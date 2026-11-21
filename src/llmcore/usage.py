@@ -31,11 +31,43 @@ References:
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 from .models import ContextPreparationDetails
 
-__all__ = ["ChatUsage"]
+__all__ = ["ChatUsage", "ObservedToolResult"]
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedToolResult:
+    """One requested text result present in the completing adapter's prepared context."""
+
+    message_id: str
+    call_id: str
+    content_sha256: str
+
+
+def observed_tool_results(
+    details: ContextPreparationDetails | None, message_ids: frozenset[str]
+) -> tuple[ObservedToolResult, ...]:
+    """Fingerprint only unambiguous IDs from the selected completion."""
+    if not message_ids or details is None:
+        return ()
+    found: dict[str, ObservedToolResult | None] = {}
+    for message in details.prepared_messages:
+        if message.id not in message_ids:
+            continue
+        if (
+            message.id in found or message.role != "tool"
+            or not message.tool_call_id or not isinstance(message.content, str)
+        ):
+            found[message.id] = None
+        else:
+            found[message.id] = ObservedToolResult(
+                message.id, message.tool_call_id, hashlib.sha256(message.content.encode()).hexdigest()
+            )
+    return tuple(result for result in found.values() if result is not None)
 
 
 def _as_int_or_none(value: object) -> int | None:
@@ -94,6 +126,7 @@ class ChatUsage:
     reported_model: str | None = None
     configured_instance: str | None = None
     assistant_message_id: str | None = None
+    tool_results: tuple[ObservedToolResult, ...] = ()
 
     @property
     def tokens_in(self) -> int | None:

@@ -450,3 +450,55 @@ async def test_saved_answer_retains_its_configured_service(fake_llm, monkeypatch
     assert {k: answer[k] for k in ("model", "provider", "configured_instance", "reported_model")} == {
         "model": "review", "provider": "fake", "configured_instance": "private", "reported_model": "build-17"
     }
+
+
+async def test_observes_only_requested_tool_messages_from_this_completion(fake_llm, monkeypatch):
+    import hashlib
+
+    llm, _ = fake_llm
+    first = Message(role="tool", content="évidence", tool_call_id="reused")
+    second = Message(role="tool", content="another result", tool_call_id="next")
+    request = Message(role="assistant", content="", tool_calls=[
+        {"id": key, "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        for key in ("reused", "next")
+    ])
+    question = Message(role="user", content="user supplied")
+    ids = (first.id, question.id, "absent")
+    _, usage = await llm.chat_with_usage(
+        "answer", session_id="worker", extra_messages=[request, first, second, question],
+        observe_tool_results=ids,
+    )
+    [result] = usage.tool_results
+    assert (result.message_id, result.call_id, result.content_sha256) == (
+        first.id, "reused", hashlib.sha256(first.content.encode()).hexdigest()
+    )
+
+    async def previous_cache_only(*args, **kwargs):
+        return "custom reply"
+
+    monkeypatch.setattr(llm, "chat", previous_cache_only)
+    _, legacy = await llm.chat_with_usage("again", session_id="worker", observe_tool_results=ids)
+    assert legacy.tool_results == ()
+
+
+async def test_observation_respects_pruning_and_ambiguous_ids(fake_llm, monkeypatch):
+    llm, provider = fake_llm
+    prepare = llm._memory_manager.prepare_context
+    dropped = Message(role="tool", content="trimmed", tool_call_id="one")
+    repeated = Message(role="tool", content="duplicated", tool_call_id="two")
+
+    async def trimmed(**kwargs):
+        details = await prepare(**kwargs)
+        details.prepared_messages = [
+            m for m in details.prepared_messages if m.id not in (dropped.id, repeated.id)
+        ] + [repeated, repeated]
+        return details
+
+    monkeypatch.setattr(llm._memory_manager, "prepare_context", trimmed)
+    _, receipt = await llm.chat_with_usage(
+        "answer", extra_messages=[dropped, repeated], observe_tool_results=(dropped.id, repeated.id)
+    )
+    assert receipt.tool_results == ()
+    with pytest.raises(ValueError, match="message IDs"):
+        await llm.chat_with_usage("invalid", observe_tool_results="all")
+    assert provider.chat_completion_calls == 1

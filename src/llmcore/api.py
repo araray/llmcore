@@ -17,7 +17,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import (
     TYPE_CHECKING,
@@ -70,7 +70,7 @@ from .search.models import (
 )
 from .sessions.manager import SessionManager
 from .storage.manager import StorageManager
-from .usage import ChatUsage
+from .usage import ChatUsage, observed_tool_results
 
 @dataclass
 class _CompletionReceipt:
@@ -2184,6 +2184,7 @@ class LLMCore:
         spend_guard: SpendGuard | None = None,
         request_schedule: RequestSchedule | None = None,
         retain_tool_requests: bool = False,
+        observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
         """Send a message and return both the response text and its usage.
@@ -2239,6 +2240,8 @@ class LLMCore:
             prompt_template_values: Custom RAG prompt template values.
             tools: Optional tools available to the LLM for function calling.
             tool_choice: Optional tool choice strategy.
+            observe_tool_results: Text tool-result message IDs to fingerprint in the completing
+                adapter context. Pruned results and cache-only introspection supply no observations.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
                 actual assistant message. On feedback, supply one tool result per call, optionally
                 preceded by an echo of the saved request. Defaults to additive history.
@@ -2277,6 +2280,11 @@ class LLMCore:
             >>> usage.tokens_in, usage.tokens_out  # doctest: +SKIP
             (1200, 400)
         """
+        if not isinstance(observe_tool_results, (list, tuple)) or any(
+            not isinstance(key, str) or not key for key in observe_tool_results
+        ):
+            raise ValueError("observe_tool_results requires a sequence of message IDs")
+        requested_results = frozenset(observe_tool_results)
         if provider_kwargs.pop("stream", False):
             raise ValueError(
                 "chat_with_usage() does not support streaming; use "
@@ -2326,7 +2334,7 @@ class LLMCore:
                 # Context sizing tolerates local estimates. A metered caller
                 # needs to distinguish those from an authoritative wire receipt.
                 counts = reported_token_counts(raw or {})
-                return text, ChatUsage(
+                usage = ChatUsage(
                     provider=details.provider if details else None,
                     model=details.model if details else None,
                     reported_model=reported,
@@ -2335,10 +2343,14 @@ class LLMCore:
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),
                 )
-            return text, ChatUsage.from_context_details(
-                details, reported_model=reported, configured_instance=receipt.configured_instance,
-                assistant_message_id=receipt.assistant_message_id,
-            )
+            else:
+                usage = ChatUsage.from_context_details(
+                    details, reported_model=reported, configured_instance=receipt.configured_instance,
+                    assistant_message_id=receipt.assistant_message_id,
+                )
+            if requested_results:
+                usage = replace(usage, tool_results=observed_tool_results(receipt.details, requested_results))
+            return text, usage
         finally:
             _completion_receipt.reset(receipt_token)
             if ephemeral:
