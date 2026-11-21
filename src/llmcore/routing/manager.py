@@ -36,6 +36,7 @@ from ..exceptions import (
     ContextLengthError,
     NoTargetAvailableError,
     PromptBlockedError,
+    RequiredContextOverflow,
 )
 from . import events
 from .cards import context_window
@@ -55,7 +56,7 @@ from .models import (
     classify_failure,
 )
 from .pools import Pool, select
-from .reservations import SpendError, pooled_fallback_error
+from .reservations import SpendError, SpendUnconfirmed, pooled_fallback_error
 from .scheduling import RequestScheduleError
 from .settings import ClassifierBias, RoutingSettings, UnknownVerdictPolicy
 from .state import InMemoryRoutingState
@@ -804,16 +805,23 @@ class RoutingManager:
                 cache=settings.autoprovision_cache,
             )
 
-            outcome, value, error = await self._attempt(
-                runner,
-                provider,
-                chosen,
-                params,
-                settings=settings,
-                plan=plan,
-                attempt=attempt_index,
-                guarded_pool=guarded_pool,
-            )
+            try:
+                outcome, value, error = await self._attempt(
+                    runner,
+                    provider,
+                    chosen,
+                    params,
+                    settings=settings,
+                    plan=plan,
+                    attempt=attempt_index,
+                    guarded_pool=guarded_pool,
+                )
+            except RequiredContextOverflow as exc:
+                if guarded_pool and attempts:
+                    # Only a verified SDK rejection can bring a guarded
+                    # request here after another candidate dispatched.
+                    exc.request_not_sent = False
+                raise
             attempts.append(outcome)
             tried.add(chosen.key)
 
@@ -906,6 +914,12 @@ class RoutingManager:
                 # a peer attempt. Task cancellation also propagates unchanged.
                 raise
             except Exception as exc:
+                if guarded_pool and (
+                    isinstance(exc, RequiredContextOverflow)
+                    or (isinstance(exc, SpendError) and not isinstance(exc, SpendUnconfirmed))
+                ):
+                    # Local budget and context policy are not provider health.
+                    raise
                 elapsed = time.perf_counter() - started
                 if guarded_pool and (rejection := pooled_fallback_error(exc)):
                     kind, retry_after = FailureKind.RATE_LIMIT, rejection.retry_after_seconds

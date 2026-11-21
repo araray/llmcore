@@ -16,7 +16,7 @@ import pathlib
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing, nullcontext
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -107,6 +107,7 @@ class _GuardedPoolMember:
     target: "Target"
     quote: "SpendQuote"
     spend_attempt_id: str
+    observations: "ObservationRequest | None" = None
 
 
 # A caller-owned slot is also visible when a wrapper awaits chat in a child task.
@@ -1861,11 +1862,11 @@ class LLMCore:
             preparation_options["history_handoff"] = handoff
         if request_guidance is not None:
             preparation_options["request_guidance"] = request_guidance
-        observed_pool = _guarded_pool_member.pool if _guarded_pool_member else routing_plan.pool if routing_plan else None
-        observations = (
-            ObservationRequest(attempt_observer, observed_pool, attempt_context)
-            if attempt_observer is not None else None
-        )
+        observations = None
+        if _guarded_pool_member is not None:
+            observations = _guarded_pool_member.observations
+        elif attempt_observer is not None:
+            observations = ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
         pooled = routing_plan is not None and routing_plan.pool and not stream
         initial_rejection = None
         try:
@@ -2140,18 +2141,19 @@ class LLMCore:
     async def _chat_guarded_pool(
         self, pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs, *, options,
     ):
-        from contextlib import AsyncExitStack
-
         key = options["completion_key"]
         if key is not None:
             validate_completion_key(key)
         request_id = key or uuid.uuid4().hex
+        observations = None
+        if observer := options["attempt_observer"]:
+            observations = ObservationRequest(observer, pool, options["attempt_context"])
         limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
         if type(limit) is not int or type(spend_guard.output_limit) is not int:
             raise SpendError("Invalid guarded pool output-token limit")
         members = {
             (target.instance, target.model): _GuardedPoolMember(
-                pool, target, quote, pooled_spend_attempt(request_id, pool, target.instance, target.model),
+                pool, target, quote, pooled_spend_attempt(request_id, pool, target.instance, target.model), observations,
             )
             for target, quote in self.preview_guarded_pool(
                 pool, guarded_output_tokens=min(limit, spend_guard.output_limit), stream=stream,

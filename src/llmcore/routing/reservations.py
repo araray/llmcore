@@ -228,13 +228,21 @@ class GuardedAttempt:
         except Exception as exc:
             raise SpendUnconfirmed("Dispatched attempt could not be settled") from exc
 
+    def _confirm_pool_usage(self, usage: dict[str, int] | None) -> None:
+        if self.quote.configured_instance is None:
+            return
+        if usage is None:
+            raise SpendUnconfirmed("The guarded pool member returned no verified usage receipt")
+        if usage["prompt_tokens"] > self.quote.input_limit or usage["completion_tokens"] > self.quote.output_limit:
+            raise SpendUnconfirmed("The guarded pool member exceeded its admitted token limits")
+
     async def create(
         self, client: Any, messages: list[dict], params: dict, *, output_key: str,
         map_error: Callable[[Exception, str], ProviderError] | None = None,
     ) -> Any:
         body = self._body(messages, params, output_key, stream=False)
-        from openai.types.chat import ChatCompletion
         from openai import APIStatusError
+        from openai.types.chat import ChatCompletion
 
         # The SDK's typed request API prohibits redirects per dispatch without
         # changing the shared HTTP client or its ordinary retry policy.
@@ -255,18 +263,17 @@ class GuardedAttempt:
         except BaseException as exc:
             await self._finish(attempt, usage=None, model=None)
             if self.quote.configured_instance and isinstance(exc, Exception):
-                provider_error = map_error(exc, self.quote.model) if map_error and isinstance(exc, APIStatusError) else None
+                mapped = map_error(exc, self.quote.model) if map_error and isinstance(exc, APIStatusError) else None
                 raise SpendUnconfirmed(
                     "Dispatched pool member could not confirm its outcome",
-                    provider_error=provider_error,
+                    provider_error=mapped if isinstance(mapped, ProviderError) else None,
                     rejected_before_response=isinstance(exc, APIStatusError),
                 ) from exc
             raise
         await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
-        if self.quote.configured_instance and usage is None:
-            raise SpendUnconfirmed("The guarded pool member returned no verified usage receipt")
+        self._confirm_pool_usage(usage)
         return response
 
     def stream(
@@ -351,5 +358,6 @@ class GuardedAttempt:
             if self.observation is not None:
                 self.observation.received({"model": self.quote.model, "usage": usage}, sdk=True)
             await self._finish(attempt, usage=usage, model=self.quote.model)
+            self._confirm_pool_usage(usage)
 
         return consume()
