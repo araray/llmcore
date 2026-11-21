@@ -10,9 +10,10 @@ and saving to a configured storage backend provided by StorageManager.
 import logging
 from typing import Any
 
-from ..exceptions import LLMCoreError, SessionNotFoundError, SessionStorageError
+from ..exceptions import LLMCoreError, SessionInputChanged, SessionNotFoundError, SessionStorageError
 from ..models import ChatSession, Role
 from ..storage.base_session import BaseSessionStorage  # Keep BaseSessionStorage for type hint
+from .input_pin import SessionInputPin
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +43,8 @@ class SessionManager:
         logger.debug("SessionManager initialized with storage backend: %s", type(storage).__name__)
 
     async def load_or_create_session(
-        self, session_id: str | None = None, system_message: str | None = None
+        self, session_id: str | None = None, system_message: str | None = None,
+        *, input_pin: SessionInputPin | None = None,
     ) -> ChatSession:
         """
         Loads an existing session or creates a new one.
@@ -61,6 +63,7 @@ class SessionManager:
                         a temporary session with a new UUID is created.
             system_message: An optional system message to add if a new session
                             is created.
+            input_pin: Optional precondition for the stored session used as input.
 
         Returns:
             The loaded or newly created ChatSession object.
@@ -68,11 +71,15 @@ class SessionManager:
         Raises:
             SessionStorageError: If there's an error interacting with storage during loading.
         """
+        if input_pin is not None and input_pin.session_id != session_id:
+            raise ValueError("The input pin must name the selected session")
         if session_id:
             logger.debug(f"Attempting to load or create session with ID: {session_id}")
             try:
                 # Use the injected storage backend instance
                 session = await self._storage.get_session(session_id)
+                if input_pin is not None and input_pin != SessionInputPin.from_session(session_id, session):
+                    raise SessionInputChanged()
                 if session:
                     logger.info(f"Loaded existing persistent session: {session_id}")
                     # Note: We currently don't modify an existing session's system message here.

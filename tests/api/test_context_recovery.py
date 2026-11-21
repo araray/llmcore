@@ -15,9 +15,10 @@ from llmcore.context import (
     HistoryHandoff,
     history_handoff_digest,
 )
-from llmcore.exceptions import LLMCoreError
+from llmcore.exceptions import LLMCoreError, SessionInputChanged
 from llmcore.memory.manager import MemoryManager
 from llmcore.models import ChatSession, Message
+from llmcore.sessions import SessionInputPin
 
 
 @pytest.fixture
@@ -111,6 +112,39 @@ async def native(tmp_path, monkeypatch):
         yield core, requests, failures
     finally:
         await core.close()
+
+
+async def test_session_input_pin_refuses_before_routing_and_distinguishes_an_empty_session(native, monkeypatch):
+    llm, sent, _ = native
+    pin = await llm.get_session_input_pin("starting")
+    assert pin == SessionInputPin("starting", None)
+    await llm._session_manager.save_session(ChatSession(id="starting"))
+    assert pin != await llm.get_session_input_pin("starting")
+
+    route = AsyncMock(side_effect=AssertionError("Routing must not run on an invalid session pin"))
+    monkeypatch.setattr(llm, "_resolve_routing", route)
+    with pytest.raises(SessionInputChanged) as refused:
+        await llm.chat("retry", session_id="starting", session_input_pin=pin)
+    assert refused.value.request_not_sent is True
+    with pytest.raises(ValueError, match="selected persistent session"):
+        await llm.chat("retry", session_id="other", session_input_pin=pin)
+    assert not sent
+    route.assert_not_awaited()
+
+
+async def test_session_input_pin_preserves_system_seed_and_blocks_resend_after_save(native):
+    llm, sent, _ = native
+    args = {"target": "kimi:kimi-fixture", "session_id": "starting", "system_message": "Original system."}
+    pin = await llm.get_session_input_pin("starting")
+    text, _ = await llm.chat_with_usage("Original user.", **args, session_input_pin=pin)
+    assert text == "Done."
+    assert [message["content"] for message in sent[0]["messages"]] == ["Original system.", "Original user."]
+    with pytest.raises(SessionInputChanged):
+        await llm.chat_with_usage("Original user.", **args, session_input_pin=pin)
+    assert len(sent) == 1
+    assert [message.content for message in (await llm.get_session("starting")).messages] == [
+        "Original system.", "Original user.", "Done.",
+    ]
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

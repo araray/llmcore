@@ -75,6 +75,7 @@ from .search.models import (
     ScrapeResult,
     WebSearchResult,
 )
+from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
 from .storage.manager import StorageManager
 from .usage import ChatUsage, observed_tool_results
@@ -1308,6 +1309,7 @@ class LLMCore:
         history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         context_recovery: ContextRecovery | None = None,
+        session_input_pin: SessionInputPin | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1582,6 +1584,14 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        chat_session = None
+        if session_input_pin is not None:
+            if not isinstance(session_input_pin, SessionInputPin) or session_input_pin.session_id != session_id:
+                raise ValueError("The input pin must name the selected persistent session")
+            # Verify the actual loaded object before routing or context preparation.
+            chat_session = await self._session_manager.load_or_create_session(
+                session_id, system_message, input_pin=session_input_pin,
+            )
         bound_recovery = context_recovery.target if isinstance(context_recovery, ContextRecovery) else None
         if context_recovery is not None:
             if not isinstance(context_recovery, ContextRecovery) or stream or spend_guard is not None:
@@ -1677,9 +1687,8 @@ class LLMCore:
             guarded_attempt = GuardedAttempt(spend_guard, quote)
 
         # Load or create session
-        chat_session = await self._session_manager.load_or_create_session(
-            session_id, system_message
-        )
+        if chat_session is None:
+            chat_session = await self._session_manager.load_or_create_session(session_id, system_message)
         handoff = None
         if history_handoff is not None:
             handoff = resolve_history_handoff(chat_session, history_handoff)
@@ -2360,6 +2369,7 @@ class LLMCore:
         history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         context_recovery: ContextRecovery | None = None,
+        session_input_pin: SessionInputPin | None = None,
         observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
@@ -2509,6 +2519,7 @@ class LLMCore:
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
+                **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )
@@ -3294,6 +3305,11 @@ class LLMCore:
             SessionNotFoundError: If the session doesn't exist
         """
         return await self._session_manager.get_session(session_id)
+
+    async def get_session_input_pin(self, session_id: str) -> SessionInputPin:
+        """Inspect the stored input without creating a session or sending a model request."""
+        session = await self._session_manager.get_session_if_exists(session_id)
+        return SessionInputPin.from_session(session_id, session)
 
     async def delete_session(self, session_id: str) -> None:
         """

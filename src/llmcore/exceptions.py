@@ -526,6 +526,15 @@ class SessionStorageError(StorageError):
         super().__init__(message)
 
 
+class SessionInputChanged(SessionStorageError):
+    """The saved chat input changed before any model request was sent."""
+
+    request_not_sent = True
+
+    def __init__(self):
+        super().__init__("The saved session no longer matches the expected input.")
+
+
 class VectorStorageError(StorageError):
     """Raised for errors specific to vector storage operations."""
 
