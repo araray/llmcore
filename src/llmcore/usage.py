@@ -166,6 +166,8 @@ class ChatUsage:
         assistant_message_id: ID of the assistant message saved by this particular call.
         tool_results: Fingerprints for explicitly requested results present in this call.
         adapter_provider: Native model namespace of the serving adapter when reported.
+        pool: Explicit guarded pool that admitted the serving route, when used.
+        spend_attempt_id: Reservation ID of the serving guarded pool member, when used.
     """
 
     prompt_tokens: int | None = None
@@ -178,6 +180,8 @@ class ChatUsage:
     assistant_message_id: str | None = None
     tool_results: tuple[ObservedToolResult, ...] = ()
     adapter_provider: str | None = None
+    pool: str | None = None
+    spend_attempt_id: str | None = None
 
     @property
     def tokens_in(self) -> int | None:

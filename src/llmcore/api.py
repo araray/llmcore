@@ -78,6 +78,7 @@ from .search.models import (
 from .sessions.completion import (
     SavedChatCompletion,
     NativeStreamEvidence,
+    pooled_spend_attempt,
     read_completion,
     seal_completion,
     validate_completion_key,
@@ -96,6 +97,16 @@ class _CompletionReceipt:
     configured_instance: str | None = None
     adapter_provider: str | None = None
     tool_results: tuple[ObservedToolResult, ...] = ()
+    pool: str | None = None
+    spend_attempt_id: str | None = None
+
+
+@dataclass(frozen=True)
+class _GuardedPoolMember:
+    pool: str
+    target: "Target"
+    quote: "SpendQuote"
+    spend_attempt_id: str
 
 
 # A caller-owned slot is also visible when a wrapper awaits chat in a child task.
@@ -257,6 +268,7 @@ class LLMCore:
     supports_saved_text_streams = True
     supports_scheduled_guarded_streams = True
     supports_saved_guarded_streams = True
+    supports_guarded_chat_pools = True
     supports_saved_stream_tool_results = True
 
     config: ConfyConfig
@@ -1327,6 +1339,7 @@ class LLMCore:
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
         observe_tool_results: tuple[str, ...] = (),
+        _guarded_pool_member: _GuardedPoolMember | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1611,6 +1624,28 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        if spend_guard is not None and pool is not None:
+            if not isinstance(pool, str) or not pool or any(value is not None for value in (
+                target, provider_name, model_name, lane, profile, complexity, effort, routing, context_recovery,
+                _guarded_pool_member,
+            )) or native_search or enable_rag:
+                raise SpendError("Guarded pooling requires one explicit pool and caller-provided text inputs")
+            if completion_key is not None and not stream:
+                raise SpendError("Saved guarded pooled completions require native streaming")
+            return await self._chat_guarded_pool(
+                pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs,
+                options={
+                    "save_session": save_session, "tool_choice": tool_choice, "extra_messages": extra_messages,
+                    "active_context_item_ids": active_context_item_ids,
+                    "explicitly_staged_items": explicitly_staged_items,
+                    "prompt_template_values": prompt_template_values, "request_schedule": request_schedule,
+                    "attempt_observer": attempt_observer, "attempt_context": attempt_context,
+                    "retain_tool_requests": retain_tool_requests, "required_tool_result_ids": required_tool_result_ids,
+                    "history_handoff": history_handoff, "request_guidance": request_guidance,
+                    "session_input_pin": session_input_pin, "completion_key": completion_key,
+                    "observe_tool_results": observe_tool_results,
+                },
+            )
         keyed_tool_stream = bool(completion_key is not None and stream and tools)
         guarded_stream = stream and spend_guard is not None
         result_ids = tool_result_ids(observe_tool_results)
@@ -1692,7 +1727,9 @@ class LLMCore:
             try:
                 active_provider = self._provider_manager.resolve_target(
                     routing_plan.chosen,
-                    autoprovision=routing_settings.autoprovision and not (bound_recovery or guarded_stream),
+                    autoprovision=routing_settings.autoprovision and not (
+                        bound_recovery or guarded_stream or _guarded_pool_member
+                    ),
                     cache=routing_settings.autoprovision_cache,
                 )
             except ConfigError as exc:
@@ -1732,7 +1769,7 @@ class LLMCore:
             actual_model,
             provider_kwargs,
             settings=routing_settings,
-            from_pool=bool(routing_plan is not None and routing_plan.pool),
+            from_pool=bool(_guarded_pool_member or (routing_plan is not None and routing_plan.pool)),
         )
 
         guarded_attempt = None
@@ -1741,11 +1778,28 @@ class LLMCore:
             if type(limit) is not int or type(spend_guard.output_limit) is not int:
                 raise SpendError("Invalid shared output-token limit")
             quote = self._quote_chat_request(active_provider, actual_model, min(limit, spend_guard.output_limit))
-            guarded_attempt = GuardedAttempt(spend_guard, quote, completion_key=completion_key)
+            spend_attempt = completion_key
+            if _guarded_pool_member:
+                expected = _guarded_pool_member
+                if (
+                    (adapter_name(active_provider), active_instance, actual_model) != (
+                        expected.target.provider, expected.target.instance, expected.target.model,
+                    )
+                    or quote.price_revision != expected.quote.price_revision
+                    or quote.ceiling_nusd > expected.quote.ceiling_nusd
+                ):
+                    raise SpendError("The guarded pool member changed after local preview")
+                quote = replace(quote, configured_instance=active_instance)
+                spend_attempt = expected.spend_attempt_id
+            guarded_attempt = GuardedAttempt(spend_guard, quote, completion_key=spend_attempt)
 
         # Load or create session
         if chat_session is None:
             chat_session = await self._session_manager.load_or_create_session(session_id, system_message)
+        if _guarded_pool_member is not None:
+            # A losing candidate must leave the pinned session untouched even
+            # with a storage implementation that returns shared objects.
+            chat_session = chat_session.model_copy(deep=True)
         handoff = None
         if history_handoff is not None:
             handoff = resolve_history_handoff(chat_session, history_handoff)
@@ -1807,8 +1861,9 @@ class LLMCore:
             preparation_options["history_handoff"] = handoff
         if request_guidance is not None:
             preparation_options["request_guidance"] = request_guidance
+        observed_pool = _guarded_pool_member.pool if _guarded_pool_member else routing_plan.pool if routing_plan else None
         observations = (
-            ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
+            ObservationRequest(attempt_observer, observed_pool, attempt_context)
             if attempt_observer is not None else None
         )
         pooled = routing_plan is not None and routing_plan.pool and not stream
@@ -1976,6 +2031,7 @@ class LLMCore:
                 observation=observations.latest if observations else None,
                 guarded=guarded_stream,
                 instance=active_instance,
+                **({"pool_member": _guarded_pool_member} if _guarded_pool_member else {}),
                 **({"tool_result_capture": tool_result_capture} if tool_result_capture is not None else {}),
                 **({
                     "completion": stream_completion,
@@ -2043,11 +2099,101 @@ class LLMCore:
                 receipt.configured_instance = active_instance
                 receipt.adapter_provider = adapter_name(active_provider)
                 receipt.assistant_message_id = assistant.id if save_session else None
+                if _guarded_pool_member:
+                    receipt.pool = _guarded_pool_member.pool
+                    receipt.spend_attempt_id = _guarded_pool_member.spend_attempt_id
             return full_content
 
     # =========================================================================
     # Routing helpers
     # =========================================================================
+
+    def preview_guarded_pool(
+        self, pool: str, *, guarded_output_tokens: int, stream: bool = False,
+    ) -> tuple[tuple[Target, SpendQuote], ...]:
+        """Resolve and quote every explicit member of a guarded pool locally."""
+        specs = self._routing_manager.pools().get(pool)
+        if not specs:
+            raise SpendError("Unknown guarded chat pool")
+        members = []
+        seen = set()
+        for spec in specs:
+            member = Target.parse(spec)
+            if not member.model:
+                raise SpendError("Guarded pool members require explicit models")
+            instance = member.instance or member.provider
+            pinned = Target(provider=member.provider, instance=instance, model=member.model)
+            provider = self._provider_manager.resolve_target(pinned, autoprovision=False)
+            instance = self._provider_manager.configured_name(provider, instance)
+            if not instance or (instance, member.model) in seen:
+                raise SpendError("Guarded pool members require distinct configured instance and model pairs")
+            seen.add((instance, member.model))
+            if stream:
+                self._require_guarded_stream_provider(provider)
+            quote = self._quote_chat_request(provider, member.model, guarded_output_tokens)
+            members.append((
+                Target(provider=adapter_name(provider), instance=instance, model=member.model),
+                replace(quote, configured_instance=instance),
+            ))
+        return tuple(members)
+
+    async def _chat_guarded_pool(
+        self, pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs, *, options,
+    ):
+        from contextlib import AsyncExitStack
+
+        key = options["completion_key"]
+        if key is not None:
+            validate_completion_key(key)
+        request_id = key or uuid.uuid4().hex
+        limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
+        if type(limit) is not int or type(spend_guard.output_limit) is not int:
+            raise SpendError("Invalid guarded pool output-token limit")
+        members = {
+            (target.instance, target.model): _GuardedPoolMember(
+                pool, target, quote, pooled_spend_attempt(request_id, pool, target.instance, target.model),
+            )
+            for target, quote in self.preview_guarded_pool(
+                pool, guarded_output_tokens=min(limit, spend_guard.output_limit), stream=stream,
+            )
+        }
+        request = self._build_routing_request(
+            message, system_message=system_message, session_id=session_id, tools=tools,
+        )
+
+        async def select(stack=None):
+            async def run(provider, target, params):
+                instance = self._provider_manager.configured_name(provider, target.instance or target.provider)
+                member = members.get((instance, target.model))
+                if member is None or adapter_name(provider) != member.target.provider:
+                    raise SpendError("The selected route is outside the guarded pool preview")
+                reply = await self.chat(
+                    message, session_id=session_id, system_message=system_message, tools=tools,
+                    target=member.target.spec(), stream=stream, spend_guard=spend_guard,
+                    _guarded_pool_member=member, **options, **params,
+                )
+                if stack is None:
+                    return reply
+                source = await stack.enter_async_context(aclosing(reply))
+                # Keep the same iterator and slot once any text is exposed.
+                first = await anext(source, None)
+                return first, source
+
+            return await self._routing_manager.execute(
+                request, run, pool=pool, call_params=provider_kwargs, guarded_pool=True,
+            )
+
+        async def consume():
+            async with AsyncExitStack() as stack:
+                (first, source) = (await select(stack)).value
+                if first is not None:
+                    yield first
+                async for part in source:
+                    yield part
+
+        if stream:
+            return consume()
+        return (await select()).value
 
     def preview_chat_target(
         self, target: str, *, guarded_output_tokens: int | None = None, guarded_stream: bool = False,
@@ -2662,6 +2808,8 @@ class LLMCore:
                     configured_instance=receipt.configured_instance,
                     assistant_message_id=receipt.assistant_message_id,
                     adapter_provider=receipt.adapter_provider,
+                    pool=receipt.pool,
+                    spend_attempt_id=receipt.spend_attempt_id,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),
                 )
@@ -2742,6 +2890,7 @@ class LLMCore:
         allow_stream_tools: bool = False,
         guarded: bool = False,
         tool_result_capture: NativeToolResultCapture | None = None,
+        pool_member: _GuardedPoolMember | None = None,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -2841,7 +2990,7 @@ class LLMCore:
                         seal_completion(
                             session, pin, key, adapter_name(provider),
                             stream_finish_reason=finish_reason, guarded=guarded,
-                            tool_results=tool_results,
+                            tool_results=tool_results, pool=pool_member.pool if pool_member else None,
                         )
                     await self._session_manager.save_session(session)
                 if guarded:
@@ -2853,6 +3002,9 @@ class LLMCore:
                         receipt.adapter_provider = adapter_name(provider)
                         receipt.assistant_message_id = assistant.id if do_save else None
                         receipt.tool_results = tool_results or ()
+                        if pool_member:
+                            receipt.pool = pool_member.pool
+                            receipt.spend_attempt_id = pool_member.spend_attempt_id
 
     def _extract_full_content(self, response_data: dict[str, Any], provider: BaseProvider) -> str:
         """

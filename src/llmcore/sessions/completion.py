@@ -1,6 +1,8 @@
 """Verify a completion saved with its persistent chat session."""
 
+import json
 from dataclasses import asdict, dataclass, field
+from uuid import NAMESPACE_URL, uuid5
 
 from ..context.tool_feedback import response_tool_calls
 from ..exceptions import SessionInputChanged, StreamCompletionUnconfirmed
@@ -20,6 +22,7 @@ class SavedChatCompletion:
     usage: ChatUsage
     stream_finish_reason: str | None = None
     spend_attempt_id: str | None = None
+    pool: str | None = None
 
 
 @dataclass(slots=True)
@@ -141,6 +144,11 @@ def validate_completion_key(key: str) -> None:
         raise ValueError("A saved chat completion key must contain 32 lowercase hex characters")
 
 
+def pooled_spend_attempt(key: str, pool: str, instance: str, model: str) -> str:
+    """Derive the charge ID for one exact member of a saved pooled request."""
+    return uuid5(NAMESPACE_URL, json.dumps(["llmcore:pool", key, pool, instance, model])).hex
+
+
 def _output_digest(session: ChatSession) -> str:
     payload = session.model_dump(mode="json")
     payload["messages"][-1]["metadata"][_METADATA_KEY].pop("output_digest", None)
@@ -151,6 +159,7 @@ def seal_completion(
     session: ChatSession, pin: SessionInputPin, key: str, adapter: str,
     *, stream_finish_reason: str | None = None, guarded: bool = False,
     tool_results: tuple[ObservedToolResult, ...] | None = None,
+    pool: str | None = None,
 ) -> None:
     """Bind the loaded input and final assistant to the same save operation."""
     marker = {"version": 1, "key": key, "input_digest": pin.digest, "adapter_provider": adapter}
@@ -161,6 +170,12 @@ def seal_completion(
         if tool_results is not None:
             marker.update(version=3, tool_results=[asdict(result) for result in tool_results])
     context = session.messages[-1].metadata
+    if pool is not None:
+        marker.update(
+            version=4, pool=pool,
+            spend_attempt_id=pooled_spend_attempt(key, pool, context["configured_instance"], context["model"]),
+            tool_results=[asdict(result) for result in tool_results or ()],
+        )
     context[_METADATA_KEY] = marker
     marker["output_digest"] = _output_digest(session)
 
@@ -191,6 +206,8 @@ def read_completion(
             usage = ChatUsage(
                 assistant_message_id=assistant.id, adapter_provider=marker["adapter_provider"],
                 tool_results=tool_results,
+                **({"pool": marker["pool"], "spend_attempt_id": marker["spend_attempt_id"]}
+                   if marker.get("version") == 4 else {}),
                 **{key: metadata.get(key) for key in (
                     "provider", "model", "configured_instance", "reported_model",
                     "prompt_tokens", "completion_tokens", "total_tokens",
@@ -198,29 +215,38 @@ def read_completion(
             )
             return SavedChatCompletion(
                 output, assistant, usage, marker.get("stream_finish_reason"), marker.get("spend_attempt_id"),
+                marker.get("pool"),
             )
     raise SessionInputChanged()
 
 
 def _valid_spending_marker(marker: dict, metadata: dict, key: str) -> bool:
     if marker.get("version") == 1:
-        return "spend_attempt_id" not in marker
+        return "spend_attempt_id" not in marker and "pool" not in marker
     prompt, completion = metadata.get("prompt_tokens"), metadata.get("completion_tokens")
     total = metadata.get("total_tokens")
     model = metadata.get("model")
-    return (
-        marker.get("version") in (2, 3) and marker.get("spend_attempt_id") == key
+    instance = metadata.get("configured_instance")
+    if not (
+        marker.get("version") in (2, 3, 4)
         and marker.get("stream_finish_reason") in ("stop", "length", "tool_calls")
         and metadata.get("token_usage_source") == "provider"
         and isinstance(model, str) and bool(model) and metadata.get("reported_model") == model
-        and isinstance(metadata.get("configured_instance"), str) and bool(metadata["configured_instance"])
+        and isinstance(instance, str) and bool(instance)
         and all(type(value) is int and value >= 0 for value in (prompt, completion, total))
         and prompt + completion == total
-    )
+    ):
+        return False
+    if marker["version"] == 4:
+        pool = marker.get("pool")
+        return isinstance(pool, str) and bool(pool) and marker.get("spend_attempt_id") == pooled_spend_attempt(
+            key, pool, instance, model,
+        )
+    return "pool" not in marker and marker.get("spend_attempt_id") == key
 
 
 def _read_tool_results(marker: dict) -> tuple[ObservedToolResult, ...] | None:
-    if marker.get("version") != 3:
+    if marker.get("version") not in (3, 4):
         return () if "tool_results" not in marker else None
     entries = marker.get("tool_results")
     if not isinstance(entries, list):

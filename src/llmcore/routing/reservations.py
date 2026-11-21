@@ -32,10 +32,27 @@ class SpendUnconfirmed(SpendError):
 
     def __init__(
         self, message: str = "Dispatched attempt could not be confirmed.",
-        *, provider_error: ProviderError | None = None,
+        *, provider_error: ProviderError | None = None, rejected_before_response: bool = False,
     ):
         super().__init__(message)
         self.provider_error = provider_error
+        self.rejected_before_response = rejected_before_response
+
+
+def pooled_fallback_error(error: BaseException | None) -> ProviderError | None:
+    """Return evidence of a definite rejection before a guarded answer began."""
+    if not isinstance(error, SpendUnconfirmed) or not error.rejected_before_response:
+        return None
+    provider_error = error.provider_error
+    if provider_error is not None and provider_error.status_code == 429:
+        # Only an SDK HTTP rejection authorizes another paid dispatch. A timeout,
+        # arbitrary HTTP 5xx or an error inferred from text has no such proof.
+        from openai import APIStatusError
+
+        original = provider_error.original_exception
+        if isinstance(original, APIStatusError) and original.status_code == 429:
+            return provider_error
+    return None
 
 
 @dataclass(frozen=True)
@@ -47,6 +64,7 @@ class SpendQuote:
     output_limit: int
     input_nusd: int  # Upper tariff per token in billionths of a US dollar.
     output_nusd: int
+    configured_instance: str | None = None
 
     @property
     def ceiling_nusd(self) -> int:
@@ -211,10 +229,12 @@ class GuardedAttempt:
             raise SpendUnconfirmed("Dispatched attempt could not be settled") from exc
 
     async def create(
-        self, client: Any, messages: list[dict], params: dict, *, output_key: str
+        self, client: Any, messages: list[dict], params: dict, *, output_key: str,
+        map_error: Callable[[Exception, str], ProviderError] | None = None,
     ) -> Any:
         body = self._body(messages, params, output_key, stream=False)
         from openai.types.chat import ChatCompletion
+        from openai import APIStatusError
 
         # The SDK's typed request API prohibits redirects per dispatch without
         # changing the shared HTTP client or its ordinary retry policy.
@@ -232,12 +252,21 @@ class GuardedAttempt:
                 self.observation.received(raw, sdk=True)
             model = raw.get("model")
             usage = reported_token_counts(raw) if model == self.quote.model else None
-        except BaseException:
+        except BaseException as exc:
             await self._finish(attempt, usage=None, model=None)
+            if self.quote.configured_instance and isinstance(exc, Exception):
+                provider_error = map_error(exc, self.quote.model) if map_error and isinstance(exc, APIStatusError) else None
+                raise SpendUnconfirmed(
+                    "Dispatched pool member could not confirm its outcome",
+                    provider_error=provider_error,
+                    rejected_before_response=isinstance(exc, APIStatusError),
+                ) from exc
             raise
         await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
+        if self.quote.configured_instance and usage is None:
+            raise SpendUnconfirmed("The guarded pool member returned no verified usage receipt")
         return response
 
     def stream(
@@ -277,6 +306,7 @@ class GuardedAttempt:
             evidence = NativeStreamEvidence(allow_tools=tools)
             usage = None
             attempt = await self._admit()
+            responded = False
             try:
                 response = await send(
                     "/chat/completions",
@@ -286,6 +316,7 @@ class GuardedAttempt:
                     stream=True,
                     stream_cls=AsyncStream[ChatCompletionChunk],
                 )
+                responded = True
                 async with aclosing(chunks(response, self.quote.model)) as source:
                     async for chunk in source:
                         response_id = chunk.get("id")
@@ -315,6 +346,7 @@ class GuardedAttempt:
                 provider_error = mapped if isinstance(mapped, ProviderError) else None
                 raise SpendUnconfirmed(
                     "Dispatched stream could not confirm its outcome", provider_error=provider_error,
+                    rejected_before_response=not responded and isinstance(exc, APIStatusError),
                 ) from exc
             if self.observation is not None:
                 self.observation.received({"model": self.quote.model, "usage": usage}, sdk=True)

@@ -756,7 +756,9 @@ class DeepSeekProvider(BaseProvider):
                         chunks=self._stream_chunks, extract_text=self.extract_delta_content,
                         map_error=self._map_error,
                     )
-                resp = await guarded_attempt.create(client, messages_payload, api_kwargs, output_key="max_tokens")
+                resp = await guarded_attempt.create(
+                    client, messages_payload, api_kwargs, output_key="max_tokens", map_error=self._map_error,
+                )
             elif context_recovery:
                 resp = await context_recovery.send(client, messages_payload, api_kwargs)
             else:

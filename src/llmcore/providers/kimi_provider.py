@@ -917,7 +917,10 @@ class KimiProvider(BaseProvider):
                             chunks=self._stream_chunks, extract_text=self.extract_delta_content,
                             map_error=self._map_error,
                         )
-                    resp = await guarded_attempt.create(self._client, messages_payload, api_kwargs, output_key="max_completion_tokens")
+                    resp = await guarded_attempt.create(
+                        self._client, messages_payload, api_kwargs,
+                        output_key="max_completion_tokens", map_error=self._map_error,
+                    )
                 elif context_recovery:
                     resp = await context_recovery.send(self._client, messages_payload, api_kwargs)
                 else:
@@ -930,7 +933,8 @@ class KimiProvider(BaseProvider):
                     )  # type: ignore[arg-type]
                 break
             except OpenAIAPIStatusError as e:
-                if context_recovery or e.status_code not in (400, 422) or not self._learn_rejection(e, api_kwargs, model_name):
+                if (guarded_attempt or context_recovery or e.status_code not in (400, 422)
+                        or not self._learn_rejection(e, api_kwargs, model_name)):
                     raise self._map_error(e, model_name) from e
             except (SpendError, ContextRequestRejected, ContextRetryRefused):
                 raise
@@ -1065,6 +1069,7 @@ class KimiProvider(BaseProvider):
                 model_name=model_name,
                 status_code=status,
                 retryable=False,
+                original_exception=e,
             )
         if status == 401:
             return ProviderError(

@@ -55,6 +55,7 @@ from .models import (
     classify_failure,
 )
 from .pools import Pool, select
+from .reservations import SpendError, pooled_fallback_error
 from .scheduling import RequestScheduleError
 from .settings import ClassifierBias, RoutingSettings, UnknownVerdictPolicy
 from .state import InMemoryRoutingState
@@ -671,6 +672,7 @@ class RoutingManager:
         profile: str | None = None,
         call_params: Mapping[str, Any] | None = None,
         cascade: str | None = None,
+        guarded_pool: bool = False,
     ) -> RoutingResult:
         """Route and call, failing over as the failure taxonomy dictates.
 
@@ -694,6 +696,16 @@ class RoutingManager:
                 per-candidate reasons attached.
         """
         settings = settings or self._settings
+        attempts_limit = max(1, settings.max_attempts)
+        if guarded_pool:
+            if target is not None or lane is not None or profile is not None or pool not in self._pools:
+                raise SpendError("Guarded routing requires one explicitly configured pool")
+            settings = replace(
+                settings, autoprovision=False, default_lane=None,
+                cascade_enabled=False, retry_same_attempts=0,
+            )
+            if self._pools[pool].max_attempts is not None:
+                attempts_limit = min(attempts_limit, self._pools[pool].max_attempts)
         attempts: list[Outcome] = []
         tried: set[str] = set()
         reasons: dict[str, str] = {}
@@ -702,7 +714,7 @@ class RoutingManager:
         constrained_pool: str | None = None
         current_request = request
 
-        for attempt_index in range(1, max(1, settings.max_attempts) + 1):
+        for attempt_index in range(1, attempts_limit + 1):
             plan = await self.plan(
                 current_request,
                 settings=settings,
@@ -748,6 +760,11 @@ class RoutingManager:
                     transform=blocked.source or None,
                     findings=[(f.kind, f.where, f.hashed) for f in blocked.findings],
                 )
+            if guarded_pool and (
+                transformed_request != current_request
+                or any(result.action is not TransformAction.ALLOW for result in transform_results)
+            ):
+                raise SpendError("A routing transform changed the guarded pool or its admitted input")
 
             constrain = next(
                 (
@@ -795,6 +812,7 @@ class RoutingManager:
                 settings=settings,
                 plan=plan,
                 attempt=attempt_index,
+                guarded_pool=guarded_pool,
             )
             attempts.append(outcome)
             tried.add(chosen.key)
@@ -814,7 +832,7 @@ class RoutingManager:
             kind = outcome.failure or FailureKind.UNKNOWN
             reasons[chosen.spec()] = f"{kind}: {outcome.error or 'failed'}"
 
-            if not settings.should_failover(kind):
+            if not settings.should_failover(kind) or (guarded_pool and pooled_fallback_error(error) is None):
                 assert error is not None
                 raise error
 
@@ -830,7 +848,7 @@ class RoutingManager:
                     min_context_tokens,
                 )
 
-            if attempt_index < settings.max_attempts:
+            if attempt_index < attempts_limit:
                 events.emit_failover(
                     from_target=chosen.key,
                     to_target="(selecting)",
@@ -845,6 +863,8 @@ class RoutingManager:
             candidates=[{"target": spec, "reason": reason} for spec, reason in reasons.items()],
         )
         if last_error is not None and not reasons:
+            raise last_error
+        if guarded_pool and last_error is not None:
             raise last_error
         raise NoTargetAvailableError(
             "Routing exhausted every candidate.",
@@ -864,6 +884,7 @@ class RoutingManager:
         settings: RoutingSettings,
         plan: RoutingPlan,
         attempt: int,
+        guarded_pool: bool = False,
     ) -> tuple[Outcome, Any, BaseException | None]:
         """Call one target, retrying it in place where that is sensible.
 
@@ -886,7 +907,10 @@ class RoutingManager:
                 raise
             except Exception as exc:
                 elapsed = time.perf_counter() - started
-                kind, retry_after = classify_failure(exc)
+                if guarded_pool and (rejection := pooled_fallback_error(exc)):
+                    kind, retry_after = FailureKind.RATE_LIMIT, rejection.retry_after_seconds
+                else:
+                    kind, retry_after = classify_failure(exc)
                 last_error = exc
                 outcome = Outcome(
                     target_key=target.key,
