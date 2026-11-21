@@ -415,6 +415,7 @@ async def test_receipt_distinguishes_two_configured_instances_of_the_same_adapte
 async def test_failover_between_instances_with_the_same_adapter_and_model(fake_llm, monkeypatch):
     from contextlib import asynccontextmanager
     from llmcore.exceptions import ProviderError
+    from llmcore.routing.context_manifest import AttemptContextPolicy
     from llmcore.routing.pools import Pool
 
     llm, first = fake_llm
@@ -439,6 +440,7 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
             details.prepared_messages = [
                 m for m in details.prepared_messages if m.id not in (request.id, result.id)
             ]
+            details.max_tokens_for_model = 4096
         return details
 
     async def busy(**kwargs):
@@ -455,6 +457,7 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
     text, usage = await llm.chat_with_usage(
         "hello", pool="configured", request_schedule=Schedule(), save_session=False,
         extra_messages=[request, result], observe_tool_results=(result.id,), attempt_observer=observations.append,
+        attempt_context=AttemptContextPolicy(b"f" * 32),
     )
     assert usage.tool_results == ()
     assert text == _FAKE_REPLY and usage.configured_instance == "backup"
@@ -469,6 +472,12 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
     ]
     prepared = [event.messages for event in observations if event.phase == "adapter_entered"]
     assert prepared[0] - prepared[1] == 2
+    before, after = [event.context_manifest for event in observations if event.phase == "adapter_entered"]
+    [result_shape] = [row for row in before.messages if row.role == "tool"]
+    assert before.messages[result_shape.paired_request - 1].role == "assistant"
+    assert "tool" not in {row.role for row in after.messages}
+    assert dict(before.estimated_budget)["max_tokens_for_model"] != dict(after.estimated_budget)["max_tokens_for_model"]
+    assert "first attempt only" not in repr(before)
     failed, returned = [e for e in observations if e.phase == "finished"]
     assert failed.outcome == "failed" and failed.status_code == 429
     assert returned.outcome == "returned" and returned.requested_pool == "configured"

@@ -101,6 +101,7 @@ except ImportError:
 # safe and keeps a missing-routing failure from silently reconfiguring
 # ConfyConfig above.
 from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
+from llmcore.routing.context_manifest import AttemptContextPolicy
 from llmcore.routing.observations import AttemptObserver, ObservationRequest, ResolvedObservation
 from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendGuard, SpendQuote, reported_token_counts
 from llmcore.routing.scheduling import RequestSchedule, call_provider
@@ -1295,6 +1296,7 @@ class LLMCore:
         spend_guard: SpendGuard | None = None,
         request_schedule: RequestSchedule | None = None,
         attempt_observer: AttemptObserver | None = None,
+        attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
@@ -1508,6 +1510,8 @@ class LLMCore:
             attempt_observer: Optional synchronous sink for call-local provider
                 metadata. Returning False records a dropped observation. The
                 sink receives no prompt, tool arguments or transport bodies.
+            attempt_context: Optional policy for a bounded prepared-context
+                manifest delivered to the observer. The equality key is private.
             spend_guard: Atomically admit each non-streaming text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
                 implements guarded transport. Unconfirmed usage retains its allocation.
@@ -1750,7 +1754,7 @@ class LLMCore:
         # fail over to. A stream that fails before its first chunk is still
         # covered, because that failure happens inside this await.
         observations = (
-            ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None)
+            ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
             if attempt_observer is not None else None
         )
         if routing_plan is not None and routing_plan.pool and not stream:
@@ -1783,7 +1787,7 @@ class LLMCore:
         else:
             response_data = await call_provider(
                 active_provider, schedule=request_schedule, instance=active_instance,
-                observations=observations,
+                observations=observations, observed_context=context_details,
                 context=context_payload,
                 model=actual_model,
                 stream=stream,
@@ -2082,6 +2086,7 @@ class LLMCore:
             if same:
                 payload = runner_state["payload"]
                 call_kwargs = runner_state["kwargs"]
+                details = runner_state.get("details", context_details)
             else:
                 # A different model means a different budget and tokenizer.
                 details = await self._memory_manager.prepare_context(
@@ -2110,7 +2115,7 @@ class LLMCore:
             runner_state["instance"] = instance
             return await call_provider(
                 attempt_provider, schedule=request_schedule, instance=instance,
-                observations=observations,
+                observations=observations, observed_context=details,
                 context=payload,
                 model=attempt_model,
                 stream=False,
@@ -2202,6 +2207,7 @@ class LLMCore:
         spend_guard: SpendGuard | None = None,
         request_schedule: RequestSchedule | None = None,
         attempt_observer: AttemptObserver | None = None,
+        attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
         observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
@@ -2260,6 +2266,7 @@ class LLMCore:
             tools: Optional tools available to the LLM for function calling.
             tool_choice: Optional tool choice strategy.
             attempt_observer: Optional provider attempt metadata sink, as in :meth:`chat`.
+            attempt_context: Optional equality policy for adapter input manifests.
             observe_tool_results: Text tool-result message IDs to fingerprint in the completing
                 adapter context. Pruned results and cache-only introspection supply no observations.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
@@ -2339,6 +2346,7 @@ class LLMCore:
                 **({"spend_guard": spend_guard} if spend_guard is not None else {}),
                 **({"request_schedule": request_schedule} if request_schedule is not None else {}),
                 **({"attempt_observer": attempt_observer} if attempt_observer is not None else {}),
+                **({"attempt_context": attempt_context} if attempt_context is not None else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )

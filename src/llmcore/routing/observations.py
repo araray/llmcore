@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from llmcore.exceptions import ProviderError
+from llmcore.routing.context_manifest import AttemptContextPolicy, ContextManifest, capture_context
 
 Phase = Literal[
     "resolved", "adapter_entered", "budget_denied", "sdk_entered", "sdk_returned",
@@ -50,6 +51,7 @@ class AttemptObservation:
     status_code: int | None = None
     chunks: int | None = None
     outcome: Outcome | None = None
+    context_manifest: ContextManifest | None = None
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
@@ -69,9 +71,13 @@ def _count(value):
 class ObservationRequest:
     """Owned by one public call, with no registration or cross-call caches."""
 
-    def __init__(self, observer: AttemptObserver, pool: str | None):
+    def __init__(
+        self, observer: AttemptObserver, pool: str | None,
+        context_policy: AttemptContextPolicy | None = None,
+    ):
         self.observer = observer
         self.pool = _label(pool)
+        self.context_policy = context_policy
         self.id = uuid.uuid4().hex
         self.started_ns = time.monotonic_ns()
         self.sequence = self.ordinal = self.dropped = 0
@@ -120,11 +126,19 @@ class ResolvedObservation:
     def emit(self, phase, **fields):
         self.request.publish(phase, self, **fields)
 
-    def enter_adapter(self, context, tools):
+    def enter_adapter(self, context, tools, details=None):
+        manifest = None
+        if (policy := self.request.context_policy) is not None:
+            try:
+                manifest = capture_context(policy, context, tools, details)
+            except Exception:
+                # Interpreting optional evidence must not disrupt the provider call.
+                pass
         self.emit(
             "adapter_entered",
             messages=len(context) if isinstance(context, (list, tuple)) else None,
             tools=len(tools) if isinstance(tools, (list, tuple)) else 0 if tools is None else None,
+            context_manifest=manifest,
         )
 
     def reserve(self, reservation_id, *, denied=False):

@@ -26,7 +26,7 @@ class RequestSchedule(Protocol):
 
 async def call_provider(
     provider: Any, *, schedule: RequestSchedule | None, model: str, instance: str | None = None,
-    observations: ObservationRequest | None = None, **kwargs: Any
+    observations: ObservationRequest | None = None, observed_context: Any = None, **kwargs: Any
 ) -> Any:
     """Hold the slot through the complete provider reply, including mapped errors."""
     if schedule is None and observations is None:
@@ -44,7 +44,7 @@ async def call_provider(
         nonlocal entered, provider_error
         entered = True
         if observation is not None:
-            observation.enter_adapter(kwargs.get("context"), kwargs.get("tools"))
+            observation.enter_adapter(kwargs.get("context"), kwargs.get("tools"), observed_context)
             if guarded := kwargs.get("guarded_attempt"):
                 kwargs["guarded_attempt"] = replace(guarded, observation=observation)
         try:
