@@ -181,3 +181,87 @@ async def test_an_earlier_pool_dispatch_fences_a_later_definitive_error(native):
         await llm.chat("Original.", context_recovery=ContextRecovery())
     assert not isinstance(failed.value, ContextRequestRejected)
     assert [req["model"] for req in sent] == ["kimi-fixture", "deepseek-fixture"]
+
+
+@pytest.mark.parametrize("destination_window", [4096, 8192, 32768])
+async def test_authorized_route_requires_a_larger_prepared_window(
+    native, monkeypatch, destination_window
+):
+    llm, sent, failures = native
+    monkeypatch.setattr(
+        MemoryManager,
+        "_get_precise_context_length",
+        AsyncMock(
+            side_effect=lambda provider, model: (
+                8192 if model == "kimi-fixture" else destination_window
+            ),
+        ),
+    )
+    failures.append((400, "context_length_exceeded"))
+    with pytest.raises(ContextRequestRejected) as rejected:
+        await llm.chat(
+            "Keep this exact input.", target="kimi:kimi-fixture", context_recovery=ContextRecovery()
+        )
+    target = llm.preview_context_retry_target("deepseek:deepseek-fixture").spec()
+    retry = ContextRecovery(retry_after=rejected.value.receipt, target=target)
+    if destination_window <= 8192:
+        with pytest.raises(ContextRetryRefused, match="no larger usable"):
+            await llm.chat("Keep this exact input.", context_recovery=retry)
+        assert len(sent) == 1
+    else:
+        assert await llm.chat("Keep this exact input.", context_recovery=retry) == "Done."
+        assert [req["model"] for req in sent] == ["kimi-fixture", "deepseek-fixture"]
+        assert sent[0]["messages"] == sent[1]["messages"]
+        assert (
+            await llm.chat("Follow up.", context_recovery=ContextRecovery(target=target)) == "Done."
+        )
+        assert sent[-1]["model"] == "deepseek-fixture"
+
+
+async def test_bound_route_cannot_drop_a_current_inline_image(native):
+    llm, sent, _ = native
+    target = llm.preview_context_retry_target("deepseek:deepseek-fixture").spec()
+    image = Message(
+        role="user",
+        content="Diagram",
+        metadata={"inline_images": [{"url": "https://offline.invalid/one"}]},
+    )
+    with pytest.raises(ContextRetryRefused, match="would omit prepared media"):
+        await llm.chat(
+            "Describe this diagram.",
+            extra_messages=[image],
+            context_recovery=ContextRecovery(target=target),
+        )
+    assert sent == []
+
+
+async def test_bound_route_keeps_the_inline_image_and_its_caption(native):
+    llm, sent, _ = native
+    target = llm.preview_context_retry_target("kimi:kimi-fixture").spec()
+    image = Message(
+        role="user",
+        content="Diagram",
+        metadata={"inline_images": [{"url": "https://offline.invalid/one"}]},
+    )
+    assert (
+        await llm.chat(
+            "Describe this diagram.",
+            extra_messages=[image],
+            context_recovery=ContextRecovery(target=target),
+        )
+        == "Done."
+    )
+    [request] = sent
+    assert request["messages"][0]["content"] == [
+        {"type": "image_url", "image_url": {"url": "https://offline.invalid/one"}},
+        {"type": "text", "text": "Diagram"},
+    ]
+
+
+async def test_bound_route_cannot_truncate_the_current_query(native, monkeypatch):
+    llm, sent, _ = native
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=1024))
+    target = llm.preview_context_retry_target("deepseek:deepseek-fixture").spec()
+    with pytest.raises(ContextRetryRefused, match="truncate the current query|exceeds.*budget"):
+        await llm.chat("retain " * 5000, context_recovery=ContextRecovery(target=target))
+    assert sent == []

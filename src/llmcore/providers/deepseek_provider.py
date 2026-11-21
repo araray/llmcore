@@ -661,7 +661,7 @@ class DeepSeekProvider(BaseProvider):
         if self.responses_api == "always":
             if guarded_attempt is not None:
                 raise SpendError("Guarded transport requires the chat completions API")
-            if context_recovery and context_recovery.policy.retry_after:
+            if context_recovery and (context_recovery.policy.retry_after or context_recovery.policy.target):
                 raise ContextRetryRefused("The context retry requires the native chat completions API")
             return await self._responses_completion(
                 context, model_name, stream=stream, tools=tools, tool_choice=tool_choice,

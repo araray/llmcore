@@ -32,7 +32,7 @@ from typing import (
 from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
 from .context.guidance import validate_request_guidance
 from .context.history_handoff import HistoryHandoff, resolve_history_handoff
-from .context.recovery import ContextRecovery, ContextRequestRejected
+from .context.recovery import ContextRecovery, ContextRequestRejected, ContextRetryRefused, verify_recovery_input
 from .context.tool_feedback import reconcile_feedback, response_tool_calls
 from .embedding.manager import EmbeddingManager
 from .exceptions import (
@@ -1531,8 +1531,9 @@ class LLMCore:
             request_guidance: User-role guidance prepended only to the prepared
                 query. It is required on every route and stays out of saved messages.
             context_recovery: Opt in to a native context rejection receipt.
-                An optional prior receipt pins the retry to its configured route
-                and rejects input that has not shrunk before SDK dispatch.
+                A prior receipt permits a smaller retry on the original route.
+                A canonical configured recovery target enables the larger-window
+                path and pins any bound follow-up calls to that route.
             spend_guard: Atomically admit each non-streaming text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
                 implements guarded transport. Unconfirmed usage retains its allocation.
@@ -1581,10 +1582,21 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        bound_recovery = context_recovery.target if isinstance(context_recovery, ContextRecovery) else None
         if context_recovery is not None:
             if not isinstance(context_recovery, ContextRecovery) or stream or spend_guard is not None:
                 raise ValueError("Context recovery requires an unguarded non-streaming chat")
-            if prior := context_recovery.retry_after:
+            if bound_recovery:
+                if enable_rag or native_search:
+                    raise ContextRetryRefused("A bound context recovery call requires caller-provided inputs")
+                try:
+                    selected = self.preview_context_retry_target(bound_recovery)
+                except (ValueError, ConfigError) as exc:
+                    raise ContextRetryRefused("The authorized context recovery route is unavailable") from exc
+                if selected.spec() != bound_recovery:
+                    raise ContextRetryRefused("The authorized context recovery route changed")
+                target, model_name = bound_recovery, selected.model
+            elif prior := context_recovery.retry_after:
                 target = Target(provider=prior.provider, instance=prior.instance, model=prior.model).spec()
                 model_name = prior.model
         if request_schedule is not None and stream:
@@ -1618,11 +1630,16 @@ class LLMCore:
             )
 
         if routing_plan is not None and routing_plan.chosen is not None:
-            active_provider = self._provider_manager.resolve_target(
-                routing_plan.chosen,
-                autoprovision=routing_settings.autoprovision,
-                cache=routing_settings.autoprovision_cache,
-            )
+            try:
+                active_provider = self._provider_manager.resolve_target(
+                    routing_plan.chosen,
+                    autoprovision=routing_settings.autoprovision and not bound_recovery,
+                    cache=routing_settings.autoprovision_cache,
+                )
+            except ConfigError as exc:
+                if bound_recovery:
+                    raise ContextRetryRefused("The authorized context recovery route is unavailable") from exc
+                raise
             actual_model = (
                 model_name or routing_plan.chosen.model or active_provider.default_model
             )
@@ -1633,6 +1650,10 @@ class LLMCore:
         chosen = routing_plan.chosen if routing_plan else None
         preferred = (chosen.instance or chosen.provider) if chosen else provider_name
         active_instance = self._provider_manager.configured_name(active_provider, preferred)
+        if bound_recovery and Target(
+            provider=adapter_name(active_provider), instance=active_instance, model=actual_model,
+        ).spec() != bound_recovery:
+            raise ContextRetryRefused("The authorized context recovery route changed")
 
         # Routing parameters sit *under* an explicit keyword argument, so a
         # caller's own value always wins (spec 6.1).
@@ -1698,11 +1719,16 @@ class LLMCore:
             chat_session.updated_at = datetime.now(UTC)
 
         # Add user message to session with metadata
-        chat_session.add_message(message, Role.USER, metadata=user_message_metadata)
+        current_query = chat_session.add_message(message, Role.USER, metadata=user_message_metadata)
 
+        local_limit = guarded_attempt.quote.input_limit if guarded_attempt else None
+        if bound_recovery:
+            local_limit = await self._memory_manager._get_precise_context_length(active_provider, actual_model)
+            if type(local_limit) is not int or local_limit <= 0:
+                raise ContextRetryRefused("The authorized route has no usable context window")
         tool_schema_tokens = (
             estimate_tool_schema_tokens(tools, model=actual_model, counter=EstimateCounter())
-            if guarded_attempt else estimate_tool_schema_tokens(tools, model=actual_model)
+            if local_limit is not None else estimate_tool_schema_tokens(tools, model=actual_model)
         )
 
         # Prepare context (includes history, RAG, context management).
@@ -1735,7 +1761,7 @@ class LLMCore:
                 prompt_template_values=prompt_template_values,
                 tool_schema_tokens=tool_schema_tokens,
                 **preparation_options,
-                **({"local_context_limit": guarded_attempt.quote.input_limit} if guarded_attempt else {}),
+                **({"local_context_limit": local_limit} if local_limit is not None else {}),
             )
         except RequiredContextOverflow as error:
             if not pooled:
@@ -1787,6 +1813,13 @@ class LLMCore:
         context_details.reserved_response_tokens = budget.reserved_output_tokens
         context_details.safety_margin_tokens = budget.safety_margin_tokens
         context_details.available_context_tokens = budget.prompt_tokens_available
+        if bound_recovery:
+            required = [m for m in chat_session.messages if m.role == Role.SYSTEM]
+            required.extend(m for m in extra_messages or () if m.role in (Role.USER, Role.TOOL))
+            query_text = f"{request_guidance}\n\n{message}" if request_guidance else message
+            verify_recovery_input(context_payload, current_query.id, query_text, required)
+            if context_details.final_token_count > budget.prompt_tokens_available:
+                raise ContextRetryRefused("The prepared input exceeds the authorized route's budget")
 
         # F9 dependency: provider-native web-search routing. Additive and
         # conservative — only forwarded to providers that expose a native search
@@ -1946,6 +1979,17 @@ class LLMCore:
             self._quote_chat_request(provider, requested.model, guarded_output_tokens)
         return Target(provider=adapter_name(provider), model=requested.model,
                       instance=self._provider_manager.configured_name(provider, instance))
+
+    def preview_context_retry_target(self, target: str) -> Target:
+        """Resolve an already configured native Chat Completions recovery target."""
+        selected = self.preview_chat_target(target)
+        provider = self._provider_manager.resolve_target(selected, autoprovision=False)
+        if (
+            not selected.instance or "context_recovery" not in inspect.signature(provider.chat_completion).parameters
+            or getattr(provider, "responses_api", None) == "always"
+        ):
+            raise ConfigError("The context recovery route must support native Chat Completions")
+        return selected
 
     def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int) -> SpendQuote:
         name = provider.get_name()

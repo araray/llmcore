@@ -35,12 +35,19 @@ async def call_provider(
     if context_recovery is not None:
         native = instance and "context_recovery" in inspect.signature(method).parameters
         if native:
+            media = tuple(
+                (index, message)
+                for index, message in enumerate(kwargs["context"])
+                if any(value for key, value in message.metadata.items()
+                       if key.startswith("inline_") or key == "content_parts")
+            ) if context_recovery.target else ()
             kwargs["context_recovery"] = ContextRecoveryDispatch(
                 context_recovery, adapter_name(provider), instance, model,
                 observed_context.max_tokens_for_model,
                 (observed_context.reserved_response_tokens or 0) + (observed_context.safety_margin_tokens or 0),
+                media,
             )
-        elif context_recovery.retry_after:
+        elif context_recovery.retry_after or context_recovery.target:
             raise ContextRetryRefused("The rejected route can no longer supply native retry evidence")
     if schedule is None and observations is None:
         return await method(model=model, **kwargs)
