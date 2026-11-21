@@ -1674,6 +1674,9 @@ class LLMCore:
         )
 
         # Prepare context (includes history, RAG, context management)
+        preparation_options = (
+            {"observe_preparation": True} if attempt_observer is not None and attempt_context is not None else {}
+        )
         context_details = await self._memory_manager.prepare_context(
             session=chat_session,
             provider_name=active_instance or active_provider.get_name(),
@@ -1686,6 +1689,7 @@ class LLMCore:
             explicitly_staged_items=explicitly_staged_items,
             prompt_template_values=prompt_template_values,
             tool_schema_tokens=tool_schema_tokens,
+            **preparation_options,
             **({"local_context_limit": guarded_attempt.quote.input_limit} if guarded_attempt else {}),
         )
         context_payload = context_details.prepared_messages
@@ -1783,6 +1787,7 @@ class LLMCore:
                 explicitly_staged_items=explicitly_staged_items,
                 prompt_template_values=prompt_template_values,
                 tool_schema_tokens=tool_schema_tokens,
+                **preparation_options,
             )
         else:
             response_data = await call_provider(

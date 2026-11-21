@@ -10,11 +10,26 @@ payload exceeds the model's token limit.
 """
 
 import logging
+from collections import Counter
 from typing import Any
 
 from ..context.budgeting import build_context_budget
-from ..context.messages import sanitize_tool_message_pairs
-from ..models import ChatSession, ContextItem, ContextItemType, ContextPreparationDetails, Message
+from ..context.messages import (
+    ToolPairRepair,
+    is_native_tool_message,
+    sanitize_tool_message_pairs,
+    tool_exchange_spans,
+)
+from ..models import (
+    ChatSession,
+    ContextItem,
+    ContextItemType,
+    ContextPreparationDetails,
+    ContextPreparationEvidence,
+    Message,
+    PreparationAction,
+    PreparationSource,
+)
 from ..models import Role as LLMCoreRole
 from ..tokens import MessageTokenCounter
 
@@ -31,6 +46,9 @@ async def build_context_payload(
     explicitly_staged_items: list[Message | ContextItem] | None = None,
     message_inclusion_map: dict[str, bool] | None = None,
     final_user_query_content: str = "",
+    *,
+    observe_preparation: bool = False,
+    rendered_retrieval: bool = False,
 ) -> ContextPreparationDetails:
     """
     Assembles and truncates the context payload, returning detailed information.
@@ -78,6 +96,25 @@ async def build_context_payload(
     all_categories = set(inclusion_priority) | set(truncation_priority)
     components: dict[str, list[Message]] = {cat: [] for cat in all_categories}
     component_tokens: dict[str, int] = dict.fromkeys(all_categories, 0)
+    retrieval_items: set[int] = set()
+    changes: Counter[tuple[PreparationAction, PreparationSource]] = Counter()
+
+    def source(category: str, message: Message) -> PreparationSource:
+        if category == "system_history":
+            return "system"
+        if category == "history_chat":
+            return "tool_exchange" if is_native_tool_message(message) else "history"
+        if category == "final_user_query":
+            return "retrieval_query" if rendered_retrieval else "query"
+        if id(message) in retrieval_items:
+            return "retrieval"
+        return "staged" if category == "explicitly_staged" else "active_item"
+
+    def observe_item(category: str, item: ContextItem, message: Message) -> None:
+        if item.type in (ContextItemType.RAG_SNIPPET, ContextItemType.PRESET_RAG_CONTENT):
+            retrieval_items.add(id(message))
+        if item.is_truncated and category in inclusion_priority:
+            changes["item_clipped", source(category, message)] += 1
 
     # 1. Gather and Prepare All Potential Components
     # System messages from session history
@@ -98,6 +135,8 @@ async def build_context_payload(
             component_tokens["explicitly_staged"] += formatted_msg.tokens or 0
             if "explicitly_staged" in inclusion_priority and isinstance(item, ContextItem):
                 truncation_applied |= item.is_truncated
+            if observe_preparation and isinstance(item, ContextItem):
+                observe_item("explicitly_staged", item, formatted_msg)
 
     # Active user items from session pool
     if active_context_item_ids and session.context_items:
@@ -111,6 +150,8 @@ async def build_context_payload(
                 component_tokens["user_items_active"] += formatted_msg.tokens or 0
                 if "user_items_active" in inclusion_priority:
                     truncation_applied |= item.is_truncated
+                if observe_preparation:
+                    observe_item("user_items_active", item, formatted_msg)
 
     # Final User Query
     last_user_message_obj = next(
@@ -136,9 +177,14 @@ async def build_context_payload(
         and (not last_user_message_obj or msg.id != last_user_message_obj.id)
     ]
     if message_inclusion_map:
-        history_messages = [
-            msg for msg in history_messages if message_inclusion_map.get(msg.id, True)
-        ]
+        included_history = []
+        for start, end in tool_exchange_spans(history_messages):
+            unit = history_messages[start:end]
+            if all(message_inclusion_map.get(message.id, True) for message in unit):
+                included_history.extend(unit)
+            elif observe_preparation and "history_chat" in inclusion_priority:
+                changes.update(("history_policy", source("history_chat", message)) for message in unit)
+        history_messages = included_history
 
     tokens_for_non_history = sum(
         component_tokens.get(cat, 0) for cat in inclusion_priority if cat != "history_chat"
@@ -154,16 +200,16 @@ async def build_context_payload(
     if omitted_history > 0 and "history_chat" in inclusion_priority:
         truncation_actions["details"].append(f"History selection omitted {omitted_history} message(s).")
         truncation_applied = True
+        if observe_preparation:
+            retained = Counter(map(id, built_history))
+            for message in history_messages:
+                identifier = id(message)
+                if retained[identifier]:
+                    retained[identifier] -= 1
+                else:
+                    changes["history_budget", source("history_chat", message)] += 1
 
-    # 3. Assemble Final Payload (Pre-truncation)
-    final_payload_messages: list[Message] = []
-    current_tokens = 0
-    for category in inclusion_priority:
-        for msg in components[category]:
-            final_payload_messages.append(msg)
-            current_tokens += msg.tokens or 0
-
-    # 4. Truncation if Over Budget
+    current_tokens = sum(component_tokens[category] for category in inclusion_priority)
     if current_tokens > available_tokens_for_prompt:
         logger.info(
             "Context over budget (%s/%s). Applying truncation.",
@@ -173,38 +219,53 @@ async def build_context_payload(
         for category_to_truncate in truncation_priority:
             if current_tokens <= available_tokens_for_prompt:
                 break
-
+            occurrences = inclusion_priority.count(category_to_truncate)
+            if not occurrences:
+                continue
             tokens_to_free = current_tokens - available_tokens_for_prompt
-            original_count = len(components[category_to_truncate])
+            original = components[category_to_truncate]
             truncated_list, freed_tokens = _truncate_message_list_from_start(
-                components[category_to_truncate], tokens_to_free
+                original, (tokens_to_free + occurrences - 1) // occurrences,
             )
 
             if freed_tokens > 0:
-                removed_count = original_count - len(truncated_list)
+                removed_count = len(original) - len(truncated_list)
                 truncation_actions["details"].append(
                     f"Truncated '{category_to_truncate}': removed "
                     f"{removed_count} item(s), freed {freed_tokens} tokens."
                 )
                 components[category_to_truncate] = truncated_list
-                current_tokens -= freed_tokens
-                truncation_applied |= category_to_truncate in inclusion_priority
+                current_tokens -= freed_tokens * occurrences
+                truncation_applied = True
+                if observe_preparation:
+                    for message in original[:removed_count]:
+                        changes["late_budget", source(category_to_truncate, message)] += occurrences
 
-        # Re-assemble final payload after truncation
-        final_payload_messages = []
-        current_tokens = 0
-        for category in inclusion_priority:
-            for msg in components[category]:
-                final_payload_messages.append(msg)
-                current_tokens += msg.tokens or 0
+    assembled = [message for category in inclusion_priority for message in components[category]]
+    sources = [
+        source(category, message) for category in inclusion_priority for message in components[category]
+    ] if observe_preparation else []
+    removed_positions: set[int] = set()
+    request_repaired = False
 
-    sanitized_payload_messages = sanitize_tool_message_pairs(final_payload_messages)
-    if len(sanitized_payload_messages) != len(final_payload_messages):
+    def record_repair(index: int, action: ToolPairRepair) -> None:
+        nonlocal request_repaired
+        if action == "orphan_result":
+            removed_positions.add(index)
+        else:
+            request_repaired = True
+        if observe_preparation:
+            changes[action, sources[index]] += 1
+
+    final_payload_messages = sanitize_tool_message_pairs(assembled, on_repair=record_repair)
+    if removed_positions:
         truncation_actions["details"].append(
             "Removed orphan tool result message(s) after context pruning."
         )
         truncation_applied = True
-    final_payload_messages = sanitized_payload_messages
+    if request_repaired:
+        truncation_actions["details"].append("Repaired dangling tool declarations after context pruning.")
+        truncation_applied = True
     current_tokens = sum(msg.tokens or 0 for msg in final_payload_messages)
 
     # Final check
@@ -219,6 +280,13 @@ async def build_context_payload(
         # For now, we'll let the caller handle the oversized payload.
 
     final_token_count = await provider.count_message_tokens(final_payload_messages, target_model)
+    evidence = None
+    if observe_preparation:
+        evidence = ContextPreparationEvidence(
+            sources=tuple(label for index, label in enumerate(sources) if index not in removed_positions),
+            changes=tuple((action, label, count) for (action, label), count in sorted(changes.items())),
+        )
+        evidence._message_objects = tuple(map(id, final_payload_messages))
 
     return ContextPreparationDetails(
         prepared_messages=final_payload_messages,
@@ -230,6 +298,7 @@ async def build_context_payload(
         available_context_tokens=budget.prompt_tokens_available,
         truncation_actions_taken=truncation_actions,
         context_truncation_applied=truncation_applied,
+        **({"preparation_evidence": evidence} if evidence is not None else {}),
     )
 
 
@@ -294,60 +363,55 @@ async def _build_history_messages(
         if msg.tokens is None:
             msg.tokens = await provider.count_message_tokens([msg], target_model)
 
-    selected_history: list[Message] = []
+    units = [
+        (start, end, sum(message.tokens or 0 for message in history_messages[start:end]))
+        for start, end in tool_exchange_spans(history_messages)
+    ]
+    selected: set[int] = set()
     current_tokens = 0
-
-    # Prioritize N most recent user messages and their preceding assistant responses
-    retained_for_now: list[Message] = []
-    tokens_for_retained = 0
     num_user_retained = 0
 
-    for i in range(len(history_messages) - 1, -1, -1):
-        msg = history_messages[i]
-        msg_tokens = msg.tokens or 0
-
-        if tokens_for_retained + msg_tokens <= budget:
-            retained_for_now.insert(0, msg)
-            tokens_for_retained += msg_tokens
-            if msg.role == LLMCoreRole.USER:
-                num_user_retained += 1
-                if user_retained_count > 0 and num_user_retained >= user_retained_count:
-                    break
-        else:
+    # Select complete units, then render them in original transcript order.
+    for index in range(len(units) - 1, -1, -1):
+        start, _, tokens = units[index]
+        if current_tokens + tokens > budget:
             break
-
-    selected_history.extend(retained_for_now)
-    current_tokens = tokens_for_retained
-
-    # Backfill with older messages if budget allows
-    remaining_budget = budget - current_tokens
-    if remaining_budget > 0:
-        ids_in_selected = {m.id for m in selected_history}
-        older_candidates = [msg for msg in history_messages if msg.id not in ids_in_selected]
-        older_candidates.sort(key=lambda m: m.timestamp, reverse=True)
-
-        backfill_history: list[Message] = []
-        tokens_for_backfill = 0
-        for msg in older_candidates:
-            msg_tokens = msg.tokens or 0
-            if tokens_for_backfill + msg_tokens <= remaining_budget:
-                backfill_history.insert(0, msg)
-                tokens_for_backfill += msg_tokens
-            else:
+        selected.add(index)
+        current_tokens += tokens
+        if history_messages[start].role == LLMCoreRole.USER:
+            num_user_retained += 1
+            if user_retained_count > 0 and num_user_retained >= user_retained_count:
                 break
-        selected_history = backfill_history + selected_history
-        current_tokens += tokens_for_backfill
 
+    if current_tokens < budget:
+        candidates = sorted(
+            (index for index in range(len(units)) if index not in selected),
+            key=lambda index: history_messages[units[index][1] - 1].timestamp,
+            reverse=True,
+        )
+        for index in candidates:
+            _, _, tokens = units[index]
+            if current_tokens + tokens > budget:
+                break
+            current_tokens += tokens
+            selected.add(index)
+
+    selected_history = []
+    for index in sorted(selected):
+        start, end, _ = units[index]
+        selected_history.extend(history_messages[start:end])
     return selected_history, current_tokens
 
 
 def _truncate_message_list_from_start(
     messages: list[Message], tokens_to_free: int
 ) -> tuple[list[Message], int]:
-    """Removes messages from the beginning of a list to free up tokens."""
+    """Evict whole native exchanges from the beginning of a component."""
     freed_so_far = 0
-    truncated_list = list(messages)
-    while freed_so_far < tokens_to_free and truncated_list:
-        msg_to_remove = truncated_list.pop(0)
-        freed_so_far += msg_to_remove.tokens or 0
-    return truncated_list, freed_so_far
+    cut = 0
+    for start, end in tool_exchange_spans(messages):
+        if freed_so_far >= tokens_to_free:
+            break
+        cut = end
+        freed_so_far += sum(message.tokens or 0 for message in messages[start:end])
+    return messages[cut:], freed_so_far

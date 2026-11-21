@@ -238,6 +238,7 @@ class MemoryManager:
         prompt_template_values: dict[str, str] | None = None,
         tool_schema_tokens: int = 0,
         local_context_limit: int | None = None,
+        observe_preparation: bool = False,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -311,6 +312,8 @@ class MemoryManager:
             explicitly_staged_items=explicitly_staged_items,
             message_inclusion_map=message_inclusion_map,
             final_user_query_content=final_user_query_content,
+            observe_preparation=observe_preparation,
+            rendered_retrieval=bool(rag_documents_used),
         )
 
         # Augment details with RAG info

@@ -53,6 +53,13 @@ class ToolShape:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparationShape:
+    source_counts: tuple[tuple[str, int], ...]
+    positions: tuple[str, ...]
+    changes: tuple[tuple[str, str, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ContextManifest:
     messages_total: int | None
     tools_total: int | None
@@ -62,6 +69,7 @@ class ContextManifest:
     tools_omitted: tuple[int, int] | None
     estimated_budget: tuple[tuple[str, int], ...]
     truncation_observed: bool | None
+    preparation: PreparationShape | None = None
 
 
 def _selection(items, cap):
@@ -219,6 +227,7 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
     tool_count, tool_indices, omitted_tools = _selection(tools, MAX_TOOLS)
     budget = ()
     truncation = None
+    preparation = None
     if isinstance(details, ContextPreparationDetails):
         budget = tuple(
             (name, value) for name in _BUDGET_FIELDS if name in details.model_fields_set
@@ -228,8 +237,19 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
             truncation = details.context_truncation_applied
         elif "truncation_actions_taken" in details.model_fields_set:
             truncation = bool(details.truncation_actions_taken.get("details"))
+        evidence = details.preparation_evidence
+        if (
+            evidence is not None and context is details.prepared_messages
+            and len(evidence.sources) == message_count
+            and evidence._message_objects == tuple(map(id, context))
+        ):
+            preparation = PreparationShape(
+                tuple(sorted(Counter(evidence.sources).items())),
+                tuple(evidence.sources[index] for index in message_indices),
+                evidence.changes,
+            )
     return ContextManifest(
         message_count, tool_count, _messages(context, message_indices, hashes),
         _tools(tools, tool_indices, hashes, policy.public_tool_names),
-        omitted_messages, omitted_tools, budget, truncation,
+        omitted_messages, omitted_tools, budget, truncation, preparation,
     )

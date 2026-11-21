@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from copy import copy
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 T = TypeVar("T")
+ToolPairRepair = Literal["orphan_result", "request_repaired"]
 
 
-def sanitize_tool_message_pairs(messages: Sequence[T]) -> list[T]:
+def sanitize_tool_message_pairs(
+    messages: Sequence[T],
+    *,
+    on_repair: Callable[[int, ToolPairRepair], None] | None = None,
+) -> list[T]:
     """Remove or repair invalid tool-call history after context pruning.
 
     Provider-native tool calling generally requires each retained assistant
@@ -22,9 +27,12 @@ def sanitize_tool_message_pairs(messages: Sequence[T]) -> list[T]:
     sanitized: list[T] = []
     index = 0
     while index < len(messages):
+        request_index = index
         request = messages[index]
         index += 1
         if _is_tool_result_message(request):
+            if on_repair is not None:
+                on_repair(request_index, "orphan_result")
             continue
         calls = _tool_calls_from_message(request)
         if not calls:
@@ -32,6 +40,8 @@ def sanitize_tool_message_pairs(messages: Sequence[T]) -> list[T]:
             continue
         if _normalized_role(request) not in (None, "assistant"):
             sanitized.append(_without_tool_calls(request))
+            if on_repair is not None:
+                on_repair(request_index, "request_repaired")
             continue
 
         # A wire ID belongs to this assistant's immediately following result group.
@@ -42,11 +52,13 @@ def sanitize_tool_message_pairs(messages: Sequence[T]) -> list[T]:
         matched = set()
         while index < len(messages) and _is_tool_result_message(messages[index]):
             reply = messages[index]
-            index += 1
             call_id = _string_field(reply, "tool_call_id", "call_id", "id")
             if call_id and expected[call_id] == 1 and call_id not in matched:
                 matched.add(call_id)
                 replies.append(reply)
+            elif on_repair is not None:
+                on_repair(index, "orphan_result")
+            index += 1
 
         retained = [call for call, call_id in zip(calls, ids, strict=True) if call_id in matched]
         if len(retained) == len(calls):
@@ -55,9 +67,28 @@ def sanitize_tool_message_pairs(messages: Sequence[T]) -> list[T]:
             sanitized.append(_with_tool_calls(request, retained))
         else:
             sanitized.append(_without_tool_calls(request))
+        if len(retained) < len(calls) and on_repair is not None:
+            on_repair(request_index, "request_repaired")
         sanitized.extend(replies)
 
     return sanitized
+
+
+def tool_exchange_spans(messages: Sequence[Any]) -> Iterator[tuple[int, int]]:
+    """Yield budget units in transcript order, including complete native groups."""
+    start = 0
+    while start < len(messages):
+        end = start + 1
+        request = messages[start]
+        if _normalized_role(request) in (None, "assistant") and _tool_calls_from_message(request):
+            while end < len(messages) and _is_tool_result_message(messages[end]):
+                end += 1
+        yield start, end
+        start = end
+
+
+def is_native_tool_message(message: Any) -> bool:
+    return _is_tool_result_message(message) or bool(_tool_calls_from_message(message))
 
 
 def _with_tool_calls(message: T, tool_calls: list[Any]) -> T:

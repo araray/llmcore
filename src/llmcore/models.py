@@ -14,12 +14,13 @@ to eliminate deprecation warnings.
 import uuid
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     field_serializer,
     field_validator,
     model_validator,
@@ -357,6 +358,23 @@ class ContextDocument(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 
 
+PreparationSource = Literal[
+    "system", "history", "tool_exchange", "staged", "active_item", "retrieval", "query", "retrieval_query",
+]
+PreparationAction = Literal[
+    "history_policy", "history_budget", "late_budget", "item_clipped", "orphan_result", "request_repaired",
+]
+
+
+class ContextPreparationEvidence(BaseModel):
+    """Content-free evidence from one assembly of a provider input."""
+
+    model_config = ConfigDict(frozen=True)
+    sources: tuple[PreparationSource, ...]
+    changes: tuple[tuple[PreparationAction, PreparationSource, int], ...]
+    _message_objects: tuple[int, ...] = PrivateAttr(default=())
+
+
 class ContextPreparationDetails(BaseModel):
     """
     Detailed information about how context was prepared for an LLM interaction.
@@ -402,6 +420,7 @@ class ContextPreparationDetails(BaseModel):
     truncation_actions_taken: dict[str, Any] = Field(
         default_factory=dict, description="Details of any truncation operations performed"
     )
+    preparation_evidence: ContextPreparationEvidence | None = None
 
     # === Provider and Model Information (NEW) ===
     provider: str = Field(

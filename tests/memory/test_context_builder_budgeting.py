@@ -7,7 +7,8 @@ from typing import Any
 import pytest
 
 from llmcore.memory.context_builder import build_context_payload
-from llmcore.models import ChatSession, Message, Role
+from llmcore.models import ChatSession, ContextItem, Message, Role
+from llmcore.routing.context_manifest import AttemptContextPolicy, capture_context
 
 
 class FixedTokenProvider:
@@ -115,3 +116,87 @@ async def test_context_builder_removes_orphan_tool_results_after_pruning() -> No
     assert tool_result_ids == ["call-1"]
     assert details.context_truncation_applied
     assert any("orphan tool result" in item for item in details.truncation_actions_taken["details"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget, exclude, reasons", [
+    (40, False, ()),
+    (39, False, (("history_budget", "tool_exchange", 3),)),
+    (40, True, (("history_policy", "tool_exchange", 3),)),
+])
+async def test_budget_and_selection_preserve_native_tool_sets(budget, exclude, reasons) -> None:
+    request = Message(role=Role.ASSISTANT, content="Looking.", tokens=10, tool_calls=[
+        {"id": call, "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        for call in ("first", "second")
+    ])
+    first, second = (Message(role=Role.TOOL, content="read", tokens=10, tool_call_id=call)
+                     for call in ("first", "second"))
+    query = Message(role=Role.USER, content="continue")
+    details = await build_context_payload(
+        session=ChatSession(messages=[request, first, second, query]),
+        provider=FixedTokenProvider(),  # type: ignore[arg-type]
+        target_model="fixture",
+        max_model_tokens=budget,
+        config={"reserved_response_tokens": 0, "inclusion_priority_order": ["history_chat", "final_user_query"]},
+        message_inclusion_map={first.id: False} if exclude else None,
+        final_user_query_content=query.content,
+        observe_preparation=True,
+    )
+    assert details.preparation_evidence is not None
+    assert details.preparation_evidence.changes == reasons
+    assert details.context_truncation_applied is (budget == 39)
+    assert details.prepared_messages[:-1] == ([] if reasons else [request, first, second])
+
+
+@pytest.mark.asyncio
+async def test_capture_binds_sources_to_the_exact_normalized_input() -> None:
+    system = Message(role="system", content="instructions", tokens=5)
+    staged = Message(role="user", content="large staged input", tokens=20)
+    retrieved = ContextItem(type="rag_snippet", content="private document body", source_id="private repo path")
+    details = await build_context_payload(
+        session=ChatSession(messages=[system, Message(role="user", content="query")]),
+        provider=FixedTokenProvider(),  # type: ignore[arg-type]
+        target_model="fixture",
+        max_model_tokens=25,
+        config={
+            "reserved_response_tokens": 0,
+            "max_chars_per_user_item": 6,
+            "inclusion_priority_order": ["system_history", "explicitly_staged", "history_chat", "final_user_query"],
+            "truncation_priority_order": ["explicitly_staged"],
+        },
+        explicitly_staged_items=[staged, retrieved],
+        final_user_query_content="retrieval-backed query",
+        observe_preparation=True,
+        rendered_retrieval=True,
+    )
+    key = AttemptContextPolicy(b"x" * 32)
+    manifest = capture_context(key, details.prepared_messages, None, details)
+    assert manifest.preparation is not None
+    assert manifest.preparation.positions == ("system", "retrieval", "retrieval_query")
+    assert dict(manifest.preparation.source_counts) == {"system": 1, "retrieval": 1, "retrieval_query": 1}
+    assert manifest.preparation.changes == (("item_clipped", "retrieval", 1), ("late_budget", "staged", 1))
+    assert "private" not in repr(manifest) and "_message_objects" not in details.model_dump()["preparation_evidence"]
+    details.prepared_messages.reverse()
+    assert capture_context(key, details.prepared_messages, None, details).preparation is None
+
+
+@pytest.mark.asyncio
+async def test_same_length_native_repair_retains_source_and_records_pruning() -> None:
+    request = Message(role="assistant", content="keep the text", tool_calls=[
+        {"id": "unmatched", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+    ])
+    details = await build_context_payload(
+        session=ChatSession(messages=[request, Message(role="user", content="query")]),
+        provider=FixedTokenProvider(),  # type: ignore[arg-type]
+        target_model="fixture",
+        max_model_tokens=80,
+        config={"reserved_response_tokens": 0, "inclusion_priority_order": ["history_chat", "final_user_query"]},
+        final_user_query_content="query",
+        observe_preparation=True,
+    )
+    assert details.context_truncation_applied
+    assert details.prepared_messages[0].content == "keep the text"
+    assert details.prepared_messages[0].tool_calls is None
+    assert details.preparation_evidence is not None
+    assert details.preparation_evidence.sources == ("tool_exchange", "query")
+    assert details.preparation_evidence.changes == (("request_repaired", "tool_exchange", 1),)
