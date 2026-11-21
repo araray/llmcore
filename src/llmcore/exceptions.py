@@ -245,6 +245,10 @@ class ProviderError(LLMCoreError):
         }
 
 
+class StreamCompletionUnconfirmed(LLMCoreError):
+    """A streamed chat ended without proof of one complete text response."""
+
+
 class SearchProviderError(LLMCoreError):
     """Raised for errors originating from a web/data **search** provider.
 

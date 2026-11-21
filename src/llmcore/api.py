@@ -16,7 +16,7 @@ import pathlib
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -75,7 +75,13 @@ from .search.models import (
     ScrapeResult,
     WebSearchResult,
 )
-from .sessions.completion import SavedChatCompletion, read_completion, seal_completion, validate_completion_key
+from .sessions.completion import (
+    SavedChatCompletion,
+    TextStreamEvidence,
+    read_completion,
+    seal_completion,
+    validate_completion_key,
+)
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
 from .storage.manager import StorageManager
@@ -244,6 +250,8 @@ class LLMCore:
     This pattern allows external engines to control RAG logic while leveraging
     LLMCore's provider abstraction, session management, and context handling.
     """
+
+    supports_saved_text_streams = True
 
     config: ConfyConfig
     _storage_manager: StorageManager
@@ -1535,7 +1543,8 @@ class LLMCore:
             request_guidance: User-role guidance prepended only to the prepared
                 query. It is required on every route and stays out of saved messages.
             session_input_pin: Require the saved session to match before routing.
-            completion_key: Save a verified buffered completion for this caller's attempt.
+            completion_key: Save a verified completion with this attempt on buffered chats
+                or on a supported text stream with a confirmed terminal frame.
             context_recovery: Opt in to a native context rejection receipt.
                 A prior receipt permits a smaller retry on the original route.
                 A canonical configured recovery target enables the larger-window
@@ -1591,10 +1600,11 @@ class LLMCore:
         if completion_key is not None:
             validate_completion_key(completion_key)
             if (
-                session_input_pin is None or stream or not save_session or spend_guard is not None
+                session_input_pin is None or not save_session or spend_guard is not None
                 or (tools and not retain_tool_requests)
+                or (stream and (tools or native_search))
             ):
-                raise ValueError("Saved completions require a pinned, persistent, unguarded buffered chat")
+                raise ValueError("Saved completions require a pinned, persistent, unguarded chat with retained tools")
         chat_session = None
         if session_input_pin is not None:
             if not isinstance(session_input_pin, SessionInputPin) or session_input_pin.session_id != session_id:
@@ -1911,6 +1921,12 @@ class LLMCore:
 
         # Handle response
         if stream:
+            stream_completion = (
+                (session_input_pin, completion_key)
+                if session_input_pin is not None and completion_key is not None
+                and active_provider.supports_stream_completion_receipts is True
+                and getattr(active_provider, "responses_api", None) != "always" else None
+            )
             return self._stream_response_wrapper_with_introspection(
                 response_data,
                 active_provider,
@@ -1919,6 +1935,7 @@ class LLMCore:
                 context_details,  # Pass context_details for post-stream update
                 actual_model,
                 observation=observations.latest if observations else None,
+                **({"completion": stream_completion, "instance": active_instance} if stream_completion else {}),
             )
         else:
             full_content = self._extract_full_content(response_data, active_provider)
@@ -2635,6 +2652,8 @@ class LLMCore:
         model: str,
         *,
         observation: ResolvedObservation | None = None,
+        completion: tuple[SessionInputPin, str] | None = None,
+        instance: str | None = None,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -2652,21 +2671,35 @@ class LLMCore:
             Text chunks from the LLM response
         """
         full_response = ""
+        evidence = TextStreamEvidence() if completion else None
+        finish_reason = None
+        stream_usage = None
         try:
             with observation.consume_stream() if observation is not None else nullcontext():
-                async for chunk in provider_stream:
-                    if observation is not None:
-                        observation.observe_chunk(chunk)
-                    text_delta = self._extract_delta_content(chunk, provider)
-                    if text_delta:
-                        full_response += text_delta
-                        yield text_delta
+                async with aclosing(provider_stream) if evidence is not None else nullcontext():
+                    async for chunk in provider_stream:
+                        if observation is not None:
+                            observation.observe_chunk(chunk)
+                        text_delta = self._extract_delta_content(chunk, provider)
+                        if evidence is not None:
+                            evidence.observe(chunk, text_delta)
+                            if counts := reported_token_counts(chunk):
+                                stream_usage = counts
+                        if text_delta:
+                            full_response += text_delta
+                            yield text_delta
+                if evidence is not None:
+                    finish_reason = evidence.require_terminal()
         finally:
-            if full_response:
-                # Update completion tokens after stream completes
-                completion_tokens = await self._count_completion_tokens(
-                    full_response, provider, model
-                )
+            if finish_reason is not None or (evidence is None and full_response):
+                if stream_usage is not None:
+                    context_details.prompt_tokens = stream_usage["prompt_tokens"]
+                    completion_tokens = stream_usage["completion_tokens"]
+                elif evidence is not None:
+                    # Commit the terminal reply without another provider request for a token estimate.
+                    completion_tokens = EstimateCounter().count(full_response)
+                else:
+                    completion_tokens = await self._count_completion_tokens(full_response, provider, model)
                 context_details.completion_tokens = completion_tokens
                 context_details.total_tokens = context_details.prompt_tokens + completion_tokens
 
@@ -2687,9 +2720,18 @@ class LLMCore:
                         assistant_metadata["rag_docs_count"] = (
                             context_details.rag_documents_retrieved
                         )
+                if evidence is not None:
+                    assistant_metadata["token_usage_source"] = "provider" if stream_usage is not None else "local_estimate"
+                    if instance:
+                        assistant_metadata["configured_instance"] = instance
+                    if evidence.reported_model:
+                        assistant_metadata["reported_model"] = evidence.reported_model
 
                 session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
                 if do_save:
+                    if completion is not None and finish_reason is not None:
+                        pin, key = completion
+                        seal_completion(session, pin, key, adapter_name(provider), stream_finish_reason=finish_reason)
                     await self._session_manager.save_session(session)
 
     def _extract_full_content(self, response_data: dict[str, Any], provider: BaseProvider) -> str:

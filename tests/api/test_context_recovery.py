@@ -15,7 +15,7 @@ from llmcore.context import (
     HistoryHandoff,
     history_handoff_digest,
 )
-from llmcore.exceptions import LLMCoreError, SessionInputChanged
+from llmcore.exceptions import LLMCoreError, ProviderError, SessionInputChanged, StreamCompletionUnconfirmed
 from llmcore.memory.manager import MemoryManager
 from llmcore.models import ChatSession, Message, Tool
 from llmcore.sessions import SessionInputPin
@@ -32,6 +32,7 @@ async def native(tmp_path, monkeypatch, request):
     requests = []
     failures = []
     responses = {httpx.Request: httpx.Response}
+    transports = {httpx.Request: (httpx.AsyncByteStream, httpx.RemoteProtocolError)}
 
     async def transport(_client, request):
         assert request.url.path == "/v1/chat/completions"
@@ -45,6 +46,35 @@ async def native(tmp_path, monkeypatch, request):
             return response(
                 status, json={"error": {"code": code, "message": "maximum context length"}}
             )
+        if payload.get("stream"):
+            scenario = payload["messages"][-1]["content"]
+            terminal = {"index": 0, "delta": {}, "finish_reason": "length" if scenario == "cap" else "stop"}
+            body = {"object": "chat.completion.chunk", "id": "stream-id", "created": 1, "model": payload["model"]}
+            text = {"index": 0, "delta": {"content": "Saved stream."}, "finish_reason": None}
+            if scenario == "finish-with-text":
+                text["finish_reason"] = "stop"
+            chunks = [{**body, "choices": [text]}] if scenario != "empty" else []
+            if scenario not in ("missing-finish", "finish-with-text"):
+                if scenario == "tool-finish":
+                    terminal["finish_reason"] = "tool_calls"
+                    terminal["delta"] = {"tool_calls": [{"index": 0, "id": "tool", "function": {"name": "read"}}]}
+                chunks.append({**body, "choices": [terminal]})
+            if scenario == "extra-text":
+                chunks.append({**body, "choices": [text]})
+            chunks.append({**body, "choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2,
+                                                              "total_tokens": 13}})
+            frames = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+            headers = {"Content-Type": "text/event-stream"}
+            if scenario == "transport-failure":
+                byte_stream, failure = transports[type(request)]
+
+                class InterruptedBody(byte_stream):
+                    async def __aiter__(self):
+                        yield frames.encode()
+                        raise failure("Scripted transport interruption after finish")
+
+                return response(200, stream=InterruptedBody(), headers=headers)
+            return response(200, content=frames + "data: [DONE]\n\n", headers=headers)
         return response(
             200,
             json={
@@ -85,6 +115,7 @@ async def native(tmp_path, monkeypatch, request):
         import httpx2
 
         responses[httpx2.Request] = httpx2.Response
+        transports[httpx2.Request] = (httpx2.AsyncByteStream, httpx2.RemoteProtocolError)
         monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", transport)
     monkeypatch.setattr(ProviderManager, "_load_configured_providers", configure)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
@@ -195,6 +226,81 @@ async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, 
     with pytest.raises(SessionInputChanged):
         await llm.get_saved_chat_completion(pin, key)
     completion.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("provider", "scenario", "reason"), [
+    ("deepseek", "complete", "stop"),
+    ("kimi", "cap", "length"),
+    ("deepseek", "empty", "stop"),
+    ("deepseek", "missing-finish", None),
+    ("kimi", "tool-finish", None),
+    ("kimi", "extra-text", None),
+])
+async def test_keyed_stream_requires_one_finished_text_choice(native, provider, scenario, reason):
+    llm, sent, _ = native
+    pin = await llm.get_session_input_pin("streamed")
+    key = "4" * 32
+    events = []
+    stream = await llm.chat(
+        scenario, stream=True, session_id="streamed", target=f"{provider}:{provider}-fixture",
+        completion_key=key, session_input_pin=pin, attempt_observer=events.append,
+    )
+    if reason is None:
+        with pytest.raises(StreamCompletionUnconfirmed):
+            async for _ in stream:
+                pass
+        assert await llm.get_saved_chat_completion(pin, key) is None
+        assert events[-1].outcome == "failed"
+    else:
+        text = "".join([part async for part in stream])
+        assert text == ("" if scenario == "empty" else "Saved stream.")
+        recovered = await llm.get_saved_chat_completion(pin, key)
+        assert recovered.stream_finish_reason == reason
+        assert recovered.assistant.content == text
+        assert recovered.usage.assistant_message_id == recovered.assistant.id
+        assert recovered.usage.reported_model == f"{provider}-fixture"
+        assert recovered.usage.configured_instance == provider
+        assert recovered.usage.prompt_tokens == 11 and recovered.usage.completion_tokens == 2
+        assert recovered.assistant.metadata["token_usage_source"] == "provider"
+        assert events[-1].outcome == "returned"
+    assert len(sent) == 1
+
+
+async def test_close_after_receiving_terminal_delta_does_not_publish_keyed_stream(native):
+    llm, _, _ = native
+    key = "5" * 32
+    pin = await llm.get_session_input_pin("close-early")
+    stream = await llm.chat(
+        "finish-with-text", stream=True, session_id="close-early", target="kimi:kimi-fixture",
+        completion_key=key, session_input_pin=pin,
+    )
+    assert await anext(stream) == "Saved stream."
+    await stream.aclose()
+    assert await llm.get_saved_chat_completion(pin, key) is None
+
+
+async def test_transport_failure_after_finish_does_not_publish_keyed_stream(native):
+    llm, sent, _ = native
+    key = "6" * 32
+    pin = await llm.get_session_input_pin("broken-wire")
+    stream = await llm.chat(
+        "transport-failure", stream=True, session_id="broken-wire", target="deepseek:deepseek-fixture",
+        completion_key=key, session_input_pin=pin,
+    )
+    assert await anext(stream) == "Saved stream."
+    with pytest.raises(ProviderError, match="Connection error"):
+        await anext(stream)
+    assert await llm.get_saved_chat_completion(pin, key) is None
+    assert len(sent) == 1
+
+
+async def test_stream_without_receipt_keeps_legacy_partial_history(native):
+    llm, _, _ = native
+    stream = await llm.chat(
+        "missing-finish", stream=True, session_id="legacy-stream", target="deepseek:deepseek-fixture",
+    )
+    assert "".join([part async for part in stream]) == "Saved stream."
+    assert (await llm.get_session("legacy-stream")).messages[-1].content == "Saved stream."
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

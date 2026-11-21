@@ -195,6 +195,8 @@ class DeepSeekProvider(BaseProvider):
       ``"always"`` (DeepSeek's native ``/responses``).
     """
 
+    supports_stream_completion_receipts = True
+
     default_model: str
     _client: AsyncOpenAI | None
     _beta_client: AsyncOpenAI | None
@@ -791,6 +793,9 @@ class DeepSeekProvider(BaseProvider):
                             yield chunk_dict
                     except OpenAIError as e:
                         raise self._map_error(e, model_name) from e
+                    finally:
+                        if close := getattr(resp, "close", None):
+                            await close()
 
                 return stream_wrapper()
             else:

@@ -79,6 +79,8 @@ class BaseProvider(abc.ABC):
 
     # Fixed card namespace for a native adapter whose get_name() can be a deployment alias.
     model_card_provider: ClassVar[str | None] = None
+    # Opt in when text streams expose a provider terminal choice, even on empty replies.
+    supports_stream_completion_receipts: ClassVar[bool] = False
     log_raw_payloads_enabled: bool
 
     @abc.abstractmethod

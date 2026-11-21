@@ -271,6 +271,7 @@ class KimiProvider(BaseProvider):
 
     #: Parameters a model refused ("only X is allowed"), learned per model.
     _REJECTED_PARAMS: dict[str, set[str]] = {}
+    supports_stream_completion_receipts = True
 
     default_model: str
     _client: AsyncOpenAI | None
@@ -965,6 +966,9 @@ class KimiProvider(BaseProvider):
                 yield chunk_dict
         except OpenAIError as e:
             raise self._map_error(e, model_name) from e
+        finally:
+            if close := getattr(resp, "close", None):
+                await close()
 
     def _apply_effort(self, model_name: str, kwargs: dict[str, Any]) -> None:
         """Map llmcore's ``effort`` onto this model family.
