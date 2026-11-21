@@ -425,6 +425,7 @@ class LLMCore:
         env_prefix: str | None = "LLMCORE",
         observability: Any | None = None,
         grimoire_instance: Any | None = None,
+        defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
     ) -> "LLMCore":
         """
         Asynchronously creates and initializes an LLMCore instance.
@@ -446,6 +447,9 @@ class LLMCore:
                 be one of its layers — and no separate grimoire is constructed.
                 When omitted, llmcore composes its own from ``[grimoire]``
                 config (bundled pack as the base layer; zero config works).
+            defer_grimoire_rune_requirement: Optional predicate accepting a layer name and a
+                typed unresolved required-rune diagnostic. An embedding host may provide it with
+                ``grimoire_instance`` when it validates late-bound dependencies at admission.
 
         Returns:
             Fully initialized LLMCore instance
@@ -456,6 +460,8 @@ class LLMCore:
                 validation)
             StorageError: If storage backends cannot be initialized
         """
+        if defer_grimoire_rune_requirement is not None and grimoire_instance is None:
+            raise ConfigError("Deferring a required rune needs an injected Grimoire instance")
         instance = cls()
         await instance._initialize_from_config(
             config_overrides,
@@ -463,6 +469,7 @@ class LLMCore:
             env_prefix,
             observability=observability,
             grimoire_instance=grimoire_instance,
+            defer_grimoire_rune_requirement=defer_grimoire_rune_requirement,
         )
         return instance
 
@@ -583,6 +590,7 @@ class LLMCore:
         env_prefix: str | None,
         observability: Any | None = None,
         grimoire_instance: Any | None = None,
+        defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
     ) -> None:
         """
         Initializes or re-initializes all components from a configuration.
@@ -783,6 +791,7 @@ class LLMCore:
                 self._prompt_registry,
                 grimoire_cfg,
                 overlays_present=overlays_present,
+                defer_rune_requirement=defer_grimoire_rune_requirement,
             )
 
             logger.debug("LLMCore initialization complete")

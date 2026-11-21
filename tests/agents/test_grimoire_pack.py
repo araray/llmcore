@@ -305,7 +305,32 @@ class TestLayering:
         g = build_grimoire(cfg)
         registry = build_prompt_registry(g, cfg)
         with pytest.raises(ConfigError, match="thinking_prompt"):
-            validate_grimoire_startup(g, registry, cfg, overlays_present=True)
+            validate_grimoire_startup(
+                g, registry, cfg, overlays_present=True, defer_rune_requirement=lambda *_: True,
+            )
+
+    def test_only_typed_host_rune_diagnostics_can_be_deferred(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        diagnostic = SimpleNamespace(severity="error", artifact_id="reviews/reader", field="requires_runes")
+        result = SimpleNamespace(diagnostics=[diagnostic])
+        grimoire = SimpleNamespace(layers=["user"], validate=lambda **_: result)
+        cfg = SimpleNamespace(validate_on_startup=True)
+        registry = Mock()
+        with pytest.raises(ConfigError, match="validation error"):
+            validate_grimoire_startup(grimoire, registry, cfg, overlays_present=True)
+
+        defer = Mock(return_value=True)
+        validate_grimoire_startup(grimoire, registry, cfg, overlays_present=True, defer_rune_requirement=defer)
+        defer.assert_called_once_with("user", diagnostic)
+        assert registry.render_messages.call_count == len(REQUIRED_SPELLS)
+
+        diagnostic.field = "variables"
+        defer.reset_mock()
+        with pytest.raises(ConfigError, match="validation error"):
+            validate_grimoire_startup(grimoire, registry, cfg, overlays_present=True, defer_rune_requirement=defer)
+        defer.assert_not_called()
 
 
 class TestBuiltinToolRunes:

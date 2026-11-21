@@ -22,6 +22,7 @@ spells and the builtin tool contracts are grimoire runes. This module owns:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -288,6 +289,7 @@ def validate_grimoire_startup(
     cfg: "GrimoireConfig",
     *,
     overlays_present: bool,
+    defer_rune_requirement: Callable[[str, Any], bool] | None = None,
 ) -> None:
     """Fail-loud startup validation of the composed control plane.
 
@@ -297,6 +299,8 @@ def validate_grimoire_startup(
     structurally validated in isolation, and (b) EVERY required template id is
     rendered once against the composed view; any failure raises
     :class:`ConfigError` naming template, spell, winning layer, and cause.
+    An embedding host may defer a typed unresolved rune dependency it
+    owns. Required prompt rendering and all other diagnostics still apply.
     """
     if not (overlays_present and cfg.validate_on_startup):
         return
@@ -316,6 +320,11 @@ def validate_grimoire_startup(
             d
             for d in getattr(result, "diagnostics", [])
             if str(getattr(d, "severity", "")).lower().endswith("error")
+            and not (
+                defer_rune_requirement is not None
+                and getattr(d, "field", None) == "requires_runes"
+                and defer_rune_requirement(layer_name, d)
+            )
         ]
         if errors:
             raise ConfigError(
