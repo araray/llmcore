@@ -469,6 +469,7 @@ async def test_observes_only_requested_tool_messages_from_this_completion(fake_l
         observe_tool_results=ids,
     )
     [result] = usage.tool_results
+    assert result.request_id == request.id
     assert (result.message_id, result.call_id, result.content_sha256) == (
         first.id, "reused", hashlib.sha256(first.content.encode()).hexdigest()
     )

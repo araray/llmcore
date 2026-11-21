@@ -44,6 +44,7 @@ class ObservedToolResult:
     """One requested text result present in the completing adapter's prepared context."""
 
     message_id: str
+    request_id: str
     call_id: str
     content_sha256: str
 
@@ -55,17 +56,28 @@ def observed_tool_results(
     if not message_ids or details is None:
         return ()
     found: dict[str, ObservedToolResult | None] = {}
+    request_id = None
+    calls: set[str] = set()
     for message in details.prepared_messages:
+        if message.role != "tool":
+            request_id = None
+            calls.clear()
+            if message.role == "assistant" and message.tool_calls:
+                ids = [call.get("id") for call in message.tool_calls]
+                if all(isinstance(key, str) and key for key in ids) and len(set(ids)) == len(ids):
+                    request_id = message.id
+                    calls.update(ids)
+        call_id = message.tool_call_id
+        paired = message.role == "tool" and call_id in calls
+        if paired:
+            calls.remove(call_id)
         if message.id not in message_ids:
             continue
-        if (
-            message.id in found or message.role != "tool"
-            or not message.tool_call_id or not isinstance(message.content, str)
-        ):
+        if message.id in found or not paired or not isinstance(message.content, str):
             found[message.id] = None
         else:
             found[message.id] = ObservedToolResult(
-                message.id, message.tool_call_id, hashlib.sha256(message.content.encode()).hexdigest()
+                message.id, request_id, call_id, hashlib.sha256(message.content.encode()).hexdigest()
             )
     return tuple(result for result in found.values() if result is not None)
 
