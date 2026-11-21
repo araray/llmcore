@@ -347,11 +347,22 @@ async def test_concurrent_calls_keep_their_own_usage_receipts(fake_llm, monkeypa
 
     monkeypatch.setattr(fake, "chat_completion", reply)
     monkeypatch.setattr(llm._session_manager, "save_session", save)
-    first = asyncio.create_task(llm.chat_with_usage("a", session_id="same", model_name="first"))
+    def chat(model, result):
+        request = Message(role="assistant", content="", tool_calls=[{
+            "id": "reuse", "type": "function", "function": {"name": "read", "arguments": "{}"}
+        }])
+        return llm.chat_with_usage(
+            model, session_id="same", model_name=model, extra_messages=[request, result],
+            observe_tool_results=(first_result.id, second_result.id),
+        )
+
+    first_result = Message(role="tool", tool_call_id="reuse", content="one")
+    second_result = Message(role="tool", tool_call_id="reuse", content="two")
+    first = asyncio.create_task(chat("first", first_result))
     try:
         async with asyncio.timeout(5):
             await entered.wait()
-            _, second = await llm.chat_with_usage("b", session_id="same", model_name="second")
+            _, second = await chat("second", second_result)
     finally:
         release.set()
         _, original = await first
@@ -360,6 +371,8 @@ async def test_concurrent_calls_keep_their_own_usage_receipts(fake_llm, monkeypa
     assert original.assistant_message_id == saved["first"]
     assert second.assistant_message_id == saved["second"]
     assert original.assistant_message_id != second.assistant_message_id
+    assert [r.message_id for r in original.tool_results] == [first_result.id]
+    assert [r.message_id for r in second.tool_results] == [second_result.id]
 
 
 async def test_usage_through_task_spawning_chat_wrapper(fake_llm, monkeypatch):
@@ -413,9 +426,20 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
     attempts, contexts = [], []
     prepare = llm._memory_manager.prepare_context
 
+    result = Message(role="tool", tool_call_id="read", content="first attempt only")
+    request = Message(role="assistant", content="", tool_calls=[{
+        "id": "read", "type": "function", "function": {"name": "lookup", "arguments": "{}"}
+    }])
+
     async def observe_context(**kwargs):
         contexts.append(kwargs["provider_name"])
-        return await prepare(**kwargs)
+        details = await prepare(**kwargs)
+        assert any(m.id == result.id for m in details.prepared_messages)
+        if kwargs["provider_name"] == "backup":
+            details.prepared_messages = [
+                m for m in details.prepared_messages if m.id not in (request.id, result.id)
+            ]
+        return details
 
     async def busy(**kwargs):
         raise ProviderError("fake", "busy", status_code=429)
@@ -428,7 +452,11 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
 
     monkeypatch.setattr(first, "chat_completion", busy)
     monkeypatch.setattr(llm._memory_manager, "prepare_context", observe_context)
-    text, usage = await llm.chat_with_usage("hello", pool="configured", request_schedule=Schedule(), save_session=False)
+    text, usage = await llm.chat_with_usage(
+        "hello", pool="configured", request_schedule=Schedule(), save_session=False,
+        extra_messages=[request, result], observe_tool_results=(result.id,),
+    )
+    assert usage.tool_results == ()
     assert text == _FAKE_REPLY and usage.configured_instance == "backup"
     assert (usage.provider, usage.model) == ("fake", "same")
     assert contexts == ["fake", "backup"]
