@@ -523,6 +523,50 @@ async def test_scheduled_guarded_stream_owns_route_until_cleanup(native, priced_
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+@pytest.mark.parametrize("scenario", ["complete", "tool-json", "no-usage"])
+async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(native, priced_guard, provider, scenario):
+    llm, sent, _ = native
+    pin = await llm.get_session_input_pin("guarded-native-tools")
+    key = "9" * 32
+    tool = Tool(name="read", description="Read fixture data", parameters={"type": "object"})
+    stream = await llm.chat(
+        scenario, stream=True, session_id=pin.session_id, target=f"{provider}:{provider}-fixture",
+        tools=[tool], retain_tool_requests=True, completion_key=key, session_input_pin=pin,
+        spend_guard=priced_guard,
+    )
+    priced_guard.admit.assert_not_awaited()
+    assert await anext(stream) == "Two reads."
+    priced_guard.finish.assert_not_awaited()
+    if scenario == "complete":
+        assert [piece async for piece in stream] == []
+        priced_guard.finish.assert_awaited_once_with(
+            key, model=f"{provider}-fixture", usage={"prompt_tokens": 11, "completion_tokens": 2},
+        )
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.spend_attempt_id == key and saved.stream_finish_reason == "tool_calls"
+        assert saved.usage.reported_model == f"{provider}-fixture"
+        assert [call["id"] for call in saved.assistant.tool_calls] == ["first", "second"]
+        assert saved.assistant.tool_calls[1]["function"]["arguments"] == '{"color": "green"}'
+    else:
+        with pytest.raises(SpendUnconfirmed):
+            async for _ in stream:
+                pass
+        priced_guard.finish.assert_awaited_once_with(key, model=None, usage=None)
+        assert await llm.get_saved_chat_completion(pin, key) is None
+    assert priced_guard.admit.await_args.args[0] == key
+    assert len(sent) == 1 and sent[0]["stream_options"] == {"include_usage": True}
+
+
+async def test_guarded_tools_cannot_open_an_unpinned_stream(native, priced_guard):
+    llm, sent, _ = native
+    tool = Tool(name="read", description="Read fixture data", parameters={"type": "object"})
+    with pytest.raises(SpendError, match="pinned completion"):
+        await llm.chat("read", stream=True, tools=[tool], target="kimi:kimi-fixture", spend_guard=priced_guard)
+    assert not sent
+    priced_guard.admit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
 async def test_guarded_stream_dispatch_and_persistent_provider_counts(native, priced_guard, provider):
     llm, sent, _ = native
     events = []

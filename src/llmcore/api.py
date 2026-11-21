@@ -255,6 +255,7 @@ class LLMCore:
 
     supports_saved_text_streams = True
     supports_scheduled_guarded_streams = True
+    supports_saved_guarded_streams = True
 
     config: ConfyConfig
     _storage_manager: StorageManager
@@ -1557,7 +1558,8 @@ class LLMCore:
             spend_guard: Atomically admit each text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
                 implements guarded transport. A guarded stream requires an explicit
-                native Chat Completions target, no tools, and a provider usage trailer.
+                native Chat Completions target and a provider usage trailer. A guarded
+                tool stream also requires a pinned completion with retained tools.
                 Unconfirmed usage retains its allocation.
             **provider_kwargs: Additional provider-specific parameters (e.g., temperature=0.7,
                 max_tokens=1000). These vary by provider - see provider documentation.
@@ -1609,11 +1611,11 @@ class LLMCore:
         if completion_key is not None:
             validate_completion_key(completion_key)
             if (
-                session_input_pin is None or not save_session or spend_guard is not None
+                session_input_pin is None or not save_session or (spend_guard is not None and not stream)
                 or (tools and not retain_tool_requests)
                 or (stream and native_search)
             ):
-                raise ValueError("Saved completions require a pinned, persistent, unguarded chat with retained tools")
+                raise ValueError("Saved completions require pinned, persistent chat with retained tools and a supported transport")
         if keyed_tool_stream and (
             any(value is not None for value in (pool, lane, profile, complexity, effort, routing))
             or (target is None and self._uses_default_routing(self._routing_manager.settings))
@@ -1645,12 +1647,14 @@ class LLMCore:
                 target = Target(provider=prior.provider, instance=prior.instance, model=prior.model).spec()
                 model_name = prior.model
         if request_schedule is not None and stream and not guarded_stream:
-            raise ValueError("Scheduled streaming requires a guarded text completion")
+            raise ValueError("Scheduled streaming requires a guarded completion")
         if spend_guard is not None:
             if native_search or enable_rag or any((pool, lane, profile, complexity, routing)):
                 raise SpendError("A shared spending guard requires an exact text route")
-            if guarded_stream and (target is None or tools or tool_choice is not None):
-                raise SpendError("Guarded streams require an explicit text target without tools")
+            if guarded_stream and target is None:
+                raise SpendError("Guarded streams require an explicit target")
+            if guarded_stream and (tools or tool_choice is not None) and completion_key is None:
+                raise SpendError("Guarded tool streams require a pinned completion")
             if target is not None:
                 pinned = Target.parse(target)
                 if not pinned.model or (model_name and pinned.model != model_name):
@@ -1699,6 +1703,8 @@ class LLMCore:
             raise ValueError("A recorded tool stream requires a native Chat Completions adapter")
         if guarded_stream:
             self._require_guarded_stream_provider(active_provider)
+            if completion_key is not None and not stream_receipt:
+                raise SpendError("The selected adapter cannot save a guarded stream")
 
         chosen = routing_plan.chosen if routing_plan else None
         preferred = (chosen.instance or chosen.provider) if chosen else provider_name
@@ -1727,7 +1733,7 @@ class LLMCore:
             if type(limit) is not int or type(spend_guard.output_limit) is not int:
                 raise SpendError("Invalid shared output-token limit")
             quote = self._quote_chat_request(active_provider, actual_model, min(limit, spend_guard.output_limit))
-            guarded_attempt = GuardedAttempt(spend_guard, quote)
+            guarded_attempt = GuardedAttempt(spend_guard, quote, completion_key=completion_key)
 
         # Load or create session
         if chat_session is None:
@@ -2772,7 +2778,7 @@ class LLMCore:
                 drained = True
         finally:
             legacy_partial = evidence is None and not guarded and bool(full_response)
-            if finish_reason is not None or (guarded and drained) or legacy_partial:
+            if (drained and (finish_reason is not None or guarded)) or legacy_partial:
                 if stream_usage is not None:
                     context_details.prompt_tokens = stream_usage["prompt_tokens"]
                     completion_tokens = stream_usage["completion_tokens"]
@@ -2816,7 +2822,10 @@ class LLMCore:
                 if do_save:
                     if completion is not None and finish_reason is not None:
                         pin, key = completion
-                        seal_completion(session, pin, key, adapter_name(provider), stream_finish_reason=finish_reason)
+                        seal_completion(
+                            session, pin, key, adapter_name(provider),
+                            stream_finish_reason=finish_reason, guarded=guarded,
+                        )
                     await self._session_manager.save_session(session)
                 if guarded:
                     receipt = _completion_receipt.get()

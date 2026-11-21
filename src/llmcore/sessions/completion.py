@@ -19,6 +19,7 @@ class SavedChatCompletion:
     assistant: Message
     usage: ChatUsage
     stream_finish_reason: str | None = None
+    spend_attempt_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -148,12 +149,14 @@ def _output_digest(session: ChatSession) -> str:
 
 def seal_completion(
     session: ChatSession, pin: SessionInputPin, key: str, adapter: str,
-    *, stream_finish_reason: str | None = None,
+    *, stream_finish_reason: str | None = None, guarded: bool = False,
 ) -> None:
     """Bind the loaded input and final assistant to the same save operation."""
     marker = {"version": 1, "key": key, "input_digest": pin.digest, "adapter_provider": adapter}
     if stream_finish_reason is not None:
         marker["stream_finish_reason"] = stream_finish_reason
+    if guarded:
+        marker.update(version=2, spend_attempt_id=key)
     context = session.messages[-1].metadata
     context[_METADATA_KEY] = marker
     marker["output_digest"] = _output_digest(session)
@@ -172,7 +175,7 @@ def read_completion(
         marker = metadata.get(_METADATA_KEY)
         if (
             assistant.role == Role.ASSISTANT and assistant.session_id == session.id
-            and isinstance(marker, dict) and marker.get("version") == 1
+            and isinstance(marker, dict) and _valid_spending_marker(marker, metadata, key)
             and marker.get("key") == key and "input_digest" in marker and marker["input_digest"] == pin.digest
             and isinstance(marker.get("adapter_provider"), str)
             and marker.get("stream_finish_reason") in (None, "stop", "length", "tool_calls")
@@ -187,5 +190,24 @@ def read_completion(
                     "prompt_tokens", "completion_tokens", "total_tokens",
                 )},
             )
-            return SavedChatCompletion(output, assistant, usage, marker.get("stream_finish_reason"))
+            return SavedChatCompletion(
+                output, assistant, usage, marker.get("stream_finish_reason"), marker.get("spend_attempt_id"),
+            )
     raise SessionInputChanged()
+
+
+def _valid_spending_marker(marker: dict, metadata: dict, key: str) -> bool:
+    if marker.get("version") == 1:
+        return "spend_attempt_id" not in marker
+    prompt, completion = metadata.get("prompt_tokens"), metadata.get("completion_tokens")
+    total = metadata.get("total_tokens")
+    model = metadata.get("model")
+    return (
+        marker.get("version") == 2 and marker.get("spend_attempt_id") == key
+        and marker.get("stream_finish_reason") in ("stop", "length", "tool_calls")
+        and metadata.get("token_usage_source") == "provider"
+        and isinstance(model, str) and bool(model) and metadata.get("reported_model") == model
+        and isinstance(metadata.get("configured_instance"), str) and bool(metadata["configured_instance"])
+        and all(type(value) is int and value >= 0 for value in (prompt, completion, total))
+        and prompt + completion == total
+    )

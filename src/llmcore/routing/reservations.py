@@ -141,6 +141,7 @@ class GuardedAttempt:
     guard: SpendGuard
     quote: SpendQuote
     observation: ResolvedObservation | None = None
+    completion_key: str | None = None
 
     def _body(self, messages: list[dict], params: dict, output_key: str, *, stream: bool) -> dict:
         # Qualify the actual serialized shape at the SDK call site. Gate built-in
@@ -190,7 +191,7 @@ class GuardedAttempt:
         }
 
     async def _admit(self) -> str:
-        attempt = uuid.uuid4().hex
+        attempt = self.completion_key or uuid.uuid4().hex
         try:
             await self.guard.admit(attempt, self.quote)
         except Exception as exc:
@@ -250,11 +251,14 @@ class GuardedAttempt:
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Open on first pull and settle only after the verified usage trailer drains."""
         stream_options = params.get("stream_options", {"include_usage": True})
+        tools = bool(params.get("tools"))
         if (
             not isinstance(stream_options, dict) or set(stream_options) != {"include_usage"}
-            or stream_options["include_usage"] is not True or params.get("tools") or "tool_choice" in params
+            or stream_options["include_usage"] is not True
         ):
-            raise SpendError("Guarded streams require text and a provider usage trailer")
+            raise SpendError("Guarded streams require a provider usage trailer")
+        if (tools or "tool_choice" in params) and self.completion_key is None:
+            raise SpendError("Guarded tool streams require a pinned completion")
         body = self._body(
             messages, {key: value for key, value in params.items() if key != "stream_options"},
             output_key, stream=True,
@@ -266,7 +270,7 @@ class GuardedAttempt:
             from openai.types.chat import ChatCompletionChunk
 
             send = client.with_options(max_retries=0).post
-            evidence = NativeStreamEvidence(allow_tools=False)
+            evidence = NativeStreamEvidence(allow_tools=tools)
             usage = None
             attempt = await self._admit()
             try:
