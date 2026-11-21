@@ -101,6 +101,8 @@ async def native(tmp_path, monkeypatch, request):
             chunks = [{**body, "choices": [item]} for item in choices]
             receipt = {**body, "choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2,
                                                         "total_tokens": 13}}
+            if scenario == "distinct-usage":
+                receipt["usage"].update(prompt_tokens=23, total_tokens=25)
             if scenario == "bad-usage":
                 receipt["usage"]["total_tokens"] = 12
             if scenario == "wrong-model":
@@ -369,6 +371,61 @@ def priced_guard(native, monkeypatch):
     guard = AsyncMock()
     guard.output_limit = 40
     return guard
+
+
+async def test_metered_guarded_streams_keep_receipts_call_local(native, priced_guard, monkeypatch):
+    llm, sent, _ = native
+    other_guard = AsyncMock()
+    other_guard.output_limit = 7
+    monkeypatch.setattr(llm, "get_last_interaction_context_info", lambda *args: pytest.fail("used cache"))
+
+    async def send(provider, text, guard):
+        return await llm.chat_with_usage(
+            text, stream=True, target=f"{provider}:{provider}-fixture", session_id="shared",
+            spend_guard=guard, save_session=False,
+        )
+
+    first, second = await asyncio.gather(
+        send("kimi", "complete", priced_guard), send("deepseek", "distinct-usage", other_guard),
+    )
+    for (text, usage), provider, tokens, guard in (
+        (first, "kimi", 11, priced_guard),
+        (second, "deepseek", 23, other_guard),
+    ):
+        assert text == "Saved stream."
+        assert (usage.adapter_provider, usage.configured_instance) == (provider, provider)
+        assert usage.model == usage.reported_model == f"{provider}-fixture"
+        assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (tokens, 2, tokens + 2)
+        assert usage.assistant_message_id is None
+        guard.finish.assert_awaited_once_with(
+            guard.admit.await_args.args[0], model=usage.model,
+            usage={"prompt_tokens": tokens, "completion_tokens": 2},
+        )
+    assert len(sent) == 2
+
+
+async def test_metered_guarded_stream_refuses_partial_text(native, priced_guard):
+    llm, sent, _ = native
+    with pytest.raises(SpendUnconfirmed):
+        await llm.chat_with_usage(
+            "no-usage", stream=True, target="kimi:kimi-fixture", spend_guard=priced_guard, save_session=False,
+        )
+    assert len(sent) == 1
+    priced_guard.finish.assert_awaited_once_with(priced_guard.admit.await_args.args[0], model=None, usage=None)
+
+
+def test_guarded_stream_preview_qualifies_configured_transport(native, priced_guard, monkeypatch):
+    llm, sent, _ = native
+    target = "kimi:kimi-fixture#kimi"
+    resolved = llm.preview_chat_target(target, guarded_output_tokens=40, guarded_stream=True)
+    assert resolved.spec() == target
+    with pytest.raises(SpendError, match="requires an output cap"):
+        llm.preview_chat_target(target, guarded_stream=True)
+    monkeypatch.setattr(llm.get_provider("kimi"), "responses_api", "always")
+    with pytest.raises(SpendError, match="native Chat Completions"):
+        llm.preview_chat_target(target, guarded_output_tokens=40, guarded_stream=True)
+    assert not sent
+    priced_guard.admit.assert_not_awaited()
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

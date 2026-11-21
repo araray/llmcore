@@ -117,7 +117,9 @@ except ImportError:
 from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
 from llmcore.routing.context_manifest import AttemptContextPolicy
 from llmcore.routing.observations import AttemptObserver, ObservationRequest, ResolvedObservation
-from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendGuard, SpendQuote, reported_token_counts
+from llmcore.routing.reservations import (
+    GuardedAttempt, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed, reported_token_counts,
+)
 from llmcore.routing.scheduling import RequestSchedule, call_provider
 from llmcore.tokens import EstimateCounter
 
@@ -1692,11 +1694,8 @@ class LLMCore:
         stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider)
         if keyed_tool_stream and not stream_receipt:
             raise ValueError("A recorded tool stream requires a native Chat Completions adapter")
-        if guarded_stream and (
-            getattr(active_provider, "supports_guarded_chat_stream", False) is not True
-            or not self._can_seal_native_stream(active_provider)
-        ):
-            raise SpendError("Guarded streams require a native Chat Completions adapter")
+        if guarded_stream:
+            self._require_guarded_stream_provider(active_provider)
 
         chosen = routing_plan.chosen if routing_plan else None
         preferred = (chosen.instance or chosen.provider) if chosen else provider_name
@@ -1955,8 +1954,9 @@ class LLMCore:
                 actual_model,
                 observation=observations.latest if observations else None,
                 guarded=guarded_stream,
+                instance=active_instance,
                 **({
-                    "completion": stream_completion, "instance": active_instance,
+                    "completion": stream_completion,
                     "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
                 } if stream_completion else {}),
             )
@@ -2027,11 +2027,14 @@ class LLMCore:
     # Routing helpers
     # =========================================================================
 
-    def preview_chat_target(self, target: str, *, guarded_output_tokens: int | None = None) -> Target:
+    def preview_chat_target(
+        self, target: str, *, guarded_output_tokens: int | None = None, guarded_stream: bool = False,
+    ) -> Target:
         """Resolve a configured, exact text route locally. An optional cap validates its tariff.
 
         The returned provider is the native adapter identity in ChatUsage.adapter_provider. The instance
-        pins dispatch to the selected configuration. This makes no network or ledger calls.
+        pins dispatch to the selected configuration. Guarded stream preview also checks the
+        transport and requires an output cap. This makes no network or ledger calls.
         """
         requested = Target.parse(target)
         if not requested.model or requested.params:
@@ -2039,6 +2042,10 @@ class LLMCore:
         instance = requested.instance or requested.provider
         pinned = Target(provider=requested.provider, model=requested.model, instance=instance)
         provider = self._provider_manager.resolve_target(pinned, autoprovision=False)
+        if guarded_stream:
+            if guarded_output_tokens is None:
+                raise SpendError("Guarded stream preview requires an output cap")
+            self._require_guarded_stream_provider(provider)
         if guarded_output_tokens is not None:
             self._quote_chat_request(provider, requested.model, guarded_output_tokens)
         return Target(provider=adapter_name(provider), model=requested.model,
@@ -2093,6 +2100,14 @@ class LLMCore:
             getattr(provider, "supports_stream_completion_receipts", False) is True
             and getattr(provider, "responses_api", None) != "always"
         )
+
+    @classmethod
+    def _require_guarded_stream_provider(cls, provider: BaseProvider) -> None:
+        if (
+            getattr(provider, "supports_guarded_chat_stream", False) is not True
+            or not cls._can_seal_native_stream(provider)
+        ):
+            raise SpendError("Guarded streams require a native Chat Completions adapter")
 
     @staticmethod
     def _uses_default_routing(settings: RoutingSettings) -> bool:
@@ -2417,6 +2432,7 @@ class LLMCore:
         system_message: str | None = None,
         provider_name: str | None = None,
         model_name: str | None = None,
+        stream: bool = False,
         save_session: bool = True,
         enable_rag: bool = False,
         rag_retrieval_k: int | None = None,
@@ -2447,7 +2463,7 @@ class LLMCore:
         """Send a message and return both the response text and its usage.
 
         This is the **usage-returning** companion to :meth:`chat` (Part 3
-        §3.2.2, "Option A"). It is non-streaming only and additive: it runs
+        §3.2.2, "Option A"). It runs
         the *exact* same code path as :meth:`chat` (provider resolution,
         context preparation, the provider call, and ``llmcore``'s own
         prompt/completion token counting), then returns the per-call token
@@ -2521,8 +2537,11 @@ class LLMCore:
                 provider-native web-search/grounding when supported and is a
                 silent no-op otherwise. Defaults to ``False``.
             spend_guard: The admission and settlement contract used by :meth:`chat`.
+            stream: Drain a guarded native text stream into one result. This
+                requires an exact target and a spending guard. Text remains local
+                until the stream has fully drained and usage is settled.
             **provider_kwargs: Additional provider-specific parameters
-                (e.g. ``temperature``). ``stream`` is not accepted here.
+                (e.g. ``temperature``).
 
         Returns:
             A ``(text, usage)`` tuple where ``text`` is the complete
@@ -2531,10 +2550,9 @@ class LLMCore:
             :class:`ChatUsage` so downstream metering degrades to a no-op.
 
         Raises:
-            ValueError: If ``stream=True`` is passed (streaming is not
-                supported by this method), or if an unsupported
-                ``provider_kwargs`` key is passed (same validation as
-                :meth:`chat`).
+            ValueError: If streaming is requested without a guard or with tool
+                result observations, or if a provider argument is unsupported.
+            SpendUnconfirmed: If a guarded stream cannot confirm usage or route.
             ProviderError, ContextLengthError, SessionStorageError: As
                 raised by :meth:`chat`; these are *not* swallowed — only
                 missing usage degrades, not call failures.
@@ -2553,11 +2571,13 @@ class LLMCore:
         ):
             raise ValueError("observe_tool_results requires a sequence of message IDs")
         requested_results = frozenset(observe_tool_results)
-        if provider_kwargs.pop("stream", False):
+        if stream and spend_guard is None:
             raise ValueError(
-                "chat_with_usage() does not support streaming; use "
+                "chat_with_usage() does not support streaming without a spend guard; use "
                 "chat(stream=True) and get_session_usage_stats() instead."
             )
+        if stream and requested_results:
+            raise ValueError("Guarded text streams cannot return tool result observations")
 
         ephemeral = session_id is None
         effective_session_id = session_id or f"_usage_{uuid.uuid4().hex}"
@@ -2570,7 +2590,7 @@ class LLMCore:
                 system_message=system_message,
                 provider_name=provider_name,
                 model_name=model_name,
-                stream=False,
+                stream=stream,
                 save_session=save_session,
                 enable_rag=enable_rag,
                 rag_retrieval_k=rag_retrieval_k,
@@ -2597,8 +2617,13 @@ class LLMCore:
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )
-            # stream=False guarantees a str, but coerce defensively.
-            text = result if isinstance(result, str) else str(result)
+            if stream:
+                if not hasattr(result, "aclose") or not hasattr(result, "__aiter__"):
+                    raise SpendUnconfirmed("Guarded model request returned no closeable stream")
+                async with aclosing(result):
+                    text = "".join([part async for part in result])
+            else:
+                text = result if isinstance(result, str) else str(result)
             details, raw = receipt.details, receipt.raw
             if details is None and target is None and spend_guard is None:
                 # Compatibility for chat overrides that only implement the original
@@ -2610,6 +2635,8 @@ class LLMCore:
                 # Context sizing tolerates local estimates. A metered caller
                 # needs to distinguish those from an authoritative wire receipt.
                 counts = reported_token_counts(raw or {})
+                if stream and (counts is None or details is None or not receipt.configured_instance):
+                    raise SpendUnconfirmed("Guarded stream returned no call-local usage and route receipt")
                 usage = ChatUsage(
                     provider=details.provider if details else None,
                     model=details.model if details else None,
@@ -2737,6 +2764,8 @@ class LLMCore:
                             yield text_delta
                 if evidence is not None:
                     finish_reason, tool_calls = evidence.require_terminal()
+                if guarded and stream_usage is None:
+                    raise SpendUnconfirmed("Guarded stream returned without confirmed provider usage")
                 drained = True
         finally:
             legacy_partial = evidence is None and not guarded and bool(full_response)
@@ -2786,6 +2815,14 @@ class LLMCore:
                         pin, key = completion
                         seal_completion(session, pin, key, adapter_name(provider), stream_finish_reason=finish_reason)
                     await self._session_manager.save_session(session)
+                if guarded:
+                    receipt = _completion_receipt.get()
+                    if receipt is not None and receipt.session_id == session.id:
+                        receipt.details = context_details
+                        receipt.raw = {"model": model, "usage": stream_usage}
+                        receipt.configured_instance = instance
+                        receipt.adapter_provider = adapter_name(provider)
+                        receipt.assistant_message_id = assistant.id if do_save else None
 
     def _extract_full_content(self, response_data: dict[str, Any], provider: BaseProvider) -> str:
         """
