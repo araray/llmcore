@@ -28,13 +28,18 @@ class HistoryHandoff:
 
 def history_handoff_digest(messages: Sequence[Message]) -> str:
     """Hash the ordered v1 JSON projection, excluding cached token counts."""
-    projection = [message.model_dump(mode="json", exclude={"tokens"}) for message in messages]
-    return "sha256:" + _digest(projection)
+    digest = hashlib.sha256(b"[")
+    for index, message in enumerate(messages):
+        if index:
+            digest.update(b",")
+        digest.update(_canonical_bytes(message.model_dump(mode="json", exclude={"tokens"})))
+    digest.update(b"]")
+    return "sha256:" + digest.hexdigest()
 
 
-def _digest(value: object) -> str:
+def _canonical_bytes(value: object) -> bytes:
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return encoded.encode("utf-8")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +93,9 @@ def resolve_history_handoff(session: ChatSession, handoff: HistoryHandoff) -> Re
         raise ContextError("History handoff source is not serializable") from None
     if handoff.source_digest != source_digest:
         raise ContextError("History handoff source digest changed")
-    message_id = "history_handoff_" + _digest([handoff.version, source_digest, content])
+    message_id = "history_handoff_" + hashlib.sha256(
+        _canonical_bytes([handoff.version, source_digest, content])
+    ).hexdigest()
     if message_id in counts:
         raise ContextError("History handoff message identity already exists in the transcript")
     return ResolvedHistoryHandoff(start, end, Message(

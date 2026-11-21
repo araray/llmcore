@@ -1,5 +1,7 @@
 """Source verification and mandatory budgeting for saved history handoffs."""
 
+import hashlib
+import json
 from dataclasses import replace
 
 import pytest
@@ -40,6 +42,15 @@ def test_handoff_pins_order_and_native_message_occurrences():
     old[0].content = "changed"
     with pytest.raises(ContextError, match="digest changed"):
         resolve_history_handoff(session, handoff)
+
+
+def test_handoff_digest_matches_canonical_array_without_caching_token_counts():
+    messages = [Message(role="user", content="quote: 雪", tokens=1), *exchange("result")]
+    expected = json.dumps(
+        [message.model_dump(mode="json", exclude={"tokens"}) for message in messages],
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode()
+    assert history_handoff_digest(messages) == "sha256:" + hashlib.sha256(expected).hexdigest()
 
 
 @pytest.mark.parametrize("case,reason", [
