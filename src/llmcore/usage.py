@@ -41,7 +41,7 @@ __all__ = ["ChatUsage", "ObservedToolResult"]
 
 @dataclass(frozen=True, slots=True)
 class ObservedToolResult:
-    """One requested text result present in the completing adapter's prepared context."""
+    """One requested text result observed on the completing adapter's request path."""
 
     message_id: str
     request_id: str
@@ -49,20 +49,53 @@ class ObservedToolResult:
     content_sha256: str
 
 
+def tool_result_ids(ids: tuple[str, ...]) -> frozenset[str]:
+    if not isinstance(ids, (list, tuple)) or any(not isinstance(key, str) or not key for key in ids):
+        raise ValueError("observe_tool_results requires a sequence of message IDs")
+    return frozenset(ids)
+
+
+@dataclass(slots=True)
+class NativeToolResultCapture:
+    """Compare prepared identities with one native SDK request body."""
+
+    details: ContextPreparationDetails
+    requested: frozenset[str]
+    results: tuple[ObservedToolResult, ...] | None = None
+
+    def observe(self, wire_messages: list[dict]) -> None:
+        self.results = observed_tool_results(self.details, self.requested, wire_messages=wire_messages)
+
+
 def observed_tool_results(
-    details: ContextPreparationDetails | None, message_ids: frozenset[str]
+    details: ContextPreparationDetails | None, message_ids: frozenset[str], *,
+    wire_messages: list[dict] | None = None,
 ) -> tuple[ObservedToolResult, ...]:
     """Fingerprint only unambiguous IDs from the selected completion."""
     if not message_ids or details is None:
         return ()
+    prepared = details.prepared_messages
+    if wire_messages is not None and (
+        len(wire_messages) != len(prepared)
+        or any(
+            wire.get("role") != message.role
+            or (message.role == "tool" and wire.get("tool_call_id") != message.tool_call_id)
+            for wire, message in zip(wire_messages, prepared)
+        )
+    ):
+        return ()
     found: dict[str, ObservedToolResult | None] = {}
     request_id = None
     calls: set[str] = set()
-    for message in details.prepared_messages:
+    for position, message in enumerate(prepared):
+        wire = wire_messages[position] if wire_messages is not None else None
         if message.role != "tool":
             request_id = None
             calls.clear()
-            if message.role == "assistant" and message.tool_calls:
+            if (
+                message.role == "assistant" and message.tool_calls
+                and (wire is None or wire.get("tool_calls") == message.tool_calls)
+            ):
                 ids = [call.get("id") for call in message.tool_calls]
                 if all(isinstance(key, str) and key for key in ids) and len(set(ids)) == len(ids):
                     request_id = message.id
@@ -73,7 +106,10 @@ def observed_tool_results(
             calls.remove(call_id)
         if message.id not in message_ids:
             continue
-        if message.id in found or not paired or not isinstance(message.content, str):
+        if (
+            message.id in found or not paired or not isinstance(message.content, str)
+            or (wire is not None and wire.get("content") != message.content)
+        ):
             found[message.id] = None
         else:
             found[message.id] = ObservedToolResult(
@@ -111,7 +147,7 @@ def _as_int_or_none(value: object) -> int | None:
 
 @dataclass(frozen=True)
 class ChatUsage:
-    """Token usage for a single non-streaming completion.
+    """Token usage for a single buffered or metered streaming completion.
 
     All counts are post-fallback / as-served: they describe the model that
     actually produced the response, not any requested-but-unavailable one.
@@ -128,6 +164,7 @@ class ChatUsage:
         reported_model: Model string from this response payload when supplied by the adapter.
         configured_instance: Configured dispatch name of the serving adapter, when addressable.
         assistant_message_id: ID of the assistant message saved by this particular call.
+        tool_results: Fingerprints for explicitly requested results present in this call.
         adapter_provider: Native model namespace of the serving adapter when reported.
     """
 

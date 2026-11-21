@@ -1,6 +1,7 @@
 """Verify definitive rejection evidence at the native SDK boundary."""
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import socket
@@ -22,9 +23,10 @@ from llmcore.exceptions import (
 )
 from llmcore.memory.manager import MemoryManager
 from llmcore.model_cards.schema import ModelCard
-from llmcore.models import ChatSession, Message, Tool
+from llmcore.models import ChatSession, Message, Role, Tool
 from llmcore.routing.reservations import SpendError, SpendUnconfirmed
 from llmcore.sessions import SessionInputPin
+from llmcore.usage import ObservedToolResult
 
 
 def _tool_stream_choices(scenario):
@@ -555,6 +557,147 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
         assert await llm.get_saved_chat_completion(pin, key) is None
     assert priced_guard.admit.await_args.args[0] == key
     assert len(sent) == 1 and sent[0]["stream_options"] == {"include_usage": True}
+
+
+async def feedback_session(llm, session_id):
+    session = ChatSession(id=session_id)
+    exchanges = []
+    for revision in ("prior", "current"):
+        session.add_message(f"Read the {revision} revision.", Role.USER)
+        request = session.add_message("", Role.ASSISTANT)
+        request.tool_calls = [{
+            "id": "reused", "type": "function",
+            "function": {"name": "read", "arguments": json.dumps({"revision": revision})},
+        }]
+        result = Message(role="tool", content=f"Evidence for {revision} café", tool_call_id="reused")
+        exchanges.append((request, result))
+        if revision == "prior":
+            session.messages.append(result.model_copy(update={"session_id": session_id}))
+    await llm._session_manager.save_session(session)
+    return await llm.get_session_input_pin(session_id), exchanges
+
+
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+@pytest.mark.parametrize("case", ["complete", "pruned", "converted", "missing-usage", "failed-release"])
+async def test_saved_stream_observations_match_the_native_wire(native, priced_guard, monkeypatch, provider, case):
+    llm, sent, _ = native
+    pin, [(prior, older), (request, result)] = await feedback_session(llm, "worker")
+    if case == "pruned":
+        prepare = llm._memory_manager.prepare_context
+
+        async def prune(**kwargs):
+            details = await prepare(**kwargs)
+            details.prepared_messages = [m for m in details.prepared_messages if m.id not in (prior.id, older.id)]
+            return details
+
+        monkeypatch.setattr(llm._memory_manager, "prepare_context", prune)
+    if case == "converted":
+        adapter = llm.get_provider(provider)
+        build = adapter._build_message_payload
+
+        def transform(message):
+            wire = build(message)
+            if message.id == older.id:
+                wire["content"] = "Changed in the adapter"
+            return wire
+
+        monkeypatch.setattr(adapter, "_build_message_payload", transform)
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, instance, model):
+            assert (instance, model) == (provider, f"{provider}-fixture")
+            yield
+            priced_guard.finish.assert_awaited_once()
+            if case == "failed-release":
+                raise RuntimeError("release failed")
+
+    key = "7" * 32
+    options = dict(
+        session_id=pin.session_id, target=f"{provider}:{provider}-fixture", stream=True, spend_guard=priced_guard,
+        request_schedule=Schedule(), completion_key=key, session_input_pin=pin, retain_tool_requests=True,
+        extra_messages=[result], required_tool_result_ids=(result.id,),
+        observe_tool_results=(older.id, result.id, "unavailable"),
+    )
+    if case in {"missing-usage", "failed-release"}:
+        error = SpendUnconfirmed if case == "missing-usage" else RequestScheduleError
+        with pytest.raises(error):
+            await llm.chat_with_usage("no-usage" if case == "missing-usage" else "complete", **options)
+        assert await llm.get_saved_chat_completion(pin, key) is None
+        assert priced_guard.finish.await_args.kwargs["usage"] == (
+            None if case == "missing-usage" else {"prompt_tokens": 11, "completion_tokens": 2}
+        )
+    else:
+        text, usage = await llm.chat_with_usage("complete", **options)
+        assert text == "Saved stream."
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.spend_attempt_id == key and saved.usage == usage
+        assert saved.assistant.metadata["llmcore_saved_completion"]["version"] == 3
+        observed = [(prior, older), (request, result)] if case == "complete" else [(request, result)]
+        assert usage.tool_results == tuple(
+            ObservedToolResult(message.id, assistant.id, "reused", hashlib.sha256(message.content.encode()).hexdigest())
+            for assistant, message in observed
+        )
+        # A syntactically valid changed hash cannot be adopted with the original output pin.
+        stored = await llm.get_session(pin.session_id)
+        marker = stored.messages[-1].metadata["llmcore_saved_completion"]
+        assert result.content not in json.dumps(marker)
+        entry = marker["tool_results"][-1]
+        entry["content_sha256"] = ("1" if entry["content_sha256"][0] == "0" else "0") + entry["content_sha256"][1:]
+        await llm._session_manager.save_session(stored)
+        with pytest.raises(SessionInputChanged):
+            await llm.get_saved_chat_completion(pin, key)
+    [wire] = sent
+    payloads = [message["content"] for message in wire["messages"] if message["role"] == "tool"]
+    assert payloads == {
+        "pruned": [result.content], "converted": ["Changed in the adapter", result.content],
+    }.get(case, [older.content, result.content])
+    assert priced_guard.admit.await_args.args[0] == key
+
+
+async def test_concurrent_stream_observations_use_only_their_own_completion(native, priced_guard):
+    llm, sent, _ = native
+    first, [(prior, older), (_, feedback)] = await feedback_session(llm, "first-worker")
+    second, [(other_prior, other_old), (current, other_feedback)] = await feedback_session(llm, "second-worker")
+    shared_ids = (older.id, other_old.id, other_feedback.id)
+
+    async def send(pin, provider, key, result):
+        return await llm.chat_with_usage(
+            "complete", stream=True, target=f"{provider}:{provider}-fixture", session_id=pin.session_id,
+            session_input_pin=pin, completion_key=key, spend_guard=priced_guard, retain_tool_requests=True,
+            extra_messages=[result], observe_tool_results=shared_ids,
+        )
+
+    (_, left), (_, right) = await asyncio.gather(
+        send(first, "kimi", "1" * 32, feedback), send(second, "deepseek", "2" * 32, other_feedback),
+    )
+    assert len(sent) == 2
+    assert [(item.request_id, item.message_id) for item in left.tool_results] == [(prior.id, older.id)]
+    assert [(item.request_id, item.message_id) for item in right.tool_results] == [
+        (other_prior.id, other_old.id), (current.id, other_feedback.id),
+    ]
+    with pytest.raises(ValueError, match="pinned guarded completion"):
+        await llm.chat("complete", stream=True, target="kimi:kimi-fixture", spend_guard=priced_guard,
+                       observe_tool_results=shared_ids)
+    assert len(sent) == 2
+
+
+async def test_direct_guarded_stream_can_save_empty_observations(native, priced_guard):
+    llm, sent, _ = native
+    pin, (_, (_, feedback)) = await feedback_session(llm, "worker")
+    key = "b" * 32
+    stream = await llm.chat(
+        "complete", stream=True, target="deepseek:deepseek-fixture", session_id=pin.session_id,
+        session_input_pin=pin, completion_key=key, spend_guard=priced_guard, retain_tool_requests=True,
+        extra_messages=[feedback], observe_tool_results=("unavailable",),
+    )
+    assert not sent and await llm.get_saved_chat_completion(pin, key) is None
+    assert [delta async for delta in stream] == ["Saved stream."]
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.spend_attempt_id == key and saved.usage.tool_results == ()
+    marker = saved.assistant.metadata["llmcore_saved_completion"]
+    assert marker["version"] == 3 and marker["tool_results"] == []
+    assert len(sent) == 1
 
 
 async def test_guarded_tools_cannot_open_an_unpinned_stream(native, priced_guard):

@@ -1,11 +1,11 @@
 """Verify a completion saved with its persistent chat session."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from ..context.tool_feedback import response_tool_calls
 from ..exceptions import SessionInputChanged, StreamCompletionUnconfirmed
 from ..models import ChatSession, Message, Role
-from ..usage import ChatUsage
+from ..usage import ChatUsage, ObservedToolResult
 from .input_pin import SessionInputPin, session_digest
 
 _METADATA_KEY = "llmcore_saved_completion"
@@ -150,6 +150,7 @@ def _output_digest(session: ChatSession) -> str:
 def seal_completion(
     session: ChatSession, pin: SessionInputPin, key: str, adapter: str,
     *, stream_finish_reason: str | None = None, guarded: bool = False,
+    tool_results: tuple[ObservedToolResult, ...] | None = None,
 ) -> None:
     """Bind the loaded input and final assistant to the same save operation."""
     marker = {"version": 1, "key": key, "input_digest": pin.digest, "adapter_provider": adapter}
@@ -157,6 +158,8 @@ def seal_completion(
         marker["stream_finish_reason"] = stream_finish_reason
     if guarded:
         marker.update(version=2, spend_attempt_id=key)
+        if tool_results is not None:
+            marker.update(version=3, tool_results=[asdict(result) for result in tool_results])
     context = session.messages[-1].metadata
     context[_METADATA_KEY] = marker
     marker["output_digest"] = _output_digest(session)
@@ -173,6 +176,7 @@ def read_completion(
         assistant = session.messages[-1]
         metadata = assistant.metadata
         marker = metadata.get(_METADATA_KEY)
+        tool_results = _read_tool_results(marker) if isinstance(marker, dict) else None
         if (
             assistant.role == Role.ASSISTANT and assistant.session_id == session.id
             and isinstance(marker, dict) and _valid_spending_marker(marker, metadata, key)
@@ -181,10 +185,12 @@ def read_completion(
             and marker.get("stream_finish_reason") in (None, "stop", "length", "tool_calls")
             and (marker.get("stream_finish_reason") is None
                  or (marker.get("stream_finish_reason") == "tool_calls") == bool(assistant.tool_calls))
+            and tool_results is not None
             and marker.get("output_digest") == _output_digest(session)
         ):
             usage = ChatUsage(
                 assistant_message_id=assistant.id, adapter_provider=marker["adapter_provider"],
+                tool_results=tool_results,
                 **{key: metadata.get(key) for key in (
                     "provider", "model", "configured_instance", "reported_model",
                     "prompt_tokens", "completion_tokens", "total_tokens",
@@ -203,7 +209,7 @@ def _valid_spending_marker(marker: dict, metadata: dict, key: str) -> bool:
     total = metadata.get("total_tokens")
     model = metadata.get("model")
     return (
-        marker.get("version") == 2 and marker.get("spend_attempt_id") == key
+        marker.get("version") in (2, 3) and marker.get("spend_attempt_id") == key
         and marker.get("stream_finish_reason") in ("stop", "length", "tool_calls")
         and metadata.get("token_usage_source") == "provider"
         and isinstance(model, str) and bool(model) and metadata.get("reported_model") == model
@@ -211,3 +217,22 @@ def _valid_spending_marker(marker: dict, metadata: dict, key: str) -> bool:
         and all(type(value) is int and value >= 0 for value in (prompt, completion, total))
         and prompt + completion == total
     )
+
+
+def _read_tool_results(marker: dict) -> tuple[ObservedToolResult, ...] | None:
+    if marker.get("version") != 3:
+        return () if "tool_results" not in marker else None
+    entries = marker.get("tool_results")
+    if not isinstance(entries, list):
+        return None
+    results = {}
+    for entry in entries:
+        if (
+            not isinstance(entry, dict) or set(entry) != {"message_id", "request_id", "call_id", "content_sha256"}
+            or any(not isinstance(value, str) or not value for value in entry.values())
+            or len(entry["content_sha256"]) != 64 or any(char not in "0123456789abcdef" for char in entry["content_sha256"])
+            or entry["message_id"] in results
+        ):
+            return None
+        results[entry["message_id"]] = ObservedToolResult(**entry)
+    return tuple(results.values())

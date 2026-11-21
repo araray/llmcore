@@ -85,7 +85,7 @@ from .sessions.completion import (
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
 from .storage.manager import StorageManager
-from .usage import ChatUsage, observed_tool_results
+from .usage import ChatUsage, NativeToolResultCapture, ObservedToolResult, observed_tool_results, tool_result_ids
 
 @dataclass
 class _CompletionReceipt:
@@ -95,6 +95,7 @@ class _CompletionReceipt:
     assistant_message_id: str | None = None
     configured_instance: str | None = None
     adapter_provider: str | None = None
+    tool_results: tuple[ObservedToolResult, ...] = ()
 
 
 # A caller-owned slot is also visible when a wrapper awaits chat in a child task.
@@ -256,6 +257,7 @@ class LLMCore:
     supports_saved_text_streams = True
     supports_scheduled_guarded_streams = True
     supports_saved_guarded_streams = True
+    supports_saved_stream_tool_results = True
 
     config: ConfyConfig
     _storage_manager: StorageManager
@@ -1324,6 +1326,7 @@ class LLMCore:
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
+        observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1551,6 +1554,8 @@ class LLMCore:
             session_input_pin: Require the saved session to match before routing.
             completion_key: Save a verified completion with this attempt on buffered chats
                 or on a supported native stream with a confirmed terminal frame.
+            observe_tool_results: Fingerprint requested tool-result message IDs actually sent
+                in a pinned guarded stream. Read the evidence from the saved completion.
             context_recovery: Opt in to a native context rejection receipt.
                 A prior receipt permits a smaller retry on the original route.
                 A canonical configured recovery target enables the larger-window
@@ -1608,6 +1613,9 @@ class LLMCore:
         validate_request_guidance(request_guidance)
         keyed_tool_stream = bool(completion_key is not None and stream and tools)
         guarded_stream = stream and spend_guard is not None
+        result_ids = tool_result_ids(observe_tool_results)
+        if result_ids and (not guarded_stream or completion_key is None):
+            raise ValueError("Stream tool result observations require a pinned guarded completion")
         if completion_key is not None:
             validate_completion_key(completion_key)
             if (
@@ -1831,6 +1839,10 @@ class LLMCore:
             initial_rejection = error
             context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
         context_payload = context_details.prepared_messages
+        tool_result_capture = None
+        if result_ids:
+            tool_result_capture = NativeToolResultCapture(context_details, result_ids)
+            guarded_attempt = replace(guarded_attempt, tool_result_capture=tool_result_capture)
 
         # Pre-populate introspection fields that are known before the LLM call
         context_details.provider = active_provider.get_name()
@@ -1964,6 +1976,7 @@ class LLMCore:
                 observation=observations.latest if observations else None,
                 guarded=guarded_stream,
                 instance=active_instance,
+                **({"tool_result_capture": tool_result_capture} if tool_result_capture is not None else {}),
                 **({
                     "completion": stream_completion,
                     "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
@@ -2533,8 +2546,9 @@ class LLMCore:
             context_recovery: Forward native input rejection and retry policy to :meth:`chat`.
             session_input_pin: Require the saved session to match before routing.
             completion_key: With a pin, record this buffered response for local recovery.
-            observe_tool_results: Text tool-result message IDs to fingerprint in the completing
-                adapter context. Pruned results and cache-only introspection supply no observations.
+            observe_tool_results: Text tool-result message IDs to fingerprint. Buffered chat
+                checks its completing adapter context. Pinned guarded streams verify the request
+                body and save the observations with the completing assistant.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
                 actual assistant message. On feedback, supply one tool result per call, optionally
                 preceded by an echo of the saved request. Defaults to additive history.
@@ -2559,8 +2573,8 @@ class LLMCore:
             :class:`ChatUsage` so downstream metering degrades to a no-op.
 
         Raises:
-            ValueError: If streaming is requested without a guard or with tool
-                result observations, or if a provider argument is unsupported.
+            ValueError: If streaming is requested without a guard, stream observations
+                lack a saved completion binding, or a provider argument is unsupported.
             SpendUnconfirmed: If a guarded stream cannot confirm usage or route.
             ProviderError, ContextLengthError, SessionStorageError: As
                 raised by :meth:`chat`; these are *not* swallowed — only
@@ -2575,18 +2589,12 @@ class LLMCore:
             >>> usage.tokens_in, usage.tokens_out  # doctest: +SKIP
             (1200, 400)
         """
-        if not isinstance(observe_tool_results, (list, tuple)) or any(
-            not isinstance(key, str) or not key for key in observe_tool_results
-        ):
-            raise ValueError("observe_tool_results requires a sequence of message IDs")
-        requested_results = frozenset(observe_tool_results)
+        requested_results = tool_result_ids(observe_tool_results)
         if stream and spend_guard is None:
             raise ValueError(
                 "chat_with_usage() does not support streaming without a spend guard; use "
                 "chat(stream=True) and get_session_usage_stats() instead."
             )
-        if stream and requested_results:
-            raise ValueError("Guarded text streams cannot return tool result observations")
 
         ephemeral = session_id is None
         effective_session_id = session_id or f"_usage_{uuid.uuid4().hex}"
@@ -2623,6 +2631,7 @@ class LLMCore:
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
                 **({"completion_key": completion_key} if completion_key is not None else {}),
+                **({"observe_tool_results": observe_tool_results} if stream and requested_results else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )
@@ -2662,7 +2671,8 @@ class LLMCore:
                     assistant_message_id=receipt.assistant_message_id, adapter_provider=receipt.adapter_provider,
                 )
             if requested_results:
-                usage = replace(usage, tool_results=observed_tool_results(receipt.details, requested_results))
+                results = receipt.tool_results if stream else observed_tool_results(receipt.details, requested_results)
+                usage = replace(usage, tool_results=results)
             return text, usage
         finally:
             _completion_receipt.reset(receipt_token)
@@ -2731,6 +2741,7 @@ class LLMCore:
         retain_stream_replay: bool = False,
         allow_stream_tools: bool = False,
         guarded: bool = False,
+        tool_result_capture: NativeToolResultCapture | None = None,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -2753,6 +2764,7 @@ class LLMCore:
         tool_calls = None
         replay_metadata = {}
         stream_usage = None
+        tool_results = None
         drained = False
         try:
             with observation.consume_stream() if observation is not None else nullcontext():
@@ -2775,6 +2787,10 @@ class LLMCore:
                     finish_reason, tool_calls = evidence.require_terminal()
                 if guarded and stream_usage is None:
                     raise SpendUnconfirmed("Guarded stream returned without confirmed provider usage")
+                if tool_result_capture is not None:
+                    tool_results = tool_result_capture.results
+                    if tool_results is None:
+                        raise SpendUnconfirmed("Guarded stream did not observe its native request body")
                 drained = True
         finally:
             legacy_partial = evidence is None and not guarded and bool(full_response)
@@ -2825,6 +2841,7 @@ class LLMCore:
                         seal_completion(
                             session, pin, key, adapter_name(provider),
                             stream_finish_reason=finish_reason, guarded=guarded,
+                            tool_results=tool_results,
                         )
                     await self._session_manager.save_session(session)
                 if guarded:
@@ -2835,6 +2852,7 @@ class LLMCore:
                         receipt.configured_instance = instance
                         receipt.adapter_provider = adapter_name(provider)
                         receipt.assistant_message_id = assistant.id if do_save else None
+                        receipt.tool_results = tool_results or ()
 
     def _extract_full_content(self, response_data: dict[str, Any], provider: BaseProvider) -> str:
         """

@@ -18,6 +18,7 @@ from llmcore.sessions.completion import NativeStreamEvidence
 
 if TYPE_CHECKING:
     from llmcore.routing.observations import ResolvedObservation
+    from llmcore.usage import NativeToolResultCapture
 
 
 class SpendError(ValueError):
@@ -142,6 +143,7 @@ class GuardedAttempt:
     quote: SpendQuote
     observation: ResolvedObservation | None = None
     completion_key: str | None = None
+    tool_result_capture: NativeToolResultCapture | None = None
 
     def _body(self, messages: list[dict], params: dict, output_key: str, *, stream: bool) -> dict:
         # Qualify the actual serialized shape at the SDK call site. Gate built-in
@@ -264,6 +266,8 @@ class GuardedAttempt:
             output_key, stream=True,
         )
         body["stream_options"] = {"include_usage": True}
+        if self.tool_result_capture is not None:
+            self.tool_result_capture.observe(body["messages"])
 
         async def consume() -> AsyncGenerator[dict[str, Any], None]:
             from openai import APIStatusError, AsyncStream
