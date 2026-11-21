@@ -1,7 +1,7 @@
 """Verify definitive rejection evidence at the native SDK boundary."""
 
-import json
 import importlib.util
+import json
 import socket
 from unittest.mock import AsyncMock
 
@@ -9,7 +9,11 @@ import pytest
 
 from llmcore import LLMCore
 from llmcore.context import (
-    ContextRecovery, ContextRequestRejected, ContextRetryRefused, HistoryHandoff, history_handoff_digest,
+    ContextRecovery,
+    ContextRequestRejected,
+    ContextRetryRefused,
+    HistoryHandoff,
+    history_handoff_digest,
 )
 from llmcore.exceptions import LLMCoreError
 from llmcore.memory.manager import MemoryManager
@@ -37,22 +41,41 @@ async def native(tmp_path, monkeypatch):
             status, code = failures.pop(0)
             if status == 307:
                 return response(307, headers={"Location": "/v1/chat/completions"})
-            return response(status, json={"error": {"code": code, "message": "maximum context length"}})
-        return response(200, json={
-            "id": "complete", "object": "chat.completion", "created": 1, "model": payload["model"],
-            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Done."}}],
-            "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13},
-        })
+            return response(
+                status, json={"error": {"code": code, "message": "maximum context length"}}
+            )
+        return response(
+            200,
+            json={
+                "id": "complete",
+                "object": "chat.completion",
+                "created": 1,
+                "model": payload["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Done."},
+                    }
+                ],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13},
+            },
+        )
 
     def no_network(*args, **kwargs):
         pytest.fail("Fixture may only use its in-process transport")
 
     def configure(manager):
         for name, provider in (("deepseek", DeepSeekProvider), ("kimi", KimiProvider)):
-            manager._providers[name] = provider({
-                "api_key": "fixture", "base_url": "https://offline.invalid/v1",
-                "default_model": f"{name}-fixture", "thinking": "disabled", "responses_api": "never",
-            })
+            manager._providers[name] = provider(
+                {
+                    "api_key": "fixture",
+                    "base_url": "https://offline.invalid/v1",
+                    "default_model": f"{name}-fixture",
+                    "thinking": "disabled",
+                    "responses_api": "never",
+                }
+            )
         manager._default_provider_name = "kimi"
 
     monkeypatch.setattr(socket, "getaddrinfo", no_network)
@@ -65,14 +88,25 @@ async def native(tmp_path, monkeypatch):
     monkeypatch.setattr(ProviderManager, "_load_configured_providers", configure)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
     monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
-    core = await LLMCore.create(config_overrides={
-        "storage": {"vector": {"type": ""}, "session": {"type": "json", "path": str(tmp_path / "sessions")}},
-        "embedding": {"enabled": False},
-        "routing": {
-            "enabled": True, "default_pool": "proof",
-            "pools": {"proof": {"strategy": "priority", "targets": ["kimi:kimi-fixture", "deepseek:deepseek-fixture"]}},
-        },
-    })
+    core = await LLMCore.create(
+        config_overrides={
+            "storage": {
+                "vector": {"type": ""},
+                "session": {"type": "json", "path": str(tmp_path / "sessions")},
+            },
+            "embedding": {"enabled": False},
+            "routing": {
+                "enabled": True,
+                "default_pool": "proof",
+                "pools": {
+                    "proof": {
+                        "strategy": "priority",
+                        "targets": ["kimi:kimi-fixture", "deepseek:deepseek-fixture"],
+                    }
+                },
+            },
+        }
+    )
     try:
         yield core, requests, failures
     finally:
@@ -82,15 +116,26 @@ async def native(tmp_path, monkeypatch):
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
 async def test_exact_input_rejection_and_strict_retry(native, provider):
     llm, sent, failures = native
-    history = [Message(role="system", content="Keep the authority."), Message(role="user", content="Earlier task."),
-               Message(role="assistant", content="Old detail. " * 800)]
+    history = [
+        Message(role="system", content="Keep the authority."),
+        Message(role="user", content="Earlier task."),
+        Message(role="assistant", content="Old detail. " * 800),
+    ]
     await llm._session_manager.save_session(ChatSession(id="source", messages=history))
     failures.append((400, "context_length_exceeded"))
     with pytest.raises(ContextRequestRejected) as rejection:
-        await llm.chat_with_usage("Continue.", session_id="source", target=f"{provider}:{provider}-fixture",
-                                  context_recovery=ContextRecovery())
+        await llm.chat_with_usage(
+            "Continue.",
+            session_id="source",
+            target=f"{provider}:{provider}-fixture",
+            context_recovery=ContextRecovery(),
+        )
     proof = rejection.value.receipt
-    assert (proof.provider, proof.instance, proof.model) == (provider, provider, f"{provider}-fixture")
+    assert (proof.provider, proof.instance, proof.model) == (
+        provider,
+        provider,
+        f"{provider}-fixture",
+    )
     assert proof.input_tokens > 1 and proof.input_bytes > 9000 and proof.context_window == 8192
     assert len(sent) == 1
     retry = ContextRecovery(retry_after=proof)
@@ -98,17 +143,28 @@ async def test_exact_input_rejection_and_strict_retry(native, provider):
         await llm.chat_with_usage("Continue.", session_id="source", context_recovery=retry)
     assert len(sent) == 1 and len((await llm.get_session("source")).messages) == 3
 
-    handoff = HistoryHandoff(tuple(m.id for m in history[1:]), history_handoff_digest(history[1:]), "Previously settled.")
+    handoff = HistoryHandoff(
+        tuple(m.id for m in history[1:]), history_handoff_digest(history[1:]), "Previously settled."
+    )
     text, usage = await llm.chat_with_usage(
-        "Continue.", session_id="source", history_handoff=handoff, context_recovery=retry,
+        "Continue.",
+        session_id="source",
+        history_handoff=handoff,
+        context_recovery=retry,
     )
     assert text == "Done." and usage.configured_instance == provider
     assert len(sent) == 2 and sent[0]["model"] == sent[1]["model"]
-    assert [m["content"] for m in sent[1]["messages"]] == ["Keep the authority.", "Previously settled.", "Continue."]
+    assert [m["content"] for m in sent[1]["messages"]] == [
+        "Keep the authority.",
+        "Previously settled.",
+        "Continue.",
+    ]
     assert len((await llm.get_session("source")).messages) == 5
 
 
-@pytest.mark.parametrize("status,code", [(400, "other_code"), (307, ""), (429, "context_length_exceeded")])
+@pytest.mark.parametrize(
+    "status,code", [(400, "other_code"), (307, ""), (429, "context_length_exceeded")]
+)
 async def test_only_a_canonical_400_can_supply_a_retry_receipt(native, status, code):
     llm, sent, failures = native
     failures.append((status, code))

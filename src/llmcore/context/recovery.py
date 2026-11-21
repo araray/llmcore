@@ -24,9 +24,16 @@ class ChatInputRejection:
 
     def __post_init__(self) -> None:
         if (
-            not all(isinstance(part, str) and part for part in (self.provider, self.instance, self.model))
-            or any(type(n) is not int or n <= 0 for n in (self.input_tokens, self.input_bytes, self.context_window))
-            or type(self.reserved_tokens) is not int or self.reserved_tokens < 0
+            not all(
+                isinstance(part, str) and part
+                for part in (self.provider, self.instance, self.model)
+            )
+            or any(
+                type(n) is not int or n <= 0
+                for n in (self.input_tokens, self.input_bytes, self.context_window)
+            )
+            or type(self.reserved_tokens) is not int
+            or self.reserved_tokens < 0
         ):
             raise ValueError("Invalid native context rejection receipt")
 
@@ -38,7 +45,9 @@ class ContextRequestRejected(ContextLengthError):
         self.receipt = receipt
         self.status_code = 400
         super().__init__(
-            receipt.model, receipt.context_window, receipt.input_tokens,
+            receipt.model,
+            receipt.context_window,
+            receipt.input_tokens,
             "The provider refused the chat input on context length.",
         )
 
@@ -47,6 +56,7 @@ class ContextRetryRefused(ContextLengthError):
     """The requested context retry was fenced before SDK dispatch."""
 
     def __init__(self, detail: str):
+        self.detail = detail
         super().__init__(message=detail)
 
 
@@ -81,21 +91,38 @@ class ContextRecoveryDispatch:
         body = {**params, **extensions, "model": self.model, "messages": messages, "stream": False}
         encoded = json.dumps(
             {key: body[key] for key in ("messages", "tools", "response_format") if key in body},
-            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
         )
         evidence = ChatInputRejection(
-            self.provider, self.instance, self.model, EstimateCounter().count(encoded), len(encoded.encode("utf-8")),
-            self.context_window, self.reserved_tokens,
+            self.provider,
+            self.instance,
+            self.model,
+            EstimateCounter().count(encoded),
+            len(encoded.encode("utf-8")),
+            self.context_window,
+            self.reserved_tokens,
         )
         if prior := self.policy.retry_after:
-            if (evidence.provider, evidence.instance, evidence.model) != (prior.provider, prior.instance, prior.model):
+            if (evidence.provider, evidence.instance, evidence.model) != (
+                prior.provider,
+                prior.instance,
+                prior.model,
+            ):
                 raise ContextRetryRefused("The context retry route changed")
-            if evidence.input_tokens >= prior.input_tokens or evidence.input_bytes >= prior.input_bytes:
+            if (
+                evidence.input_tokens >= prior.input_tokens
+                or evidence.input_bytes >= prior.input_bytes
+            ):
                 raise ContextRetryRefused("The prepared native context did not shrink")
 
         try:
             return await client.with_options(max_retries=0).post(
-                "/chat/completions", cast_to=ChatCompletion, body=body, options={"follow_redirects": False},
+                "/chat/completions",
+                cast_to=ChatCompletion,
+                body=body,
+                options={"follow_redirects": False},
             )
         except APIStatusError as exc:
             if exc.status_code == 400 and exc.code == "context_length_exceeded":

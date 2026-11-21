@@ -1530,6 +1530,9 @@ class LLMCore:
                 The original interval remains in the stored transcript.
             request_guidance: User-role guidance prepended only to the prepared
                 query. It is required on every route and stays out of saved messages.
+            context_recovery: Opt in to a native context rejection receipt.
+                An optional prior receipt pins the retry to its configured route
+                and rejects input that has not shrunk before SDK dispatch.
             spend_guard: Atomically admit each non-streaming text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
                 implements guarded transport. Unconfirmed usage retains its allocation.
@@ -2377,6 +2380,7 @@ class LLMCore:
             history_handoff: Pass a verified preparation-only history replacement
                 to :meth:`chat`.
             request_guidance: Pass required guidance for the current query to :meth:`chat`.
+            context_recovery: Forward native input rejection and retry policy to :meth:`chat`.
             observe_tool_results: Text tool-result message IDs to fingerprint in the completing
                 adapter context. Pruned results and cache-only introspection supply no observations.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
