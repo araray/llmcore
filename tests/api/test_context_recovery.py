@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import json
 import socket
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,7 +17,9 @@ from llmcore.context import (
     HistoryHandoff,
     history_handoff_digest,
 )
-from llmcore.exceptions import LLMCoreError, ProviderError, SessionInputChanged, StreamCompletionUnconfirmed
+from llmcore.exceptions import (
+    LLMCoreError, ProviderError, RequestScheduleError, SessionInputChanged, StreamCompletionUnconfirmed,
+)
 from llmcore.memory.manager import MemoryManager
 from llmcore.model_cards.schema import ModelCard
 from llmcore.models import ChatSession, Message, Tool
@@ -63,7 +66,10 @@ async def native(tmp_path, monkeypatch, request):
     from llmcore.providers.kimi_provider import KimiProvider
     from llmcore.providers.manager import ProviderManager
 
-    requests = []
+    class Requests(list):
+        closed = []
+
+    requests = Requests()
     failures = []
     responses = {httpx.Request: httpx.Response}
     transports = {httpx.Request: (httpx.AsyncByteStream, httpx.RemoteProtocolError)}
@@ -78,7 +84,8 @@ async def native(tmp_path, monkeypatch, request):
             if status == 307:
                 return response(307, headers={"Location": "/v1/chat/completions"})
             return response(
-                status, json={"error": {"code": code, "message": "maximum context length"}}
+                status, json={"error": {"code": code, "message": "maximum context length"}},
+                headers={"Retry-After": "17"} if status == 429 else None,
             )
         if payload.get("stream"):
             scenario = payload["messages"][-1]["content"]
@@ -125,6 +132,9 @@ async def native(tmp_path, monkeypatch, request):
                             await asyncio.Future()
                         yield frames.encode()
                         raise failure("Scripted transport interruption after finish")
+
+                    async def aclose(self):
+                        requests.closed.append(scenario)
 
                 return response(200, stream=InterruptedBody(), headers=headers)
             return response(200, content=frames + "data: [DONE]\n\n", headers=headers)
@@ -426,6 +436,90 @@ def test_guarded_stream_preview_qualifies_configured_transport(native, priced_gu
         llm.preview_chat_target(target, guarded_output_tokens=40, guarded_stream=True)
     assert not sent
     priced_guard.admit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("edge", ["complete", "close", "denied", "release", "queued-cancel", "unread", "throttle"])
+async def test_scheduled_guarded_stream_owns_route_until_cleanup(native, priced_guard, edge):
+    llm, sent, failures = native
+    seen = []
+    events = []
+    queued = asyncio.Event()
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, instance, model):
+            assert (instance, model) == ("deepseek", "deepseek-fixture")
+            priced_guard.admit.assert_not_awaited()
+            assert not sent
+            if edge == "denied":
+                raise TimeoutError("queue expired")
+            if edge == "queued-cancel":
+                try:
+                    queued.set()
+                    await asyncio.Future()
+                finally:
+                    seen.append("queued-cancelled")
+            seen.append("entered")
+            try:
+                yield
+            finally:
+                if edge == "close":
+                    assert sent.closed == ["waiting-for-tail"]
+                priced_guard.finish.assert_awaited_once()
+                seen.append("released")
+                if edge == "release":
+                    raise RuntimeError("release failed")
+
+    if edge == "throttle":
+        failures.append((429, "rate"))
+    pin = await llm.get_session_input_pin("scheduled")
+    stream = await llm.chat(
+        "waiting-for-tail" if edge == "close" else "complete", stream=True, session_id="scheduled",
+        target="deepseek:deepseek-fixture", spend_guard=priced_guard, request_schedule=Schedule(),
+        attempt_observer=events.append,
+    )
+    assert not sent and seen == []
+    if edge == "unread":
+        await stream.aclose()
+    elif edge == "denied":
+        with pytest.raises(RequestScheduleError, match="queue expired"):
+            await anext(stream)
+        assert events[-1].outcome == "schedule_denied"
+    elif edge == "queued-cancel":
+        waiting = asyncio.create_task(anext(stream))
+        await asyncio.wait_for(queued.wait(), 2)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert seen == ["queued-cancelled"] and events[-1].outcome == "cancelled"
+    elif edge == "throttle":
+        with pytest.raises(SpendUnconfirmed) as error:
+            await anext(stream)
+        assert error.value.retryable is False
+        assert error.value.provider_error.status_code == events[-1].status_code == 429
+        assert error.value.provider_error.retry_after_seconds == 17
+        assert events[-1].outcome == "unconfirmed"
+    else:
+        assert await anext(stream) == "Saved stream."
+        assert seen == ["entered"]
+        priced_guard.finish.assert_not_awaited()
+        if edge == "close":
+            await stream.aclose()
+            assert events[-1].outcome == "closed"
+        elif edge == "release":
+            with pytest.raises(RequestScheduleError, match="release failed"):
+                await anext(stream)
+            assert events[-1].outcome == "schedule_release_failed"
+        else:
+            assert [part async for part in stream] == []
+            assert events[-1].outcome == "returned"
+    if edge in {"unread", "denied", "queued-cancel"}:
+        assert not sent
+        priced_guard.admit.assert_not_awaited()
+    else:
+        assert len(sent) == 1 and seen == ["entered", "released"]
+        assert (priced_guard.finish.await_args.kwargs["usage"] is not None) == (edge in {"complete", "release"})
+    assert ((await llm.get_session_input_pin("scheduled")) != pin) == (edge == "complete")
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

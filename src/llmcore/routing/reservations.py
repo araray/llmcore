@@ -10,11 +10,14 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
+from llmcore.exceptions import ProviderError
 from llmcore.model_cards.schema import ModelCard
-from llmcore.routing.observations import ResolvedObservation
 from llmcore.sessions.completion import NativeStreamEvidence
+
+if TYPE_CHECKING:
+    from llmcore.routing.observations import ResolvedObservation
 
 
 class SpendError(ValueError):
@@ -23,6 +26,12 @@ class SpendError(ValueError):
 
 class SpendUnconfirmed(SpendError):
     """A dispatched attempt cannot supply a confirmed receipt or exact-route answer."""
+
+    retryable = False
+
+    def __init__(self, message: str, *, provider_error: ProviderError | None = None):
+        super().__init__(message)
+        self.provider_error = provider_error
 
 
 @dataclass(frozen=True)
@@ -234,6 +243,7 @@ class GuardedAttempt:
         output_key: str,
         chunks: Callable[[Any, str], AsyncGenerator[dict[str, Any], None]],
         extract_text: Callable[[dict[str, Any]], str],
+        map_error: Callable[[Exception, str], Exception],
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Open on first pull and settle only after the verified usage trailer drains."""
         stream_options = params.get("stream_options", {"include_usage": True})
@@ -249,7 +259,7 @@ class GuardedAttempt:
         body["stream_options"] = {"include_usage": True}
 
         async def consume() -> AsyncGenerator[dict[str, Any], None]:
-            from openai import AsyncStream
+            from openai import APIStatusError, AsyncStream
             from openai.types.chat import ChatCompletionChunk
 
             send = client.with_options(max_retries=0).post
@@ -290,7 +300,11 @@ class GuardedAttempt:
                     raise
                 if not isinstance(exc, Exception):
                     raise
-                raise SpendUnconfirmed("Dispatched stream could not confirm its outcome") from exc
+                mapped = map_error(exc, self.quote.model) if isinstance(exc, APIStatusError) else exc
+                provider_error = mapped if isinstance(mapped, ProviderError) else None
+                raise SpendUnconfirmed(
+                    "Dispatched stream could not confirm its outcome", provider_error=provider_error,
+                ) from exc
             if self.observation is not None:
                 self.observation.received({"model": self.quote.model, "usage": usage}, sdk=True)
             await self._finish(attempt, usage=usage, model=self.quote.model)

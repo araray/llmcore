@@ -915,6 +915,7 @@ class KimiProvider(BaseProvider):
                         return guarded_attempt.stream(
                             self._client, messages_payload, api_kwargs, output_key="max_completion_tokens",
                             chunks=self._stream_chunks, extract_text=self.extract_delta_content,
+                            map_error=self._map_error,
                         )
                     resp = await guarded_attempt.create(self._client, messages_payload, api_kwargs, output_key="max_completion_tokens")
                 elif context_recovery:

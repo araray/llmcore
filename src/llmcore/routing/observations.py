@@ -12,8 +12,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
 
-from llmcore.exceptions import ProviderError
+from llmcore.exceptions import ProviderError, RequestScheduleError
 from llmcore.routing.context_manifest import AttemptContextPolicy, ContextManifest, capture_context
+from llmcore.routing.reservations import SpendUnconfirmed
 
 Phase = Literal[
     "resolved", "adapter_entered", "budget_denied", "sdk_entered", "sdk_returned",
@@ -184,6 +185,8 @@ class ResolvedObservation:
         }
 
     def finish(self, outcome: Outcome, error: BaseException | None = None):
+        if isinstance(error, SpendUnconfirmed):
+            error = error.provider_error
         status = error.status_code if isinstance(error, ProviderError) else None
         self.emit(
             "finished", outcome=outcome, reservation_id=self.reservation_id,
@@ -206,6 +209,9 @@ class ResolvedObservation:
             raise
         except asyncio.CancelledError:
             self.finish("cancelled")
+            raise
+        except RequestScheduleError as exc:
+            self.finish("schedule_release_failed" if exc.during_release else "schedule_denied")
             raise
         except BaseException as exc:
             outcome = "budget_denied" if self.denied else "unconfirmed" if self.reservation_id else "failed"

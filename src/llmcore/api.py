@@ -254,6 +254,7 @@ class LLMCore:
     """
 
     supports_saved_text_streams = True
+    supports_scheduled_guarded_streams = True
 
     config: ConfyConfig
     _storage_manager: StorageManager
@@ -1531,6 +1532,8 @@ class LLMCore:
 
             request_schedule: Acquire a caller-owned slot for the actual provider
                 and model on each non-streaming generation attempt, including failover.
+                Guarded exact-route text streams acquire on first pull and hold the
+                slot through provider close and budget settlement.
             attempt_observer: Optional synchronous sink for call-local provider
                 metadata. Returning False records a dropped observation. The
                 sink receives no prompt, tool arguments or transport bodies.
@@ -1641,8 +1644,8 @@ class LLMCore:
             elif prior := context_recovery.retry_after:
                 target = Target(provider=prior.provider, instance=prior.instance, model=prior.model).spec()
                 model_name = prior.model
-        if request_schedule is not None and stream:
-            raise ValueError("Request scheduling requires a non-streaming completion")
+        if request_schedule is not None and stream and not guarded_stream:
+            raise ValueError("Scheduled streaming requires a guarded text completion")
         if spend_guard is not None:
             if native_search or enable_rag or any((pool, lane, profile, complexity, routing)):
                 raise SpendError("A shared spending guard requires an exact text route")

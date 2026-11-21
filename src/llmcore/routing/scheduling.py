@@ -1,28 +1,50 @@
-"""Caller-owned admission for a resolved non-streaming provider attempt."""
+"""Caller-owned admission for a resolved provider attempt."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from dataclasses import replace
 from typing import Any, Protocol
 
 from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch, ContextRetryRefused
-from llmcore.exceptions import LLMCoreError
+from llmcore.exceptions import RequestScheduleError
 from llmcore.providers.base import adapter_name
 from llmcore.routing.observations import ObservationRequest
 from llmcore.routing.reservations import SpendUnconfirmed
 
 
-class RequestScheduleError(LLMCoreError):
-    """Admission or release failed in the caller's schedule. Stop this request."""
-
-    retryable = False
-
-
 class RequestSchedule(Protocol):
     def slot(self, provider: str, model: str) -> AbstractAsyncContextManager[None]: ...
+
+
+@asynccontextmanager
+async def _resolved_slot(schedule: RequestSchedule, provider: str, model: str):
+    entered = False
+    body_error = None
+    try:
+        async with schedule.slot(provider, model):
+            entered = True
+            try:
+                yield
+            except BaseException as exc:
+                body_error = exc
+                raise
+    except Exception as exc:
+        if exc is body_error:
+            raise
+        raise RequestScheduleError(f"Request scheduling failed: {exc}", during_release=entered) from exc
+    if body_error is not None:
+        # A schedule can observe a transport failure but cannot turn it into success.
+        raise body_error
+
+
+async def _scheduled_stream(source, schedule: RequestSchedule, provider: str, model: str):
+    async with _resolved_slot(schedule, provider, model):
+        async with aclosing(source):
+            async for chunk in source:
+                yield chunk
 
 
 async def call_provider(
@@ -55,53 +77,50 @@ async def call_provider(
         kwargs["disable_sdk_retries"] = True
     stream = bool(kwargs.get("stream"))
     observation = observations.begin(adapter_name(provider), instance, model, streaming=stream) if observations else None
-    entered = False
-    provider_error = None
-    result = None
+    if stream and schedule is not None and kwargs.get("guarded_attempt") is None:
+        raise RequestScheduleError("Streaming schedules require a lazy guarded provider attempt")
 
     async def invoke():
-        nonlocal entered, provider_error
-        entered = True
         if observation is not None:
             observation.enter_adapter(kwargs.get("context"), kwargs.get("tools"), observed_context)
             if guarded := kwargs.get("guarded_attempt"):
                 kwargs["guarded_attempt"] = replace(guarded, observation=observation)
-        try:
-            reply = await method(model=model, **kwargs)
-        except Exception as exc:
-            provider_error = exc
-            raise
+        reply = await method(model=model, **kwargs)
         if observation is not None and not stream:
             observation.received(reply)
         return reply
 
     try:
-        if schedule is None:
+        if schedule is None or stream:
+            # The guarded adapter only prepares the iterator here. The first
+            # pull acquires the slot before it can reserve spend or open HTTP.
             result = await invoke()
         else:
-            async with schedule.slot(instance or provider.get_name(), model):
+            async with _resolved_slot(schedule, instance or provider.get_name(), model):
                 result = await invoke()
     except asyncio.CancelledError:
         if observation is not None:
             observation.finish("cancelled")
         raise
-    except Exception as exc:
-        if schedule is None or exc is provider_error:
-            if observation is not None:
-                if observation.denied:
-                    outcome = "budget_denied"
-                elif observation.reservation_id or isinstance(exc, SpendUnconfirmed):
-                    outcome = "unconfirmed"
-                else:
-                    outcome = "failed"
-                observation.finish(outcome, exc)
-            raise
+    except RequestScheduleError as exc:
         if observation is not None:
-            observation.finish("schedule_release_failed" if entered else "schedule_denied")
-        raise RequestScheduleError(f"Request scheduling failed: {exc}") from exc
+            observation.finish("schedule_release_failed" if exc.during_release else "schedule_denied")
+        raise
+    except Exception as exc:
+        if observation is not None:
+            if observation.denied:
+                outcome = "budget_denied"
+            elif observation.reservation_id or isinstance(exc, SpendUnconfirmed):
+                outcome = "unconfirmed"
+            else:
+                outcome = "failed"
+            observation.finish(outcome, exc)
+        raise
     if observation is not None:
         if stream:
             observation.emit("stream_opened")
         else:
             observation.finish("returned")
+    if stream and schedule is not None:
+        return _scheduled_stream(result, schedule, instance or provider.get_name(), model)
     return result

@@ -45,6 +45,16 @@ class LLMCoreError(Exception):
         super().__init__(message)
 
 
+class RequestScheduleError(LLMCoreError):
+    """Admission or release failed in the caller's request schedule."""
+
+    retryable = False
+
+    def __init__(self, message: str, *, during_release: bool = False):
+        super().__init__(message)
+        self.during_release = during_release
+
+
 # =============================================================================
 # CONFIGURATION EXCEPTIONS
 # =============================================================================
