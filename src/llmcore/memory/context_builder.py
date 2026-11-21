@@ -68,6 +68,7 @@ async def build_context_payload(
     )
     available_tokens_for_prompt = budget.prompt_tokens_available
     truncation_actions: dict[str, Any] = {"details": [], "budget": budget.to_dict()}
+    truncation_applied = False
     if budget.reserve_overflows_context:
         truncation_actions["details"].append(
             "Context reserves exceed the model window by "
@@ -95,6 +96,8 @@ async def build_context_payload(
             )
             components["explicitly_staged"].append(formatted_msg)
             component_tokens["explicitly_staged"] += formatted_msg.tokens or 0
+            if "explicitly_staged" in inclusion_priority and isinstance(item, ContextItem):
+                truncation_applied |= item.is_truncated
 
     # Active user items from session pool
     if active_context_item_ids and session.context_items:
@@ -106,6 +109,8 @@ async def build_context_payload(
                 )
                 components["user_items_active"].append(formatted_msg)
                 component_tokens["user_items_active"] += formatted_msg.tokens or 0
+                if "user_items_active" in inclusion_priority:
+                    truncation_applied |= item.is_truncated
 
     # Final User Query
     last_user_message_obj = next(
@@ -145,6 +150,10 @@ async def build_context_payload(
     )
     components["history_chat"] = built_history
     component_tokens["history_chat"] = built_tokens
+    omitted_history = len(history_messages) - len(built_history)
+    if omitted_history > 0 and "history_chat" in inclusion_priority:
+        truncation_actions["details"].append(f"History selection omitted {omitted_history} message(s).")
+        truncation_applied = True
 
     # 3. Assemble Final Payload (Pre-truncation)
     final_payload_messages: list[Message] = []
@@ -179,6 +188,7 @@ async def build_context_payload(
                 )
                 components[category_to_truncate] = truncated_list
                 current_tokens -= freed_tokens
+                truncation_applied |= category_to_truncate in inclusion_priority
 
         # Re-assemble final payload after truncation
         final_payload_messages = []
@@ -193,6 +203,7 @@ async def build_context_payload(
         truncation_actions["details"].append(
             "Removed orphan tool result message(s) after context pruning."
         )
+        truncation_applied = True
     final_payload_messages = sanitized_payload_messages
     current_tokens = sum(msg.tokens or 0 for msg in final_payload_messages)
 
@@ -218,6 +229,7 @@ async def build_context_payload(
         safety_margin_tokens=budget.safety_margin_tokens,
         available_context_tokens=budget.prompt_tokens_available,
         truncation_actions_taken=truncation_actions,
+        context_truncation_applied=truncation_applied,
     )
 
 

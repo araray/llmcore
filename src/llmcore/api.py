@@ -1701,10 +1701,10 @@ class LLMCore:
         context_details.tool_schema_tokens = tool_schema_tokens
         context_details.prompt_tokens = context_details.final_token_count + tool_schema_tokens
 
-        # Determine if truncation was applied
-        context_details.context_truncation_applied = bool(
-            context_details.truncation_actions_taken.get("details")
-        )
+        if "context_truncation_applied" not in context_details.model_fields_set:
+            context_details.context_truncation_applied = bool(
+                context_details.truncation_actions_taken.get("details")
+            )
 
         # Count RAG documents if present
         if context_details.rag_documents_used:

@@ -224,7 +224,9 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
             (name, value) for name in _BUDGET_FIELDS if name in details.model_fields_set
             and type(value := getattr(details, name)) is int and 0 <= value <= 2**63 - 1
         )
-        if "truncation_actions_taken" in details.model_fields_set:
+        if "context_truncation_applied" in details.model_fields_set:
+            truncation = details.context_truncation_applied
+        elif "truncation_actions_taken" in details.model_fields_set:
             truncation = bool(details.truncation_actions_taken.get("details"))
     return ContextManifest(
         message_count, tool_count, _messages(context, message_indices, hashes),

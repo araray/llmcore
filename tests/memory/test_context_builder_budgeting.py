@@ -52,6 +52,27 @@ async def test_tool_schema_tokens_reduce_history_budget() -> None:
         "old assistant",
         "final query",
     ]
+    assert details.context_truncation_applied
+    assert details.truncation_actions_taken["details"] == ["History selection omitted 1 message(s)."]
+
+
+@pytest.mark.asyncio
+async def test_reserve_overflow_is_not_a_preparation_removal() -> None:
+    session = ChatSession(id="no-prune", messages=[Message(role=Role.USER, content="keep me")])
+    details = await build_context_payload(
+        session=session,
+        provider=FixedTokenProvider(),  # type: ignore[arg-type]
+        target_model="fake",
+        max_model_tokens=4,
+        config={
+            "reserved_response_tokens": 20,
+            "inclusion_priority_order": ["history_chat", "final_user_query"],
+        },
+        final_user_query_content="keep me",
+    )
+    assert [message.content for message in details.prepared_messages] == ["keep me"]
+    assert not details.context_truncation_applied
+    assert "reserves exceed" in details.truncation_actions_taken["details"][0]
 
 
 @pytest.mark.asyncio
@@ -92,4 +113,5 @@ async def test_context_builder_removes_orphan_tool_results_after_pruning() -> No
     ]
 
     assert tool_result_ids == ["call-1"]
+    assert details.context_truncation_applied
     assert any("orphan tool result" in item for item in details.truncation_actions_taken["details"])

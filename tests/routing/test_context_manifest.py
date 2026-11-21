@@ -58,3 +58,11 @@ def test_pair_evidence_uses_the_contiguous_request_when_wire_ids_repeat():
     assert [(m.position, m.paired_request) for m in manifest.messages if m.role == "tool"] == [(2, 1), (5, 4)]
     assert dict(manifest.estimated_budget) == {"final_token_count": 64, "reserved_response_tokens": 12}
     assert manifest.truncation_observed and "secret trim" not in repr(manifest)
+
+
+def test_manifest_prefers_an_explicit_false_preparation_marker_to_diagnostics():
+    details = ContextPreparationDetails(
+        context_truncation_applied=False, truncation_actions_taken={"details": ["Reserve warning"]},
+    )
+    result = capture_context(AttemptContextPolicy(b"z" * 32), [], None, details)
+    assert result.truncation_observed is False
