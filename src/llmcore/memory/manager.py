@@ -242,6 +242,7 @@ class MemoryManager:
         observe_preparation: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: ResolvedHistoryHandoff | None = None,
+        request_guidance: str | None = None,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -319,6 +320,7 @@ class MemoryManager:
             rendered_retrieval=bool(rag_documents_used),
             required_tool_result_ids=required_tool_result_ids,
             **({"history_handoff": history_handoff} if history_handoff is not None else {}),
+            **({"request_guidance": request_guidance} if request_guidance is not None else {}),
         )
 
         # Augment details with RAG info

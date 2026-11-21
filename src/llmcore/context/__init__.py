@@ -46,6 +46,7 @@ from .compression import (
     ObjectiveAwareLLMSummarizer,
     SummaryObjective,
 )
+from .guidance import MAX_REQUEST_GUIDANCE_BYTES
 from .history_handoff import HistoryHandoff, history_handoff_digest
 from .messages import sanitize_tool_message_pairs
 
@@ -86,6 +87,7 @@ __all__ = [
     "build_context_budget",
     "estimate_tool_schema_tokens",
     "history_handoff_digest",
+    "MAX_REQUEST_GUIDANCE_BYTES",
     "sanitize_tool_message_pairs",
     "should_compress_prompt",
 ]

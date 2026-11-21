@@ -30,6 +30,7 @@ from typing import (
 )
 
 from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
+from .context.guidance import validate_request_guidance
 from .context.history_handoff import HistoryHandoff, resolve_history_handoff
 from .context.tool_feedback import reconcile_feedback, response_tool_calls
 from .embedding.manager import EmbeddingManager
@@ -1303,6 +1304,7 @@ class LLMCore:
         retain_tool_requests: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: HistoryHandoff | None = None,
+        request_guidance: str | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1523,6 +1525,8 @@ class LLMCore:
             history_handoff: Optional literal replacement for a verified interval
                 of saved messages. Preparation pins the handoff on each route.
                 The original interval remains in the stored transcript.
+            request_guidance: User-role guidance prepended only to the prepared
+                query. It is required on every route and stays out of saved messages.
             spend_guard: Atomically admit each non-streaming text dispatch against
                 a caller-owned budget. Requires a priced card and a provider that
                 implements guarded transport. Unconfirmed usage retains its allocation.
@@ -1570,6 +1574,7 @@ class LLMCore:
         # the way: with no routing argument and no pool, lane or classifier
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
+        validate_request_guidance(request_guidance)
         if request_schedule is not None and stream:
             raise ValueError("Request scheduling requires a non-streaming completion")
         if spend_guard is not None:
@@ -1696,6 +1701,8 @@ class LLMCore:
             preparation_options["required_tool_result_ids"] = required_tool_result_ids
         if handoff is not None:
             preparation_options["history_handoff"] = handoff
+        if request_guidance is not None:
+            preparation_options["request_guidance"] = request_guidance
         observations = (
             ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
             if attempt_observer is not None else None
@@ -2137,7 +2144,9 @@ class LLMCore:
                 # A different model means a different budget and tokenizer.
                 try:
                     attempt_context_kwargs = context_kwargs
-                    if context_kwargs.get("required_tool_result_ids") or context_kwargs.get("history_handoff"):
+                    if any(context_kwargs.get(field) for field in (
+                        "required_tool_result_ids", "history_handoff", "request_guidance"
+                    )):
                         attempt_context_kwargs = {
                             **context_kwargs, "tool_schema_tokens": estimate_tool_schema_tokens(tools, model=attempt_model),
                         }
@@ -2281,6 +2290,7 @@ class LLMCore:
         retain_tool_requests: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: HistoryHandoff | None = None,
+        request_guidance: str | None = None,
         observe_tool_results: tuple[str, ...] = (),
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
@@ -2344,6 +2354,7 @@ class LLMCore:
                 before adapter entry.
             history_handoff: Pass a verified preparation-only history replacement
                 to :meth:`chat`.
+            request_guidance: Pass required guidance for the current query to :meth:`chat`.
             observe_tool_results: Text tool-result message IDs to fingerprint in the completing
                 adapter context. Pruned results and cache-only introspection supply no observations.
             retain_tool_requests: Persist a recognized nonstreaming function request with the
@@ -2426,6 +2437,7 @@ class LLMCore:
                 **({"attempt_context": attempt_context} if attempt_context is not None else {}),
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
+                **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
                 **provider_kwargs,
             )

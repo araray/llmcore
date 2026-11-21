@@ -16,7 +16,7 @@ import pytest
 
 from llmcore import LLMCore
 from llmcore.context import HistoryHandoff, history_handoff_digest
-from llmcore.exceptions import ContextError
+from llmcore.exceptions import ContextError, RequiredContextOverflow
 from llmcore.models import Message, Role
 from llmcore.providers.base import BaseProvider
 
@@ -143,6 +143,48 @@ async def test_history_handoff_cannot_claim_newly_supplied_extras_as_saved_sourc
         await llm.chat_with_usage("current", session_id=session_id, extra_messages=[extra], history_handoff=handoff)
     assert not fake.received_contexts
     assert await llm.get_session(session_id) == stored
+
+
+async def test_request_guidance_reaches_only_the_prepared_user_query(fake_llm):
+    llm, fake = fake_llm
+    await llm.chat("first", session_id="guidance", system_message="authority", request_guidance="older scope")
+    assistant, result = _extra_feedback_messages()
+    await llm.chat_with_usage(
+        "continue", session_id="guidance", extra_messages=[assistant, result],
+        required_tool_result_ids=(result.id,), request_guidance="different scope",
+    )
+    prepared = fake.received_contexts[-1]
+    assert prepared[0].content == "authority"
+    assert [m.role for m in prepared[-3:]] == ["assistant", "tool", "user"]
+    assert prepared[-2].tool_call_id == result.tool_call_id
+    assert prepared[-1].content == "different scope\n\ncontinue"
+    saved = (await llm.get_session("guidance")).messages
+    assert [m.content for m in saved if m.role == Role.USER] == ["first", "continue"]
+    assert all(" scope" not in m.content for m in prepared[:-1])
+    await llm.chat("without guidance", session_id="guidance")
+    assert all(" scope" not in m.content for m in fake.received_contexts[-1])
+
+
+@pytest.mark.parametrize("guidance", ["", "  ", 23, "\ud800", "é" * 32769])
+async def test_invalid_request_guidance_stops_before_dispatch(fake_llm, guidance):
+    llm, fake = fake_llm
+    with pytest.raises(ContextError, match="Request guidance"):
+        await llm.chat("continue", request_guidance=guidance)
+    assert not fake.received_contexts
+
+
+async def test_request_guidance_overflow_observes_no_send(fake_llm, monkeypatch):
+    async def narrow(*args):
+        return 16
+
+    llm, fake = fake_llm
+    monkeypatch.setattr(llm._memory_manager, "_get_precise_context_length", narrow)
+    observations = []
+    with pytest.raises(RequiredContextOverflow) as caught:
+        await llm.chat("continue", request_guidance="mandatory " * 60, attempt_observer=observations.append)
+    assert caught.value.source == observations[-1].required_context_source == "request_guidance"
+    assert caught.value.request_not_sent
+    assert observations[-1].phase == "finished" and not fake.received_contexts
 
 
 class TestExtraMessagesPlumbing:

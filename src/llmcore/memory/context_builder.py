@@ -55,6 +55,7 @@ async def build_context_payload(
     rendered_retrieval: bool = False,
     required_tool_result_ids: tuple[str, ...] = (),
     history_handoff: ResolvedHistoryHandoff | None = None,
+    request_guidance: str | None = None,
 ) -> ContextPreparationDetails:
     """
     Assembles and truncates the context payload, returning detailed information.
@@ -74,6 +75,7 @@ async def build_context_payload(
         message_inclusion_map: A map to filter chat history messages.
         final_user_query_content: The final, potentially RAG-formatted, user query.
         history_handoff: A verified interval replacement in the prepared history.
+        request_guidance: Literal guidance for the prepared query only.
 
     Returns:
         A `ContextPreparationDetails` object containing the final messages,
@@ -87,16 +89,21 @@ async def build_context_payload(
     required = required_tool_exchange(session.messages, required_tool_result_ids)
     history, required_history, note, covered = _project_history(session, required, history_handoff)
     protected = frozenset(map(id, required_history))
-    if protected:
-        required_categories = {"history_chat", "final_user_query"}
+    preserve_query = bool(protected or request_guidance)
+    if preserve_query:
+        required_categories = {"final_user_query"}
+        if protected:
+            required_categories.add("history_chat")
         if any(message.role == LLMCoreRole.SYSTEM for message in history):
             required_categories.add("system_history")
         if not required_categories.issubset(inclusion_priority) or any(
             message_inclusion_map and not message_inclusion_map.get(message.id, True) for message in required_history
         ):
             raise ContextError("Context policy excludes mandatory history or instructions")
-        if note is not None and any(inclusion_priority.count(category) != 1 for category in required_categories):
-            raise ContextError("Context policy repeats a required handoff component")
+        if (note is not None or request_guidance) and any(
+            inclusion_priority.count(category) != 1 for category in required_categories
+        ):
+            raise ContextError("Context policy repeats a mandatory context component")
 
     budget = build_context_budget(
         context_window_tokens=max_model_tokens,
@@ -204,7 +211,7 @@ async def build_context_payload(
     )
     final_query_message = Message(
         role=LLMCoreRole.USER,
-        content=final_user_query_content,
+        content=f"{request_guidance}\n\n{final_user_query_content}" if request_guidance else final_user_query_content,
         session_id=session.id,
         id=f"final_query_{last_user_message_obj.id if last_user_message_obj else 'new'}",
     )
@@ -216,7 +223,7 @@ async def build_context_payload(
 
     essential = []
     essential_count = 0
-    if protected:
+    if preserve_query:
         essential_by_category = {
             "system_history": components.get("system_history", []),
             "history_chat": required_history,
@@ -225,10 +232,15 @@ async def build_context_payload(
         essential = [message for category in inclusion_priority for message in essential_by_category.get(category, ())]
         essential_count = await provider.count_message_tokens(essential, target_model)
         if essential_count > available_tokens_for_prompt:
-            overflow = RequiredFeedbackOverflow if required else RequiredContextOverflow
-            raise overflow(
-                target_model, max_model_tokens, essential_count, available_tokens_for_prompt,
-                reserved_response_tokens + tool_schema_tokens + safety_margin_tokens,
+            reserved = reserved_response_tokens + tool_schema_tokens + safety_margin_tokens
+            if required:
+                raise RequiredFeedbackOverflow(
+                    target_model, max_model_tokens, essential_count, available_tokens_for_prompt, reserved,
+                )
+            source_name = "history_handoff" if note is not None else "request_guidance"
+            raise RequiredContextOverflow(
+                target_model, max_model_tokens, essential_count, available_tokens_for_prompt, reserved,
+                source=source_name,
             )
         # The previous attempt may have used a different tokenizer.
         for message in required_history:
@@ -271,6 +283,7 @@ async def build_context_payload(
         if not protected.issubset(map(id, history_messages)):
             raise ContextError("Preparation could not retain the required history")
         budget_for_history = max(budget_for_history, sum(message.tokens or 0 for message in required_history))
+    if preserve_query:
         # All other components can yield to the bound query and exchange.
         truncation_priority = [
             category for category in dict.fromkeys([*truncation_priority, *inclusion_priority])
@@ -354,13 +367,13 @@ async def build_context_payload(
         # For now, we'll let the caller handle the oversized payload.
 
     final_token_count = await provider.count_message_tokens(final_payload_messages, target_model)
-    if protected:
-        if not protected.issubset(map(id, final_payload_messages)):
-            raise ContextError("Prepared context lost required history")
+    if preserve_query:
+        mandatory = set(map(id, essential))
+        if not mandatory.issubset(map(id, final_payload_messages)):
+            raise ContextError("Prepared context lost mandatory messages")
         if final_token_count > available_tokens_for_prompt:
             # Aggregate tokenization can differ from the sum of isolated counts.
             # Use the measured mandatory input when optional content cannot fit.
-            mandatory = set(map(id, essential))
             if observe_preparation:
                 changes.update(
                     ("late_budget", label)
