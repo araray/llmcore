@@ -15,6 +15,7 @@ MAX_MESSAGES = 32
 MAX_TOOLS = 16
 MAX_BLOCK_BYTES = 32_768
 MAX_FINGERPRINT_BYTES = 131_072
+MAX_PREPARED_TEXT_BYTES = 262_144
 _ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
 _BUDGET_FIELDS = (
     "max_tokens_for_model", "final_token_count", "reserved_response_tokens",
@@ -23,11 +24,20 @@ _BUDGET_FIELDS = (
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedTextProbe:
+    """Keyed identities of the caller's assembled system and query text."""
+
+    system: str | None = field(repr=False)
+    query: str | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class AttemptContextPolicy:
     """The capture owner keeps this key private and shares it only within a capture."""
 
     key: bytes = field(repr=False)
     public_tool_names: frozenset[str] = frozenset()
+    text_probe: PreparedTextProbe | None = None
 
     def __post_init__(self):
         if type(self.key) is not bytes or len(self.key) != 32:
@@ -71,6 +81,13 @@ class HandoffShape:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedTextMatch:
+    source: str
+    status: str
+    position: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ContextManifest:
     messages_total: int | None
     tools_total: int | None
@@ -82,6 +99,7 @@ class ContextManifest:
     truncation_observed: bool | None
     preparation: PreparationShape | None = None
     history_handoff: HandoffShape | None = None
+    prepared_text: tuple[PreparedTextMatch, ...] = ()
 
 
 def _selection(items, cap):
@@ -137,6 +155,43 @@ def _identity(key, domain, value):
 def handoff_context_identity(key: bytes, handoff: HistoryHandoff) -> str | None:
     """Return the replacement's per-capture identity, suitable for a host-side join."""
     return _identity(key, b"message-id", history_handoff_identity(handoff))
+
+
+def prepared_text_identity(key: bytes, text: str) -> str | None:
+    """Fingerprint exact UTF-8 input within a separate, fixed two-message budget."""
+    if not isinstance(text, str) or len(text) > MAX_PREPARED_TEXT_BYTES:
+        return None
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) > MAX_PREPARED_TEXT_BYTES:
+        return None
+    return _digest(key, b"prepared-text", encoded)
+
+
+def _match_prepared_text(policy, context, sources):
+    rows = []
+    for source, role in (("system", "system"), ("query", "user")):
+        expected = getattr(policy.text_probe, source)
+        # A RAG-wrapped query still occupies the query slot. Compare its actual
+        # content so that a wrapper or substitution is visible as a change.
+        positions = [index for index, label in enumerate(sources) if label == source or (
+            source == "query" and label == "retrieval_query"
+        )]
+        if not positions:
+            rows.append(PreparedTextMatch(source, "absent"))
+        elif len(positions) != 1:
+            rows.append(PreparedTextMatch(source, "unavailable"))
+        else:
+            index = positions[0]
+            message = context[index]
+            actual = prepared_text_identity(policy.key, message.content) if message.role == role else None
+            status = "unavailable" if actual is None or expected is None else (
+                "matched" if hmac.compare_digest(actual, expected) else "changed"
+            )
+            rows.append(PreparedTextMatch(source, status, index + 1))
+    return tuple(rows)
 
 
 class _Fingerprints:
@@ -246,6 +301,7 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
     truncation = None
     preparation = None
     handoff = None
+    prepared_text = ()
     if isinstance(details, ContextPreparationDetails):
         budget = tuple(
             (name, value) for name in _BUDGET_FIELDS if name in details.model_fields_set
@@ -266,6 +322,8 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
                 tuple(evidence.sources[index] for index in message_indices),
                 evidence.changes,
             )
+            if policy.text_probe is not None:
+                prepared_text = _match_prepared_text(policy, context, evidence.sources)
             if evidence._handoff_range is not None and evidence.sources.count("compacted_history") == 1:
                 index = evidence.sources.index("compacted_history")
                 identity = _identity(hashes.key, b"message-id", context[index].id)
@@ -274,5 +332,5 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
     return ContextManifest(
         message_count, tool_count, _messages(context, message_indices, hashes),
         _tools(tools, tool_indices, hashes, policy.public_tool_names),
-        omitted_messages, omitted_tools, budget, truncation, preparation, handoff,
+        omitted_messages, omitted_tools, budget, truncation, preparation, handoff, prepared_text,
     )
