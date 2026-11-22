@@ -109,18 +109,22 @@ async def test_passive_capture_retains_exact_bytes_and_separates_an_sdk_retry(mo
             writer.close()
             await writer.wait_closed()
 
-    events, attempts = [], []
+    events, attempts, raw = [], [], []
 
     def observe(event):
         events.append(event)
         return event.phase != "progress"  # A sink drop cannot change SDK behavior.
+
+    def observe_body(event):
+        raw.append(event)
+        raise ValueError("simulated optional storage failure")
 
     server = await asyncio.start_server(peer, "127.0.0.1", 0)
     async with server:
         provider = _provider(server, monkeypatch)
         try:
             request = ObservationRequest(attempts.append, None, AttemptContextPolicy(
-                KEY, capture_manifest=False, http_observer=observe,
+                KEY, capture_manifest=False, http_observer=observe, http_body_observer=observe_body,
             ))
             captured = await _call(provider, observations=request)
             plain = await _call(provider)
@@ -138,7 +142,17 @@ async def test_passive_capture_retains_exact_bytes_and_separates_an_sdk_retry(mo
         assert headers.response_mode == "raw_stream" and len(progress) >= 1
         assert end.outcome == "eof" and end.byte_count == len(expected)
         assert end.fingerprint == _digest(b"response", expected) and end.dropped_before >= 1
+        for direction, supplied, outcome in (("request", requests[0], "buffered"), ("response", expected, "eof")):
+            *data, terminal = [event for event in raw if event.exchange == n and event.direction == direction]
+            cursor = 0
+            for part in data:
+                assert part.offset == cursor and part.outcome is None
+                assert part.data == supplied[cursor:cursor + len(part.data)]
+                cursor += len(part.data)
+            assert cursor == len(supplied) == terminal.offset
+            assert terminal.data is None and terminal.outcome == outcome and terminal.attempt_id == end.attempt_id
     assert "test-token" not in repr(events) and "Exact café" not in repr(events)
+    assert "test-token" not in repr(raw) and "Exact café" not in repr(raw)
 
 
 @pytest.mark.asyncio

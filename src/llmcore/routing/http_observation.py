@@ -9,13 +9,14 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 MAX_FINGERPRINT_BYTES = 4 * 1024 * 1024
+MAX_BODY_BYTES = 1024 * 1024
 MAX_EXCHANGES = 8
 MAX_PROGRESS = 24
 _EXTENSION = "llmcore.http-observation"
@@ -39,14 +40,28 @@ class HttpObservation:
     outcome: Literal["eof", "closed", "cancelled", "failed", "unavailable"] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class HttpBodyObservation:
+    """Private body-only ingress. Terminal observations carry the observed byte count as offset."""
+
+    attempt_id: str
+    exchange: int
+    direction: Literal["request", "response"]
+    offset: int
+    data: bytes | None = field(repr=False)
+    outcome: Literal["buffered", "eof", "closed", "cancelled", "failed", "unavailable"] | None = None
+
+
 if TYPE_CHECKING:
     HttpObserver = Callable[[HttpObservation], bool | None]
+    HttpBodyObserver = Callable[[HttpBodyObservation], None]
 
 
 class HttpCapture:
-    def __init__(self, request_id, attempt_id, started_ns, key, observer):
+    def __init__(self, request_id, attempt_id, started_ns, key, observer, body_observer=None):
         self.request_id, self.attempt_id = request_id, attempt_id
         self.started_ns, self.key, self.observer = started_ns, key, observer
+        self.body_observer = body_observer
         self.sequence = self.dropped = self.exchanges = 0
 
     def emit(self, exchange, phase, **fields):
@@ -72,27 +87,43 @@ class HttpCapture:
             self.emit(number, "exchange_limit")
         if number > MAX_EXCHANGES:
             return None
-        body = _Body(self, number, b"http-request\0")
+        body = _Body(self, number, "request")
         if isinstance(data, bytes):
             body.add(data)
         self.emit(number, "request", **body.summary() if isinstance(data, bytes) else {})
-        return _Body(self, number, b"http-response\0")
+        body.deliver(body.byte_count, None, "buffered" if isinstance(data, bytes) else "unavailable")
+        return _Body(self, number, "response")
 
 
 class _Body:
-    def __init__(self, capture, number, domain):
+    def __init__(self, capture, number, direction):
         self.capture, self.number = capture, number
+        self.direction = direction
         self.byte_count = self.fragments = 0
-        self.hash = hmac.new(capture.key, domain, "sha256")
+        self.hash = hmac.new(capture.key, f"http-{direction}\0".encode("ascii"), "sha256")
         self.ended = False
 
     def add(self, data):
+        if self.capture.body_observer is not None and self.byte_count < MAX_BODY_BYTES and data:
+            self.deliver(self.byte_count, data[:MAX_BODY_BYTES - self.byte_count])
         self.byte_count += len(data)
         self.fragments += 1
         if self.byte_count > MAX_FINGERPRINT_BYTES:
             self.hash = None
         if self.hash is not None:
             self.hash.update(data)
+
+    def deliver(self, offset, data, outcome=None):
+        if (observer := self.capture.body_observer) is None:
+            return
+        try:
+            result = observer(HttpBodyObservation(self.capture.attempt_id, self.number, self.direction,
+                                                  offset, data, outcome))
+            if inspect.iscoroutine(result):
+                result.close()
+        except (Exception, asyncio.CancelledError):
+            # Body delivery has its own gap policy. Metadata and SDK delivery continue.
+            pass
 
     def summary(self):
         return {
@@ -110,6 +141,7 @@ class _Body:
             self.ended = True
             self.capture.emit(self.number, "end", outcome=outcome,
                               **self.summary() if outcome != "unavailable" else {})
+            self.deliver(self.byte_count, None, outcome)
 
 
 @contextmanager

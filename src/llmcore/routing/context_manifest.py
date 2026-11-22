@@ -13,7 +13,7 @@ from llmcore.context.history_handoff import HistoryHandoff, history_handoff_iden
 from llmcore.models import ContextPreparationDetails, Message, Tool
 
 if TYPE_CHECKING:
-    from llmcore.routing.http_observation import HttpObserver
+    from llmcore.routing.http_observation import HttpBodyObserver, HttpObserver
 
 MAX_MESSAGES = 32
 MAX_TOOLS = 16
@@ -51,6 +51,7 @@ class AttemptContextPolicy:
     text_probe: PreparedTextProbe | None = None
     capture_manifest: bool = True
     http_observer: HttpObserver | None = field(default=None, repr=False)
+    http_body_observer: HttpBodyObserver | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if type(self.key) is not bytes or len(self.key) != 32:
@@ -61,6 +62,8 @@ class AttemptContextPolicy:
             raise ValueError("Expected a prepared text probe")
         if type(self.capture_manifest) is not bool or (self.http_observer is not None and not callable(self.http_observer)):
             raise ValueError("Invalid attempt capture policy")
+        if self.http_body_observer is not None and (self.http_observer is None or not callable(self.http_body_observer)):
+            raise ValueError("HTTP body capture requires an HTTP observer and a body sink")
 
 
 @dataclass(frozen=True, slots=True)

@@ -158,6 +158,7 @@ class ResolvedObservation:
                 if supports_http:
                     self.http_capture = HttpCapture(
                         self.request.id, self.id, self.request.started_ns, policy.key, policy.http_observer,
+                        policy.http_body_observer,
                     )
         self.emit(
             "adapter_entered",
