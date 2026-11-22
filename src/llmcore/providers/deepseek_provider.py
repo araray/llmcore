@@ -88,7 +88,7 @@ from ..models import Role as LLMCoreRole
 from ..tokens import EstimateCounter as _EstimateCounter
 from . import openai_responses as rsp
 from llmcore.routing.destination import native_chat_revision
-from llmcore.routing.http_observation import HttpCapture, deepseek_http_client, http_scope
+from llmcore.routing.http_observation import HttpCapture, http_scope, native_chat_http_client
 from llmcore.routing.reservations import GuardedAttempt, SpendError
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 
@@ -272,14 +272,14 @@ class DeepSeekProvider(BaseProvider):
                 api_key=api_key,
                 base_url=base_url,
                 timeout=timeout,
-                http_client=deepseek_http_client(timeout),
+                http_client=native_chat_http_client(timeout),
             )
             # Separate client for beta endpoint
             self._beta_client = AsyncOpenAI(
                 api_key=api_key,
                 base_url=config.get("beta_base_url", _BASE_URL_BETA),
                 timeout=timeout,
-                http_client=deepseek_http_client(timeout),
+                http_client=native_chat_http_client(timeout),
             )
             logger.debug(
                 "DeepSeek clients initialized (default_model=%s, "

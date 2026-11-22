@@ -19,6 +19,7 @@ MAX_FINGERPRINT_BYTES = 4 * 1024 * 1024
 MAX_BODY_BYTES = 1024 * 1024
 MAX_EXCHANGES = 8
 MAX_PROGRESS = 24
+_CONTENT_ENCODINGS = frozenset({"identity", "gzip", "deflate", "br", "zstd"})
 _EXTENSION = "llmcore.http-observation"
 _active: ContextVar[HttpCapture | None] = ContextVar("llmcore-http-observation", default=None)
 
@@ -38,6 +39,8 @@ class HttpObservation:
     status_code: int | None = None
     response_mode: Literal["raw_stream", "buffered", "unavailable"] | None = None
     outcome: Literal["eof", "closed", "cancelled", "failed", "unavailable"] | None = None
+    content_encoding: Literal["identity", "gzip", "deflate", "br", "zstd", "other"] | None = None
+    reservation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,12 +66,13 @@ class HttpCapture:
         self.started_ns, self.key, self.observer = started_ns, key, observer
         self.body_observer = body_observer
         self.sequence = self.dropped = self.exchanges = 0
+        self.reservation_id: str | None = None
 
     def emit(self, exchange, phase, **fields):
         self.sequence += 1
         event = HttpObservation(
             self.request_id, self.attempt_id, self.sequence, self.dropped, exchange,
-            time.monotonic_ns() - self.started_ns, phase, **fields,
+            time.monotonic_ns() - self.started_ns, phase, reservation_id=self.reservation_id, **fields,
         )
         try:
             accepted = self.observer(event)
@@ -220,7 +224,11 @@ async def _response(response):
         mode = "raw_stream"
     else:
         mode = "unavailable"
-    body.capture.emit(body.number, "headers", status_code=response.status_code, response_mode=mode)
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    body.capture.emit(
+        body.number, "headers", status_code=response.status_code, response_mode=mode,
+        content_encoding=encoding if encoding in _CONTENT_ENCODINGS else "other",
+    )
     if mode == "raw_stream":
         response.stream = _stream_tap(response.stream, body)
     elif mode == "buffered":
@@ -230,8 +238,8 @@ async def _response(response):
         body.end("unavailable")
 
 
-def deepseek_http_client(timeout):
-    """Use the SDK defaults and install passive hooks on just these clients."""
+def native_chat_http_client(timeout):
+    """Use the SDK defaults with passive hooks for native chat completions."""
     from openai import DefaultAsyncHttpxClient
 
     return DefaultAsyncHttpxClient(timeout=timeout, event_hooks={"request": [_request], "response": [_response]})

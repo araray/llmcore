@@ -171,6 +171,8 @@ class ResolvedObservation:
     def reserve(self, reservation_id, *, denied=False):
         self.reservation_id = reservation_id
         self.denied = denied
+        if self.http_capture is not None and not denied:
+            self.http_capture.reservation_id = reservation_id
         self.emit("budget_denied" if denied else "sdk_entered", reservation_id=reservation_id)
 
     def received(self, response, *, sdk=False):

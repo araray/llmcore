@@ -1,8 +1,9 @@
-"""Exercise the DeepSeek tap through the actual SDK and a local TCP peer."""
+"""Exercise native chat taps through the actual SDK and a local TCP peer."""
 
 import asyncio
 import hmac
 import json
+import zlib
 from contextlib import aclosing
 
 import pytest
@@ -14,7 +15,7 @@ from llmcore.routing.observations import ObservationRequest
 from llmcore.routing.scheduling import call_provider
 
 KEY = b"x" * 32
-MODEL = "deepseek-v4-flash"
+MODELS = {"deepseek": "deepseek-v4-flash", "kimi": "moonshot-v1-8k"}
 
 
 def _digest(direction, body):
@@ -33,23 +34,29 @@ def _response(status, body, *, content_type=b"application/json", extra=b"", leng
             + b"\r\nConnection: close\r\nContent-Length: " + size + b"\r\n" + extra + b"\r\n" + body)
 
 
-def _provider(server, monkeypatch):
+def _provider(server, monkeypatch, name="deepseek", **options):
     pytest.importorskip("openai")
     pytest.importorskip("httpx2")
     from llmcore.providers.deepseek_provider import DeepSeekProvider
+    from llmcore.providers.kimi_provider import KimiProvider
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     port = server.sockets[0].getsockname()[1]
-    return DeepSeekProvider({"api_key": "test-token", "base_url": f"http://127.0.0.1:{port}/v1"})
+    provider_type = {"deepseek": DeepSeekProvider, "kimi": KimiProvider}[name]
+    return provider_type({"api_key": "test-token", "base_url": f"http://127.0.0.1:{port}/v1",
+                          "default_model": MODELS[name], **options})
 
 
-def _call(provider, *, stream=False, observations=None):
-    return call_provider(provider, schedule=None, model=MODEL, instance="local", observations=observations,
-                         stream=stream, context=[Message(role="user", content="Exact café request.")])
+def _call(provider, *, stream=False, observations=None, **params):
+    return call_provider(provider, schedule=None, model=provider.default_model, instance="local",
+                         observations=observations, stream=stream,
+                         context=[Message(role="user", content="Exact café request.")], **params)
 
 
 @pytest.mark.asyncio
-async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(monkeypatch):
+@pytest.mark.parametrize("name", MODELS)
+async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(monkeypatch, name):
+    model = MODELS[name]
     both = asyncio.Event()
     delivered = {}
 
@@ -57,7 +64,7 @@ async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(mo
         try:
             data = await _request(reader)
             name = json.loads(data)["messages"][-1]["content"]
-            body = json.dumps({"id": name, "model": MODEL, "object": "chat.completion", "created": 1,
+            body = json.dumps({"id": name, "model": model, "object": "chat.completion", "created": 1,
                                "choices": [{"index": 0, "message": {"role": "assistant", "content": name},
                                             "finish_reason": "stop"}]}).encode()
             delivered[name] = (data, body)
@@ -73,7 +80,7 @@ async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(mo
     async def query(name):
         events = []
         request = ObservationRequest(lambda _: None, None, AttemptContextPolicy(KEY, http_observer=events.append))
-        reply = await call_provider(provider, schedule=None, model=MODEL, observations=request,
+        reply = await call_provider(provider, schedule=None, model=model, observations=request,
                                     context=[Message(role="user", content=name)])
         assert reply["id"] == name and {event.request_id for event in events} == {request.id}
         sent, received = delivered[name]
@@ -82,7 +89,7 @@ async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(mo
 
     server = await asyncio.start_server(peer, "127.0.0.1", 0)
     async with server:
-        provider = _provider(server, monkeypatch)
+        provider = _provider(server, monkeypatch, name)
         try:
             await asyncio.gather(query("north"), query("south"))
         finally:
@@ -90,9 +97,10 @@ async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(mo
 
 
 @pytest.mark.asyncio
-async def test_passive_capture_retains_exact_bytes_and_separates_an_sdk_retry(monkeypatch):
+@pytest.mark.parametrize("name", MODELS)
+async def test_passive_capture_retains_exact_bytes_and_separates_an_sdk_retry(monkeypatch, name):
     requests = []
-    body = json.dumps({"id": "response", "model": MODEL, "object": "chat.completion", "created": 1,
+    body = json.dumps({"id": "response", "model": MODELS[name], "object": "chat.completion", "created": 1,
                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Verified."},
                                     "finish_reason": "stop"}]}).encode()
     refused = b'{"error":{"message":"Retry locally"}}'
@@ -121,7 +129,7 @@ async def test_passive_capture_retains_exact_bytes_and_separates_an_sdk_retry(mo
 
     server = await asyncio.start_server(peer, "127.0.0.1", 0)
     async with server:
-        provider = _provider(server, monkeypatch)
+        provider = _provider(server, monkeypatch, name)
         try:
             request = ObservationRequest(attempts.append, None, AttemptContextPolicy(
                 KEY, capture_manifest=False, http_observer=observe, http_body_observer=observe_body,
@@ -156,19 +164,106 @@ async def test_passive_capture_retains_exact_bytes_and_separates_an_sdk_retry(mo
 
 
 @pytest.mark.asyncio
+async def test_kimi_negotiation_keeps_each_serialized_request_under_one_attempt(monkeypatch):
+    requests = []
+    response = {"id": "negotiated", "model": MODELS["kimi"], "object": "chat.completion", "created": 1,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Verified."},
+                             "finish_reason": "stop"}]}
+
+    async def peer(reader, writer):
+        try:
+            requests.append(await _request(reader))
+            if len(requests) == 1:
+                failure = b'{"error":{"message":"invalid presence_penalty: only 0 is allowed for this model"}}'
+                writer.write(_response(b"400 Bad Request", failure))
+            else:
+                writer.write(_response(b"200 OK", json.dumps(response).encode()))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    events, frames, attempts = [], [], []
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    async with server:
+        provider = _provider(server, monkeypatch, "kimi")
+        monkeypatch.setattr(type(provider), "_REJECTED_PARAMS", {})
+        try:
+            request = ObservationRequest(attempts.append, None, AttemptContextPolicy(
+                KEY, capture_manifest=False, http_observer=events.append, http_body_observer=frames.append,
+            ))
+            reply = await _call(provider, observations=request, presence_penalty=0.3)
+        finally:
+            await provider.close()
+
+    first, second = map(json.loads, requests)
+    assert first.pop("presence_penalty") == 0.3 and first == second
+    assert reply["id"] == "negotiated" and [row.phase for row in attempts] == ["resolved", "adapter_entered", "finished"]
+    assert [(row.exchange, row.status_code) for row in events if row.phase == "headers"] == [(1, 400), (2, 200)]
+    assert {row.attempt_id for row in events} == {attempts[0].attempt_id}
+    assert [row.data for row in frames if row.direction == "request" and row.data is not None] == requests
+
+
+@pytest.mark.asyncio
+async def test_kimi_responses_path_keeps_semantic_observation_without_a_body_sink(monkeypatch):
+    targets = []
+    body = {
+        "id": "responses", "object": "response", "status": "completed", "created_at": 1, "model": MODELS["kimi"],
+        "output": [{"id": "message", "type": "message", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "Verified.", "annotations": []}]}],
+        "usage": {"input_tokens": 9, "output_tokens": 4, "total_tokens": 13},
+    }
+
+    async def peer(reader, writer):
+        try:
+            targets.append(await reader.readline())
+            await _request(reader)
+            writer.write(_response(b"200 OK", json.dumps(body).encode()))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    attempts, exchanges, frames = [], [], []
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    async with server:
+        provider = _provider(server, monkeypatch, "kimi", responses_api="always")
+        try:
+            request = ObservationRequest(attempts.append, None, AttemptContextPolicy(
+                KEY, http_observer=exchanges.append, http_body_observer=frames.append,
+            ))
+            output = await _call(provider, observations=request)
+        finally:
+            await provider.close()
+    assert targets == [b"POST /v1/responses HTTP/1.1\r\n"]
+    assert output["choices"][0]["message"]["content"] == "Verified."
+    assert [row.phase for row in attempts] == ["resolved", "adapter_entered", "finished"]
+    assert attempts[1].http_observation == "unsupported" and attempts[-1].outcome == "returned"
+    assert exchanges == frames == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("end", ["eof", "closed", "failed"])
-async def test_raw_sse_bytes_keep_a_separate_end_state_from_the_sdk_chunks(monkeypatch, end):
+@pytest.mark.parametrize(("name", "encoding"), [("deepseek", "identity"), ("kimi", "gzip")])
+async def test_raw_sse_bytes_keep_a_separate_end_state_from_the_sdk_chunks(monkeypatch, end, name, encoding):
     frame = b"data: " + json.dumps({
-        "id": "response", "model": MODEL, "object": "chat.completion.chunk", "created": 1,
+        "id": "response", "model": MODELS[name], "object": "chat.completion.chunk", "created": 1,
         "choices": [{"index": 0, "delta": {"content": "Verified."}}],
     }).encode() + b"\n\n"
     suffix = b"data: [DONE]\n\n"
+    headers = b""
+    if encoding == "gzip":
+        compressor = zlib.compressobj(wbits=31)
+        frame = compressor.compress(frame) + compressor.flush(zlib.Z_SYNC_FLUSH)
+        suffix = compressor.compress(suffix) + compressor.flush(zlib.Z_FINISH)
+        headers = b"Content-Encoding: gzip\r\n"
     release, completed = asyncio.Event(), asyncio.Event()
 
     async def peer(reader, writer):
         try:
             await _request(reader)
-            writer.write(_response(b"200 OK", frame, content_type=b"text/event-stream", length=len(frame + suffix)))
+            writer.write(_response(b"200 OK", frame, content_type=b"text/event-stream",
+                                   extra=headers, length=len(frame + suffix)))
             await writer.drain()
             await release.wait()
             if end == "eof":
@@ -179,18 +274,19 @@ async def test_raw_sse_bytes_keep_a_separate_end_state_from_the_sdk_chunks(monke
             await writer.wait_closed()
             completed.set()
 
-    events = []
+    events, bodies = [], []
     server = await asyncio.start_server(peer, "127.0.0.1", 0)
     async with server:
-        provider = _provider(server, monkeypatch)
+        provider = _provider(server, monkeypatch, name)
         try:
             request = ObservationRequest(lambda _: None, None, AttemptContextPolicy(
-                KEY, capture_manifest=False, http_observer=events.append,
+                KEY, capture_manifest=False, http_observer=events.append, http_body_observer=bodies.append,
             ))
             async with aclosing(await _call(provider, stream=True, observations=request)) as stream:
                 first = await anext(stream)
                 assert first["choices"][0]["delta"]["content"] == "Verified."
-                assert [(row.phase, row.byte_count) for row in events[-2:]] == [("headers", None), ("progress", len(frame))]
+                assert next(row for row in events if row.phase == "headers").content_encoding == encoding
+                assert events[-1].phase == "progress" and events[-1].byte_count == len(frame)
                 release.set()
                 if end == "failed":
                     from httpx2 import RemoteProtocolError
@@ -208,3 +304,6 @@ async def test_raw_sse_bytes_keep_a_separate_end_state_from_the_sdk_chunks(monke
     expected = frame + suffix if end == "eof" else frame
     assert tail.phase == "end" and tail.outcome == end and tail.byte_count == len(expected)
     assert tail.fingerprint == _digest(b"response", expected)
+    *parts, terminal = [row for row in bodies if row.direction == "response"]
+    assert b"".join(part.data for part in parts) == expected
+    assert terminal.offset == len(expected) and terminal.outcome == end
