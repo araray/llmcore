@@ -5,6 +5,11 @@ from ..exceptions import ContextError
 MAX_REQUEST_GUIDANCE_BYTES = 65_536
 
 
+def prepend_request_guidance(query: str, guidance: str | None) -> str:
+    """Compose the user query with its request-local guidance."""
+    return f"{guidance}\n\n{query}" if guidance else query
+
+
 def validate_request_guidance(text: str | None) -> None:
     if text is None:
         return

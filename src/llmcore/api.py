@@ -31,7 +31,7 @@ from typing import (
 )
 
 from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
-from .context.guidance import validate_request_guidance
+from .context.guidance import prepend_request_guidance, validate_request_guidance
 from .context.history_handoff import HistoryHandoff, resolve_history_handoff
 from .context.recovery import ContextRecovery, ContextRequestRejected, ContextRetryRefused, verify_recovery_input
 from .context.tool_feedback import reconcile_feedback, response_message, response_tool_calls
@@ -1985,7 +1985,7 @@ class LLMCore:
         if bound_recovery:
             required = [m for m in chat_session.messages if m.role == Role.SYSTEM]
             required.extend(m for m in extra_messages or () if m.role in (Role.USER, Role.TOOL))
-            query_text = f"{request_guidance}\n\n{message}" if request_guidance else message
+            query_text = prepend_request_guidance(message, request_guidance)
             verify_recovery_input(context_payload, current_query.id, query_text, required)
             if context_details.final_token_count > budget.prompt_tokens_available:
                 raise ContextRetryRefused("The prepared input exceeds the authorized route's budget")

@@ -15,6 +15,7 @@ from itertools import groupby
 from typing import Any
 
 from ..context.budgeting import build_context_budget
+from ..context.guidance import prepend_request_guidance
 from ..context.history_handoff import ResolvedHistoryHandoff
 from ..context.messages import (
     ToolPairRepair,
@@ -211,7 +212,7 @@ async def build_context_payload(
     )
     final_query_message = Message(
         role=LLMCoreRole.USER,
-        content=f"{request_guidance}\n\n{final_user_query_content}" if request_guidance else final_user_query_content,
+        content=prepend_request_guidance(final_user_query_content, request_guidance),
         session_id=session.id,
         id=f"final_query_{last_user_message_obj.id if last_user_message_obj else 'new'}",
     )
