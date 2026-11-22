@@ -1,0 +1,205 @@
+"""Bounded observations at an SDK's HTTPX2 request and response-body boundaries."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import inspect
+import time
+from collections.abc import AsyncGenerator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+MAX_FINGERPRINT_BYTES = 4 * 1024 * 1024
+MAX_EXCHANGES = 8
+MAX_PROGRESS = 24
+_EXTENSION = "llmcore.http-observation"
+_active: ContextVar[HttpCapture | None] = ContextVar("llmcore-http-observation", default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class HttpObservation:
+    request_id: str
+    attempt_id: str
+    sequence: int
+    dropped_before: int
+    exchange: int
+    elapsed_ns: int
+    phase: Literal["request", "headers", "progress", "end", "exchange_limit"]
+    byte_count: int | None = None
+    fragments: int | None = None
+    fingerprint: str | None = None
+    status_code: int | None = None
+    response_mode: Literal["raw_stream", "buffered", "unavailable"] | None = None
+    outcome: Literal["eof", "closed", "cancelled", "failed", "unavailable"] | None = None
+
+
+if TYPE_CHECKING:
+    HttpObserver = Callable[[HttpObservation], bool | None]
+
+
+class HttpCapture:
+    def __init__(self, request_id, attempt_id, started_ns, key, observer):
+        self.request_id, self.attempt_id = request_id, attempt_id
+        self.started_ns, self.key, self.observer = started_ns, key, observer
+        self.sequence = self.dropped = self.exchanges = 0
+
+    def emit(self, exchange, phase, **fields):
+        self.sequence += 1
+        event = HttpObservation(
+            self.request_id, self.attempt_id, self.sequence, self.dropped, exchange,
+            time.monotonic_ns() - self.started_ns, phase, **fields,
+        )
+        try:
+            accepted = self.observer(event)
+            if inspect.iscoroutine(accepted):
+                accepted.close()
+                self.dropped += 1
+            elif accepted is False:
+                self.dropped += 1
+        except (Exception, asyncio.CancelledError):
+            self.dropped += 1
+
+    def begin(self, data):
+        self.exchanges += 1
+        number = self.exchanges
+        if number == MAX_EXCHANGES + 1:
+            self.emit(number, "exchange_limit")
+        if number > MAX_EXCHANGES:
+            return None
+        body = _Body(self, number, b"http-request\0")
+        if isinstance(data, bytes):
+            body.add(data)
+        self.emit(number, "request", **body.summary() if isinstance(data, bytes) else {})
+        return _Body(self, number, b"http-response\0")
+
+
+class _Body:
+    def __init__(self, capture, number, domain):
+        self.capture, self.number = capture, number
+        self.byte_count = self.fragments = 0
+        self.hash = hmac.new(capture.key, domain, "sha256")
+        self.ended = False
+
+    def add(self, data):
+        self.byte_count += len(data)
+        self.fragments += 1
+        if self.byte_count > MAX_FINGERPRINT_BYTES:
+            self.hash = None
+        if self.hash is not None:
+            self.hash.update(data)
+
+    def summary(self):
+        return {
+            "byte_count": self.byte_count, "fragments": self.fragments,
+            "fingerprint": self.hash.hexdigest()[:32] if self.hash is not None else None,
+        }
+
+    def progress(self, data):
+        self.add(data)
+        if self.fragments <= MAX_PROGRESS:
+            self.capture.emit(self.number, "progress", byte_count=self.byte_count, fragments=self.fragments)
+
+    def end(self, outcome):
+        if not self.ended:
+            self.ended = True
+            self.capture.emit(self.number, "end", outcome=outcome,
+                              **self.summary() if outcome != "unavailable" else {})
+
+
+@contextmanager
+def http_scope(capture):
+    token = _active.set(capture)
+    try:
+        yield
+    finally:
+        _active.reset(token)
+
+
+def _stream_tap(source, body):
+    # Import the SDK's HTTP dependency only on the supported provider path.
+    from httpx2 import AsyncByteStream
+
+    class ObservedStream(AsyncByteStream):
+        async def __aiter__(self):
+            iterator = source.__aiter__()
+            try:
+                async for part in iterator:
+                    body.progress(part)
+                    yield part
+            except GeneratorExit:
+                body.end("closed")
+                raise
+            except asyncio.CancelledError:
+                body.end("cancelled")
+                raise
+            except BaseException:
+                body.end("failed")
+                raise
+            else:
+                body.end("eof")
+            finally:
+                if isinstance(iterator, AsyncGenerator):
+                    await iterator.aclose()
+
+        async def aclose(self):
+            body.end("closed")
+            await source.aclose()
+
+    return ObservedStream()
+
+
+async def _request(request):
+    capture = _active.get()
+    if capture is None:
+        return
+    request.extensions.pop(_EXTENSION, None)
+    if request.method != "POST" or not request.url.path.endswith("/chat/completions"):
+        return
+    from httpx2 import RequestNotRead
+
+    try:
+        data = request.content
+    except RequestNotRead:
+        data = None
+    if body := capture.begin(data):
+        request.extensions[_EXTENSION] = body
+
+
+async def _response(response):
+    body = response.request.extensions.pop(_EXTENSION, None)
+    if body is None:
+        return
+    from httpx2 import AsyncByteStream, ResponseNotRead
+
+    if response.is_stream_consumed:
+        try:
+            data = response.content
+        except ResponseNotRead:
+            mode = "unavailable"
+        else:
+            mode = "buffered"
+    elif isinstance(response.stream, AsyncByteStream):
+        mode = "raw_stream"
+    else:
+        mode = "unavailable"
+    body.capture.emit(body.number, "headers", status_code=response.status_code, response_mode=mode)
+    if mode == "raw_stream":
+        response.stream = _stream_tap(response.stream, body)
+    elif mode == "buffered":
+        body.add(data)
+        body.end("eof")
+    else:
+        body.end("unavailable")
+
+
+def deepseek_http_client(timeout):
+    """Use the SDK defaults and install passive hooks on just these clients."""
+    from openai import DefaultAsyncHttpxClient
+
+    return DefaultAsyncHttpxClient(timeout=timeout, event_hooks={"request": [_request], "response": [_response]})

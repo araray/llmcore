@@ -82,7 +82,13 @@ async def call_provider(
 
     async def invoke():
         if observation is not None:
-            observation.enter_adapter(kwargs.get("context"), kwargs.get("tools"), observed_context)
+            supports_http = getattr(provider, "supports_chat_http_observation", False) is True
+            observation.enter_adapter(
+                kwargs.get("context"), kwargs.get("tools"), observed_context,
+                supports_http=supports_http,
+            )
+            if observation.http_capture is not None:
+                kwargs["http_capture"] = observation.http_capture
             if guarded := kwargs.get("guarded_attempt"):
                 kwargs["guarded_attempt"] = replace(guarded, observation=observation)
         reply = await method(model=model, **kwargs)

@@ -7,10 +7,13 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from llmcore.context.history_handoff import HistoryHandoff, history_handoff_identity
 from llmcore.models import ContextPreparationDetails, Message, Tool
+
+if TYPE_CHECKING:
+    from llmcore.routing.http_observation import HttpObserver
 
 MAX_MESSAGES = 32
 MAX_TOOLS = 16
@@ -46,6 +49,8 @@ class AttemptContextPolicy:
     key: bytes = field(repr=False)
     public_tool_names: frozenset[str] = frozenset()
     text_probe: PreparedTextProbe | None = None
+    capture_manifest: bool = True
+    http_observer: HttpObserver | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if type(self.key) is not bytes or len(self.key) != 32:
@@ -54,6 +59,8 @@ class AttemptContextPolicy:
             raise ValueError("Public tool names must be a frozen set")
         if self.text_probe is not None and not isinstance(self.text_probe, PreparedTextProbe):
             raise ValueError("Expected a prepared text probe")
+        if type(self.capture_manifest) is not bool or (self.http_observer is not None and not callable(self.http_observer)):
+            raise ValueError("Invalid attempt capture policy")
 
 
 @dataclass(frozen=True, slots=True)

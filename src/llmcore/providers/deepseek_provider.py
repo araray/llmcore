@@ -88,6 +88,7 @@ from ..models import Role as LLMCoreRole
 from ..tokens import EstimateCounter as _EstimateCounter
 from . import openai_responses as rsp
 from llmcore.routing.destination import native_chat_revision
+from llmcore.routing.http_observation import HttpCapture, deepseek_http_client, http_scope
 from llmcore.routing.reservations import GuardedAttempt, SpendError
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 
@@ -271,12 +272,14 @@ class DeepSeekProvider(BaseProvider):
                 api_key=api_key,
                 base_url=base_url,
                 timeout=timeout,
+                http_client=deepseek_http_client(timeout),
             )
             # Separate client for beta endpoint
             self._beta_client = AsyncOpenAI(
                 api_key=api_key,
                 base_url=config.get("beta_base_url", _BASE_URL_BETA),
                 timeout=timeout,
+                http_client=deepseek_http_client(timeout),
             )
             logger.debug(
                 "DeepSeek clients initialized (default_model=%s, "
@@ -602,6 +605,10 @@ class DeepSeekProvider(BaseProvider):
             logger.error("DSML normalization failed (response passed through): %s", e)
         return response
 
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        return self.responses_api != "always"
+
     def chat_destination_revision(self) -> str | None:
         if self.responses_api == "always":
             return None
@@ -617,6 +624,7 @@ class DeepSeekProvider(BaseProvider):
         guarded_attempt: GuardedAttempt | None = None,
         disable_sdk_retries: bool = False,
         context_recovery: ContextRecoveryDispatch | None = None,
+        http_capture: HttpCapture | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the DeepSeek API.
@@ -761,20 +769,23 @@ class DeepSeekProvider(BaseProvider):
                         chunks=self._stream_chunks, extract_text=self.extract_delta_content,
                         map_error=self._map_error,
                     )
-                resp = await guarded_attempt.create(
-                    client, messages_payload, api_kwargs, output_key="max_tokens", map_error=self._map_error,
-                )
-            elif context_recovery:
-                resp = await context_recovery.send(client, messages_payload, api_kwargs)
+                with http_scope(http_capture):
+                    resp = await guarded_attempt.create(
+                        client, messages_payload, api_kwargs, output_key="max_tokens", map_error=self._map_error,
+                    )
             else:
-                if disable_sdk_retries:
-                    client = client.with_options(max_retries=0)
-                resp = await client.chat.completions.create(
-                    model=model_name,
-                    messages=messages_payload,
-                    stream=stream,
-                    **api_kwargs,
-                )  # type: ignore
+                with http_scope(http_capture):
+                    if context_recovery:
+                        resp = await context_recovery.send(client, messages_payload, api_kwargs)
+                    else:
+                        if disable_sdk_retries:
+                            client = client.with_options(max_retries=0)
+                        resp = await client.chat.completions.create(
+                            model=model_name,
+                            messages=messages_payload,
+                            stream=stream,
+                            **api_kwargs,
+                        )  # type: ignore
 
             if stream:
                 return self._stream_chunks(resp, model_name)

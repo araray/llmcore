@@ -1896,7 +1896,8 @@ class LLMCore:
 
         # Prepare context (includes history, RAG, context management).
         preparation_options: dict[str, Any] = (
-            {"observe_preparation": True} if attempt_observer is not None and attempt_context is not None else {}
+            {"observe_preparation": True}
+            if attempt_observer is not None and attempt_context is not None and attempt_context.capture_manifest else {}
         )
         if required_tool_result_ids:
             preparation_options["required_tool_result_ids"] = required_tool_result_ids

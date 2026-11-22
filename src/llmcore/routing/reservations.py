@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from llmcore.exceptions import ProviderError
 from llmcore.model_cards.schema import ModelCard
+from llmcore.routing.http_observation import http_scope
 from llmcore.sessions.completion import NativeStreamEvidence
 
 if TYPE_CHECKING:
@@ -334,14 +335,15 @@ class GuardedAttempt:
             attempt = await self._admit()
             responded = False
             try:
-                response = await send(
-                    "/chat/completions",
-                    cast_to=ChatCompletionChunk,
-                    body=body,
-                    options={"follow_redirects": False},
-                    stream=True,
-                    stream_cls=AsyncStream[ChatCompletionChunk],
-                )
+                with http_scope(self.observation.http_capture if self.observation is not None else None):
+                    response = await send(
+                        "/chat/completions",
+                        cast_to=ChatCompletionChunk,
+                        body=body,
+                        options={"follow_redirects": False},
+                        stream=True,
+                        stream_cls=AsyncStream[ChatCompletionChunk],
+                    )
                 responded = True
                 async with aclosing(chunks(response, self.quote.model)) as source:
                     async for chunk in source:
