@@ -20,6 +20,7 @@ MAX_TOOLS = 16
 MAX_BLOCK_BYTES = 32_768
 MAX_FINGERPRINT_BYTES = 131_072
 MAX_PREPARED_TEXT_BYTES = 262_144
+MAX_PREPARED_FEEDBACK = 16
 _ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _BUDGET_FIELDS = (
@@ -43,6 +44,23 @@ class PreparedTextProbe:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedFeedbackProbe:
+    """The caller's expected tool-result occurrence and exact text identity."""
+
+    message_id: str = field(repr=False)
+    request_id: str = field(repr=False)
+    call_id: str = field(repr=False)
+    identity: str | None = field(repr=False)
+
+    def __post_init__(self):
+        if any(not isinstance(value, str) or not 0 < len(value) <= 256
+               for value in (self.message_id, self.request_id, self.call_id)):
+            raise ValueError("Expected bounded prepared feedback occurrence IDs")
+        if self.identity is not None and (not isinstance(self.identity, str) or not _IDENTITY.fullmatch(self.identity)):
+            raise ValueError("Expected a keyed prepared feedback identity")
+
+
+@dataclass(frozen=True, slots=True)
 class AttemptContextPolicy:
     """The capture owner keeps this key private and shares it only within a capture."""
 
@@ -52,6 +70,7 @@ class AttemptContextPolicy:
     capture_manifest: bool = True
     http_observer: HttpObserver | None = field(default=None, repr=False)
     http_body_observer: HttpBodyObserver | None = field(default=None, repr=False)
+    feedback_probes: tuple[PreparedFeedbackProbe, ...] = field(default=(), repr=False)
 
     def __post_init__(self):
         if type(self.key) is not bytes or len(self.key) != 32:
@@ -64,6 +83,13 @@ class AttemptContextPolicy:
             raise ValueError("Invalid attempt capture policy")
         if self.http_body_observer is not None and (self.http_observer is None or not callable(self.http_body_observer)):
             raise ValueError("HTTP body capture requires an HTTP observer and a body sink")
+        probes = self.feedback_probes
+        if (
+            not isinstance(probes, tuple) or len(probes) > MAX_PREPARED_FEEDBACK
+            or any(not isinstance(probe, PreparedFeedbackProbe) for probe in probes)
+            or len({probe.message_id for probe in probes}) != len(probes)
+        ):
+            raise ValueError("Invalid prepared feedback selection")
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +134,13 @@ class PreparedTextMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedFeedbackMatch:
+    status: str
+    position: int | None = None
+    request_position: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ContextManifest:
     messages_total: int | None
     tools_total: int | None
@@ -120,6 +153,7 @@ class ContextManifest:
     preparation: PreparationShape | None = None
     history_handoff: HandoffShape | None = None
     prepared_text: tuple[PreparedTextMatch, ...] = ()
+    prepared_feedback: tuple[PreparedFeedbackMatch, ...] = ()
 
 
 def _selection(items, cap):
@@ -253,31 +287,76 @@ def _call_ids(calls):
     return Counter(value for value in values if isinstance(value, str) and 0 < len(value) <= 256)
 
 
-def _messages(context, indices, hashes):
+def _message_calls(item):
+    calls = _value(item, "tool_calls")
+    metadata = _value(item, "metadata")
+    if calls is None and isinstance(metadata, dict):
+        return metadata.get("tool_calls")
+    return calls
+
+
+def _tool_pairs(context, indices):
     request = previous = 0
     expected = Counter()
-    result = []
+    pairs = {}
     for index in indices:
         position = index + 1
         item = context[index]
         role = _safe_role(item)
         if position != previous + 1 or role != "tool":
             expected.clear()
-        metadata = _value(item, "metadata")
-        metadata = metadata if isinstance(metadata, dict) else {}
-        calls = _value(item, "tool_calls")
-        if calls is None:
-            calls = metadata.get("tool_calls")
-        call_id = _value(item, "tool_call_id")
-        paired = None
         if role == "assistant":
             request = position
-            expected = _call_ids(calls)
-        elif role == "tool" and isinstance(call_id, str) and len(call_id) <= 256 and expected[call_id] == 1:
-            paired = request
-            del expected[call_id]
+            expected = _call_ids(_message_calls(item))
+        elif role == "tool":
+            call_id = _value(item, "tool_call_id")
+            if isinstance(call_id, str) and len(call_id) <= 256 and expected[call_id] == 1:
+                pairs[position] = request
+                del expected[call_id]
+        previous = position
+    return pairs
+
+
+def _match_prepared_feedback(policy, context):
+    pairs = _tool_pairs(context, range(len(context)))
+    selected = {probe.message_id: [] for probe in policy.feedback_probes}
+    for position, message in enumerate(context, 1):
+        if message.id in selected:
+            selected[message.id].append(position)
+    matches = []
+    for probe in policy.feedback_probes:
+        locations = selected[probe.message_id]
+        if not locations:
+            matches.append(PreparedFeedbackMatch("absent"))
+        elif len(locations) != 1 or locations[0] not in pairs:
+            matches.append(PreparedFeedbackMatch("unavailable"))
+        else:
+            position = locations[0]
+            request = pairs[position]
+            item = context[position - 1]
+            actual = prepared_text_identity(policy.key, item.content)
+            if actual is None or probe.identity is None:
+                status = "unavailable"
+            elif (context[request - 1].id, item.tool_call_id) != (probe.request_id, probe.call_id):
+                status = "changed"
+            else:
+                status = "matched" if hmac.compare_digest(actual, probe.identity) else "changed"
+            matches.append(PreparedFeedbackMatch(status, position, request))
+    return tuple(matches)
+
+
+def _messages(context, indices, hashes):
+    pairs = _tool_pairs(context, indices)
+    result = []
+    for index in indices:
+        position = index + 1
+        item = context[index]
+        role = _safe_role(item)
+        metadata = _value(item, "metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
         payload = {
-            "role": role, "content": _value(item, "content"), "tool_calls": calls, "tool_call_id": call_id,
+            "role": role, "content": _value(item, "content"), "tool_calls": _message_calls(item),
+            "tool_call_id": _value(item, "tool_call_id"),
         }
         if role == "assistant":
             for name in ("reasoning_content", "reasoning_items"):
@@ -288,9 +367,8 @@ def _messages(context, indices, hashes):
         else:
             fingerprint = None
         result.append(MessageShape(
-            position, role, _identity(hashes.key, b"message-id", _value(item, "id")), fingerprint, paired,
+            position, role, _identity(hashes.key, b"message-id", _value(item, "id")), fingerprint, pairs.get(position),
         ))
-        previous = position
     return tuple(result)
 
 
@@ -322,6 +400,7 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
     preparation = None
     handoff = None
     prepared_text = ()
+    prepared_feedback = ()
     if isinstance(details, ContextPreparationDetails):
         budget = tuple(
             (name, value) for name in _BUDGET_FIELDS if name in details.model_fields_set
@@ -344,6 +423,8 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
             )
             if policy.text_probe is not None:
                 prepared_text = _match_prepared_text(policy, context, evidence.sources)
+            if policy.feedback_probes:
+                prepared_feedback = _match_prepared_feedback(policy, context)
             if evidence._handoff_range is not None and evidence.sources.count("compacted_history") == 1:
                 index = evidence.sources.index("compacted_history")
                 identity = _identity(hashes.key, b"message-id", context[index].id)
@@ -352,5 +433,5 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
     return ContextManifest(
         message_count, tool_count, _messages(context, message_indices, hashes),
         _tools(tools, tool_indices, hashes, policy.public_tool_names),
-        omitted_messages, omitted_tools, budget, truncation, preparation, handoff, prepared_text,
+        omitted_messages, omitted_tools, budget, truncation, preparation, handoff, prepared_text, prepared_feedback,
     )

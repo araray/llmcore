@@ -6,6 +6,7 @@ from llmcore.models import ContextPreparationDetails, ContextPreparationEvidence
 from llmcore.routing.context_manifest import (
     MAX_PREPARED_TEXT_BYTES,
     AttemptContextPolicy,
+    PreparedFeedbackProbe,
     PreparedTextProbe,
     capture_context,
     prepared_text_identity,
@@ -72,6 +73,38 @@ def test_manifest_prefers_an_explicit_false_preparation_marker_to_diagnostics():
     )
     result = capture_context(AttemptContextPolicy(b"z" * 32), [], None, details)
     assert result.truncation_observed is False
+
+
+def test_feedback_probe_reports_exact_occurrences_beyond_manifest_window():
+    key = b"r" * 32
+    reused = {"id": "wire-private", "type": "function", "function": {"name": "inspect", "arguments": "{}"}}
+    fill = [Message(role="user", content="private filler") for _ in range(20)]
+    first = Message(role="assistant", content="", id="private-first", tool_calls=[reused])
+    second = Message(role="assistant", content="", id="private-next", tool_calls=[reused])
+    old = Message(role="tool", content="private old", id="private-old", tool_call_id=reused["id"])
+    new = Message(role="tool", content="private new", id="private-new", tool_call_id=reused["id"])
+    policy = AttemptContextPolicy(key, feedback_probes=(
+        PreparedFeedbackProbe(new.id, second.id, reused["id"], prepared_text_identity(key, new.content)),
+        PreparedFeedbackProbe(old.id, first.id, reused["id"], prepared_text_identity(key, old.content)),
+    ))
+
+    def match(messages):
+        details = ContextPreparationDetails(prepared_messages=messages)
+        context = details.prepared_messages
+        evidence = ContextPreparationEvidence(sources=tuple("history" for _ in context), changes=())
+        evidence._message_objects = tuple(context)
+        details.preparation_evidence = evidence
+        report = capture_context(policy, context, None, details)
+        assert "private" not in repr(report) and "private" not in repr(policy)
+        return [(row.status, row.position, row.request_position) for row in report.prepared_feedback]
+
+    assert match([*fill, first, old, second, new, *fill]) == [("matched", 24, 23), ("matched", 22, 21)]
+    assert match([second, old, first, new]) == [("changed", 4, 3), ("changed", 2, 1)]
+    assert match([first, old.model_copy(update={"content": "shorter"})]) == [("absent", None, None), ("changed", 2, 1)]
+    assert match([first, old, second, old]) == [("absent", None, None), ("unavailable", None, None)]
+
+    with pytest.raises(ValueError, match="Invalid prepared feedback selection"):
+        AttemptContextPolicy(key, feedback_probes=(policy.feedback_probes[0],) * 2)
 
 
 def test_request_text_uses_verified_source_slots_and_a_separate_bounded_budget():
