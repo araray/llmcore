@@ -24,7 +24,7 @@ from llmcore.exceptions import (
 from llmcore.memory.manager import MemoryManager
 from llmcore.model_cards.schema import ModelCard
 from llmcore.models import ChatSession, Message, Role, Tool
-from llmcore.routing.reservations import SpendError, SpendUnconfirmed
+from llmcore.routing.reservations import DestinationChanged, SpendError, SpendUnconfirmed
 from llmcore.sessions import SessionInputPin
 from llmcore.usage import ObservedToolResult
 
@@ -1009,3 +1009,99 @@ async def test_bound_route_cannot_truncate_the_current_query(native, monkeypatch
     with pytest.raises(ContextRetryRefused, match="truncate the current query|exceeds.*budget"):
         await llm.chat("retain " * 5000, context_recovery=ContextRecovery(target=target))
     assert sent == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_pinned_native_destination_is_reported_and_refuses_an_endpoint_change(native, priced_guard, stream):
+    llm, sent, _ = native
+    route = "kimi:kimi-fixture#kimi"
+    client = llm.get_provider("kimi")._client
+    client.base_url = "https://fixture-user:fixture-password@offline.invalid/v1/?api_key=fixture-query"
+    before = llm.preview_chat_destination(route)
+    assert before.status == "resolved" and len(before.revision) == 64
+    assert not any(secret in repr(before) for secret in ("fixture-user", "fixture-password", "fixture-query"))
+    client.base_url = "https://offline.invalid:443/v1"
+    assert llm.preview_chat_destination(route) == before
+    events = []
+    args = {"target": route, "stream": stream, "spend_guard": priced_guard, "save_session": False,
+            "expected_destinations": {route: before.revision}, "attempt_observer": events.append}
+    _, usage = await llm.chat_with_usage("Inspect this.", **args)
+    assert usage.destination_revision == before.revision
+    assert events[-1].destination_revision == before.revision and events[-1].outcome == "returned"
+    assert len(sent) == priced_guard.admit.await_count == 1
+
+    client.base_url = "https://offline.invalid/other-deployment"
+    assert llm.preview_chat_destination(route).revision != before.revision
+    with pytest.raises(DestinationChanged):
+        await llm.chat_with_usage("Keep this private.", **args)
+    assert len(sent) == priced_guard.admit.await_count == 1
+    client.base_url = "https://offline.invalid/v1/?deployment=another"
+    assert llm.preview_chat_destination(route).status == "unsupported"
+    assert llm.preview_chat_destination(route).revision is None
+
+
+async def test_pinned_default_destination_refuses_deepseek_beta_at_the_sdk_boundary(native, priced_guard):
+    llm, sent, _ = native
+    route = "deepseek:deepseek-fixture#deepseek"
+    selected = llm.preview_chat_destination(route)
+    from llmcore.routing.observations import ObservationRequest
+    from llmcore.routing.reservations import GuardedAttempt
+    from llmcore.routing.scheduling import call_provider
+
+    adapter = llm.get_provider("deepseek")
+    quote = llm._quote_chat_request(adapter, "deepseek-fixture", priced_guard.output_limit)
+    attempt = GuardedAttempt(priced_guard, quote, expected_destination_revision=selected.revision)
+    events = []
+    with pytest.raises(DestinationChanged):
+        await call_provider(
+            adapter, model="deepseek-fixture", instance="deepseek", schedule=None,
+            context=[Message(role="user", content="Do not move my request.")],
+            use_beta=True, guarded_attempt=attempt, observations=ObservationRequest(events.append, None),
+        )
+    assert not sent and events[-1].outcome == "failed"
+    priced_guard.admit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("drift", [False, True])
+async def test_guarded_pool_rechecks_destination_for_fallback(native, priced_guard, drift):
+    llm, sent, failures = native
+    peer = llm.get_provider("deepseek")._client
+    peer.base_url = "https://approved-peer.invalid/v1"
+    offers = llm.preview_guarded_pool("proof", guarded_output_tokens=priced_guard.output_limit, stream=True)
+    bindings = {target.spec(): llm.preview_chat_destination(target.spec()).revision for target, _ in offers}
+    assert len(set(bindings.values())) == 2
+    failures.append((429, "rate_limit"))
+
+    async def after_first_send(*args, **kwargs):
+        if drift:
+            peer.base_url = "https://unapproved-peer.invalid/v1"
+
+    priced_guard.finish.side_effect = after_first_send
+    events = []
+    args = {"pool": "proof", "stream": True, "spend_guard": priced_guard, "save_session": False,
+            "expected_destinations": bindings, "attempt_observer": events.append}
+    if drift:
+        with pytest.raises(DestinationChanged):
+            await llm.chat_with_usage("Do not move my request.", **args)
+        assert len(sent) == priced_guard.admit.await_count == 1
+    else:
+        _, usage = await llm.chat_with_usage("Use the approved pool.", **args)
+        assert usage.configured_instance == "deepseek"
+        assert usage.destination_revision == bindings["deepseek:deepseek-fixture#deepseek"]
+        assert events[-1].destination_revision == usage.destination_revision
+        assert len(sent) == priced_guard.admit.await_count == 2
+
+
+async def test_saved_guarded_completion_preserves_its_destination_revision(native, priced_guard):
+    llm, sent, _ = native
+    route = "deepseek:deepseek-fixture#deepseek"
+    revision = llm.preview_chat_destination(route).revision
+    pin = await llm.get_session_input_pin("saved-destination")
+    key = "d" * 32
+    _, usage = await llm.chat_with_usage(
+        "Review the candidate.", target=route, stream=True, spend_guard=priced_guard,
+        session_id=pin.session_id, session_input_pin=pin, completion_key=key, expected_destinations={route: revision},
+    )
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.usage == usage and usage.destination_revision == revision
+    assert len(sent) == 1

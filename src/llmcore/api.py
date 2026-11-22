@@ -13,9 +13,10 @@ import importlib.resources
 import inspect
 import logging
 import pathlib
+import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AsyncExitStack, aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -100,6 +101,7 @@ class _CompletionReceipt:
     tool_results: tuple[ObservedToolResult, ...] = ()
     pool: str | None = None
     spend_attempt_id: str | None = None
+    destination_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,8 +132,10 @@ except ImportError:
 # ConfyConfig above.
 from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
 from llmcore.routing.context_manifest import AttemptContextPolicy
+from llmcore.routing.destination import ChatDestination
 from llmcore.routing.observations import AttemptObserver, ObservationRequest, ResolvedObservation
 from llmcore.routing.reservations import (
+    DestinationChanged,
     GuardedAttempt, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed, reported_token_counts,
 )
 from llmcore.routing.scheduling import RequestSchedule, call_provider
@@ -1351,6 +1355,7 @@ class LLMCore:
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
         observe_tool_results: tuple[str, ...] = (),
+        expected_destinations: Mapping[str, str] | None = None,
         _guarded_pool_member: _GuardedPoolMember | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
@@ -1594,6 +1599,9 @@ class LLMCore:
                 HTTP 429 before response opening can select a separately reserved peer.
                 A guarded tool stream also requires a pinned completion with retained
                 tools. Unconfirmed usage retains its allocation.
+            expected_destinations: Optional map from canonical resolved target specs to the
+                approved revisions returned by preview_chat_destination. A guarded pool must
+                supply the complete map. Native dispatch rechecks the selected SDK destination.
             **provider_kwargs: Additional provider-specific parameters (e.g., temperature=0.7,
                 max_tokens=1000). These vary by provider - see provider documentation.
 
@@ -1639,6 +1647,16 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        if expected_destinations is not None:
+            if (
+                spend_guard is None or bool(target) == bool(pool)
+                or not isinstance(expected_destinations, Mapping) or not expected_destinations
+                or any(not isinstance(key, str) or not isinstance(revision, str)
+                       or not re.fullmatch(r"[0-9a-f]{64}", revision)
+                       for key, revision in expected_destinations.items())
+            ):
+                raise SpendError("Destination binding requires an explicit guarded target or pool and revision map")
+            expected_destinations = dict(expected_destinations)
         if spend_guard is not None and pool is not None:
             if not isinstance(pool, str) or not pool or any(value is not None for value in (
                 target, provider_name, model_name, lane, profile, complexity, effort, routing, context_recovery,
@@ -1649,6 +1667,7 @@ class LLMCore:
                 raise SpendError("Saved guarded pooled completions require native streaming")
             return await self._chat_guarded_pool(
                 pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs,
+                expected_destinations=expected_destinations,
                 options={
                     "save_session": save_session, "tool_choice": tool_choice, "extra_messages": extra_messages,
                     "active_context_item_ids": active_context_item_ids,
@@ -1769,6 +1788,12 @@ class LLMCore:
         chosen = routing_plan.chosen if routing_plan else None
         preferred = (chosen.instance or chosen.provider) if chosen else provider_name
         active_instance = self._provider_manager.configured_name(active_provider, preferred)
+        destination_revision = None
+        if expected_destinations is not None:
+            resolved = Target(provider=adapter_name(active_provider), instance=active_instance, model=actual_model)
+            destination_revision = active_provider.chat_destination_revision()
+            if not destination_revision or expected_destinations != {resolved.spec(): destination_revision}:
+                raise DestinationChanged()
         if bound_recovery and Target(
             provider=adapter_name(active_provider), instance=active_instance, model=actual_model,
         ).spec() != bound_recovery:
@@ -1806,7 +1831,10 @@ class LLMCore:
                     raise SpendError("The guarded pool member changed after local preview")
                 quote = replace(quote, configured_instance=active_instance)
                 spend_attempt = expected.spend_attempt_id
-            guarded_attempt = GuardedAttempt(spend_guard, quote, completion_key=spend_attempt)
+            guarded_attempt = GuardedAttempt(
+                spend_guard, quote, completion_key=spend_attempt,
+                expected_destination_revision=destination_revision,
+            )
 
         # Load or create session
         if chat_session is None:
@@ -2045,6 +2073,7 @@ class LLMCore:
                 actual_model,
                 observation=observations.latest if observations else None,
                 guarded=guarded_stream,
+                destination_revision=destination_revision,
                 instance=active_instance,
                 **({"pool_member": _guarded_pool_member} if _guarded_pool_member else {}),
                 **({"tool_result_capture": tool_result_capture} if tool_result_capture is not None else {}),
@@ -2088,6 +2117,8 @@ class LLMCore:
             }
             if active_instance:
                 assistant_metadata["configured_instance"] = active_instance
+            if destination_revision:
+                assistant_metadata["destination_revision"] = destination_revision
             reported = response_data.get("model") if isinstance(response_data, dict) else None
             if isinstance(reported, str) and reported.strip():
                 assistant_metadata["reported_model"] = reported
@@ -2122,6 +2153,7 @@ class LLMCore:
                 receipt.tool_results = observed or ()
                 receipt.raw = response_data
                 receipt.configured_instance = active_instance
+                receipt.destination_revision = destination_revision
                 receipt.adapter_provider = adapter_name(active_provider)
                 receipt.assistant_message_id = assistant.id if save_session else None
                 if _guarded_pool_member:
@@ -2163,7 +2195,8 @@ class LLMCore:
         return tuple(members)
 
     async def _chat_guarded_pool(
-        self, pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs, *, options,
+        self, pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs, *,
+        options, expected_destinations,
     ):
         key = options["completion_key"]
         if key is not None:
@@ -2183,6 +2216,13 @@ class LLMCore:
                 pool, guarded_output_tokens=min(limit, spend_guard.output_limit), stream=stream,
             )
         }
+        if expected_destinations is not None:
+            current = {
+                member.target.spec(): self.preview_chat_destination(member.target.spec()).revision
+                for member in members.values()
+            }
+            if expected_destinations != current:
+                raise DestinationChanged()
         request = self._build_routing_request(
             message, system_message=system_message, session_id=session_id, tools=tools,
         )
@@ -2196,7 +2236,10 @@ class LLMCore:
                 reply = await self.chat(
                     message, session_id=session_id, system_message=system_message, tools=tools,
                     target=member.target.spec(), stream=stream, spend_guard=spend_guard,
-                    _guarded_pool_member=member, **options, **params,
+                    _guarded_pool_member=member,
+                    expected_destinations={member.target.spec(): expected_destinations[member.target.spec()]}
+                    if expected_destinations is not None else None,
+                    **options, **params,
                 )
                 if stack is None:
                     return reply
@@ -2244,6 +2287,16 @@ class LLMCore:
             self._quote_chat_request(provider, requested.model, guarded_output_tokens)
         return Target(provider=adapter_name(provider), model=requested.model,
                       instance=self._provider_manager.configured_name(provider, instance))
+
+    def preview_chat_destination(self, target: str) -> ChatDestination:
+        """Resolve the configured native chat destination without transport or ledger use."""
+        selected = self.preview_chat_target(target)
+        provider = self._provider_manager.resolve_target(selected, autoprovision=False)
+        revision = provider.chat_destination_revision()
+        return ChatDestination(
+            provider=selected.provider, instance=selected.instance, model=selected.model,
+            status="resolved" if revision is not None else "unsupported", revision=revision,
+        )
 
     def preview_context_retry_target(self, target: str) -> Target:
         """Resolve an already configured native Chat Completions recovery target."""
@@ -2652,6 +2705,7 @@ class LLMCore:
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
         observe_tool_results: tuple[str, ...] = (),
+        expected_destinations: Mapping[str, str] | None = None,
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
         """Send a message and return both the response text and its usage.
@@ -2732,6 +2786,7 @@ class LLMCore:
                 provider-native web-search/grounding when supported and is a
                 silent no-op otherwise. Defaults to ``False``.
             spend_guard: The admission and settlement contract used by :meth:`chat`.
+            expected_destinations: Require the specified native SDK destinations, as in :meth:`chat`.
             stream: Drain a guarded native text stream into one result. This
                 requires an exact target or explicit pool, and a spending guard.
                 Text remains local until the stream has drained and usage is settled.
@@ -2796,6 +2851,7 @@ class LLMCore:
                 native_search=native_search,
                 **({"target": target} if target is not None else {}),
                 **({"spend_guard": spend_guard} if spend_guard is not None else {}),
+                **({"expected_destinations": expected_destinations} if expected_destinations is not None else {}),
                 **({"request_schedule": request_schedule} if request_schedule is not None else {}),
                 **({"attempt_observer": attempt_observer} if attempt_observer is not None else {}),
                 **({"attempt_context": attempt_context} if attempt_context is not None else {}),
@@ -2838,6 +2894,7 @@ class LLMCore:
                     adapter_provider=receipt.adapter_provider,
                     pool=receipt.pool,
                     spend_attempt_id=receipt.spend_attempt_id,
+                    destination_revision=receipt.destination_revision,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),
                 )
@@ -2916,6 +2973,7 @@ class LLMCore:
         retain_stream_replay: bool = False,
         allow_stream_tools: bool = False,
         guarded: bool = False,
+        destination_revision: str | None = None,
         tool_result_capture: NativeToolResultCapture | None = None,
         pool_member: _GuardedPoolMember | None = None,
     ) -> AsyncGenerator[str, None]:
@@ -3008,6 +3066,8 @@ class LLMCore:
                     if reported:
                         assistant_metadata["reported_model"] = reported
 
+                if destination_revision:
+                    assistant_metadata["destination_revision"] = destination_revision
                 assistant = session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
                 if tool_calls:
                     assistant.tool_calls = tool_calls
@@ -3026,6 +3086,7 @@ class LLMCore:
                         receipt.details = context_details
                         receipt.raw = {"model": model, "usage": stream_usage}
                         receipt.configured_instance = instance
+                        receipt.destination_revision = destination_revision
                         receipt.adapter_provider = adapter_name(provider)
                         receipt.assistant_message_id = assistant.id if do_save else None
                         receipt.tool_results = tool_results or ()

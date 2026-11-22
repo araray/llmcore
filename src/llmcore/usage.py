@@ -168,6 +168,7 @@ class ChatUsage:
         adapter_provider: Native model namespace of the serving adapter when reported.
         pool: Explicit guarded pool that admitted the serving route, when used.
         spend_attempt_id: Reservation ID of the serving guarded pool member, when used.
+        destination_revision: Opaque revision verified at the native guarded send boundary.
     """
 
     prompt_tokens: int | None = None
@@ -182,6 +183,7 @@ class ChatUsage:
     adapter_provider: str | None = None
     pool: str | None = None
     spend_attempt_id: str | None = None
+    destination_revision: str | None = None
 
     @property
     def tokens_in(self) -> int | None:

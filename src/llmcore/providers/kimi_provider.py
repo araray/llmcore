@@ -137,6 +137,7 @@ from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
 from . import openai_responses as rsp
+from llmcore.routing.destination import native_chat_revision
 from llmcore.routing.reservations import GuardedAttempt, SpendError
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 from .openai_provider import nearest_effort
@@ -370,9 +371,8 @@ class KimiProvider(BaseProvider):
                 else None
             )
             logger.debug(
-                "Kimi clients initialized (base_url=%s, default_model=%s, "
+                "Kimi clients initialized (default_model=%s, "
                 "thinking=%s, keep=%s).",
-                self._base_url,
                 self.default_model,
                 self._default_thinking,
                 self._default_keep,
@@ -776,6 +776,11 @@ class KimiProvider(BaseProvider):
             msg_dict["name"] = name
 
         return msg_dict
+
+    def chat_destination_revision(self) -> str | None:
+        if self.responses_api == "always":
+            return None
+        return native_chat_revision(self._client)
 
     async def chat_completion(
         self,

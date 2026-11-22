@@ -56,6 +56,7 @@ class AttemptObservation:
     required_input_tokens: int | None = None
     available_input_tokens: int | None = None
     required_context_source: Literal["history_handoff", "request_guidance"] | None = None
+    destination_revision: str | None = None
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
@@ -108,7 +109,7 @@ class ObservationRequest:
         event = AttemptObservation(
             self.id, attempt.id, attempt.ordinal, self.sequence, phase,
             time.monotonic_ns() - self.started_ns, attempt.provider, attempt.instance, attempt.model,
-            self.pool, attempt.streaming, self.dropped, **fields,
+            self.pool, attempt.streaming, self.dropped, destination_revision=attempt.destination_revision, **fields,
         )
         try:
             accepted = self.observer(event)
@@ -131,6 +132,7 @@ class ResolvedObservation:
         self.streaming = streaming
         self.chunks = 0
         self.reservation_id = None
+        self.destination_revision = None
         self.denied = False
         self.reported_model = None
         self.prompt_tokens = self.completion_tokens = self.cached_prompt_tokens = None

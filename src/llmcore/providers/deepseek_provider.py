@@ -87,6 +87,7 @@ from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
 from ..tokens import EstimateCounter as _EstimateCounter
 from . import openai_responses as rsp
+from llmcore.routing.destination import native_chat_revision
 from llmcore.routing.reservations import GuardedAttempt, SpendError
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 
@@ -278,9 +279,8 @@ class DeepSeekProvider(BaseProvider):
                 timeout=timeout,
             )
             logger.debug(
-                "DeepSeek clients initialized (stable=%s, default_model=%s, "
+                "DeepSeek clients initialized (default_model=%s, "
                 "thinking=%s, reasoning_effort=%s).",
-                base_url,
                 self.default_model,
                 self._default_thinking,
                 self._default_reasoning_effort,
@@ -601,6 +601,11 @@ class DeepSeekProvider(BaseProvider):
         except Exception as e:
             logger.error("DSML normalization failed (response passed through): %s", e)
         return response
+
+    def chat_destination_revision(self) -> str | None:
+        if self.responses_api == "always":
+            return None
+        return native_chat_revision(self._client)
 
     async def chat_completion(
         self,

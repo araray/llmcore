@@ -1,6 +1,7 @@
 """Verify a completion saved with its persistent chat session."""
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from uuid import NAMESPACE_URL, uuid5
 
@@ -193,6 +194,7 @@ def read_completion(
         assistant = session.messages[-1]
         metadata = assistant.metadata
         marker = metadata.get(_METADATA_KEY)
+        destination = metadata.get("destination_revision")
         tool_results = _read_tool_results(marker) if isinstance(marker, dict) else None
         if (
             assistant.role == Role.ASSISTANT and assistant.session_id == session.id
@@ -203,11 +205,12 @@ def read_completion(
             and (marker.get("stream_finish_reason") is None
                  or (marker.get("stream_finish_reason") == "tool_calls") == bool(assistant.tool_calls))
             and tool_results is not None
+            and (destination is None or isinstance(destination, str) and re.fullmatch(r"[0-9a-f]{64}", destination))
             and marker.get("output_digest") == _output_digest(session)
         ):
             usage = ChatUsage(
                 assistant_message_id=assistant.id, adapter_provider=marker["adapter_provider"],
-                tool_results=tool_results,
+                tool_results=tool_results, destination_revision=destination,
                 **({"pool": marker["pool"], "spend_attempt_id": marker["spend_attempt_id"]}
                    if marker.get("version") == 4 else {}),
                 **{key: metadata.get(key) for key in (

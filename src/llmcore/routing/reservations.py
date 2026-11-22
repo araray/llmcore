@@ -25,6 +25,13 @@ class SpendError(ValueError):
     """The request cannot proceed under the caller's spending contract."""
 
 
+class DestinationChanged(SpendError):
+    """A pinned provider destination cannot be confirmed before dispatch."""
+
+    def __init__(self):
+        super().__init__("The guarded chat destination is unavailable or changed")
+
+
 class SpendUnconfirmed(SpendError):
     """A dispatched attempt cannot supply a confirmed receipt or exact-route answer."""
 
@@ -162,6 +169,18 @@ class GuardedAttempt:
     observation: ResolvedObservation | None = None
     completion_key: str | None = None
     tool_result_capture: NativeToolResultCapture | None = None
+    expected_destination_revision: str | None = None
+
+    def _sdk_sender(self, client: Any):
+        sdk = client.with_options(max_retries=0)
+        if expected := self.expected_destination_revision:
+            from llmcore.routing.destination import native_chat_revision
+
+            if native_chat_revision(sdk) != expected:
+                raise DestinationChanged()
+            if self.observation is not None:
+                self.observation.destination_revision = expected
+        return sdk.post
 
     def _body(self, messages: list[dict], params: dict, output_key: str, *, stream: bool) -> dict:
         # Qualify the actual serialized shape at the SDK call site. Gate built-in
@@ -246,7 +265,7 @@ class GuardedAttempt:
 
         # The SDK's typed request API prohibits redirects per dispatch without
         # changing the shared HTTP client or its ordinary retry policy.
-        send = client.with_options(max_retries=0).post
+        send = self._sdk_sender(client)
         attempt = await self._admit()
         try:
             response = await send(
@@ -309,7 +328,7 @@ class GuardedAttempt:
             from openai import APIStatusError, AsyncStream
             from openai.types.chat import ChatCompletionChunk
 
-            send = client.with_options(max_retries=0).post
+            send = self._sdk_sender(client)
             evidence = NativeStreamEvidence(allow_tools=tools)
             usage = None
             attempt = await self._admit()
