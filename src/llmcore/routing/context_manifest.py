@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,6 +18,7 @@ MAX_BLOCK_BYTES = 32_768
 MAX_FINGERPRINT_BYTES = 131_072
 MAX_PREPARED_TEXT_BYTES = 262_144
 _ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
+_IDENTITY = re.compile(r"[0-9a-f]{32}")
 _BUDGET_FIELDS = (
     "max_tokens_for_model", "final_token_count", "reserved_response_tokens",
     "available_context_tokens", "tool_schema_tokens", "safety_margin_tokens",
@@ -29,6 +31,12 @@ class PreparedTextProbe:
 
     system: str | None = field(repr=False)
     query: str | None = field(repr=False)
+
+    def __post_init__(self):
+        if any(identity is not None and (
+            not isinstance(identity, str) or not _IDENTITY.fullmatch(identity)
+        ) for identity in (self.system, self.query)):
+            raise ValueError("Expected keyed prepared text identities")
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +52,8 @@ class AttemptContextPolicy:
             raise ValueError("Attempt context capture requires a 32-byte key")
         if not isinstance(self.public_tool_names, frozenset):
             raise ValueError("Public tool names must be a frozen set")
+        if self.text_probe is not None and not isinstance(self.text_probe, PreparedTextProbe):
+            raise ValueError("Expected a prepared text probe")
 
 
 @dataclass(frozen=True, slots=True)

@@ -80,8 +80,9 @@ def test_request_text_uses_verified_source_slots_and_a_separate_bounded_budget()
     query = "Vérifier la quittance. " * 3000
     probe = PreparedTextProbe(prepared_text_identity(key, system), prepared_text_identity(key, query))
     policy = AttemptContextPolicy(key, text_probe=probe)
-    messages = [Message(role="system", content=system)] + [
-        Message(role="user", content=query), Message(role="user", content=query + "!")
+    messages = [
+        Message(role="system", content=system), Message(role="user", content=query),
+        Message(role="user", content=query + "!"),
     ]
     details = ContextPreparationDetails(prepared_messages=messages)
     context = details.prepared_messages
@@ -104,3 +105,5 @@ def test_request_text_uses_verified_source_slots_and_a_separate_bounded_budget()
     assert not capture_context(policy, list(context), None, details).prepared_text
     assert prepared_text_identity(key, "é" * MAX_PREPARED_TEXT_BYTES) is None
     assert prepared_text_identity(key, "\ud800") is None
+    with pytest.raises(ValueError, match="keyed"):
+        PreparedTextProbe(None, "private text")
