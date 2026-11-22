@@ -42,6 +42,13 @@ def _canonical_bytes(value: object) -> bytes:
     return encoded.encode("utf-8")
 
 
+def history_handoff_identity(handoff: HistoryHandoff) -> str:
+    """Identify the exact replacement within a verified local preparation."""
+    return "history_handoff_" + hashlib.sha256(
+        _canonical_bytes([handoff.version, handoff.source_digest, handoff.text])
+    ).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedHistoryHandoff:
     """Call-local positions resolved against the session before admitting new input."""
@@ -93,9 +100,7 @@ def resolve_history_handoff(session: ChatSession, handoff: HistoryHandoff) -> Re
         raise ContextError("History handoff source is not serializable") from None
     if handoff.source_digest != source_digest:
         raise ContextError("History handoff source digest changed")
-    message_id = "history_handoff_" + hashlib.sha256(
-        _canonical_bytes([handoff.version, source_digest, content])
-    ).hexdigest()
+    message_id = history_handoff_identity(handoff)
     if message_id in counts:
         raise ContextError("History handoff message identity already exists in the transcript")
     return ResolvedHistoryHandoff(start, end, Message(

@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
+from llmcore.context.history_handoff import HistoryHandoff, history_handoff_identity
 from llmcore.models import ContextPreparationDetails, Message, Tool
 
 MAX_MESSAGES = 32
@@ -60,6 +61,16 @@ class PreparationShape:
 
 
 @dataclass(frozen=True, slots=True)
+class HandoffShape:
+    """Zero-based source range and one-based normalized replacement position."""
+
+    start: int
+    end: int
+    position: int
+    identity: str
+
+
+@dataclass(frozen=True, slots=True)
 class ContextManifest:
     messages_total: int | None
     tools_total: int | None
@@ -70,6 +81,7 @@ class ContextManifest:
     estimated_budget: tuple[tuple[str, int], ...]
     truncation_observed: bool | None
     preparation: PreparationShape | None = None
+    history_handoff: HandoffShape | None = None
 
 
 def _selection(items, cap):
@@ -120,6 +132,11 @@ def _identity(key, domain, value):
     if isinstance(value, str) and 0 < len(value) <= 256:
         return _digest(key, domain, value.encode("utf-8", errors="surrogatepass"))
     return None
+
+
+def handoff_context_identity(key: bytes, handoff: HistoryHandoff) -> str | None:
+    """Return the replacement's per-capture identity, suitable for a host-side join."""
+    return _identity(key, b"message-id", history_handoff_identity(handoff))
 
 
 class _Fingerprints:
@@ -228,6 +245,7 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
     budget = ()
     truncation = None
     preparation = None
+    handoff = None
     if isinstance(details, ContextPreparationDetails):
         budget = tuple(
             (name, value) for name in _BUDGET_FIELDS if name in details.model_fields_set
@@ -248,8 +266,13 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
                 tuple(evidence.sources[index] for index in message_indices),
                 evidence.changes,
             )
+            if evidence._handoff_range is not None and evidence.sources.count("compacted_history") == 1:
+                index = evidence.sources.index("compacted_history")
+                identity = _identity(hashes.key, b"message-id", context[index].id)
+                if identity is not None:
+                    handoff = HandoffShape(*evidence._handoff_range, index + 1, identity)
     return ContextManifest(
         message_count, tool_count, _messages(context, message_indices, hashes),
         _tools(tools, tool_indices, hashes, policy.public_tool_names),
-        omitted_messages, omitted_tools, budget, truncation, preparation,
+        omitted_messages, omitted_tools, budget, truncation, preparation, handoff,
     )

@@ -375,6 +375,7 @@ class ContextPreparationEvidence(BaseModel):
     sources: tuple[PreparationSource, ...]
     changes: tuple[tuple[PreparationAction, PreparationSource, int], ...]
     _message_objects: tuple[Message, ...] = PrivateAttr(default=())
+    _handoff_range: tuple[int, int] | None = PrivateAttr(default=None)
 
 
 class ContextPreparationDetails(BaseModel):

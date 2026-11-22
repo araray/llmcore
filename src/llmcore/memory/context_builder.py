@@ -395,6 +395,8 @@ async def build_context_payload(
             changes=tuple((action, label, count) for (action, label), count in sorted(changes.items())),
         )
         evidence._message_objects = tuple(final_payload_messages)
+        if history_handoff is not None:
+            evidence._handoff_range = (history_handoff.start, history_handoff.end)
 
     return ContextPreparationDetails(
         prepared_messages=final_payload_messages,

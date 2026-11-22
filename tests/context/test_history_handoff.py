@@ -11,7 +11,7 @@ from llmcore.context.history_handoff import resolve_history_handoff
 from llmcore.exceptions import ContextError, RequiredContextOverflow, RequiredFeedbackOverflow
 from llmcore.memory.context_builder import build_context_payload
 from llmcore.models import ChatSession, Message
-from llmcore.routing.context_manifest import AttemptContextPolicy, capture_context
+from llmcore.routing.context_manifest import AttemptContextPolicy, capture_context, handoff_context_identity
 
 
 def handoff_for(messages, text="Verified build."):
@@ -126,6 +126,11 @@ async def test_handoff_and_required_feedback_survive_budget_selection():
     assert manifest.preparation.positions == ("system", "compacted_history", "tool_exchange", "tool_exchange", "query")
     assert ("history_handoff", "history", 1) in manifest.preparation.changes
     assert ("history_handoff", "tool_exchange", 2) in manifest.preparation.changes
+    shape = manifest.history_handoff
+    assert (shape.start, shape.end, shape.position) == (1, 4, 2)
+    assert shape.identity == manifest.messages[1].identity == handoff_context_identity(b"a" * 32, handoff_for(prior))
+    assert shape.identity != handoff_context_identity(b"b" * 32, handoff_for(prior))
+    assert capture_context(AttemptContextPolicy(b"a" * 32), list(details.prepared_messages), [], details).history_handoff is None
     assert manifest.messages[2].position == manifest.messages[3].paired_request
     with pytest.raises(RequiredFeedbackOverflow) as caught:
         await preparation(session, handoff, window=54, required=(new[1].id,))
