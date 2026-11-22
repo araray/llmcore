@@ -51,6 +51,19 @@ def test_bounded_head_tail_selection_and_unknown_fingerprints():
     assert manifest.estimated_budget == () and manifest.truncation_observed is None
 
 
+def test_block_bound_accounts_for_canonical_string_escaping():
+    contents = [
+        "review evidence " * 400,
+        '"\\\n\t' * 1800,
+        "学" * 5_600,
+        "😀" * 3_000,
+        "x" * 34_000,
+    ]
+    messages = [Message(role="user", content=content) for content in contents]
+    manifest = capture_context(AttemptContextPolicy(b"z" * 32), messages, None, None)
+    assert [case.fingerprint is not None for case in manifest.messages] == [True, True, False, False, False]
+
+
 def test_pair_evidence_uses_the_contiguous_request_when_wire_ids_repeat():
     native = {"id": "private wire id", "type": "function", "function": {"name": "inspect", "arguments": "{}"}}
     pair = [

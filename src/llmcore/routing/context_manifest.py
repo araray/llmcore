@@ -202,12 +202,32 @@ def _selection(items, cap):
     return total, (*range(head), *range(tail, total)), (head + 1, tail)
 
 
+def _escaped_string_weight(value, remaining):
+    """Count ASCII JSON bytes without allocating an escaped copy."""
+    size = len(value) + 2
+    if size > remaining:
+        return size
+    for char in value:
+        code = ord(char)
+        if code >= 127:
+            size += 11 if code > 0xFFFF else 5
+        elif code < 32:
+            size += 1 if char in "\b\f\n\r\t" else 5
+        elif char in '"\\':
+            size += 1
+        if size > remaining:
+            break
+    return size
+
+
 def _weight(value, remaining, depth=0):
     """Bound both nesting and the allocation that canonical JSON can require."""
     if remaining < 0 or depth > 16:
         raise ValueError("Context fingerprint limit")
     if isinstance(value, str):
-        weight = len(value) * 12 + 2  # Includes non-BMP escaping and quoting.
+        weight = len(value) * 12 + 2
+        if weight > remaining:
+            weight = _escaped_string_weight(value, remaining)
     elif value is None or type(value) in (bool, int, float):
         if type(value) is int and value.bit_length() > 256:
             raise ValueError("Context fingerprint limit")
