@@ -11,7 +11,12 @@ from llmcore.context.history_handoff import resolve_history_handoff
 from llmcore.exceptions import ContextError, RequiredContextOverflow, RequiredFeedbackOverflow
 from llmcore.memory.context_builder import build_context_payload
 from llmcore.models import ChatSession, Message
-from llmcore.routing.context_manifest import AttemptContextPolicy, capture_context, handoff_context_identity
+from llmcore.routing.context_manifest import (
+    AttemptContextPolicy,
+    capture_context,
+    handoff_context_identity,
+    prepared_history_selection,
+)
 
 
 def handoff_for(messages, text="Verified build."):
@@ -122,7 +127,11 @@ async def test_handoff_and_required_feedback_survive_budget_selection():
     assert details.final_token_count == 50
     assert session.model_dump(mode="json") == original
     assert handoff.message.tokens is None
-    manifest = capture_context(AttemptContextPolicy(b"a" * 32), details.prepared_messages, [], details)
+    key = b"a" * 32
+    selection = prepared_history_selection(key, [*prior, *new])
+    assert [position for position, _ in selection] == [1, 2, 3, 4, 5]
+    policy = AttemptContextPolicy(key, history_probes=tuple(probe for _, probe in selection))
+    manifest = capture_context(policy, details.prepared_messages, [], details)
     assert manifest.preparation.positions == ("system", "compacted_history", "tool_exchange", "tool_exchange", "query")
     assert ("history_handoff", "history", 1) in manifest.preparation.changes
     assert ("history_handoff", "tool_exchange", 2) in manifest.preparation.changes
@@ -132,10 +141,38 @@ async def test_handoff_and_required_feedback_survive_budget_selection():
     assert shape.identity != handoff_context_identity(b"b" * 32, handoff_for(prior))
     assert capture_context(AttemptContextPolicy(b"a" * 32), list(details.prepared_messages), [], details).history_handoff is None
     assert manifest.messages[2].position == manifest.messages[3].paired_request
+    assert [(row.status, row.position, row.request_position) for row in manifest.prepared_history] == [
+        ("replaced", 2, None), ("replaced", 2, None), ("replaced", 2, None),
+        ("matched", 3, None), ("matched", 4, 3),
+    ]
+    details.prepared_messages[1].content = "Altered handoff"
+    details.prepared_messages[3].content = "Altered tool result"
+    changed = capture_context(policy, details.prepared_messages, [], details).prepared_history
+    assert [item.status for item in changed] == ["unavailable", "unavailable", "unavailable", "matched", "changed"]
     with pytest.raises(RequiredFeedbackOverflow) as caught:
         await preparation(session, handoff, window=54, required=(new[1].id,))
     assert (caught.value.required_input, caught.value.available_input) == (50, 49)
     assert session.model_dump(mode="json") == original
+
+
+@pytest.mark.asyncio
+async def test_prepared_prefix_selection_keeps_occurrences_distinct_under_budget_pressure():
+    key = b"p" * 32
+    early = exchange("First occurrence")
+    late = exchange("Later occurrence")
+    history = [*early, *[Message(role="user", content="Earlier context") for _ in range(40)], *late]
+    selection = prepared_history_selection(key, history)
+    assert [position for position, _ in selection] == [*range(1, 17), *range(29, 45)]
+    policy = AttemptContextPolicy(key, history_probes=tuple(probe for _, probe in selection))
+    session = ChatSession(messages=[*history, Message(role="user", content="continue")])
+    details = await preparation(session, None, window=45)
+    observed = capture_context(policy, details.prepared_messages, [], details).prepared_history
+    assert len(observed) == 32
+    assert all(result.status == "absent" and result.position is None for result in observed[:-2])
+    request, result = observed[-2:]
+    assert request.status == result.status == "matched"
+    assert result.request_position == request.position and result.position == request.position + 1
+    assert "occurrence" not in repr(observed) and early[0].id not in repr(policy)
 
 
 @pytest.mark.asyncio

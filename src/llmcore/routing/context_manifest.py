@@ -21,6 +21,7 @@ MAX_BLOCK_BYTES = 32_768
 MAX_FINGERPRINT_BYTES = 131_072
 MAX_PREPARED_TEXT_BYTES = 262_144
 MAX_PREPARED_FEEDBACK = 16
+MAX_PREPARED_HISTORY = 32
 _ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _BUDGET_FIELDS = (
@@ -61,6 +62,24 @@ class PreparedFeedbackProbe:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedHistoryProbe:
+    """A saved history occurrence, its adapter shape and optional tool parent."""
+
+    message_id: str = field(repr=False)
+    fingerprint: str | None = field(repr=False)
+    request_id: str | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        ids = (self.message_id,) if self.request_id is None else (self.message_id, self.request_id)
+        if any(not isinstance(value, str) or not 0 < len(value) <= 256 for value in ids):
+            raise ValueError("Expected bounded prepared history occurrence IDs")
+        if self.fingerprint is not None and (
+            not isinstance(self.fingerprint, str) or not _IDENTITY.fullmatch(self.fingerprint)
+        ):
+            raise ValueError("Expected a keyed prepared history fingerprint")
+
+
+@dataclass(frozen=True, slots=True)
 class AttemptContextPolicy:
     """The capture owner keeps this key private and shares it only within a capture."""
 
@@ -71,6 +90,7 @@ class AttemptContextPolicy:
     http_observer: HttpObserver | None = field(default=None, repr=False)
     http_body_observer: HttpBodyObserver | None = field(default=None, repr=False)
     feedback_probes: tuple[PreparedFeedbackProbe, ...] = field(default=(), repr=False)
+    history_probes: tuple[PreparedHistoryProbe, ...] = field(default=(), repr=False)
 
     def __post_init__(self):
         if type(self.key) is not bytes or len(self.key) != 32:
@@ -90,6 +110,13 @@ class AttemptContextPolicy:
             or len({probe.message_id for probe in probes}) != len(probes)
         ):
             raise ValueError("Invalid prepared feedback selection")
+        probes = self.history_probes
+        if (
+            not isinstance(probes, tuple) or len(probes) > MAX_PREPARED_HISTORY
+            or any(not isinstance(probe, PreparedHistoryProbe) for probe in probes)
+            or len({probe.message_id for probe in probes}) != len(probes)
+        ):
+            raise ValueError("Invalid prepared history selection")
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +168,13 @@ class PreparedFeedbackMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedHistoryMatch:
+    status: str
+    position: int | None = None
+    request_position: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ContextManifest:
     messages_total: int | None
     tools_total: int | None
@@ -154,6 +188,7 @@ class ContextManifest:
     history_handoff: HandoffShape | None = None
     prepared_text: tuple[PreparedTextMatch, ...] = ()
     prepared_feedback: tuple[PreparedFeedbackMatch, ...] = ()
+    prepared_history: tuple[PreparedHistoryMatch, ...] = ()
 
 
 def _selection(items, cap):
@@ -345,6 +380,96 @@ def _match_prepared_feedback(policy, context):
     return tuple(matches)
 
 
+def _message_fingerprint(hashes, item, role, domain):
+    if not isinstance(item, (Message, dict)) or role == "other":
+        return None
+    payload = {
+        "role": role, "content": _value(item, "content"), "tool_calls": _message_calls(item),
+        "tool_call_id": _value(item, "tool_call_id"),
+    }
+    metadata = _value(item, "metadata")
+    if role == "assistant" and isinstance(metadata, dict):
+        for name in ("reasoning_content", "reasoning_items"):
+            if name in metadata:
+                payload[name] = metadata[name]
+    return hashes.capture(domain, payload)
+
+
+def prepared_history_selection(key: bytes, messages) -> tuple[tuple[int, PreparedHistoryProbe], ...]:
+    """Select keyed, one-based occurrences from a caller-verified saved prefix."""
+    _, indices, _ = _selection(messages, MAX_PREPARED_HISTORY)
+    pairs = _tool_pairs(messages, range(len(messages)))
+    hashes = _Fingerprints(key)
+    selection = tuple(
+        (index + 1, PreparedHistoryProbe(
+            messages[index].id,
+            _message_fingerprint(hashes, messages[index], _safe_role(messages[index]), b"prepared-history"),
+            messages[request - 1].id if (request := pairs.get(index + 1)) else None,
+        ))
+        for index in indices
+    )
+    if len({probe.message_id for _, probe in selection}) != len(selection):
+        raise ValueError("Ambiguous prepared history selection")
+    return selection
+
+
+def _history_occurrences(messages, selected):
+    positions = {}
+    for position, message in enumerate(messages, 1):
+        if message.id in selected:
+            positions[message.id] = 0 if message.id in positions else position
+    return positions
+
+
+def _history_match(probe, position, messages, pairs, hashes):
+    message = messages[position - 1]
+    role = _safe_role(message)
+    request = pairs.get(position)
+    actual = _message_fingerprint(hashes, message, role, b"prepared-history")
+    if actual is None or probe.fingerprint is None or (role == "tool" and request is None):
+        status = "unavailable"
+    elif ((messages[request - 1].id if request is not None else None) != probe.request_id
+          or not hmac.compare_digest(actual, probe.fingerprint)):
+        status = "changed"
+    else:
+        status = "matched"
+    return PreparedHistoryMatch(status, position, request)
+
+
+def _match_prepared_history(policy, context, evidence, handoff):
+    selected = {probe.message_id for probe in policy.history_probes}
+    retained = _history_occurrences(context, selected)
+    sources = evidence._handoff_sources
+    replaced = _history_occurrences(sources, selected)
+    pairs = _tool_pairs(context, range(len(context)))
+    source_pairs = _tool_pairs(sources, range(len(sources)))
+    hashes = _Fingerprints(policy.key)
+    replacement = None
+    if handoff and (note := evidence._handoff_note) is not None:
+        actual = context[handoff.position - 1]
+        if actual.id == note.id and (actual.role, actual.content) == (note.role, note.content) and not _message_calls(actual):
+            replacement = handoff.position
+    rows = []
+    for probe in policy.history_probes:
+        current = retained.get(probe.message_id)
+        original = replaced.get(probe.message_id)
+        if current == 0 or original == 0 or (current is not None and original is not None):
+            rows.append(PreparedHistoryMatch("unavailable"))
+        elif current is not None and evidence.sources[current - 1] in ("history", "tool_exchange"):
+            rows.append(_history_match(probe, current, context, pairs, hashes))
+        elif current is not None:
+            rows.append(PreparedHistoryMatch("unavailable"))
+        elif original is not None and replacement is not None:
+            match = _history_match(probe, original, sources, source_pairs, hashes)
+            rows.append(PreparedHistoryMatch("replaced", replacement) if match.status == "matched"
+                        else PreparedHistoryMatch("unavailable"))
+        elif original is not None:
+            rows.append(PreparedHistoryMatch("unavailable"))
+        else:
+            rows.append(PreparedHistoryMatch("absent"))
+    return tuple(rows)
+
+
 def _messages(context, indices, hashes):
     pairs = _tool_pairs(context, indices)
     result = []
@@ -352,22 +477,9 @@ def _messages(context, indices, hashes):
         position = index + 1
         item = context[index]
         role = _safe_role(item)
-        metadata = _value(item, "metadata")
-        metadata = metadata if isinstance(metadata, dict) else {}
-        payload = {
-            "role": role, "content": _value(item, "content"), "tool_calls": _message_calls(item),
-            "tool_call_id": _value(item, "tool_call_id"),
-        }
-        if role == "assistant":
-            for name in ("reasoning_content", "reasoning_items"):
-                if name in metadata:
-                    payload[name] = metadata[name]
-        if isinstance(item, (Message, dict)) and role != "other":
-            fingerprint = hashes.capture(b"message", payload)
-        else:
-            fingerprint = None
         result.append(MessageShape(
-            position, role, _identity(hashes.key, b"message-id", _value(item, "id")), fingerprint, pairs.get(position),
+            position, role, _identity(hashes.key, b"message-id", _value(item, "id")),
+            _message_fingerprint(hashes, item, role, b"message"), pairs.get(position),
         ))
     return tuple(result)
 
@@ -401,6 +513,7 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
     handoff = None
     prepared_text = ()
     prepared_feedback = ()
+    prepared_history = ()
     if isinstance(details, ContextPreparationDetails):
         budget = tuple(
             (name, value) for name in _BUDGET_FIELDS if name in details.model_fields_set
@@ -430,8 +543,11 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
                 identity = _identity(hashes.key, b"message-id", context[index].id)
                 if identity is not None:
                     handoff = HandoffShape(*evidence._handoff_range, index + 1, identity)
+            if policy.history_probes:
+                prepared_history = _match_prepared_history(policy, context, evidence, handoff)
     return ContextManifest(
         message_count, tool_count, _messages(context, message_indices, hashes),
         _tools(tools, tool_indices, hashes, policy.public_tool_names),
         omitted_messages, omitted_tools, budget, truncation, preparation, handoff, prepared_text, prepared_feedback,
+        prepared_history,
     )
