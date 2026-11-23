@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
 from llmcore.context.messages import tool_exchange_spans
 from llmcore.exceptions import ContextError
 from llmcore.models import Message
+
+TOOL_PROPOSAL_REJECTION = "llmcore_tool_proposal_rejection"
+ToolProposalValidator = Callable[[list[dict]], bool]
+
+
+def tool_proposal_rejection(raw, calls, validate: ToolProposalValidator | None) -> str | None:
+    if validate is None or raw is None or raw == []:
+        return None
+    if calls is None:
+        return "malformed"
+    return None if validate(deepcopy(calls)) is True else "rejected"
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict:

@@ -171,6 +171,7 @@ class GuardedAttempt:
     completion_key: str | None = None
     tool_result_capture: NativeToolResultCapture | None = None
     expected_destination_revision: str | None = None
+    allow_tool_proposal_rejection: bool = False
 
     def _sdk_sender(self, client: Any):
         sdk = client.with_options(max_retries=0)
@@ -361,7 +362,7 @@ class GuardedAttempt:
                             if usage is None or not evidence.finish_reason:
                                 raise SpendUnconfirmed("Stream did not supply a valid terminal usage receipt")
                         yield chunk
-                evidence.require_terminal()
+                evidence.require_terminal(allow_rejection=self.allow_tool_proposal_rejection)
                 if usage is None:
                     raise SpendUnconfirmed("Stream ended without a provider usage receipt")
             except BaseException as exc:

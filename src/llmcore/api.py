@@ -34,7 +34,14 @@ from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
 from .context.guidance import prepend_request_guidance, validate_request_guidance
 from .context.history_handoff import HistoryHandoff, resolve_history_handoff
 from .context.recovery import ContextRecovery, ContextRequestRejected, ContextRetryRefused, verify_recovery_input
-from .context.tool_feedback import reconcile_feedback, response_message, response_tool_calls
+from .context.tool_feedback import (
+    TOOL_PROPOSAL_REJECTION,
+    ToolProposalValidator,
+    reconcile_feedback,
+    response_message,
+    response_tool_calls,
+    tool_proposal_rejection,
+)
 from .embedding.manager import EmbeddingManager
 from .exceptions import (
     ConfigError,
@@ -277,6 +284,7 @@ class LLMCore:
     supports_guarded_chat_pools = True
     supports_saved_stream_tool_results = True
     supports_saved_buffered_tool_results = True
+    supports_tool_proposal_validation = True
     supports_portable_session_imports = True
 
     config: ConfyConfig
@@ -1349,6 +1357,7 @@ class LLMCore:
         attempt_observer: AttemptObserver | None = None,
         attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
+        validate_tool_proposal: ToolProposalValidator | None = None,
         required_tool_result_ids: tuple[str, ...] = (),
         require_inline_images: bool = False,
         history_handoff: HistoryHandoff | None = None,
@@ -1527,6 +1536,9 @@ class LLMCore:
                 actual assistant message. On feedback, supply one tool result per call, optionally
                 preceded by an echo of the saved request. Defaults to additive history.
 
+            validate_tool_proposal: Optional synchronous whole-group predicate for retained native
+                function calls. Rejected groups leave a typed assistant observation with no tool calls.
+
             extra_messages: Optional list of fully-formed Message objects appended to the
                 session history *before* this turn's user message. This is the additive
                 hook for native tool-calling loops (R-2): after executing tool calls, a
@@ -1697,12 +1709,15 @@ class LLMCore:
                     "prompt_template_values": prompt_template_values, "request_schedule": request_schedule,
                     "attempt_observer": attempt_observer, "attempt_context": attempt_context,
                     "retain_tool_requests": retain_tool_requests, "required_tool_result_ids": required_tool_result_ids,
+                    "validate_tool_proposal": validate_tool_proposal,
                     "history_handoff": history_handoff, "request_guidance": request_guidance,
                     "session_input_pin": session_input_pin, "completion_key": completion_key,
                     "observe_tool_results": observe_tool_results,
                 },
             )
         keyed_tool_stream = bool(completion_key is not None and stream and tools)
+        if validate_tool_proposal is not None and (not callable(validate_tool_proposal) or not retain_tool_requests or not tools):
+            raise ValueError("Tool proposal validation requires an advertised, retained tool catalog")
         guarded_stream = stream and spend_guard is not None
         result_ids = tool_result_ids(observe_tool_results)
         if result_ids and (not guarded_stream or completion_key is None):
@@ -1862,6 +1877,7 @@ class LLMCore:
             guarded_attempt = GuardedAttempt(
                 spend_guard, quote, completion_key=spend_attempt,
                 expected_destination_revision=destination_revision,
+                allow_tool_proposal_rejection=validate_tool_proposal is not None,
             )
 
         # Load or create session
@@ -2112,6 +2128,7 @@ class LLMCore:
                 **({
                     "completion": stream_completion,
                     "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
+                    "validate_tool_proposal": validate_tool_proposal,
                 } if stream_completion else {}),
             )
         else:
@@ -2162,8 +2179,15 @@ class LLMCore:
                     assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
 
             assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
+            rejection = None
             if retain_tool_requests and tools:
-                assistant.tool_calls = response_tool_calls(response_data)
+                proposed = response_message(response_data).get("tool_calls")
+                calls = response_tool_calls(response_data)
+                rejection = tool_proposal_rejection(proposed, calls, validate_tool_proposal)
+                if rejection:
+                    assistant.metadata[TOOL_PROPOSAL_REJECTION] = rejection
+                else:
+                    assistant.tool_calls = calls
             receipt = _completion_receipt.get()
             if receipt is not None and receipt.session_id != chat_session.id:
                 receipt = None
@@ -2173,7 +2197,7 @@ class LLMCore:
             )
             if save_session:
                 if completion_key is not None and session_input_pin is not None and (
-                    not tools or not response_message(response_data).get("tool_calls") or assistant.tool_calls
+                    not tools or not response_message(response_data).get("tool_calls") or assistant.tool_calls or rejection
                 ):
                     seal_completion(
                         chat_session, session_input_pin, completion_key, adapter_name(active_provider),
@@ -2730,6 +2754,7 @@ class LLMCore:
         attempt_observer: AttemptObserver | None = None,
         attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
+        validate_tool_proposal: ToolProposalValidator | None = None,
         required_tool_result_ids: tuple[str, ...] = (),
         require_inline_images: bool = False,
         history_handoff: HistoryHandoff | None = None,
@@ -2898,6 +2923,7 @@ class LLMCore:
                 **({"completion_key": completion_key} if completion_key is not None else {}),
                 **({"observe_tool_results": observe_tool_results} if stream and requested_results else {}),
                 **({"retain_tool_requests": True} if retain_tool_requests else {}),
+                **({"validate_tool_proposal": validate_tool_proposal} if validate_tool_proposal is not None else {}),
                 **provider_kwargs,
             )
             if stream:
@@ -3007,6 +3033,7 @@ class LLMCore:
         instance: str | None = None,
         retain_stream_replay: bool = False,
         allow_stream_tools: bool = False,
+        validate_tool_proposal: ToolProposalValidator | None = None,
         guarded: bool = False,
         destination_revision: str | None = None,
         tool_result_capture: NativeToolResultCapture | None = None,
@@ -3053,7 +3080,7 @@ class LLMCore:
                             full_response += text_delta
                             yield text_delta
                 if evidence is not None:
-                    finish_reason, tool_calls = evidence.require_terminal()
+                    finish_reason, tool_calls = evidence.require_terminal(validate_tool_proposal)
                 if guarded and stream_usage is None:
                     raise SpendUnconfirmed("Guarded stream returned without confirmed provider usage")
                 if tool_result_capture is not None:
@@ -3087,6 +3114,7 @@ class LLMCore:
                     "completion_tokens": completion_tokens,
                     "total_tokens": context_details.total_tokens,
                 }
+                assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
                 if context_details.rag_used:
                     assistant_metadata["rag_used"] = True
                     if context_details.rag_documents_retrieved:
@@ -3104,6 +3132,8 @@ class LLMCore:
                 if destination_revision:
                     assistant_metadata["destination_revision"] = destination_revision
                 assistant = session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
+                if evidence and evidence.tool_rejection:
+                    assistant.metadata[TOOL_PROPOSAL_REJECTION] = evidence.tool_rejection
                 if tool_calls:
                     assistant.tool_calls = tool_calls
                 if do_save:

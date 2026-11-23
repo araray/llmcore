@@ -320,6 +320,27 @@ async def test_saved_completion_binds_the_attempt_and_complete_session_head(nati
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("arguments,reason", [("not JSON", "malformed"), ('{"unexpected":1}', "rejected")])
+async def test_a_rejected_native_group_is_saved_without_its_calls(native, monkeypatch, arguments, reason):
+    llm, _, _ = native
+    adapter = llm.get_provider("kimi")
+    monkeypatch.setattr(adapter, "chat_completion", AsyncMock(return_value={
+        "model": "kimi-fixture", "message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "wire_call", "type": "function", "function": {"name": "read", "arguments": arguments}},
+        ]},
+    }))
+    pin = await llm.get_session_input_pin("rejected")
+    key = "3" * 32
+    tool = Tool(name="read", description="Read a file.", parameters={"type": "object"})
+    await llm.chat_with_usage(
+        "Read it.", target="kimi:kimi-fixture", session_id=pin.session_id, tools=[tool],
+        retain_tool_requests=True, session_input_pin=pin, completion_key=key, validate_tool_proposal=lambda calls: False,
+    )
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.assistant.tool_calls is None and saved.assistant.metadata["llmcore_tool_proposal_rejection"] == reason
+    assert arguments not in (await llm.get_session(pin.session_id)).model_dump_json()
+
+
 async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, monkeypatch):
     llm, _, _ = native
     adapter = llm.get_provider("kimi")
@@ -574,21 +595,23 @@ async def test_scheduled_guarded_stream_owns_route_until_cleanup(native, priced_
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
-@pytest.mark.parametrize("scenario", ["complete", "tool-json", "no-usage"])
+@pytest.mark.parametrize("scenario", ["complete", "tool-json", "no-usage", "rejected-tool-json"])
 async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(native, priced_guard, provider, scenario):
     llm, sent, _ = native
     pin = await llm.get_session_input_pin("guarded-native-tools")
     key = "9" * 32
     tool = Tool(name="read", description="Read fixture data", parameters={"type": "object"})
     stream = await llm.chat(
-        scenario, stream=True, session_id=pin.session_id, target=f"{provider}:{provider}-fixture",
+        "tool-json" if scenario == "rejected-tool-json" else scenario,
+        stream=True, session_id=pin.session_id, target=f"{provider}:{provider}-fixture",
         tools=[tool], retain_tool_requests=True, completion_key=key, session_input_pin=pin,
         spend_guard=priced_guard,
+        **({"validate_tool_proposal": lambda calls: True} if scenario in {"rejected-tool-json", "no-usage"} else {}),
     )
     priced_guard.admit.assert_not_awaited()
     assert await anext(stream) == "Two reads."
     priced_guard.finish.assert_not_awaited()
-    if scenario == "complete":
+    if scenario in ("complete", "rejected-tool-json"):
         assert [piece async for piece in stream] == []
         priced_guard.finish.assert_awaited_once_with(
             key, model=f"{provider}-fixture", usage={"prompt_tokens": 11, "completion_tokens": 2},
@@ -596,8 +619,11 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
         saved = await llm.get_saved_chat_completion(pin, key)
         assert saved.spend_attempt_id == key and saved.stream_finish_reason == "tool_calls"
         assert saved.usage.reported_model == f"{provider}-fixture"
-        assert [call["id"] for call in saved.assistant.tool_calls] == ["first", "second"]
-        assert saved.assistant.tool_calls[1]["function"]["arguments"] == '{"color": "green"}'
+        if scenario == "complete":
+            assert [call["id"] for call in saved.assistant.tool_calls] == ["first", "second"]
+            assert saved.assistant.tool_calls[1]["function"]["arguments"] == '{"color": "green"}'
+        else:
+            assert saved.assistant.tool_calls is None and saved.assistant.metadata["llmcore_tool_proposal_rejection"] == "malformed"
     else:
         with pytest.raises(SpendUnconfirmed):
             async for _ in stream:

@@ -5,7 +5,9 @@ import re
 from dataclasses import asdict, dataclass, field
 from uuid import NAMESPACE_URL, uuid5
 
-from ..context.tool_feedback import response_tool_calls
+from ..context.tool_feedback import (
+    TOOL_PROPOSAL_REJECTION, ToolProposalValidator, response_tool_calls, tool_proposal_rejection,
+)
 from ..exceptions import SessionInputChanged, StreamCompletionUnconfirmed
 from ..models import ChatSession, Message, Role
 from ..usage import ChatUsage, ObservedToolResult
@@ -68,6 +70,7 @@ class NativeStreamEvidence:
         self.reported_model: str | None = None
         self.response_id: str | None = None
         self.invalid = False
+        self.tool_rejection: str | None = None
 
     def observe(self, chunk: dict, text: str) -> bool:
         """Return true at a recognized terminal frame."""
@@ -124,7 +127,9 @@ class NativeStreamEvidence:
                 return False
         return True
 
-    def require_terminal(self) -> tuple[str, list[dict] | None]:
+    def require_terminal(
+        self, validate: ToolProposalValidator | None = None, *, allow_rejection: bool = False,
+    ) -> tuple[str, list[dict] | None]:
         reason = self.finish_reason
         if not self.invalid and reason is not None:
             if reason in ("stop", "length") and not self._calls:
@@ -135,7 +140,13 @@ class NativeStreamEvidence:
                      "function": {"name": call.name, "arguments": "".join(call.arguments)}}
                     for _, call in sorted(self._calls.items())
                 ]
-                if verified := response_tool_calls({"message": {"tool_calls": calls}}):
+                verified = response_tool_calls({"message": {"tool_calls": calls}})
+                self.tool_rejection = tool_proposal_rejection(calls, verified, validate)
+                if calls and verified is None and allow_rejection:
+                    self.tool_rejection = "malformed"
+                if self.tool_rejection:
+                    return reason, None
+                if verified:
                     return reason, verified
         raise StreamCompletionUnconfirmed("The stream ended without a verified text or tool completion")
 
@@ -194,6 +205,7 @@ def read_completion(
         assistant = session.messages[-1]
         metadata = assistant.metadata
         marker = metadata.get(_METADATA_KEY)
+        rejection = metadata.get(TOOL_PROPOSAL_REJECTION)
         destination = metadata.get("destination_revision")
         tool_results = _read_tool_results(marker) if isinstance(marker, dict) else None
         if (
@@ -202,8 +214,10 @@ def read_completion(
             and marker.get("key") == key and "input_digest" in marker and marker["input_digest"] == pin.digest
             and isinstance(marker.get("adapter_provider"), str)
             and marker.get("stream_finish_reason") in (None, "stop", "length", "tool_calls")
+            and (rejection is None or rejection in ("malformed", "rejected") and not assistant.tool_calls
+                 and marker.get("stream_finish_reason") in (None, "tool_calls"))
             and (marker.get("stream_finish_reason") is None
-                 or (marker.get("stream_finish_reason") == "tool_calls") == bool(assistant.tool_calls))
+                 or (marker.get("stream_finish_reason") == "tool_calls") == bool(assistant.tool_calls or rejection))
             and tool_results is not None
             and (destination is None or isinstance(destination, str) and re.fullmatch(r"[0-9a-f]{64}", destination))
             and marker.get("output_digest") == _output_digest(session)
