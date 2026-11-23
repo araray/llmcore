@@ -5886,6 +5886,8 @@ class LLMCore:
         format: Literal["json", "yaml", "dict"] = "json",
         new_name: str | None = None,
         merge_into: str | None = None,
+        destination_id: str | None = None,
+        destination_metadata: dict[str, Any] | None = None,
     ) -> str:
         """
         Import a session from serialized data.
@@ -5899,6 +5901,9 @@ class LLMCore:
             new_name: Optional name for the imported session (uses original if None).
             merge_into: If provided, merge messages into this existing session ID
                         instead of creating a new session.
+            destination_id: Canonical UUID reserved for a new import. Serialize
+                            operations using the same reserved destination.
+            destination_metadata: Trusted caller metadata for the new session.
 
         Returns:
             ID of the imported or merged session.
@@ -5921,6 +5926,10 @@ class LLMCore:
 
         if format not in ("json", "yaml", "dict"):
             raise ValueError(f"Invalid format '{format}'. Must be 'json', 'yaml', or 'dict'.")
+        if merge_into is not None and (destination_id is not None or destination_metadata is not None):
+            raise ValueError("Reserved destinations and metadata require a new session")
+        if destination_id is not None and str(uuid.UUID(destination_id)) != destination_id:
+            raise ValueError("Import destination must be a canonical UUID")
 
         # Parse input data
         if format == "dict":
@@ -5970,7 +5979,14 @@ class LLMCore:
             existing = await self._session_manager.get_session(merge_into)
             session = existing.model_copy(deep=True)
         else:
-            session = ChatSession(name=new_name or original_name)
+            if destination_id is not None:
+                if await self._session_manager.get_session_if_exists(destination_id) is not None:
+                    raise ValueError("Import destination already exists")
+                session = ChatSession(id=destination_id, name=new_name or original_name)
+            else:
+                session = ChatSession(name=new_name or original_name)
+            if destination_metadata is not None:
+                session.metadata = dict(destination_metadata)
 
         existing_ids = {
             call["id"]

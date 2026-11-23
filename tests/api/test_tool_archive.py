@@ -15,6 +15,34 @@ from llmcore.storage.sqlite_session import SqliteSessionStorage
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["json", "sqlite"])
+async def test_reserved_import_only_publishes_a_valid_new_session(tmp_path, backend):
+    store = JsonSessionStorage() if backend == "json" else SqliteSessionStorage()
+    await store.initialize({"path": str(tmp_path / "sessions")})
+    client = LLMCore.__new__(LLMCore)
+    client._session_manager = SessionManager(store)
+    destination = str(uuid4())
+    payload = {"session": {"metadata": {"untrusted": True}}, "messages": [{"content": "Transferred"}]}
+    trusted = {"archive_digest": "reviewed"}
+    options = {"format": "dict", "destination_id": destination, "destination_metadata": trusted}
+    try:
+        with pytest.raises(ValueError):
+            await client.import_session({"messages": [*payload["messages"], {"timestamp": "invalid"}]}, **options)
+        with pytest.raises(SessionNotFoundError):
+            await client.get_session(destination)
+        assert await client.import_session(payload, **options) == destination
+        session = await client.get_session(destination)
+        assert session.metadata == trusted and [row.content for row in session.messages] == ["Transferred"]
+        with pytest.raises(ValueError, match="already exists"):
+            await client.import_session(payload, **options)
+        with pytest.raises(ValueError, match="require a new session"):
+            await client.import_session(payload, merge_into=destination, **options)
+        assert await client.get_session(destination) == session
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["json", "sqlite"])
 async def test_reserved_fork_publishes_only_a_complete_copy(tmp_path, monkeypatch, backend):
     store = JsonSessionStorage() if backend == "json" else SqliteSessionStorage()
     await store.initialize({"path": str(tmp_path / "sessions")})
