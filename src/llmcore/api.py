@@ -277,6 +277,7 @@ class LLMCore:
     supports_guarded_chat_pools = True
     supports_saved_stream_tool_results = True
     supports_saved_buffered_tool_results = True
+    supports_portable_session_imports = True
 
     config: ConfyConfig
     _storage_manager: StorageManager
@@ -1463,7 +1464,7 @@ class LLMCore:
             session_id: Optional session ID for conversation continuity. If None,
                 creates a temporary session for this interaction only.
 
-            system_message: Optional system message to define LLM behavior.
+            system_message: Initial system message for a session without one.
                 Sets the role and personality for this conversation.
 
             target: A routing spec string -- `"provider:model?params#instance"`.
@@ -1847,6 +1848,7 @@ class LLMCore:
         if history_handoff is not None:
             handoff = resolve_history_handoff(chat_session, history_handoff)
             chat_session = chat_session.model_copy(update={"messages": list(chat_session.messages)})
+        chat_session = self._with_initial_system_message(chat_session, system_message)
         if not session_id:  # If it was a temporary session, cache it
             self._transient_sessions_cache[chat_session.id] = chat_session
 
@@ -3634,7 +3636,7 @@ class LLMCore:
         Args:
             current_user_query: The query to preview (not added to session)
             session_id: Optional session ID for loading history
-            system_message: Optional system message override
+            system_message: Initial system message for a session without one
             provider_name: Optional provider override
             model_name: Optional model override
             active_context_item_ids: Context items to include
@@ -3664,9 +3666,8 @@ class LLMCore:
                 session_id, system_message
             )
         else:
-            chat_session = ChatSession(
-                id=str(uuid.uuid4()), name="preview_session", system_message=system_message
-            )
+            chat_session = ChatSession(id=str(uuid.uuid4()), name="preview_session")
+        chat_session = self._with_initial_system_message(chat_session, system_message)
 
         # Create temporary message for preview
         temp_message = Message(id=str(uuid.uuid4()), role=Role.USER, content=current_user_query)
@@ -3696,6 +3697,14 @@ class LLMCore:
         finally:
             # Restore original messages (don't modify the actual session)
             chat_session.messages = original_messages
+
+    @staticmethod
+    def _with_initial_system_message(session: ChatSession, instruction: str | None) -> ChatSession:
+        """Attach the first local instruction after an imported history prefix."""
+        if instruction and all(message.role != Role.SYSTEM for message in session.messages):
+            session = session.model_copy(update={"messages": list(session.messages)})
+            session.add_message(instruction, Role.SYSTEM)
+        return session
 
     # ==============================================================================
     # Session Management Methods

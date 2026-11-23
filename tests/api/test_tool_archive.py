@@ -32,6 +32,13 @@ async def test_reserved_import_only_publishes_a_valid_new_session(tmp_path, back
         assert await client.import_session(payload, **options) == destination
         session = await client.get_session(destination)
         assert session.metadata == trusted and [row.content for row in session.messages] == ["Transferred"]
+        pin = await client.get_session_input_pin(destination)
+        prepared = client._with_initial_system_message(session, "Destination instructions")
+        assert prepared.messages[:-1] == session.messages
+        assert prepared.messages[-1].role == "system"
+        assert prepared.messages[-1].content == "Destination instructions"
+        assert client._with_initial_system_message(prepared, "Other instructions") is prepared
+        assert await client.get_session_input_pin(destination) == pin
         with pytest.raises(ValueError, match="already exists"):
             await client.import_session(payload, **options)
         with pytest.raises(ValueError, match="require a new session"):
