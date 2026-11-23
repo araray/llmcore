@@ -10,9 +10,11 @@ import math
 import re
 import tarfile
 import time
+from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from ._docker_job_runner import MAX_WORKSPACE_ARCHIVE, SNAPSHOT_ROOT, workspace_archive_name
 from .managed import (
     ManagedConflict,
     ManagedEnvironment,
@@ -24,6 +26,7 @@ from .managed import (
     ProcessRequest,
     ProcessStatus,
     Stream,
+    WorkspaceInput,
 )
 
 _PREFIX = "llmcore.managed."
@@ -84,6 +87,7 @@ class DockerManagedExecution:
             network="disabled", filesystem="isolated_container", process_tree_cancel="container_exit",
             reconnect="docker_container", environment_allowlist=allowlist,
             output_retention="bounded_prefix_until_remove", image_id=self._image_id,
+            snapshot_root=SNAPSHOT_ROOT,
         )
 
     @classmethod
@@ -147,6 +151,18 @@ class DockerManagedExecution:
             "environment": sorted(variables.items()), "timeout_seconds": request.timeout_seconds,
             "output_limit": request.output_limit,
         }
+        if (workspace := request.workspace) is not None:
+            if (
+                not isinstance(workspace, WorkspaceInput)
+                or not isinstance(workspace.sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", workspace.sha256)
+                or type(workspace.byte_count) is not int or not 1 <= workspace.byte_count <= MAX_WORKSPACE_ARCHIVE
+                or (workspace.revision is not None and (
+                    not isinstance(workspace.revision, str) or not workspace.revision.isprintable()
+                    or len(workspace.revision) > 128
+                ))
+            ):
+                raise ManagedExecutionError("Invalid managed workspace archive identity")
+            payload.update(root=SNAPSHOT_ROOT, workspace=asdict(workspace))
         if len(_json(payload)) > 16384:
             raise ManagedExecutionError("Job arguments and environment exceed 16 KiB")
         return payload
@@ -202,25 +218,37 @@ class DockerManagedExecution:
         container = await asyncio.to_thread(self._lookup, key)
         return self._adopt(container, key, digest) if container is not None else None
 
-    def _start(self, request: ProcessRequest) -> ProcessHandle:
+    def _start(self, request: ProcessRequest, archive: bytes | None) -> ProcessHandle:
         key = request.operation_key
         name = self._name(key)
         payload = self._payload(request)
         digest = _digest(payload)
+        workspace = request.workspace
+        if archive is not None and (
+            not isinstance(archive, bytes) or workspace is None or len(archive) != workspace.byte_count
+            or hashlib.sha256(archive).hexdigest() != workspace.sha256
+        ):
+            raise ManagedConflict("The workspace bytes differ from the reviewed archive")
         if current := self._lookup(key):
             return self._adopt(current, key, digest)
+        if workspace is not None and archive is None:
+            raise ManagedExecutionError("Provide the exact reviewed workspace archive to start a new job")
         labels = {
             _PREFIX + "version": _VERSION, _PREFIX + "environment": self._environment.id,
             _PREFIX + "revision": self._environment.revision, _PREFIX + "operation": key,
             _PREFIX + "request": digest,
         }
+        capabilities = ["SETUID", "SETGID", "KILL"]
+        if workspace is not None:
+            labels[_PREFIX + "workspace"] = _json(payload["workspace"])
+            capabilities.append("CHOWN")
         runner = Path(__file__).with_name("_docker_job_runner.py").read_text(encoding="utf-8")
         try:
             container = self._client.containers.create(
                 self._image_id, command=["-I", "-u", "-c", runner, _json(payload)],
                 entrypoint=["python3"], user="0:0", working_dir="/", name=name, labels=labels,
                 network_mode="none", mem_limit="512m", nano_cpus=1_000_000_000, pids_limit=128,
-                cap_drop=["ALL"], cap_add=["SETUID", "SETGID", "KILL"],
+                cap_drop=["ALL"], cap_add=capabilities,
                 security_opt=["no-new-privileges"], log_config={"type": "none"},
                 stdin_open=False, tty=False, auto_remove=False, init=False, restart_policy={"Name": "no"},
             )
@@ -234,6 +262,18 @@ class DockerManagedExecution:
             if current is not None:
                 return self._adopt(current, key, digest)
             raise ManagedStartUnknown("Docker creation could not be confirmed for this operation key") from exc
+        if workspace is not None:
+            try:
+                with io.BytesIO() as upload:
+                    with tarfile.open(fileobj=upload, mode="w") as tar:
+                        staged = tarfile.TarInfo(workspace_archive_name(workspace.sha256))
+                        staged.mode = 0o600
+                        staged.size = len(archive)
+                        tar.addfile(staged, io.BytesIO(archive))
+                    if not container.put_archive("/", upload.getvalue()):
+                        raise ManagedStartUnknown("Docker did not confirm workspace staging")
+            except self._docker_error as exc:
+                raise ManagedStartUnknown("Docker did not confirm workspace staging") from exc
         try:
             container.start()
         except self._docker_error as exc:
@@ -246,8 +286,8 @@ class DockerManagedExecution:
             raise ManagedStartUnknown("Docker start could not be confirmed for this operation key") from exc
         return self._handle(key, container)
 
-    async def start_process(self, request: ProcessRequest) -> ProcessHandle:
-        return await asyncio.to_thread(self._start, request)
+    async def start_process(self, request: ProcessRequest, *, archive: bytes | None = None) -> ProcessHandle:
+        return await asyncio.to_thread(self._start, request, archive)
 
     def _file(self, container, name: str, limit: int) -> bytes | None:
         try:
@@ -293,11 +333,13 @@ class DockerManagedExecution:
     def _status(self, handle, container):
         if container is None:
             return ProcessStatus(handle, "lost", detail="Docker no longer has the recorded generation.")
+        label = container.labels.get(_PREFIX + "workspace")
+        workspace = WorkspaceInput(**json.loads(label)) if label else None
         if container.status in {"running", "created"}:
-            return ProcessStatus(handle, container.status)
+            return ProcessStatus(handle, container.status, workspace=workspace)
         if result := self._receipt(container):
-            return ProcessStatus(handle, result["state"], result["returncode"], result["detail"])
-        return ProcessStatus(handle, "unknown", detail="Docker stopped without a command settlement receipt.")
+            return ProcessStatus(handle, result["state"], result["returncode"], result["detail"], workspace)
+        return ProcessStatus(handle, "unknown", detail="Docker stopped without a command settlement receipt.", workspace=workspace)
 
     def _lookup_status(self, key):
         container = self._lookup(key)

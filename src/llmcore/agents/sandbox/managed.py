@@ -42,6 +42,16 @@ class ManagedEnvironment:
     environment_allowlist: tuple[str, ...] = ()
     output_retention: str = "unknown"
     image_id: str | None = None
+    snapshot_root: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceInput:
+    """Identity of the exact bounded workspace archive required by a job."""
+
+    sha256: str
+    byte_count: int
+    revision: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +64,7 @@ class ProcessRequest:
     output_limit: int = 512 * 1024
     environment: tuple[tuple[str, str], ...] = ()
     pty: bool = False
+    workspace: WorkspaceInput | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +81,7 @@ class ProcessStatus:
     state: ProcessState
     returncode: int | None = None
     detail: str | None = None
+    workspace: WorkspaceInput | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +100,7 @@ class ManagedExecution(Protocol):
 
     def describe_environment(self) -> ManagedEnvironment: ...
     def request_fingerprint(self, request: ProcessRequest) -> str: ...
-    async def start_process(self, request: ProcessRequest) -> ProcessHandle: ...
+    async def start_process(self, request: ProcessRequest, *, archive: bytes | None = None) -> ProcessHandle: ...
     async def lookup_start(self, request: ProcessRequest) -> ProcessHandle | None: ...
     async def lookup_operation(self, operation_key: str) -> ProcessStatus | None: ...
     async def read_output(self, handle: ProcessHandle, stream: Stream, offset: int, limit: int) -> OutputPage: ...
