@@ -655,6 +655,8 @@ class KimiProvider(BaseProvider):
 
         return obj
 
+    supports_inline_chat_image_data = True
+
     @staticmethod
     def _normalize_media_part(item: Any, kind: str) -> dict[str, Any] | None:
         """Normalize an inline image/video entry into a content-part dict.
@@ -675,6 +677,8 @@ class KimiProvider(BaseProvider):
         if isinstance(item, str):
             return {"type": kind, kind: {"url": item}}
         if isinstance(item, dict):
+            from llmcore.providers.inline_media import inline_image_data_url
+
             # Already a full content part (passthrough).
             if item.get("type") in ("image_url", "video_url"):
                 return item
@@ -686,7 +690,9 @@ class KimiProvider(BaseProvider):
                 return {"type": kind, kind: inner}
             if "url" in item:
                 return {"type": kind, kind: {"url": item["url"]}}
-        logger.warning("Skipping unrecognized inline %s entry: %r", kind, item)
+            if kind == "image_url" and (url := inline_image_data_url(item)):
+                return {"type": kind, kind: {"url": url}}
+        logger.warning("Skipping unrecognized inline %s entry", kind)
         return None
 
     def _build_message_payload(self, msg: Message) -> dict[str, Any]:

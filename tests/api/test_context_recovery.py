@@ -1028,6 +1028,36 @@ async def test_bound_route_cannot_drop_a_current_inline_image(native):
     assert sent == []
 
 
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+async def test_required_local_image_reaches_native_wire_or_refuses_before_send(native, monkeypatch, provider):
+    from llmcore.exceptions import RequiredContextOverflow
+
+    llm, sent, _ = native
+    target = f"{provider}:{provider}-fixture"
+    image = Message(role="user", content="Diagram", metadata={
+        "inline_images": [{"data": "aW1hZ2UtZml4dHVyZQ==", "media_type": "image/png"}],
+    })
+    args = {"target": target, "extra_messages": [image], "require_inline_images": True}
+    with pytest.raises(ValueError, match="verified vision"):
+        await llm.chat("Describe this diagram.", **args)
+
+    monkeypatch.setattr(llm, "get_chat_model_card", lambda adapter, model: ModelCard(
+        provider=adapter.get_name(), model_id=model, model_type="chat", capabilities={"vision": True},
+    ))
+    with monkeypatch.context() as narrow:
+        narrow.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=32))
+        with pytest.raises(RequiredContextOverflow) as blocked:
+            await llm.chat_with_usage("Describe this diagram.", **args)
+        assert blocked.value.source == "inline_images" and blocked.value.request_not_sent
+    assert sent == []
+    answer, _ = await llm.chat_with_usage("Describe this diagram.", **args)
+    assert answer == "Done."
+    [wire] = sent
+    media = [part for message in wire["messages"] if isinstance(message["content"], list)
+             for part in message["content"] if part["type"] == "image_url"]
+    assert media == [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2UtZml4dHVyZQ=="}}]
+
+
 async def test_bound_route_keeps_the_inline_image_and_its_caption(native):
     llm, sent, _ = native
     target = llm.preview_context_retry_target("kimi:kimi-fixture").spec()

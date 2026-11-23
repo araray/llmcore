@@ -1350,6 +1350,7 @@ class LLMCore:
         attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
+        require_inline_images: bool = False,
         history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         context_recovery: ContextRecovery | None = None,
@@ -1648,6 +1649,26 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        image_ids = ()
+        if require_inline_images:
+            from .providers.inline_media import inline_image_data_url
+
+            images = [m for m in extra_messages or () if m.role == Role.USER and m.metadata.get("inline_images")]
+            image_ids = tuple(m.id for m in images)
+            if not image_ids or len(set(image_ids)) != len(image_ids):
+                raise ValueError("Required inline images need unique extra user messages with image metadata")
+            if any(
+                "content_parts" in message.metadata
+                or not isinstance(message.metadata["inline_images"], list)
+                or any(not inline_image_data_url(image) or "url" in image or "image_url" in image or "type" in image
+                       for image in message.metadata["inline_images"])
+                for message in images
+            ):
+                raise ValueError("Required inline images need local base64 data and an image media type")
+            if any(value is not None for value in (pool, lane, profile, complexity, effort, routing)) or (
+                target is None and self._uses_default_routing(self._routing_manager.settings)
+            ):
+                raise ValueError("Required inline images need a direct vision route")
         if expected_destinations is not None:
             if (
                 spend_guard is None or bool(target) == bool(pool)
@@ -1805,6 +1826,12 @@ class LLMCore:
         if routing_params:
             provider_kwargs = {**routing_params, **provider_kwargs}
 
+        if image_ids:
+            card = self.get_chat_model_card(active_provider, actual_model)
+            if (card is None or card.capabilities.vision is not True
+                    or getattr(active_provider, "supports_inline_chat_image_data", False) is not True):
+                raise ValueError("The selected model has no verified vision capability")
+
         provider_kwargs = self._filter_provider_kwargs(
             active_provider,
             actual_model,
@@ -1903,6 +1930,8 @@ class LLMCore:
         )
         if required_tool_result_ids:
             preparation_options["required_tool_result_ids"] = required_tool_result_ids
+        if image_ids:
+            preparation_options["required_inline_image_ids"] = image_ids
         if handoff is not None:
             preparation_options["history_handoff"] = handoff
         if request_guidance is not None:
@@ -2702,6 +2731,7 @@ class LLMCore:
         attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
+        require_inline_images: bool = False,
         history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         context_recovery: ContextRecovery | None = None,
@@ -2769,6 +2799,7 @@ class LLMCore:
             required_tool_result_ids: Pass a mandatory native exchange to
                 :meth:`chat`. A resolved route that cannot fit it is refused
                 before adapter entry.
+            require_inline_images: Require current extra user images on a direct vision route.
             history_handoff: Pass a verified preparation-only history replacement
                 to :meth:`chat`.
             request_guidance: Pass required guidance for the current query to :meth:`chat`.
@@ -2859,6 +2890,7 @@ class LLMCore:
                 **({"attempt_observer": attempt_observer} if attempt_observer is not None else {}),
                 **({"attempt_context": attempt_context} if attempt_context is not None else {}),
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
+                **({"require_inline_images": True} if require_inline_images else {}),
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),

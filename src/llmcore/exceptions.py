@@ -679,7 +679,7 @@ class RequiredContextOverflow(ContextLengthError):
         self.source = source
         # The facade proves this at the preparation boundary.
         self.request_not_sent = False
-        subjects = {"tool_feedback": "tool feedback", "request_guidance": "request guidance"}
+        subjects = {"tool_feedback": "tool feedback", "request_guidance": "request guidance", "inline_images": "inline images"}
         message = f"Required {subjects.get(source, 'history handoff')} exceeds the prepared input budget."
         super().__init__(model_name, window, required_input + reserves, message)
 

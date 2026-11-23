@@ -486,6 +486,8 @@ class DeepSeekProvider(BaseProvider):
         else:
             return thinking_obj, None
 
+    supports_inline_chat_image_data = True
+
     def _build_message_payload(self, msg: Message) -> dict[str, Any]:
         """Build a DeepSeek-format message dict from an llmcore Message.
 
@@ -495,6 +497,8 @@ class DeepSeekProvider(BaseProvider):
         - Supports ``prefix: true`` on assistant messages for Chat Prefix
           Completion.
         """
+        from llmcore.providers.inline_media import inline_image_data_url
+
         role_str = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
         metadata = msg.metadata or {}
 
@@ -502,6 +506,13 @@ class DeepSeekProvider(BaseProvider):
         # Support content_parts for structured content
         if "content_parts" in metadata:
             content = metadata["content_parts"]
+        elif role_str == "user" and (images := metadata.get("inline_images")):
+            image_parts = [
+                {"type": "image_url", "image_url": {"url": url}}
+                for image in images if (url := inline_image_data_url(image))
+            ]
+            if image_parts:
+                content = ([{"type": "text", "text": msg.content}] if msg.content else []) + image_parts
 
         msg_dict: dict[str, Any] = {"role": role_str, "content": content}
 

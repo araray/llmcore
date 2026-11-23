@@ -713,6 +713,14 @@ class TestBuildMessagePayload:
         assert len(result["content"]) == 2
         assert result["content"][1]["image_url"]["url"] == "https://example.com/pic.png"
 
+    def test_multimodal_inline_image_data(self):
+        provider = self._make_provider_stub()
+        msg = _Message(role="user", content="", metadata={
+            "inline_images": [{"data": "cG5n", "media_type": "image/png"}],
+        })
+        result = provider._build_message_payload(msg, "gpt-4o")
+        assert result["content"] == [{"type": "image_url", "image_url": {"url": "data:image/png;base64,cG5n"}}]
+
     def test_multimodal_inline_audio(self):
         provider = self._make_provider_stub()
         msg = _Message(

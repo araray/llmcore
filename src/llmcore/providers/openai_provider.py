@@ -468,6 +468,7 @@ class OpenAIProvider(BaseProvider):
     - metadata["name"]: participant name
     """
 
+    supports_inline_chat_image_data = True
     _client: AsyncOpenAI | None = None
     _encoding: Any | None = None
     _api_key_env_var: str | None = None
@@ -1031,6 +1032,8 @@ class OpenAIProvider(BaseProvider):
 
     def _build_message_payload(self, msg: Message, model_name: str) -> dict[str, Any]:
         """Build an OpenAI-format message dict from an llmcore Message."""
+        from llmcore.providers.inline_media import inline_image_data_url
+
         role_str = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
         metadata = msg.metadata or {}
 
@@ -1048,7 +1051,7 @@ class OpenAIProvider(BaseProvider):
                 if isinstance(img, str):
                     parts.append({"type": "image_url", "image_url": {"url": img}})
                 elif isinstance(img, dict):
-                    img_p: dict[str, Any] = {"url": img.get("url", "")}
+                    img_p: dict[str, Any] = {"url": img.get("url") or inline_image_data_url(img) or ""}
                     if "detail" in img:
                         img_p["detail"] = img["detail"]
                     parts.append({"type": "image_url", "image_url": img_p})

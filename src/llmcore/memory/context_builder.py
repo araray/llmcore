@@ -55,6 +55,7 @@ async def build_context_payload(
     observe_preparation: bool = False,
     rendered_retrieval: bool = False,
     required_tool_result_ids: tuple[str, ...] = (),
+    required_inline_image_ids: tuple[str, ...] = (),
     history_handoff: ResolvedHistoryHandoff | None = None,
     request_guidance: str | None = None,
 ) -> ContextPreparationDetails:
@@ -87,7 +88,14 @@ async def build_context_payload(
     safety_margin_tokens = config.get("safety_margin_tokens", 0)
     inclusion_priority = config.get("inclusion_priority_order", [])
     truncation_priority = config.get("truncation_priority_order", [])
-    required = required_tool_exchange(session.messages, required_tool_result_ids)
+    feedback = required_tool_exchange(session.messages, required_tool_result_ids)
+    image_ids = set(required_inline_image_ids)
+    images = tuple(message for message in session.messages if message.id in image_ids) if image_ids else ()
+    if len(images) != len(image_ids) or any(
+        message.role != LLMCoreRole.USER or not message.metadata.get("inline_images") for message in images
+    ):
+        raise ContextError("Required inline images have ambiguous or missing source messages")
+    required = (*feedback, *images)
     history, required_history, note, covered = _project_history(session, required, history_handoff)
     protected = frozenset(map(id, required_history))
     preserve_query = bool(protected or request_guidance)
@@ -101,7 +109,7 @@ async def build_context_payload(
             message_inclusion_map and not message_inclusion_map.get(message.id, True) for message in required_history
         ):
             raise ContextError("Context policy excludes mandatory history or instructions")
-        if (note is not None or request_guidance) and any(
+        if (note is not None or images or request_guidance) and any(
             inclusion_priority.count(category) != 1 for category in required_categories
         ):
             raise ContextError("Context policy repeats a mandatory context component")
@@ -234,11 +242,11 @@ async def build_context_payload(
         essential_count = await provider.count_message_tokens(essential, target_model)
         if essential_count > available_tokens_for_prompt:
             reserved = reserved_response_tokens + tool_schema_tokens + safety_margin_tokens
-            if required:
+            if feedback:
                 raise RequiredFeedbackOverflow(
                     target_model, max_model_tokens, essential_count, available_tokens_for_prompt, reserved,
                 )
-            source_name = "history_handoff" if note is not None else "request_guidance"
+            source_name = "inline_images" if images else "history_handoff" if note is not None else "request_guidance"
             raise RequiredContextOverflow(
                 target_model, max_model_tokens, essential_count, available_tokens_for_prompt, reserved,
                 source=source_name,
