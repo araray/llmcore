@@ -32,6 +32,8 @@ from .managed import (
     ManagedExecutionError,
     ManagedStartUnknown,
     ManagedUnavailable,
+    OperationListing,
+    OperationPage,
     OutputPage,
     ProcessHandle,
     ProcessRequest,
@@ -391,6 +393,41 @@ class DockerManagedExecution:
 
     async def lookup_operation(self, operation_key: str) -> ProcessStatus | None:
         return await asyncio.to_thread(self._lookup_status, operation_key)
+
+    def _list_operations(self, limit, before) -> OperationPage:
+        if type(limit) is not int or not 1 <= limit <= 32:
+            raise ManagedExecutionError("List between 1 and 32 managed jobs per page")
+        if before is not None and self._bound(before) is None:
+            raise ManagedUnavailable("The earlier page's Docker generation was removed. Refresh the list.")
+        env = self._environment
+        binding = {
+            _PREFIX + "version": _VERSION, _PREFIX + "environment": env.id, _PREFIX + "revision": env.revision,
+        }
+        filters = {"label": [f"{key}={value}" for key, value in binding.items()]}
+        if before is not None:
+            filters["before"] = before.generation
+        try:
+            records = self._client.api.containers(all=True, limit=limit + 1, filters=filters)
+        except self._docker_error as exc:
+            raise ManagedUnavailable("Could not list jobs on the original Docker target") from exc
+        operations = []
+        for row in records[:limit + 1]:
+            labels = row.get("Labels") or {}
+            key, generation = labels.get(_PREFIX + "operation"), row.get("Id")
+            if (any(labels.get(label) != value for label, value in binding.items())
+                    or not isinstance(key, str) or not _OPERATION.fullmatch(key)
+                    or not isinstance(generation, str) or not _SHA256.fullmatch(generation)
+                    or "/" + self._name(key) not in (row.get("Names") or ())):
+                continue
+            state = row.get("State")
+            if state not in {"created", "running", "paused", "restarting", "removing", "exited", "dead"}:
+                state = "unknown"
+            operations.append(OperationListing(ProcessHandle(env.id, env.revision, key, generation), state))
+        next_before = operations[limit - 1].handle if len(operations) > limit else None
+        return OperationPage(tuple(operations[:limit]), next_before)
+
+    async def list_operations(self, limit: int = 16, *, before: ProcessHandle | None = None) -> OperationPage:
+        return await asyncio.to_thread(self._list_operations, limit, before)
 
     async def wait_process(self, handle: ProcessHandle, wait_seconds: float = 0) -> ProcessStatus:
         if (type(wait_seconds) not in (int, float) or not math.isfinite(wait_seconds)

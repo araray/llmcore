@@ -87,6 +87,24 @@ class ProcessStatus:
 
 
 @dataclass(frozen=True, slots=True)
+class OperationListing:
+    handle: ProcessHandle
+    backend_state: str
+
+
+@dataclass(frozen=True, slots=True)
+class OperationPage:
+    operations: tuple[OperationListing, ...]
+    next_before: ProcessHandle | None = None
+
+
+class ManagedInventory(Protocol):
+    """Optional bounded discovery within a bound execution environment."""
+
+    async def list_operations(self, limit: int = 16, *, before: ProcessHandle | None = None) -> OperationPage: ...
+
+
+@dataclass(frozen=True, slots=True)
 class OutputPage:
     stream: Stream
     offset: int
