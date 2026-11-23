@@ -59,6 +59,26 @@ async def test_real_chroma_reads_and_deletes_never_create_a_collection(tmp_path,
         await storage.close()
 
 
+@pytest.mark.asyncio
+async def test_real_chroma_multi_field_search_filter(tmp_path):
+    pytest.importorskip("chromadb")
+    from llmcore.models import ContextDocument
+    from llmcore.storage.chromadb_vector import ChromaVectorStorage
+
+    storage = ChromaVectorStorage()
+    await storage.initialize({"path": str(tmp_path)})
+    scope = [("wanted", "a", "a"), ("other-tenant", "b", "a"), ("other-workspace", "a", "b")]
+    try:
+        await storage.add_documents([
+            ContextDocument(id=doc_id, content=doc_id, embedding=[0.1, 0.2],
+                            metadata={"tenant": tenant, "workspace": workspace})
+            for doc_id, tenant, workspace in scope
+        ])
+        results = await storage.similarity_search([0.1, 0.2], 3, filter_metadata={"tenant": "a", "workspace": "a"})
+        assert [row.id for row in results] == ["wanted"]
+    finally:
+        await storage.close()
+
 # =============================================================================
 # MOCK CHROMADB CLIENT
 # =============================================================================

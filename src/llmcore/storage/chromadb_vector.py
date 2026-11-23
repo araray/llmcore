@@ -276,13 +276,13 @@ class ChromaVectorStorage(BaseVectorStorage):
             if self._client is None:
                 raise VectorStorageError("ChromaDB client is not initialized.")
             collection = self._client.get_collection(name=target_collection_name)
-            # ChromaDB's query method expects query_embeddings as List[List[float]]
-            # The 'where' filter in ChromaDB expects a specific format, e.g., {"source": "wiki"}
-            # or more complex ones like {"$and": [...]}. Ensure filter_metadata matches this.
+            where = filter_metadata or None
+            if where and len(where) > 1:
+                where = {"$and": [{key: value} for key, value in where.items()]}
             results = collection.query(
                 query_embeddings=[query_embedding],
                 n_results=k,
-                where=filter_metadata,  # Pass filter_metadata directly
+                where=where,
                 include=["metadatas", "documents", "distances"],
             )
             logger.debug(
