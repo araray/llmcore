@@ -1,0 +1,93 @@
+"""Opt-in managed execution contracts for sandbox providers."""
+
+from dataclasses import dataclass
+from typing import Literal, Protocol
+
+Stream = Literal["stdout", "stderr"]
+ProcessState = Literal["created", "running", "exited", "cancelled", "timed_out", "failed", "unknown", "lost"]
+
+
+class ManagedExecutionError(ValueError):
+    """The managed operation cannot be completed."""
+
+
+class ManagedUnavailable(ManagedExecutionError):
+    """The original execution target is unavailable."""
+
+
+class ManagedStartUnknown(ManagedExecutionError):
+    """A start may have reached the backend. Inspect the original operation key."""
+
+
+class ManagedConflict(ManagedExecutionError):
+    """An operation key or environment binding changed."""
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedEnvironment:
+    id: str
+    revision: str
+    backend: str
+    workspace_root: str
+    path_semantics: str = "posix"
+    argv: bool = True
+    shell: bool = False
+    stdin: bool = False
+    pty: bool = False
+    separate_streams: bool = True
+    network: str = "unknown"
+    filesystem: str = "unknown"
+    process_tree_cancel: str = "unknown"
+    reconnect: str = "unsupported"
+    environment_allowlist: tuple[str, ...] = ()
+    output_retention: str = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessRequest:
+    operation_key: str
+    environment_revision: str
+    argv: tuple[str, ...]
+    cwd: str = "."
+    timeout_seconds: int = 60
+    output_limit: int = 512 * 1024
+    environment: tuple[tuple[str, str], ...] = ()
+    pty: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessHandle:
+    environment_id: str
+    environment_revision: str
+    operation_key: str
+    generation: str
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessStatus:
+    handle: ProcessHandle
+    state: ProcessState
+    returncode: int | None = None
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OutputPage:
+    stream: Stream
+    offset: int
+    next_offset: int
+    available_bytes: int
+    data: bytes
+    eof: bool
+    dropped_bytes: int | None
+
+
+class ManagedExecution(Protocol):
+    """Optional companion to the existing whole-result sandbox interface."""
+
+    def describe_environment(self) -> ManagedEnvironment: ...
+    async def start_process(self, request: ProcessRequest) -> ProcessHandle: ...
+    async def lookup_operation(self, operation_key: str) -> ProcessStatus | None: ...
+    async def read_output(self, handle: ProcessHandle, stream: Stream, offset: int, limit: int) -> OutputPage: ...
+    async def wait_process(self, handle: ProcessHandle, wait_seconds: float = 0) -> ProcessStatus: ...
+    async def cancel_process(self, handle: ProcessHandle) -> Literal["accepted", "finished", "unknown"]: ...
