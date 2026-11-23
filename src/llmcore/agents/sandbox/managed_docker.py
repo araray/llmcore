@@ -83,7 +83,7 @@ class DockerManagedExecution:
             id=identity, revision=revision, backend="docker", workspace_root=root,
             network="disabled", filesystem="isolated_container", process_tree_cancel="container_exit",
             reconnect="docker_container", environment_allowlist=allowlist,
-            output_retention="bounded_prefix_until_remove",
+            output_retention="bounded_prefix_until_remove", image_id=self._image_id,
         )
 
     @classmethod
@@ -190,6 +190,17 @@ class DockerManagedExecution:
         if container.status == "created":
             raise ManagedStartUnknown("The operation was reserved and start has not been confirmed")
         return self._handle(key, container)
+
+    def request_fingerprint(self, request: ProcessRequest) -> str:
+        self._name(request.operation_key)
+        return _digest(self._payload(request))
+
+    async def lookup_start(self, request: ProcessRequest) -> ProcessHandle | None:
+        """Verify an exact prior admission without issuing a launch."""
+        digest = self.request_fingerprint(request)
+        key = request.operation_key
+        container = await asyncio.to_thread(self._lookup, key)
+        return self._adopt(container, key, digest) if container is not None else None
 
     def _start(self, request: ProcessRequest) -> ProcessHandle:
         key = request.operation_key

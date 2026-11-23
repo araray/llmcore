@@ -63,13 +63,19 @@ async def test_lost_ack_does_not_issue_a_second_start(cut):
     if cut == "after-create":
         assert observed.state == "created" and engine.starts == 0
         with pytest.raises(ManagedStartUnknown):
+            await second.lookup_start(request)
+        with pytest.raises(ManagedStartUnknown):
             await second.start_process(request)
     else:
         assert observed.state == "running" and observed.handle == first_handle
+        assert await second.lookup_start(request) == first_handle
         assert await second.start_process(request) == first_handle
         assert engine.starts == 1
     with pytest.raises(ManagedConflict, match="different request"):
         await second.start_process(replace(request, argv=("echo", "changed")))
+    with pytest.raises(ManagedConflict, match="different request"):
+        await second.lookup_start(replace(request, argv=("echo", "changed")))
+    assert await second.lookup_start(replace(request, operation_key="absent")) is None
     other = DockerManagedExecution(engine, image="fixture", scope="other workspace")
     assert await other.lookup_operation(request.operation_key) is None
     with pytest.raises(ManagedConflict, match="different execution target"):
