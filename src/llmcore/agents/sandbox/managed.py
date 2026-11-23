@@ -24,6 +24,15 @@ class ManagedConflict(ManagedExecutionError):
 
 
 @dataclass(frozen=True, slots=True)
+class DockerSSHBinding:
+    host: str
+    port: int
+    user: str
+    socket_path: str
+    known_hosts_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class ManagedEnvironment:
     id: str
     revision: str
@@ -44,6 +53,7 @@ class ManagedEnvironment:
     image_id: str | None = None
     snapshot_root: str | None = None
     artifact_root: str | None = None
+    ssh: DockerSSHBinding | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -20,6 +20,7 @@ from llmcore.agents.sandbox.managed_docker import DockerManagedExecution
 from llmcore.agents.sandbox.managed_workspace import pack_workspace
 
 docker = pytest.importorskip("docker")
+requests_errors = pytest.importorskip("requests.exceptions")
 
 
 class Engine:
@@ -49,6 +50,8 @@ class Engine:
             container.status = "running"
             if self.cut == "after-start":
                 raise docker.errors.DockerException("reply lost")
+            if self.cut == "after-start-transport":
+                raise requests_errors.ConnectionError("connection lost")
 
         def put_archive(path, data):
             assert path == "/" and isinstance(data, bytes)
@@ -65,7 +68,7 @@ class Engine:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cut", ["after-create", "after-start"])
+@pytest.mark.parametrize("cut", ["after-create", "after-start", "after-start-transport"])
 async def test_lost_ack_does_not_issue_a_second_start(cut):
     engine = Engine(cut)
     first = DockerManagedExecution(engine, image="fixture", scope="workspace")

@@ -10,6 +10,7 @@ import math
 import re
 import tarfile
 import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -27,6 +28,7 @@ from ._docker_job_runner import (
 from .managed import (
     ArtifactContent,
     ArtifactReceipt,
+    DockerSSHBinding,
     ManagedConflict,
     ManagedEnvironment,
     ManagedExecutionError,
@@ -91,12 +93,13 @@ class DockerManagedExecution:
 
     def __init__(
         self, client, *, image: str, scope: str, root: str = "/tmp",
-        environment_allowlist: tuple[str, ...] = (),
+        environment_allowlist: tuple[str, ...] = (), _ssh_binding: DockerSSHBinding | None = None,
     ):
         from docker.errors import DockerException, NotFound
+        from requests.exceptions import RequestException
 
         self._client = client
-        self._docker_error = DockerException
+        self._docker_error = DockerException, RequestException
         self._not_found = NotFound
         if not isinstance(root, str) or "\0" in root:
             raise ManagedExecutionError("Provide an absolute container workspace root")
@@ -110,8 +113,8 @@ class DockerManagedExecution:
         try:
             info = client.info()
             selected = client.images.get(image)
-        except DockerException as exc:
-            raise ManagedUnavailable("The local Docker target or selected image is unavailable") from exc
+        except self._docker_error as exc:
+            raise ManagedUnavailable("The managed Docker target or selected image is unavailable") from exc
         if info.get("OSType") != "linux" or not info.get("ID") or not selected.id:
             raise ManagedUnavailable("Managed jobs require an identified Linux Docker engine and image")
         # Docker image VOLUME instructions create writable mounts. This profile
@@ -119,14 +122,17 @@ class DockerManagedExecution:
         if selected.attrs.get("Config", {}).get("Volumes"):
             raise ManagedExecutionError("Use a managed image with no declared volumes")
         self._image_id = selected.id
-        identity = _digest(["docker", info["ID"], scope])
+        binding = ["docker", info["ID"], scope]
+        if _ssh_binding is not None:
+            binding.append(asdict(_ssh_binding))
+        identity = _digest(binding)
         revision = _digest([_VERSION, identity, self._image_id, root, allowlist])
         self._environment = ManagedEnvironment(
             id=identity, revision=revision, backend="docker", workspace_root=root,
             network="disabled", filesystem="isolated_container", process_tree_cancel="container_exit",
             reconnect="docker_container", environment_allowlist=allowlist,
             output_retention="bounded_prefix_until_remove", image_id=self._image_id,
-            snapshot_root=SNAPSHOT_ROOT, artifact_root=ARTIFACT_ROOT,
+            snapshot_root=SNAPSHOT_ROOT, artifact_root=ARTIFACT_ROOT, ssh=_ssh_binding,
         )
 
     @classmethod
@@ -140,12 +146,33 @@ class DockerManagedExecution:
         try:
             client = docker.DockerClient(base_url=f"unix://{socket_path}", timeout=5)
         except docker.errors.DockerException as exc:
+            if settings.get("_ssh_binding") is not None:
+                raise ManagedUnavailable("The Docker socket on the managed SSH target is unavailable") from exc
             raise ManagedUnavailable("The local Docker socket is unavailable") from exc
         try:
             return cls(client, **settings)
         except BaseException:
             client.close()
             raise
+
+    @classmethod
+    @asynccontextmanager
+    async def connect_ssh(cls, *, target, **settings):
+        from .managed_ssh import forward_docker_socket
+
+        async with forward_docker_socket(target) as (socket, binding):
+            opened = asyncio.create_task(asyncio.to_thread(cls.connect, socket_path=socket, _ssh_binding=binding, **settings))
+            try:
+                backend = await asyncio.shield(opened)
+            except asyncio.CancelledError:
+                result, = await asyncio.gather(opened, return_exceptions=True)
+                if isinstance(result, cls):
+                    await result.close()
+                raise
+            try:
+                yield backend
+            finally:
+                await backend.close()
 
     async def close(self) -> None:
         await asyncio.to_thread(self._client.close)
