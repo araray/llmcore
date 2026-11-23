@@ -1,5 +1,9 @@
 """Exercise Docker admission when transport replies are lost."""
 
+import hashlib
+import io
+import json
+import tarfile
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -9,6 +13,7 @@ from llmcore.agents.sandbox.managed import (
     ManagedConflict,
     ManagedExecutionError,
     ManagedStartUnknown,
+    ManagedUnavailable,
     ProcessRequest,
 )
 from llmcore.agents.sandbox.managed_docker import DockerManagedExecution
@@ -116,3 +121,51 @@ async def test_workspace_upload_has_exact_bytes_and_uncertain_upload_never_start
 def test_workspace_archive_rejects_reserved_or_outside_paths(path):
     with pytest.raises(ManagedExecutionError, match="Invalid workspace file path"):
         pack_workspace([(path, False, b"probe")])
+
+
+@pytest.mark.asyncio
+async def test_artifacts_bind_declared_paths_to_generation_and_settlement():
+    engine = Engine(None)
+    provider = DockerManagedExecution(engine, image="fixture", scope="workspace")
+    request = ProcessRequest("build", provider.describe_environment().revision, ("echo", "fixture"))
+    for paths in (("/absolute",), ("../outside",), ("repeat", "repeat")):
+        with pytest.raises(ManagedExecutionError):
+            await provider.start_process(replace(request, artifacts=paths))
+    assert not engine.entries
+    request = replace(request, artifacts=("pkg/blob", "absent"))
+    handle = await provider.start_process(request)
+    with pytest.raises(ManagedExecutionError, match="settle"):
+        await provider.list_artifacts(handle)
+    with pytest.raises(ManagedConflict, match="different request"):
+        await provider.lookup_start(replace(request, artifacts=("pkg/blob",)))
+    container = engine.get(handle.generation)
+    container.status = "exited"
+    exact = b"\xff\x00output"
+    binary = {
+        "artifact-0": exact,
+        "result.json": json.dumps({
+            "state": "exited", "returncode": 0, "observed": {"stdout": 0, "stderr": 0}, "detail": None,
+            "artifacts": [{"state": "ready", "byte_count": len(exact), "sha256": hashlib.sha256(exact).hexdigest()},
+                          {"state": "missing"}],
+        }).encode(),
+    }
+
+    def get_archive(path, *, chunk_size):
+        name = path.removeprefix("/run/llmcore-job/")
+        data = binary[name]
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as bundle:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            bundle.addfile(entry, io.BytesIO(data))
+        return iter([archive.getvalue()]), {}
+
+    container.get_archive = get_archive
+    ready, absent = await provider.list_artifacts(handle)
+    assert (ready.path, ready.state, absent.state) == ("pkg/blob", "ready", "missing")
+    assert (await provider.read_artifact(handle, "pkg/blob")).data == exact
+    with pytest.raises(ManagedExecutionError, match="was not declared"):
+        await provider.read_artifact(handle, "different")
+    binary["artifact-0"] = b"." * len(exact)
+    with pytest.raises(ManagedUnavailable, match="settled digest"):
+        await provider.read_artifact(handle, "pkg/blob")

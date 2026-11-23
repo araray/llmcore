@@ -6,16 +6,21 @@ import os
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 SPOOL = Path("/run/llmcore-job")
 STREAMS = ("stdout", "stderr")
 SNAPSHOT_ROOT = "/llmcore-workspace"
+ARTIFACT_ROOT = "/llmcore-artifacts"
+ARTIFACT_ENV = "LLMCORE_ARTIFACT_DIR"
+MAX_ARTIFACTS = 8
+MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
 MAX_WORKSPACE_ARCHIVE = 32 * 1024 * 1024
 MAX_WORKSPACE_FILES = 4096
 _UID = 65534
@@ -65,10 +70,78 @@ def _install_workspace(binding):
         os.chown(directory, _UID, _UID)
 
 
-def _receipt(state, returncode, observed, detail=None):
+def _artifact_file(root, path):
+    parent = os.dup(root)
+    try:
+        *parts, name = path.split("/")
+        for part in parts:
+            child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+@contextmanager
+def _as_job_user():
+    uid, gid = os.geteuid(), os.getegid()
+    os.setegid(_UID)
+    try:
+        os.seteuid(_UID)
+        try:
+            yield
+        finally:
+            os.seteuid(uid)
+    finally:
+        os.setegid(gid)
+
+
+def _capture_artifact(root, path, index):
+    try:
+        with _as_job_user(), os.fdopen(_artifact_file(root, path), "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                return {"state": "unsafe_or_changed"}
+            if before.st_size > MAX_ARTIFACT_BYTES:
+                return {"state": "too_large"}
+            data = stream.read(MAX_ARTIFACT_BYTES + 1)
+            after = os.fstat(stream.fileno())
+    except FileNotFoundError:
+        return {"state": "missing"}
+    except OSError:
+        return {"state": "unsafe_or_changed"}
+    if len(data) > MAX_ARTIFACT_BYTES:
+        return {"state": "too_large"}
+    if (
+        len(data) != before.st_size or len(data) != after.st_size or after.st_nlink != 1
+        or (before.st_mtime_ns, before.st_ctime_ns) != (after.st_mtime_ns, after.st_ctime_ns)
+    ):
+        return {"state": "unsafe_or_changed"}
+    try:
+        (SPOOL / f"artifact-{index}").write_bytes(data)
+    except OSError:
+        return {"state": "unavailable"}
+    return {"state": "ready", "byte_count": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _capture_artifacts(paths):
+    try:
+        with _as_job_user():
+            root = os.open(ARTIFACT_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return [{"state": "unavailable"} for _ in paths]
+    try:
+        return [_capture_artifact(root, path, index) for index, path in enumerate(paths)]
+    finally:
+        os.close(root)
+
+
+def _receipt(state, returncode, observed, detail=None, *, artifacts=None):
     temporary = SPOOL / "settling.json"
     temporary.write_text(json.dumps({
         "state": state, "returncode": returncode, "observed": observed, "detail": detail,
+        **({"artifacts": artifacts} if artifacts is not None else {}),
     }), encoding="utf-8")
     temporary.replace(SPOOL / "result.json")
 
@@ -100,6 +173,10 @@ def main():
             _receipt("cancelled", None, observed)
             return
         env = {"PATH": os.environ["PATH"], **dict(request["environment"])}
+        if request.get("artifacts"):
+            os.mkdir(ARTIFACT_ROOT, 0o700)
+            os.chown(ARTIFACT_ROOT, _UID, _UID)
+            env[ARTIFACT_ENV] = ARTIFACT_ROOT
         child = subprocess.Popen(
             request["argv"], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, user=_UID, group=_UID,
@@ -138,7 +215,8 @@ def main():
                 if remaining:
                     output.write(chunk[:remaining])
                 observed[stream] += len(chunk)
-    _receipt(state, child.returncode if state == "exited" else None, observed)
+    artifacts = _capture_artifacts(request["artifacts"]) if state == "exited" and request.get("artifacts") else None
+    _receipt(state, child.returncode if state == "exited" else None, observed, artifacts=artifacts)
 
 
 if __name__ == "__main__":

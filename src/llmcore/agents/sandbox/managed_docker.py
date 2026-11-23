@@ -14,8 +14,19 @@ from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from ._docker_job_runner import MAX_WORKSPACE_ARCHIVE, SNAPSHOT_ROOT, workspace_archive_name
+from ._docker_job_runner import (
+    ARTIFACT_ENV,
+    ARTIFACT_ROOT,
+    MAX_ARTIFACT_BYTES,
+    MAX_ARTIFACTS,
+    MAX_WORKSPACE_ARCHIVE,
+    SNAPSHOT_ROOT,
+    workspace_archive_name,
+    workspace_path,
+)
 from .managed import (
+    ArtifactContent,
+    ArtifactReceipt,
     ManagedConflict,
     ManagedEnvironment,
     ManagedExecutionError,
@@ -37,6 +48,8 @@ _STREAMS = ("stdout", "stderr")
 _TERMINAL = {"exited", "failed", "cancelled", "timed_out"}
 _MAX_OUTPUT = 512 * 1024
 _MAX_PAGE = 32 * 1024
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+_UNAVAILABLE_ARTIFACTS = {"missing", "unsafe_or_changed", "too_large", "unavailable"}
 
 
 def _json(value) -> str:
@@ -45,6 +58,30 @@ def _json(value) -> str:
 
 def _digest(value) -> str:
     return hashlib.sha256(_json(value).encode("ascii")).hexdigest()
+
+
+def _artifact_paths(paths) -> tuple[str, ...]:
+    if not isinstance(paths, (list, tuple)) or len(paths) > MAX_ARTIFACTS:
+        raise ManagedExecutionError(f"Declare up to {MAX_ARTIFACTS} managed artifact paths")
+    try:
+        names = tuple(workspace_path(path) for path in paths)
+    except (ValueError, UnicodeError) as exc:
+        raise ManagedExecutionError("Use relative managed artifact paths inside the output directory") from exc
+    if len(set(names)) != len(names):
+        raise ManagedExecutionError("Managed artifact paths must be distinct")
+    return names
+
+
+def _artifact_receipt(path, row) -> ArtifactReceipt:
+    if isinstance(row, dict):
+        state = row.get("state")
+        if state == "ready" and set(row) == {"state", "byte_count", "sha256"}:
+            size, digest = row["byte_count"], row["sha256"]
+            if type(size) is int and 0 <= size <= MAX_ARTIFACT_BYTES and isinstance(digest, str) and _SHA256.fullmatch(digest):
+                return ArtifactReceipt(path, state, size, digest)
+        if set(row) == {"state"} and isinstance(state, str) and state in _UNAVAILABLE_ARTIFACTS:
+            return ArtifactReceipt(path, state)
+    raise ManagedExecutionError("Docker job contains an invalid artifact receipt")
 
 
 class DockerManagedExecution:
@@ -87,7 +124,7 @@ class DockerManagedExecution:
             network="disabled", filesystem="isolated_container", process_tree_cancel="container_exit",
             reconnect="docker_container", environment_allowlist=allowlist,
             output_retention="bounded_prefix_until_remove", image_id=self._image_id,
-            snapshot_root=SNAPSHOT_ROOT,
+            snapshot_root=SNAPSHOT_ROOT, artifact_root=ARTIFACT_ROOT,
         )
 
     @classmethod
@@ -163,6 +200,10 @@ class DockerManagedExecution:
             ):
                 raise ManagedExecutionError("Invalid managed workspace archive identity")
             payload.update(root=SNAPSHOT_ROOT, workspace=asdict(workspace))
+        if artifacts := _artifact_paths(request.artifacts):
+            if ARTIFACT_ENV in variables:
+                raise ManagedExecutionError(f"{ARTIFACT_ENV} is reserved for managed artifact collection")
+            payload["artifacts"] = artifacts
         if len(_json(payload)) > 16384:
             raise ManagedExecutionError("Job arguments and environment exceed 16 KiB")
         return payload
@@ -241,6 +282,9 @@ class DockerManagedExecution:
         capabilities = ["SETUID", "SETGID", "KILL"]
         if workspace is not None:
             labels[_PREFIX + "workspace"] = _json(payload["workspace"])
+        if "artifacts" in payload:
+            labels[_PREFIX + "artifacts"] = _json(payload["artifacts"])
+        if workspace is not None or "artifacts" in payload:
             capabilities.append("CHOWN")
         runner = Path(__file__).with_name("_docker_job_runner.py").read_text(encoding="utf-8")
         try:
@@ -308,7 +352,7 @@ class DockerManagedExecution:
         try:
             with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
                 entry = tar.next()
-                if entry is None or not entry.isreg() or entry.name != name or entry.size > limit:
+                if entry is None or not entry.isreg() or entry.name != name or not 0 <= entry.size <= limit:
                     raise ManagedExecutionError("Invalid Docker job file")
                 with tar.extractfile(entry) as stream:
                     return stream.read()
@@ -379,6 +423,46 @@ class DockerManagedExecution:
 
     async def read_output(self, handle: ProcessHandle, stream: Stream, offset: int, limit: int) -> OutputPage:
         return await asyncio.to_thread(self._read, handle, stream, offset, limit)
+
+    def _artifact_manifest(self, handle):
+        container = self._bound(handle)
+        if container is None:
+            raise ManagedUnavailable("The Docker job generation is unavailable")
+        if container.status not in {"exited", "dead"}:
+            raise ManagedExecutionError("Wait for the Docker job to settle before reading its artifacts")
+        try:
+            paths = _artifact_paths(json.loads(container.labels.get(_PREFIX + "artifacts", "[]")))
+        except ValueError as exc:
+            raise ManagedExecutionError("Docker job contains invalid artifact declarations") from exc
+        if not paths:
+            return container, ()
+        result = self._receipt(container)
+        if result is None:
+            raise ManagedUnavailable("The original job has no settlement receipt for artifact collection")
+        if result["state"] != "exited":
+            return container, tuple(ArtifactReceipt(path, "unavailable") for path in paths)
+        rows = result.get("artifacts")
+        if not isinstance(rows, list) or len(rows) != len(paths):
+            raise ManagedExecutionError("Docker job contains an invalid artifact manifest")
+        return container, tuple(_artifact_receipt(path, row) for path, row in zip(paths, rows, strict=True))
+
+    async def list_artifacts(self, handle: ProcessHandle) -> tuple[ArtifactReceipt, ...]:
+        return (await asyncio.to_thread(self._artifact_manifest, handle))[1]
+
+    def _read_artifact(self, handle, path) -> ArtifactContent:
+        container, manifest = self._artifact_manifest(handle)
+        for index, receipt in enumerate(manifest):
+            if receipt.path == path:
+                if receipt.state != "ready":
+                    raise ManagedExecutionError(f"The declared artifact is {receipt.state}")
+                data = self._file(container, f"artifact-{index}", receipt.byte_count)
+                if data is None or len(data) != receipt.byte_count or hashlib.sha256(data).hexdigest() != receipt.sha256:
+                    raise ManagedUnavailable("The retained artifact does not match its settled digest and length")
+                return ArtifactContent(receipt, data)
+        raise ManagedExecutionError("The requested artifact path was not declared for this job generation")
+
+    async def read_artifact(self, handle: ProcessHandle, path: str) -> ArtifactContent:
+        return await asyncio.to_thread(self._read_artifact, handle, path)
 
     def _cancel(self, handle) -> Literal["accepted", "finished", "unknown"]:
         container = self._bound(handle)

@@ -43,6 +43,7 @@ class ManagedEnvironment:
     output_retention: str = "unknown"
     image_id: str | None = None
     snapshot_root: str | None = None
+    artifact_root: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +66,7 @@ class ProcessRequest:
     environment: tuple[tuple[str, str], ...] = ()
     pty: bool = False
     workspace: WorkspaceInput | None = None
+    artifacts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +95,27 @@ class OutputPage:
     data: bytes
     eof: bool
     dropped_bytes: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactReceipt:
+    path: str
+    state: Literal["ready", "missing", "unsafe_or_changed", "too_large", "unavailable"]
+    byte_count: int | None = None
+    sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactContent:
+    receipt: ArtifactReceipt
+    data: bytes
+
+
+class ManagedArtifacts(Protocol):
+    """Optional retained files declared as part of a managed request."""
+
+    async def list_artifacts(self, handle: ProcessHandle) -> tuple[ArtifactReceipt, ...]: ...
+    async def read_artifact(self, handle: ProcessHandle, path: str) -> ArtifactContent: ...
 
 
 class ManagedExecution(Protocol):
