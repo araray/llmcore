@@ -6,7 +6,10 @@ from dataclasses import asdict, dataclass, field
 from uuid import NAMESPACE_URL, uuid5
 
 from ..context.tool_feedback import (
-    TOOL_PROPOSAL_REJECTION, ToolProposalValidator, response_tool_calls, tool_proposal_rejection,
+    TOOL_PROPOSAL_REJECTION,
+    ToolProposalValidator,
+    response_tool_calls,
+    tool_proposal_rejection,
 )
 from ..exceptions import SessionInputChanged, StreamCompletionUnconfirmed
 from ..models import ChatSession, Message, Role
@@ -214,8 +217,13 @@ def read_completion(
             and marker.get("key") == key and "input_digest" in marker and marker["input_digest"] == pin.digest
             and isinstance(marker.get("adapter_provider"), str)
             and marker.get("stream_finish_reason") in (None, "stop", "length", "tool_calls")
-            and (rejection is None or rejection in ("malformed", "rejected") and not assistant.tool_calls
-                 and marker.get("stream_finish_reason") in (None, "tool_calls"))
+            and (
+                rejection is None
+                or (
+                    rejection in ("malformed", "rejected") and not assistant.tool_calls
+                    and marker.get("stream_finish_reason") in (None, "tool_calls")
+                )
+            )
             and (marker.get("stream_finish_reason") is None
                  or (marker.get("stream_finish_reason") == "tool_calls") == bool(assistant.tool_calls or rejection))
             and tool_results is not None
