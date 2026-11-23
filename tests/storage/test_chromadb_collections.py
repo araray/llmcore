@@ -17,8 +17,9 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_real_chroma_info_and_query_never_create_a_collection(tmp_path):
+async def test_real_chroma_reads_and_deletes_never_create_a_collection(tmp_path, monkeypatch):
     chromadb = pytest.importorskip("chromadb")
+    from llmcore.exceptions import VectorStorageError
     from llmcore.models import ContextDocument
     from llmcore.storage.chromadb_vector import ChromaVectorStorage
 
@@ -28,6 +29,8 @@ async def test_real_chroma_info_and_query_never_create_a_collection(tmp_path):
     try:
         assert await storage.get_collection_info(name) is None
         assert await storage.similarity_search([0.1, 0.2], 1, collection_name=name) == []
+        assert await storage.get_documents(["row"], collection_name=name) == []
+        assert await storage.delete_documents(["row"], collection_name=name)
         assert name not in await storage.list_collections()
         await storage.add_documents(
             [ContextDocument(id="row", content="sample", embedding=[0.1, 0.2], metadata={"source": "test"})],
@@ -35,6 +38,19 @@ async def test_real_chroma_info_and_query_never_create_a_collection(tmp_path):
         )
         assert (await storage.get_collection_info(name))["count"] == 1
         assert (await storage.similarity_search([0.1, 0.2], 1, collection_name=name))[0].id == "row"
+        [doc] = await storage.get_documents(["unknown", "row", "row"], collection_name=name)
+        assert (doc.id, doc.content, doc.metadata) == ("row", "sample", {"source": "test"})
+        assert await storage.delete_documents(["row"], collection_name=name)
+        assert await storage.get_documents(["row"], collection_name=name) == []
+
+        def offline(**_kwargs):
+            raise RuntimeError("backend unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(storage._client, "get_collection", offline)
+            with pytest.raises(VectorStorageError, match="backend unavailable"):
+                await storage.get_documents(["row"], collection_name=name)
+
         chromadb.PersistentClient(path=str(tmp_path)).delete_collection(name)
         assert await storage.get_collection_info(name) is None
         assert await storage.similarity_search([0.1, 0.2], 1, collection_name=name) == []
