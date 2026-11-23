@@ -68,8 +68,9 @@ async def call_provider(
                 observed_context.max_tokens_for_model,
                 (observed_context.reserved_response_tokens or 0) + (observed_context.safety_margin_tokens or 0),
                 media,
+                tuple(message.id for message in kwargs["context"]) if context_recovery.image_limits else (),
             )
-        elif context_recovery.retry_after or context_recovery.target:
+        elif context_recovery.retry_after or context_recovery.target or context_recovery.image_limits:
             raise ContextRetryRefused("The rejected route can no longer supply native retry evidence")
     if schedule is None and observations is None:
         return await method(model=model, **kwargs)

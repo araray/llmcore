@@ -49,13 +49,20 @@ from .compression import (
 from .guidance import MAX_REQUEST_GUIDANCE_BYTES
 from .history_handoff import HistoryHandoff, history_handoff_digest
 from .messages import sanitize_tool_message_pairs
-from .recovery import ChatInputRejection, ContextRecovery, ContextRequestRejected, ContextRetryRefused
 
 # Prioritization (Phase 3)
 from .prioritization import (
     ContentPrioritizer,
     PriorityWeights,
     ScoredChunk,
+)
+from .recovery import (
+    ChatInputRejection,
+    ContextRecovery,
+    ContextRequestRejected,
+    ContextRetryRefused,
+    ImageLimitRejection,
+    ImageRequestLimits,
 )
 from .synthesis import (
     ContextChunk,
@@ -68,6 +75,7 @@ from .synthesis import (
 )
 
 __all__ = [
+    "MAX_REQUEST_GUIDANCE_BYTES",
     "ChatInputRejection",
     "CompressionResult",
     "CompressionStrategy",
@@ -82,6 +90,8 @@ __all__ = [
     "ContextSynthesizer",
     "EstimateCounter",
     "HistoryHandoff",
+    "ImageLimitRejection",
+    "ImageRequestLimits",
     "ObjectiveAwareLLMSummarizer",
     "PriorityWeights",
     "ScoredChunk",
@@ -92,7 +102,6 @@ __all__ = [
     "build_context_budget",
     "estimate_tool_schema_tokens",
     "history_handoff_digest",
-    "MAX_REQUEST_GUIDANCE_BYTES",
     "sanitize_tool_message_pairs",
     "should_compress_prompt",
 ]

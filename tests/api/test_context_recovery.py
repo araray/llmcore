@@ -1058,6 +1058,40 @@ async def test_required_local_image_reaches_native_wire_or_refuses_before_send(n
     assert media == [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2UtZml4dHVyZQ=="}}]
 
 
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+@pytest.mark.parametrize("bound", ["count", "encoded_bytes"])
+async def test_native_image_limit_refuses_before_transport_and_verifies_retry(native, provider, bound):
+    from llmcore.context import ImageLimitRejection, ImageRequestLimits
+
+    llm, sent, _ = native
+    target = f"{provider}:{provider}-fixture"
+    images = [Message(id=label, role="user", content=label, metadata={"inline_images": [
+        {"data": data, "media_type": "image/png"},
+    ]}) for label, data in (("older", "b2xkZXI="), ("recent", "bmV3"))]
+    limit = (ImageRequestLimits(max_count=1) if bound == "count"
+             else ImageRequestLimits(max_encoded_bytes=len("data:image/png;base64,bmV3")))
+    with pytest.raises(ContextRequestRejected) as rejected:
+        await llm.chat("Test both.", target=target, extra_messages=images, context_recovery=ContextRecovery(image_limits=limit))
+    refusal = rejected.value
+    proof = refusal.receipt
+    assert isinstance(proof, ImageLimitRejection) and refusal.request_not_sent and refusal.status_code is None
+    assert proof.image_count == 2 and proof.offload_count == 1 and proof.image_source_ids == ("older",)
+    assert proof.image_encoded_bytes == len("data:image/png;base64,bmV3") + len("data:image/png;base64,b2xkZXI=")
+    assert sent == []
+    retry = ContextRecovery(retry_after=proof, image_limits=limit)
+    with pytest.raises(ContextRetryRefused, match="still exceeds"):
+        await llm.chat("Test both.", extra_messages=images, context_recovery=retry)
+    with pytest.raises(ContextRetryRefused, match="selected older|still exceeds"):
+        await llm.chat("Test both.", extra_messages=images[:1], context_recovery=retry)
+    assert sent == []
+    placeholder = Message(role="assistant", content="Saved older image. " * 40)
+    assert await llm.chat("Test both.", extra_messages=[placeholder, images[1]], context_recovery=retry) == "Done."
+    [wire] = sent
+    assert wire["model"] == f"{provider}-fixture"
+    assert "data:image/png;base64,bmV3" in json.dumps(wire)
+    assert "data:image/png;base64,b2xkZXI=" not in json.dumps(wire)
+
+
 async def test_bound_route_keeps_the_inline_image_and_its_caption(native):
     llm, sent, _ = native
     target = llm.preview_context_retry_target("kimi:kimi-fixture").spec()

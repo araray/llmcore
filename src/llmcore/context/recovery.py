@@ -40,17 +40,65 @@ class ChatInputRejection:
             raise ValueError("Invalid native context rejection receipt")
 
 
+@dataclass(frozen=True, slots=True)
+class ImageRequestLimits:
+    """Limits for the serialized image parts of one native request."""
+
+    max_count: int | None = None
+    max_encoded_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        limits = (self.max_count, self.max_encoded_bytes)
+        if all(limit is None for limit in limits) or any(
+            limit is not None and (type(limit) is not int or limit <= 0) for limit in limits
+        ):
+            raise ValueError("Image limits must include a positive count or encoded-byte ceiling")
+
+    def exceeded(self, count: int, size: int) -> bool:
+        return ((self.max_count is not None and count > self.max_count)
+                or (self.max_encoded_bytes is not None and size > self.max_encoded_bytes))
+
+
+@dataclass(frozen=True, slots=True)
+class ImageLimitRejection(ChatInputRejection):
+    """Local no-send evidence and the oldest wire occurrences needed to fit."""
+
+    limits: ImageRequestLimits
+    image_count: int
+    image_encoded_bytes: int
+    offload_count: int
+    image_source_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        ChatInputRejection.__post_init__(self)
+        if (
+            not isinstance(self.limits, ImageRequestLimits)
+            or type(self.image_count) is not int or self.image_count <= 0
+            or type(self.image_encoded_bytes) is not int or self.image_encoded_bytes < 0
+            or type(self.offload_count) is not int or not 1 <= self.offload_count <= self.image_count
+            or not isinstance(self.image_source_ids, tuple)
+            or len(self.image_source_ids) > min(8, self.offload_count)
+            or any(not isinstance(key, str) or not key for key in self.image_source_ids)
+            or len(set(self.image_source_ids)) != len(self.image_source_ids)
+            or not self.limits.exceeded(self.image_count, self.image_encoded_bytes)
+        ):
+            raise ValueError("Invalid native image limit receipt")
+
+
 class ContextRequestRejected(ContextLengthError):
-    """One completed SDK request rejected before producing a completion."""
+    """A definitive refusal at the native boundary or by the provider."""
 
     def __init__(self, receipt: ChatInputRejection):
         self.receipt = receipt
-        self.status_code = 400
+        image_limit = isinstance(receipt, ImageLimitRejection)
+        self.request_not_sent = image_limit
+        self.status_code = None if image_limit else 400
         super().__init__(
             receipt.model,
             receipt.context_window,
             receipt.input_tokens,
-            "The provider refused the chat input on context length.",
+            "The native chat input exceeded its configured image limits."
+            if image_limit else "The provider refused the chat input on context length.",
         )
 
 
@@ -68,6 +116,7 @@ class ContextRecovery:
 
     retry_after: ChatInputRejection | None = None
     target: str | None = None
+    image_limits: ImageRequestLimits | None = None
 
     def __post_init__(self) -> None:
         if self.retry_after is not None and not isinstance(self.retry_after, ChatInputRejection):
@@ -76,6 +125,12 @@ class ContextRecovery:
             not isinstance(self.target, str) or not self.target.strip()
         ):
             raise ValueError("A context recovery route needs an exact configured target")
+        if self.image_limits is not None and not isinstance(self.image_limits, ImageRequestLimits):
+            raise ValueError("Image recovery requires configured native image limits")
+        if isinstance(self.retry_after, ImageLimitRejection) and (
+            self.target is not None or self.image_limits != self.retry_after.limits
+        ):
+            raise ValueError("An image retry must use the rejected route and its original image limits")
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +144,7 @@ class ContextRecoveryDispatch:
     context_window: int
     reserved_tokens: int
     prepared_media: tuple[tuple[int, Message], ...] = ()
+    prepared_sources: tuple[str, ...] = ()
 
     async def send(self, client: Any, messages: list[dict], params: dict) -> Any:
         from openai import APIStatusError
@@ -103,7 +159,7 @@ class ContextRecoveryDispatch:
             sort_keys=True,
             separators=(",", ":"),
         )
-        evidence = ChatInputRejection(
+        measurement = (
             self.provider,
             self.instance,
             self.model,
@@ -112,8 +168,29 @@ class ContextRecoveryDispatch:
             self.context_window,
             self.reserved_tokens,
         )
+        evidence = ChatInputRejection(*measurement)
         route = f"{self.provider}:{self.model}#{self.instance}"
         prior = self.policy.retry_after
+        if limits := self.policy.image_limits:
+            images = _wire_images(messages, self.prepared_sources)
+            count, size = len(images), sum(length for _, length in images)
+            if limits.exceeded(count, size):
+                if prior is not None:
+                    raise ContextRetryRefused("The prepared retry still exceeds the original image limits")
+                remaining, removed = size, 0
+                for _, length in images:
+                    remaining -= length
+                    removed += 1
+                    if not limits.exceeded(count - removed, remaining):
+                        break
+                origins = [origin for origin, _ in images[:removed]]
+                sources = tuple(dict.fromkeys(origins)) if removed <= 8 and all(origins) else ()
+                raise ContextRequestRejected(ImageLimitRejection(*measurement, limits, count, size, removed, sources))
+            if isinstance(prior, ImageLimitRejection) and (
+                len(self.prepared_sources) != len(messages)
+                or any(origin in prior.image_source_ids for origin, _ in images)
+            ):
+                raise ContextRetryRefused("The prepared retry still includes a selected older image occurrence")
         if self.policy.target:
             if route != self.policy.target:
                 raise ContextRetryRefused("The context retry route changed")
@@ -144,7 +221,7 @@ class ContextRecoveryDispatch:
                 prior.model,
             ):
                 raise ContextRetryRefused("The context retry route changed")
-            if (
+            if not isinstance(prior, ImageLimitRejection) and (
                 evidence.input_tokens >= prior.input_tokens
                 or evidence.input_bytes >= prior.input_bytes
             ):
@@ -161,6 +238,24 @@ class ContextRecoveryDispatch:
             if exc.status_code == 400 and exc.code == "context_length_exceeded":
                 raise ContextRequestRejected(evidence) from None
             raise
+
+
+def _wire_images(messages, sources):
+    """Count serialized image occurrences and the full bytes of inline data URLs."""
+    images = []
+    for index, message in enumerate(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        origin = sources[index] if len(sources) == len(messages) else None
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else image
+            length = len(url.encode()) if isinstance(url, str) and url[:5].lower() == "data:" else 0
+            images.append((origin, length))
+    return images
 
 
 def _retains_media(original: Message, content: Any) -> bool:
