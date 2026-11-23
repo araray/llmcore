@@ -211,6 +211,55 @@ async def native(tmp_path, monkeypatch, request):
         await core.close()
 
 
+async def test_local_preview_matches_prepared_chat_without_provider_io(native, monkeypatch):
+    from llmcore.context.history_handoff import HistoryHandoff, history_handoff_digest
+
+    core, sent, _ = native
+    provider = core._provider_manager.get_provider("deepseek")
+    core._provider_manager._providers["preview-route"] = provider
+    session = ChatSession(id="preview")
+    covered = [session.add_message("Old request", Role.USER), session.add_message("Old reply", Role.ASSISTANT)]
+    handoff = HistoryHandoff(tuple(message.id for message in covered), history_handoff_digest(covered), "Old work summarized")
+    session.add_message("Recent request", Role.USER)
+    call = {"id": "read-1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+    assistant = session.add_message("Read call", Role.ASSISTANT)
+    assistant.tool_calls = [call]
+    result = session.add_message("Native tool result", Role.TOOL)
+    result.tool_call_id = "read-1"
+    await core._session_manager.save_session(session)
+    before = (await core.get_session("preview")).model_dump()
+    args = {
+        "session_id": "preview", "system_message": "System authority", "provider_name": "preview-route",
+        "tools": [Tool(name="read", description="Read a fixture", parameters={"type": "object"})],
+        "history_handoff": handoff, "request_guidance": "Scope guidance",
+    }
+    with monkeypatch.context() as isolated:
+        def forbidden(*args, **kwargs):
+            pytest.fail("Local preview attempted provider discovery or tokenization")
+
+        isolated.setattr(core._memory_manager, "_get_precise_context_length", forbidden)
+        isolated.setattr(provider, "count_message_tokens", forbidden)
+        preview = await core.preview_context_for_chat("Draft request", local_only=True, **args)
+        assert not sent
+        assert core.get_last_interaction_context_info("preview") is None
+        assert (await core.get_session("preview")).model_dump() == before
+        with pytest.raises(ValueError, match="cannot run RAG"):
+            await core.preview_context_for_chat("Draft request", local_only=True, enable_rag=True)
+
+    assert preview["configured_instance"] == "preview-route"
+    assert preview["provider"] == "deepseek" and preview["model"] == "deepseek-fixture"
+    assert preview["tool_schema_tokens"] > 0
+    assert preview["prompt_tokens"] == preview["final_token_count"] + preview["tool_schema_tokens"]
+    evidence = preview["preparation_evidence"]
+    assert "compacted_history" in evidence["sources"]
+    assert any(action == "history_handoff" and count == 2 for action, _, count in evidence["changes"])
+    await core.chat("Draft request", save_session=False, **args)
+    planned = [(message["role"], message["content"]) for message in preview["prepared_messages"]]
+    assert planned == [(message["role"], message["content"]) for message in sent[0]["messages"]]
+    assert sent[0]["messages"][-2]["tool_call_id"] == "read-1"
+    assert sent[0]["messages"][-1]["content"].endswith("Draft request")
+
+
 async def test_session_input_pin_refuses_before_routing_and_distinguishes_an_empty_session(native, monkeypatch):
     llm, sent, _ = native
     pin = await llm.get_session_input_pin("starting")

@@ -3623,6 +3623,11 @@ class LLMCore:
         rag_collection_name: str | None = None,
         rag_metadata_filter: dict[str, Any] | None = None,
         prompt_template_values: dict[str, str] | None = None,
+        local_only: bool = False,
+        tools: list[Tool] | None = None,
+        extra_messages: list[Message] | None = None,
+        history_handoff: HistoryHandoff | None = None,
+        request_guidance: str | None = None,
     ) -> dict[str, Any]:
         """
         Previews the context that would be sent to the LLM without making an API call.
@@ -3646,6 +3651,13 @@ class LLMCore:
             rag_collection_name: RAG collection to query
             rag_metadata_filter: RAG metadata filter
             prompt_template_values: Custom prompt template values
+            local_only: Use the adapter's cached/configured context limit and local
+                estimates. Skip model discovery, provider tokenizers and retrieval.
+                Include preparation evidence and the resolved configured instance.
+            tools: Tool schemas to reserve space for
+            extra_messages: Already assembled messages before the draft user query
+            history_handoff: Optional replacement of a verified stored history prefix
+            request_guidance: Guidance prepended to this request's user query
 
         Returns:
             Dictionary containing:
@@ -3656,47 +3668,62 @@ class LLMCore:
                 - rag_documents_used: RAG documents if enable_rag=True
                 - rendered_rag_template_content: Formatted RAG prompt if applicable
         """
-        # Get provider and model
+        if local_only and enable_rag:
+            raise ValueError("Local context preview cannot run RAG retrieval")
+
         active_provider = self._provider_manager.get_provider(provider_name)
         actual_model = model_name or active_provider.default_model
+        instance = self._provider_manager.configured_name(active_provider, provider_name)
+        preparation_options: dict[str, Any] = {}
+        if local_only:
+            limit = active_provider.get_max_context_length(actual_model)
+            if type(limit) is not int or limit <= 0:
+                raise ConfigError("Local context preview requires a positive model context limit")
+            preparation_options.update(local_context_limit=limit, observe_preparation=True)
+        if tools:
+            preparation_options["tool_schema_tokens"] = estimate_tool_schema_tokens(
+                tools, model=actual_model, counter=EstimateCounter() if local_only else None,
+            )
 
-        # Load or create temporary session
         if session_id:
             chat_session = await self._session_manager.load_or_create_session(
                 session_id, system_message
             )
+            chat_session = chat_session.model_copy(deep=True)
         else:
             chat_session = ChatSession(id=str(uuid.uuid4()), name="preview_session")
+        if history_handoff is not None:
+            preparation_options["history_handoff"] = resolve_history_handoff(chat_session, history_handoff)
+        if request_guidance is not None:
+            preparation_options["request_guidance"] = request_guidance
         chat_session = self._with_initial_system_message(chat_session, system_message)
+        for extra in extra_messages or ():
+            extra = extra.model_copy(deep=True)
+            extra.session_id = chat_session.id
+            chat_session.messages.append(extra)
+        chat_session.add_message(current_user_query, Role.USER)
 
-        # Create temporary message for preview
-        temp_message = Message(id=str(uuid.uuid4()), role=Role.USER, content=current_user_query)
-
-        # Temporarily add message to session for context preparation
-        original_messages = chat_session.messages.copy()
-        chat_session.messages.append(temp_message)
-
-        try:
-            # Prepare context using the same logic as chat()
-            context_details = await self._memory_manager.prepare_context(
-                session=chat_session,
-                provider_name=active_provider.get_name(),
-                model_name=actual_model,
-                rag_enabled=enable_rag,
-                rag_k=rag_retrieval_k,
-                rag_collection=rag_collection_name,
-                rag_metadata_filter=rag_metadata_filter,
-                active_context_item_ids=active_context_item_ids,
-                explicitly_staged_items=explicitly_staged_items,
-                prompt_template_values=prompt_template_values,
-            )
-
-            # Return as dictionary (model_dump will handle serialization)
-            return context_details.model_dump()
-
-        finally:
-            # Restore original messages (don't modify the actual session)
-            chat_session.messages = original_messages
+        context_details = await self._memory_manager.prepare_context(
+            session=chat_session,
+            provider_name=instance or active_provider.get_name(),
+            model_name=actual_model,
+            rag_enabled=enable_rag,
+            rag_k=rag_retrieval_k,
+            rag_collection=rag_collection_name,
+            rag_metadata_filter=rag_metadata_filter,
+            active_context_item_ids=active_context_item_ids,
+            explicitly_staged_items=[item.model_copy(deep=True) for item in explicitly_staged_items]
+            if explicitly_staged_items is not None else None,
+            prompt_template_values=prompt_template_values,
+            **preparation_options,
+        )
+        if local_only:
+            context_details.provider = adapter_name(active_provider)
+            context_details.model = actual_model
+            context_details.max_context_length = context_details.max_tokens_for_model
+            context_details.prompt_tokens = context_details.final_token_count + context_details.tool_schema_tokens
+            return {**context_details.model_dump(), "configured_instance": instance}
+        return context_details.model_dump()
 
     @staticmethod
     def _with_initial_system_message(session: ChatSession, instruction: str | None) -> ChatSession:
