@@ -271,10 +271,11 @@ class ChromaVectorStorage(BaseVectorStorage):
         filter_metadata: dict[str, Any] | None,
     ) -> list[ContextDocument]:
         """Synchronous logic for similarity search."""
-        collection = self._sync_get_collection(collection_name)
-        target_collection_name = collection.name
-
+        target_collection_name = collection_name or self._default_collection_name
         try:
+            if self._client is None:
+                raise VectorStorageError("ChromaDB client is not initialized.")
+            collection = self._client.get_collection(name=target_collection_name)
             # ChromaDB's query method expects query_embeddings as List[List[float]]
             # The 'where' filter in ChromaDB expects a specific format, e.g., {"source": "wiki"}
             # or more complex ones like {"$and": [...]}. Ensure filter_metadata matches this.
@@ -337,6 +338,8 @@ class ChromaVectorStorage(BaseVectorStorage):
                     )
                 )
             return context_docs
+        except CollectionNotFoundError:
+            return []
         except Exception as e:
             logger.error(
                 f"Failed similarity search in ChromaDB collection '{target_collection_name}': {e}",
@@ -402,7 +405,9 @@ class ChromaVectorStorage(BaseVectorStorage):
         """
         try:
             target_name = collection_name or self._default_collection_name
-            collection = self._sync_get_collection(target_name)
+            if self._client is None:
+                raise VectorStorageError("ChromaDB client is not initialized.")
+            collection = self._client.get_collection(name=target_name)
             # Get document count
             count = collection.count()
             # Get collection metadata

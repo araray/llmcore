@@ -15,6 +15,34 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
+
+@pytest.mark.asyncio
+async def test_real_chroma_info_and_query_never_create_a_collection(tmp_path):
+    chromadb = pytest.importorskip("chromadb")
+    from llmcore.models import ContextDocument
+    from llmcore.storage.chromadb_vector import ChromaVectorStorage
+
+    name = "missing-generation"
+    storage = ChromaVectorStorage()
+    await storage.initialize({"path": str(tmp_path)})
+    try:
+        assert await storage.get_collection_info(name) is None
+        assert await storage.similarity_search([0.1, 0.2], 1, collection_name=name) == []
+        assert name not in await storage.list_collections()
+        await storage.add_documents(
+            [ContextDocument(id="row", content="sample", embedding=[0.1, 0.2], metadata={"source": "test"})],
+            collection_name=name,
+        )
+        assert (await storage.get_collection_info(name))["count"] == 1
+        assert (await storage.similarity_search([0.1, 0.2], 1, collection_name=name))[0].id == "row"
+        chromadb.PersistentClient(path=str(tmp_path)).delete_collection(name)
+        assert await storage.get_collection_info(name) is None
+        assert await storage.similarity_search([0.1, 0.2], 1, collection_name=name) == []
+        assert name not in await storage.list_collections()
+    finally:
+        await storage.close()
+
+
 # =============================================================================
 # MOCK CHROMADB CLIENT
 # =============================================================================
