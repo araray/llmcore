@@ -93,6 +93,9 @@ from .sessions.completion import (
 )
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
+from .sessions.usage_observation import (
+    PROVIDER_USAGE_METADATA, StreamUsageObservation, observed_provider_usage,
+)
 from .storage.manager import StorageManager
 from .usage import ChatUsage, NativeToolResultCapture, ObservedToolResult, observed_tool_results, tool_result_ids
 
@@ -2205,6 +2208,8 @@ class LLMCore:
                 if context_details.rag_documents_retrieved:
                     assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
 
+            if observed_usage := observed_provider_usage(response_data, adapter_name(active_provider)):
+                assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
             assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
             rejection = None
             if retain_tool_requests and tools:
@@ -3087,6 +3092,7 @@ class LLMCore:
         tool_calls = None
         replay_metadata = {}
         stream_usage = None
+        usage_observation = StreamUsageObservation(adapter_name(provider))
         tool_results = None
         drained = False
         try:
@@ -3100,6 +3106,7 @@ class LLMCore:
                             terminal = evidence.observe(chunk, text_delta)
                             if terminal and retain_stream_replay:
                                 replay_metadata = provider.assistant_replay_metadata(chunk)
+                        usage_observation.observe(chunk)
                         if evidence is not None or guarded:
                             if counts := reported_token_counts(chunk):
                                 stream_usage = counts
@@ -3148,10 +3155,12 @@ class LLMCore:
                         assistant_metadata["rag_docs_count"] = (
                             context_details.rag_documents_retrieved
                         )
+                if instance:
+                    assistant_metadata["configured_instance"] = instance
+                if drained and usage_observation.latest is not None:
+                    assistant_metadata[PROVIDER_USAGE_METADATA] = usage_observation.latest
                 if evidence is not None or guarded:
                     assistant_metadata["token_usage_source"] = "provider" if stream_usage is not None else "local_estimate"
-                    if instance:
-                        assistant_metadata["configured_instance"] = instance
                     reported = model if guarded else evidence.reported_model
                     if reported:
                         assistant_metadata["reported_model"] = reported

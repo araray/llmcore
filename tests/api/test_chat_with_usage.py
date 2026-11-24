@@ -103,6 +103,8 @@ async def fake_llm(tmp_path):
     """
     llm = await LLMCore.create(
         config_overrides={
+            "llmcore": {"default_provider": "openai"},
+            "providers": {"openai": {"api_key": "offline-test-key"}},
             "storage": {
                 "vector": {"type": ""},
                 "session": {"type": "json", "path": str(tmp_path / "sessions")},
@@ -647,3 +649,88 @@ async def test_observation_respects_pruning_and_ambiguous_ids(fake_llm, monkeypa
     with pytest.raises(ValueError, match="message IDs"):
         await llm.chat_with_usage("invalid", observe_tool_results="all")
     assert provider.chat_completion_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_buffered_provider_usage_is_saved_without_overwriting_context_estimates(fake_llm, monkeypatch):
+    from llmcore.sessions.usage_observation import PROVIDER_USAGE_METADATA
+
+    llm, fake = fake_llm
+
+    async def reply(**kwargs):
+        return {"content": _FAKE_REPLY, "usage": {
+            "prompt_tokens": 100, "completion_tokens": 12, "total_tokens": 112,
+            "prompt_tokens_details": {"cached_tokens": 20}, "cost": 0.0012, "cost_currency": "USD",
+            "private_data": "must not persist",
+        }}
+
+    monkeypatch.setattr(fake, "chat_completion", reply)
+    _, usage = await llm.chat_with_usage(message="inspect", session_id="metered", save_session=True)
+    stored = await llm.get_session("metered")
+    metadata = stored.messages[-1].metadata
+    assert metadata[PROVIDER_USAGE_METADATA] == {
+        "version": 1, "prompt_tokens": 100, "completion_tokens": 12,
+        "cached_tokens": 20, "reported_cost_usd": 0.0012,
+    }
+    assert usage.completion_tokens == metadata["completion_tokens"] == len(_FAKE_REPLY.split())
+
+
+@pytest.mark.asyncio
+async def test_stream_saves_terminal_provider_usage_only_after_drain(fake_llm, monkeypatch):
+    from llmcore.sessions.usage_observation import PROVIDER_USAGE_METADATA
+
+    llm, fake = fake_llm
+
+    async def reply(**kwargs):
+        async def frames():
+            yield {"usage": {"prompt_tokens": 110, "completion_tokens": 0}}
+            yield {"content": "text"}
+            yield {"usage": {"prompt_tokens": 110, "completion_tokens": 15, "prompt_cache_hit_tokens": 0}}
+
+        return frames()
+
+    monkeypatch.setattr(fake, "chat_completion", reply)
+    stream = await llm.chat(message="inspect", session_id="metered", stream=True, save_session=True)
+    assert [part async for part in stream] == ["text"]
+    metadata = (await llm.get_session("metered")).messages[-1].metadata
+    assert metadata[PROVIDER_USAGE_METADATA] == {
+        "version": 1, "prompt_tokens": 110, "completion_tokens": 15, "cached_tokens": 0,
+    }
+
+    stream = await llm.chat(message="interrupt", session_id="interrupted", stream=True, save_session=True)
+    assert await anext(stream) == "text"
+    await stream.aclose()
+    metadata = (await llm.get_session("interrupted")).messages[-1].metadata
+    assert PROVIDER_USAGE_METADATA not in metadata
+
+
+def test_observation_composes_anthropic_events_and_omits_unknown_cost_currency():
+    from llmcore.sessions.usage_observation import StreamUsageObservation
+
+    observer = StreamUsageObservation("anthropic")
+    observer.observe({"type": "message_start", "usage": {
+        "input_tokens": 5, "output_tokens": 1, "cache_read_input_tokens": 80,
+        "cache_creation_input_tokens": 9,
+    }})
+    assert observer.latest is None
+    observer.observe({"type": "message_delta", "usage": {"output_tokens": 22, "cost": 0.003}})
+    observer.observe({"type": "message_stop"})
+    assert observer.latest == {
+        "version": 1, "prompt_tokens": 94, "completion_tokens": 22,
+        "cached_tokens": 80, "cache_write_tokens": 9, "cache_write_in_prompt": True,
+    }
+
+
+def test_observation_preserves_known_cache_write_semantics_and_rejects_invalid_counts():
+    from llmcore.sessions.usage_observation import observed_provider_usage
+
+    usage = {"prompt_tokens": 80, "completion_tokens": 6, "total_tokens": 86,
+             "prompt_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 15}}
+    kimi = observed_provider_usage({"usage": usage}, "kimi")
+    assert kimi["cache_write_in_prompt"] is True
+    assert kimi["prompt_tokens"] == 80
+    unknown = observed_provider_usage({"usage": usage}, "compatibility-test")
+    assert unknown["cache_write_tokens"] == 15
+    assert "cache_write_in_prompt" not in unknown
+    assert observed_provider_usage({"usage": {**usage, "total_tokens": 500}}, "openai") is None
+    assert observed_provider_usage({"usage": {**usage, "prompt_tokens": True}}, "openai") is None
