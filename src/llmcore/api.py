@@ -72,7 +72,7 @@ from .models import (
     Tool,
 )
 from .providers.base import BaseProvider, adapter_name
-from .providers.manager import ProviderManager
+from .providers.manager import ProviderAPIKeyResolver, ProviderManager
 from .search.base import BaseSearchProvider
 from .search.manager import SearchProviderManager
 from .search.models import (
@@ -317,6 +317,7 @@ class LLMCore:
         self._runtime_config_dirty = False
         self._original_config_dict = {}
         self._observability = None
+        self._provider_api_key_resolver: ProviderAPIKeyResolver | None = None
         self._media_manager: Any | None = None
         self._runtime_manager: Any | None = None
         self._routing_manager: Any | None = None
@@ -441,6 +442,8 @@ class LLMCore:
         observability: Any | None = None,
         grimoire_instance: Any | None = None,
         defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
+        *,
+        provider_api_key_resolver: ProviderAPIKeyResolver | None = None,
     ) -> "LLMCore":
         """
         Asynchronously creates and initializes an LLMCore instance.
@@ -465,6 +468,9 @@ class LLMCore:
             defer_grimoire_rune_requirement: Optional predicate accepting a layer name and a
                 typed unresolved required-rune diagnostic. An embedding host may provide it with
                 ``grimoire_instance`` when it validates late-bound dependencies at admission.
+            provider_api_key_resolver: Optional host callback that resolves missing provider API
+                keys from a private store. The returned key is used only to construct that
+                provider instance and is absent from the exported configuration.
 
         Returns:
             Fully initialized LLMCore instance
@@ -478,6 +484,7 @@ class LLMCore:
         if defer_grimoire_rune_requirement is not None and grimoire_instance is None:
             raise ConfigError("Deferring a required rune needs an injected Grimoire instance")
         instance = cls()
+        instance._provider_api_key_resolver = provider_api_key_resolver
         await instance._initialize_from_config(
             config_overrides,
             config_file_path,
@@ -598,6 +605,62 @@ class LLMCore:
             )
             return {"llmcore": {"default_provider": "ollama"}}
 
+    @classmethod
+    def load_config(
+        cls,
+        config_file_path: str | None = None,
+        *,
+        config_overrides: dict[str, Any] | None = None,
+        env_prefix: str | None = "LLMCORE",
+    ) -> ConfyConfig:
+        """Read effective configuration without opening providers, stores, or sessions."""
+        from confy.loader import Config as ActualConfyConfig
+
+        if not tomllib:
+            raise ImportError("tomli (for Python < 3.11) or tomllib is required.")
+
+        # --- Load package defaults ---
+        default_config_dict = cls._load_package_defaults()
+
+        # --- Build ordered file paths list ---
+        # Confy merges files in order; later files override earlier ones.
+        effective_file_paths: list[str | tuple[str, str]] = []
+
+        # User config (~/.config/llmcore/config.toml) if it exists
+        user_config = pathlib.Path("~/.config/llmcore/config.toml").expanduser()
+        if user_config.exists():
+            effective_file_paths.append(str(user_config))
+
+        # Custom config file (if provided by caller)
+        if config_file_path:
+            effective_file_paths.append(config_file_path)
+
+        # --- Discover downstream app defaults (optional imports) ---
+        app_defaults: dict[str, dict[str, Any]] = {}
+        app_prefixes: dict[str, str] = {}
+
+        try:
+            from semantiscan.config.loader import DEFAULT_CONFIG as SS_DEFAULTS
+
+            app_defaults["semantiscan"] = SS_DEFAULTS
+            app_prefixes["semantiscan"] = "SEMANTISCAN"
+        except ImportError:
+            pass  # semantiscan not installed — fine
+
+        # --- Build unified Config ---
+        # CRITICAL: Parameter names must match confy.Config.__init__ exactly:
+        #   file_paths  (multi-file list, Phase 1)
+        #   prefix      (env var prefix)
+        #   overrides_dict (highest-precedence overrides)
+        return ActualConfyConfig(
+            defaults=default_config_dict,
+            file_paths=effective_file_paths if effective_file_paths else None,
+            prefix=env_prefix,
+            overrides_dict=config_overrides,
+            app_defaults=app_defaults if app_defaults else None,
+            app_prefixes=app_prefixes if app_prefixes else None,
+        )
+
     async def _initialize_from_config(
         self,
         config_overrides: dict[str, Any] | None,
@@ -633,51 +696,8 @@ class LLMCore:
         """
         logger.debug("Initializing LLMCore components from configuration...")
         try:
-            from confy.loader import Config as ActualConfyConfig
-
-            if not tomllib:
-                raise ImportError("tomli (for Python < 3.11) or tomllib is required.")
-
-            # --- Load package defaults ---
-            default_config_dict = self._load_package_defaults()
-
-            # --- Build ordered file paths list ---
-            # Confy merges files in order; later files override earlier ones.
-            effective_file_paths: list[str | tuple[str, str]] = []
-
-            # User config (~/.config/llmcore/config.toml) if it exists
-            user_config = pathlib.Path("~/.config/llmcore/config.toml").expanduser()
-            if user_config.exists():
-                effective_file_paths.append(str(user_config))
-
-            # Custom config file (if provided by caller)
-            if config_file_path:
-                effective_file_paths.append(config_file_path)
-
-            # --- Discover downstream app defaults (optional imports) ---
-            app_defaults: dict[str, dict[str, Any]] = {}
-            app_prefixes: dict[str, str] = {}
-
-            try:
-                from semantiscan.config.loader import DEFAULT_CONFIG as SS_DEFAULTS
-
-                app_defaults["semantiscan"] = SS_DEFAULTS
-                app_prefixes["semantiscan"] = "SEMANTISCAN"
-            except ImportError:
-                pass  # semantiscan not installed — fine
-
-            # --- Build unified Config ---
-            # CRITICAL: Parameter names must match confy.Config.__init__ exactly:
-            #   file_paths  (multi-file list, Phase 1)
-            #   prefix      (env var prefix)
-            #   overrides_dict (highest-precedence overrides)
-            self.config = ActualConfyConfig(
-                defaults=default_config_dict,
-                file_paths=effective_file_paths if effective_file_paths else None,
-                prefix=env_prefix,
-                overrides_dict=config_overrides,
-                app_defaults=app_defaults if app_defaults else None,
-                app_prefixes=app_prefixes if app_prefixes else None,
+            self.config = self.load_config(
+                config_file_path, config_overrides=config_overrides, env_prefix=env_prefix
             )
 
             # Phase 7: Track configuration state for diff/sync operations
@@ -708,6 +728,7 @@ class LLMCore:
                 self.config,
                 self._log_raw_payloads_enabled,
                 event_logger=event_logger,
+                api_key_resolver=self._provider_api_key_resolver,
             )
             await self._provider_manager.initialize()
 
@@ -967,6 +988,12 @@ class LLMCore:
         )
 
         logger.info("Configuration reload complete with full state restoration")
+
+    def ensure_configured_provider(
+        self, name: str, *, api_key_resolver: ProviderAPIKeyResolver | None = None
+    ) -> bool:
+        """Retry a configured provider unavailable at startup, without replacing live clients."""
+        return self._provider_manager.ensure_configured_provider(name, api_key_resolver=api_key_resolver)
 
     def get_available_providers(self) -> list[str]:
         """

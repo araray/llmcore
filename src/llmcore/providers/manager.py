@@ -12,7 +12,8 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 # Assume ConfyConfig type for hinting
@@ -50,6 +51,8 @@ from .vllm_provider import VLLMProvider
 from .zai_provider import ZaiProvider
 
 logger = logging.getLogger(__name__)
+
+ProviderAPIKeyResolver = Callable[[str, str, Mapping[str, Any]], str | None]
 
 # --- Mapping from config provider name string to class ---
 # Native providers have dedicated implementations.  OpenAI-compatible
@@ -191,6 +194,8 @@ class ProviderManager:
         config: ConfyConfig,
         log_raw_payloads: bool = False,
         event_logger: Any | None = None,
+        *,
+        api_key_resolver: ProviderAPIKeyResolver | None = None,
     ):
         """
         Initializes the ProviderManager and loads configured providers.
@@ -203,6 +208,8 @@ class ProviderManager:
             event_logger: Optional structured event logger with a log_event()
                           method. When provided, provider retry and warm-up
                           lifecycle events are emitted.
+            api_key_resolver: Optional missing-key resolver accepting the configured instance,
+                              provider type, and effective provider settings.
 
         Raises:
             ConfigError: If the default provider is not configured or supported.
@@ -222,6 +229,7 @@ class ProviderManager:
             f"ProviderManager initialized. Default provider set to '{self._default_provider_name}'."
         )
 
+        self._api_key_resolver = api_key_resolver
         self._load_configured_providers()
 
         if self._default_provider_name not in self._providers:
@@ -644,114 +652,157 @@ class ProviderManager:
             logger.warning("'[providers]' section is not a valid dictionary. No providers loaded.")
             return
 
-        # Prefer explicitly passed log_raw_payloads, fall back to config
-        log_raw_payloads_global = (
-            self._log_raw_payloads_override
-            if self._log_raw_payloads_override
-            else self._config.get("llmcore.log_raw_payloads", False)
+        for section_name, settings in providers_config.items():
+            self._load_configured_provider(section_name, settings, self._api_key_resolver)
+        if not self._providers:
+            logger.warning("No provider instances were successfully loaded.")
+
+    def ensure_configured_provider(
+        self, name: str, *, api_key_resolver: ProviderAPIKeyResolver | None = None
+    ) -> bool:
+        """Retry one missing provider without replacing any existing provider."""
+        name = name.lower()
+        if name in self._providers:
+            return True
+        providers = self._config.get("providers", {})
+        if not isinstance(providers, dict):
+            return False
+        for section_name, settings in providers.items():
+            if section_name.lower() == name:
+                return self._load_configured_provider(
+                    section_name, settings, api_key_resolver or self._api_key_resolver
+                )
+        return False
+
+    def _load_configured_provider(
+        self, section_name: str, provider_specific_config: Any,
+        api_key_resolver: ProviderAPIKeyResolver | None,
+    ) -> bool:
+        log_raw_payloads = bool(
+            self._log_raw_payloads_override or self._config.get("llmcore.log_raw_payloads", False)
         )
-        logger.debug(f"Global 'log_raw_payloads' setting for providers: {log_raw_payloads_global}")
+        current_section_name_lower = section_name.lower()
+        if not isinstance(provider_specific_config, dict):
+            logger.warning(
+                f"Config for provider '{current_section_name_lower}' is not a dict. Skipping."
+            )
+            return False
 
-        for section_name, provider_specific_config in providers_config.items():
-            current_section_name_lower = section_name.lower()
-            if not isinstance(provider_specific_config, dict):
-                logger.warning(
-                    f"Config for provider '{current_section_name_lower}' is not a dict. Skipping."
+        provider_type_key = provider_specific_config.get(
+            "type", current_section_name_lower
+        ).lower()
+        provider_cls = PROVIDER_MAP.get(provider_type_key)
+
+        if not provider_cls:
+            logger.warning(
+                f"Provider type '{provider_type_key}' for section '{current_section_name_lower}' is not supported. Skipping."
+            )
+            return False
+
+        provider_specific_config = dict(provider_specific_config)
+
+        # Handle flexible API key loading
+        if (
+            "api_key" not in provider_specific_config
+            and "api_key_env_var" in provider_specific_config
+        ):
+            env_var_name = provider_specific_config["api_key_env_var"]
+            api_key = os.environ.get(env_var_name)
+            if api_key:
+                provider_specific_config["api_key"] = api_key
+                logger.info(
+                    f"Loaded API key for provider '{current_section_name_lower}' from environment variable '{env_var_name}'."
                 )
-                continue
-
-            provider_type_key = provider_specific_config.get(
-                "type", current_section_name_lower
-            ).lower()
-            provider_cls = PROVIDER_MAP.get(provider_type_key)
-
-            if not provider_cls:
+            else:
                 logger.warning(
-                    f"Provider type '{provider_type_key}' for section '{current_section_name_lower}' is not supported. Skipping."
+                    f"Environment variable '{env_var_name}' specified for provider '{current_section_name_lower}' but it is not set."
                 )
-                continue
 
-            # Handle flexible API key loading
-            if (
-                "api_key" not in provider_specific_config
-                and "api_key_env_var" in provider_specific_config
-            ):
-                env_var_name = provider_specific_config["api_key_env_var"]
-                api_key = os.environ.get(env_var_name)
-                if api_key:
-                    provider_specific_config["api_key"] = api_key
-                    logger.info(
-                        f"Loaded API key for provider '{current_section_name_lower}' from environment variable '{env_var_name}'."
-                    )
-                else:
-                    logger.warning(
-                        f"Environment variable '{env_var_name}' specified for provider '{current_section_name_lower}' but it is not set."
-                    )
-
-            # Auto-detect API key from conventional env var.
-            #
-            # Original condition only triggered when section name !=
-            # provider type key, but for providers like ``[providers.deepseek]``
-            # with no explicit ``type``, both equal "deepseek" - so the
-            # check was skipped and OpenAIProvider fell back to
-            # OPENAI_API_KEY which doesn't exist.
-            #
-            # Now also triggers for any section listed in
-            # ``_OPENAI_COMPATIBLE_DEFAULTS`` so that DeepSeek, Mistral,
-            # xAI, etc. correctly resolve their own env vars.
-            compat_defaults = _OPENAI_COMPATIBLE_DEFAULTS.get(current_section_name_lower)
-            if (
-                "api_key" not in provider_specific_config
-                and "api_key_env_var" not in provider_specific_config
-                and (current_section_name_lower != provider_type_key or compat_defaults is not None)
-            ):
-                # Prefer the well-known env var for compatible providers,
-                # fall back to the generic {SECTION}_API_KEY convention.
-                if compat_defaults:
-                    conventional_env = compat_defaults["env_var"]
-                else:
-                    conventional_env = f"{current_section_name_lower.upper()}_API_KEY"
-                api_key = os.environ.get(conventional_env)
-                if api_key:
-                    provider_specific_config["api_key"] = api_key
-                    logger.debug(
-                        f"Loaded API key for '{current_section_name_lower}' from conventional env var '{conventional_env}'."
-                    )
-
-            # Auto-inject base_url for known OpenAI-compatible providers
-            # when not explicitly configured.  Without this, OpenAIProvider
-            # would send requests to the default OpenAI endpoint.
-            if compat_defaults and "base_url" not in provider_specific_config:
-                provider_specific_config["base_url"] = compat_defaults["base_url"]
+        # Auto-detect API key from conventional env var.
+        #
+        # Original condition only triggered when section name !=
+        # provider type key, but for providers like ``[providers.deepseek]``
+        # with no explicit ``type``, both equal "deepseek" - so the
+        # check was skipped and OpenAIProvider fell back to
+        # OPENAI_API_KEY which doesn't exist.
+        #
+        # Now also triggers for any section listed in
+        # ``_OPENAI_COMPATIBLE_DEFAULTS`` so that DeepSeek, Mistral,
+        # xAI, etc. correctly resolve their own env vars.
+        compat_defaults = _OPENAI_COMPATIBLE_DEFAULTS.get(current_section_name_lower)
+        if (
+            "api_key" not in provider_specific_config
+            and "api_key_env_var" not in provider_specific_config
+            and (current_section_name_lower != provider_type_key or compat_defaults is not None)
+        ):
+            # Prefer the well-known env var for compatible providers,
+            # fall back to the generic {SECTION}_API_KEY convention.
+            if compat_defaults:
+                conventional_env = compat_defaults["env_var"]
+            else:
+                conventional_env = f"{current_section_name_lower.upper()}_API_KEY"
+            api_key = os.environ.get(conventional_env)
+            if api_key:
+                provider_specific_config["api_key"] = api_key
                 logger.debug(
-                    f"Injected default base_url for '{current_section_name_lower}': "
-                    f"{compat_defaults['base_url']}"
+                    f"Loaded API key for '{current_section_name_lower}' from conventional env var '{conventional_env}'."
                 )
 
+        # Auto-inject base_url for known OpenAI-compatible providers
+        # when not explicitly configured.  Without this, OpenAIProvider
+        # would send requests to the default OpenAI endpoint.
+        if compat_defaults and "base_url" not in provider_specific_config:
+            provider_specific_config["base_url"] = compat_defaults["base_url"]
+            logger.debug(
+                f"Injected default base_url for '{current_section_name_lower}': "
+                f"{compat_defaults['base_url']}"
+            )
+
+        private_key = None
+        if api_key_resolver is not None and not provider_specific_config.get("api_key"):
             try:
-                provider_specific_config["_instance_name"] = current_section_name_lower
-                self._providers[current_section_name_lower] = provider_cls(
-                    provider_specific_config, log_raw_payloads=log_raw_payloads_global
+                private_key = api_key_resolver(
+                    current_section_name_lower, provider_type_key,
+                    MappingProxyType(provider_specific_config),
                 )
-                logger.debug(
-                    f"Provider instance '{current_section_name_lower}' (type: '{provider_type_key}') initialized."
-                )
-            except ImportError as e:
+            except Exception:
+                # Host resolvers may use vault clients whose errors contain sensitive data.
+                logger.warning("Private API key lookup failed for '%s'.", current_section_name_lower)
+            if private_key:
+                provider_specific_config["api_key"] = private_key
+
+        if provider_type_key in _OPENAI_COMPATIBLE_DEFAULTS and not provider_specific_config.get("api_key"):
+            logger.warning("No API key for compatible provider '%s'.", current_section_name_lower)
+            return False
+
+        try:
+            provider_specific_config["_instance_name"] = current_section_name_lower
+            self._providers[current_section_name_lower] = provider_cls(
+                provider_specific_config, log_raw_payloads=log_raw_payloads
+            )
+            logger.debug(
+                f"Provider instance '{current_section_name_lower}' (type: '{provider_type_key}') initialized."
+            )
+            return True
+        except ImportError:
+            logger.warning(
+                "Failed to init '%s': install the missing provider library with 'pip install llmcore[%s]'.",
+                current_section_name_lower, provider_type_key,
+            )
+        except Exception as e:
+            if private_key:
                 logger.warning(
-                    f"Failed to init '{current_section_name_lower}': Missing library. Install with 'pip install llmcore[{provider_type_key}]'. Error: {e}"
+                    "Could not initialize provider '%s' with its private credential.",
+                    current_section_name_lower,
                 )
-            except ConfigError as e:
-                # Expected error for missing API keys - log without traceback
+            elif isinstance(e, ConfigError):
                 logger.warning(f"Provider '{current_section_name_lower}' not configured: {e}")
-            except Exception as e:
-                # Unexpected error - log with traceback for debugging
+            else:
                 logger.error(
                     f"Failed to initialize provider '{current_section_name_lower}': {e}",
                     exc_info=True,
                 )
-
-        if not self._providers:
-            logger.warning("No provider instances were successfully loaded.")
+        return False
 
     def register_instance(
         self,
