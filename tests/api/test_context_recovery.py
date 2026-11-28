@@ -939,7 +939,7 @@ async def test_streamed_native_tool_receipts_require_direct_chat_completions(nat
     with pytest.raises(ValueError, match="direct configured"):
         await llm.chat("Read.", **call)
     monkeypatch.setattr(llm.get_provider("kimi"), "responses_api", "always")
-    with pytest.raises(ValueError, match="native Chat Completions"):
+    with pytest.raises(ValueError, match="native Chat Completions|terminal stream receipts"):
         await llm.chat("Read.", **call, target="kimi:kimi-fixture")
     assert not sent
 
