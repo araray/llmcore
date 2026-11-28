@@ -19,7 +19,7 @@ from llmcore.context import (
     history_handoff_digest,
 )
 from llmcore.exceptions import (
-    LLMCoreError, ProviderError, RequestScheduleError, SessionInputChanged, StreamCompletionUnconfirmed,
+    ConfigError, LLMCoreError, ProviderError, RequestScheduleError, SessionInputChanged, StreamCompletionUnconfirmed,
 )
 from llmcore.memory.manager import MemoryManager
 from llmcore.model_cards.schema import ModelCard
@@ -27,6 +27,10 @@ from llmcore.models import ChatSession, Message, Role, Tool
 from llmcore.routing.reservations import DestinationChanged, SpendError, SpendUnconfirmed
 from llmcore.sessions import SessionInputPin
 from llmcore.usage import ObservedToolResult
+
+
+OPENROUTER_MODEL = "z-ai/glm-5.3-flash"
+OPENROUTER_TARGET = f"openrouter:{OPENROUTER_MODEL}"
 
 
 def _tool_stream_choices(scenario):
@@ -67,6 +71,7 @@ async def native(tmp_path, monkeypatch, request):
     from llmcore.providers.deepseek_provider import DeepSeekProvider
     from llmcore.providers.kimi_provider import KimiProvider
     from llmcore.providers.manager import ProviderManager
+    from llmcore.providers.openrouter_provider import OpenRouterProvider
 
     class Requests(list):
         closed = []
@@ -172,6 +177,13 @@ async def native(tmp_path, monkeypatch, request):
                     "responses_api": "never",
                 }
             )
+        manager._providers["openrouter"] = OpenRouterProvider({
+            "api_key": "fixture",
+            "base_url": "https://offline.invalid/v1",
+            "default_model": OPENROUTER_MODEL,
+            "backend": "openai",
+            "provider_preferences": {"order": ["z-ai"], "zdr": True},
+        })
         manager._default_provider_name = "kimi"
 
     monkeypatch.setattr(socket, "getaddrinfo", no_network)
@@ -990,6 +1002,70 @@ async def test_only_a_canonical_400_can_supply_a_retry_receipt(native, status, c
     with pytest.raises(LLMCoreError) as failed:
         await llm.chat("Original.", target="kimi:kimi-fixture", context_recovery=ContextRecovery())
     assert not isinstance(failed.value, ContextRequestRejected)
+    assert len(sent) == 1
+
+
+async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(native):
+    llm, sent, failures = native
+    old = [Message(role="user", content="Earlier task."), Message(role="assistant", content="Old detail. " * 800)]
+    call = Message(role="assistant", content="")
+    call.tool_calls = [{"id": "inspection", "type": "function",
+                        "function": {"name": "read", "arguments": '{ "key": "value" }'}}]
+    result = Message(role="tool", content="Result from the one completed tool.", tool_call_id="inspection")
+    await llm._session_manager.save_session(ChatSession(id="gateway", messages=[
+        Message(role="system", content="Keep the authority."), *old, Message(role="user", content="Read."), call,
+    ]))
+    options = {"session_id": "gateway", "extra_messages": [result], "required_tool_result_ids": (result.id,),
+               "retain_tool_requests": True,
+               "tools": [Tool(name="read", description="Read a value.", parameters={"type": "object"})]}
+    failures.append((400, "context_length_exceeded"))
+    with pytest.raises(ContextRequestRejected) as rejection:
+        await llm.chat_with_usage("Continue.", target=OPENROUTER_TARGET, context_recovery=ContextRecovery(), **options)
+    proof = rejection.value.receipt
+    assert (proof.provider, proof.instance, proof.model) == ("openrouter", "openrouter", OPENROUTER_MODEL)
+    assert proof.input_bytes > 9_000 and proof.input_tokens > 1 and len(sent) == 1
+    retry = ContextRecovery(retry_after=proof)
+    with pytest.raises(ContextRetryRefused, match="did not shrink"):
+        await llm.chat_with_usage("Continue.", context_recovery=retry, **options)
+    assert len(sent) == 1 and len((await llm.get_session("gateway")).messages) == 5
+
+    handoff = HistoryHandoff(tuple(message.id for message in old), history_handoff_digest(old), "Previously settled.")
+    answer, usage = await llm.chat_with_usage("Continue.", context_recovery=retry, history_handoff=handoff, **options)
+    assert answer == "Done." and usage.configured_instance == "openrouter"
+    assert len(sent) == 2 and sent[0]["messages"][-3:] == sent[1]["messages"][-3:]
+    assert sent[1]["messages"][-3]["tool_calls"] == call.tool_calls
+    assert sent[1]["messages"][-2]["tool_call_id"] == "inspection"
+    for body in sent:
+        assert body["model"] == OPENROUTER_MODEL and body["stream"] is False
+        assert body["provider"] == {"order": ["z-ai"], "zdr": True, "allow_fallbacks": False}
+        assert body["transforms"] == []
+
+
+@pytest.mark.parametrize(
+    "status,code",
+    [(400, "other_code"), (307, ""), (429, "context_length_exceeded"), (200, "context_length_exceeded")],
+)
+async def test_openrouter_requires_a_definitive_rejection(native, status, code):
+    llm, sent, failures = native
+    failures.append((status, code))
+    with pytest.raises(LLMCoreError) as failed:
+        await llm.chat("Check.", target=OPENROUTER_TARGET, context_recovery=ContextRecovery())
+    assert not isinstance(failed.value, ContextRequestRejected)
+    assert len(sent) == 1
+
+
+async def test_openrouter_recovery_declines_fallbacks_and_uncertified_transports(native, monkeypatch):
+    llm, sent, _ = native
+    assert llm.preview_context_retry_target(OPENROUTER_TARGET).instance == "openrouter"
+    with pytest.raises(ConfigError, match="without gateway fallbacks"):
+        await llm.chat("Check.", target=OPENROUTER_TARGET, context_recovery=ContextRecovery(), models=["another/model"])
+    assert not sent
+    await llm.chat("Check.", target=OPENROUTER_TARGET, models=["another/model"])
+    assert sent[-1]["models"] == ["another/model"] and "allow_fallbacks" not in sent[-1]["provider"]
+
+    monkeypatch.setattr(llm.get_provider("openrouter"), "_transport", "httpx")
+    with pytest.raises(ConfigError, match="must support native Chat Completions"):
+        llm.preview_context_retry_target(OPENROUTER_TARGET)
     assert len(sent) == 1
 
 

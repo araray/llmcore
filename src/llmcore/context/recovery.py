@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
-from llmcore.exceptions import ContextLengthError
+from llmcore.exceptions import ConfigError, ContextLengthError
 from llmcore.models import Message
 from llmcore.tokens import EstimateCounter
+
+
+def supports_recovery_dispatch(adapter: Any) -> bool:
+    """Check the adapter implementation and its resolved transport."""
+    return (
+        getattr(adapter, "supports_native_context_recovery", True) is True
+        and "context_recovery" in inspect.signature(adapter.chat_completion).parameters
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +154,11 @@ class ContextRecoveryDispatch:
     reserved_tokens: int
     prepared_media: tuple[tuple[int, Message], ...] = ()
     prepared_sources: tuple[str, ...] = ()
+
+    def refuse_configuration(self, reason: str) -> NoReturn:
+        if self.policy.retry_after is not None:
+            raise ContextRetryRefused(reason)
+        raise ConfigError(reason)
 
     async def send(self, client: Any, messages: list[dict], params: dict) -> Any:
         from openai import APIStatusError

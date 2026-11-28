@@ -8,7 +8,9 @@ from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanage
 from dataclasses import replace
 from typing import Any, Protocol
 
-from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch, ContextRetryRefused
+from llmcore.context.recovery import (
+    ContextRecovery, ContextRecoveryDispatch, ContextRetryRefused, supports_recovery_dispatch,
+)
 from llmcore.exceptions import RequestScheduleError
 from llmcore.providers.base import adapter_name
 from llmcore.routing.observations import ObservationRequest
@@ -55,7 +57,7 @@ async def call_provider(
     """Hold the slot through the complete provider reply, including mapped errors."""
     method = provider.chat_completion
     if context_recovery is not None:
-        native = instance and "context_recovery" in inspect.signature(method).parameters
+        native = instance and supports_recovery_dispatch(provider)
         if native:
             media = tuple(
                 (index, message)

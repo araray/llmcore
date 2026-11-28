@@ -33,7 +33,13 @@ from typing import (
 from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
 from .context.guidance import prepend_request_guidance, validate_request_guidance
 from .context.history_handoff import HistoryHandoff, resolve_history_handoff
-from .context.recovery import ContextRecovery, ContextRequestRejected, ContextRetryRefused, verify_recovery_input
+from .context.recovery import (
+    ContextRecovery,
+    ContextRequestRejected,
+    ContextRetryRefused,
+    supports_recovery_dispatch,
+    verify_recovery_input,
+)
 from .context.tool_feedback import (
     TOOL_PROPOSAL_REJECTION,
     ToolProposalValidator,
@@ -2391,7 +2397,7 @@ class LLMCore:
         selected = self.preview_chat_target(target)
         provider = self._provider_manager.resolve_target(selected, autoprovision=False)
         if (
-            not selected.instance or "context_recovery" not in inspect.signature(provider.chat_completion).parameters
+            not selected.instance or not supports_recovery_dispatch(provider)
             or getattr(provider, "responses_api", None) == "always"
         ):
             raise ConfigError("The context recovery route must support native Chat Completions")

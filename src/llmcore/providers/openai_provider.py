@@ -82,6 +82,7 @@ except ImportError:
     tiktoken_available = False
     tiktoken = None  # type: ignore
 
+from ..context.recovery import ContextRequestRejected, ContextRetryRefused
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
@@ -1149,6 +1150,7 @@ class OpenAIProvider(BaseProvider):
                 prefer = True
             elif (profile := self._profile()) is not None and profile.search_route == "responses":
                 prefer = True  # xAI: search exists only on /responses
+        native_recovery = kwargs.pop("_context_recovery", None)
         supported = self.get_supported_parameters(model_name)
         unknown = [key for key in kwargs if key not in supported]
         if unknown:
@@ -1156,6 +1158,13 @@ class OpenAIProvider(BaseProvider):
             # parameter this provider does not know.
             raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
         attempts = 3 if self._adaptive_params else 1
+        if native_recovery is not None:
+            if stream or self._transport != "sdk" or self._use_responses(
+                model_name, self._apply_model_rules(model_name, kwargs.copy()), context, prefer,
+            ):
+                native_recovery.refuse_configuration("Context recovery requires buffered Chat Completions over the OpenAI SDK")
+            kwargs["_context_recovery"] = native_recovery
+            attempts = 1
         last_error: ProviderError | None = None
         for _attempt in range(attempts):
             call_kwargs = self._apply_model_rules(model_name, dict(kwargs))
@@ -1183,7 +1192,7 @@ class OpenAIProvider(BaseProvider):
                 raise
             except ProviderError as exc:
                 last_error = exc
-                if not self._learn_from_error(model_name, exc, call_kwargs, use_responses):
+                if native_recovery is not None or not self._learn_from_error(model_name, exc, call_kwargs, use_responses):
                     raise
         assert last_error is not None
         raise last_error
@@ -1603,6 +1612,7 @@ class OpenAIProvider(BaseProvider):
             raise ProviderError(self.get_name(), "Client not initialized.")
 
         model_name = model or self.default_model
+        native_recovery = kwargs.pop("_context_recovery", None)
         supported_params = self.get_supported_parameters(model_name)
         for key in kwargs:
             if key not in supported_params:
@@ -1677,9 +1687,12 @@ class OpenAIProvider(BaseProvider):
                 api_kwargs["extra_body"] = {**(api_kwargs.get("extra_body") or {}), **moved}
 
         try:
-            resp = await self._client.chat.completions.create(
-                model=model_name, messages=messages_payload, stream=stream, **api_kwargs
-            )  # type: ignore
+            if native_recovery is not None:
+                resp = await native_recovery.send(self._client, messages_payload, api_kwargs)
+            else:
+                resp = await self._client.chat.completions.create(
+                    model=model_name, messages=messages_payload, stream=stream, **api_kwargs
+                )  # type: ignore
             if stream:
 
                 async def stream_wrapper():
@@ -1714,6 +1727,8 @@ class OpenAIProvider(BaseProvider):
                     )
                 return response_dict
 
+        except (ContextRequestRejected, ContextRetryRefused):
+            raise
         except OpenAIAPIStatusError as e:
             status = e.status_code
             msg = str(e)

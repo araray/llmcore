@@ -54,6 +54,7 @@ try:
 except ImportError:
     openrouter_sdk = None  # type: ignore
 
+from ..context.recovery import ContextRecoveryDispatch
 from ..exceptions import ConfigError, ProviderError
 from ..models import ModelDetails, Tool
 from .base import ContextPayload
@@ -398,6 +399,10 @@ class OpenRouterProvider(OpenAIProvider):
     # Chat Completion (extends OpenAIProvider with OpenRouter features)
     # ------------------------------------------------------------------
 
+    @property
+    def supports_native_context_recovery(self) -> bool:
+        return self._backend == "openai" and self._transport == "sdk"
+
     async def chat_completion(
         self,
         context: ContextPayload,
@@ -405,6 +410,7 @@ class OpenRouterProvider(OpenAIProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Sends a chat completion request via OpenRouter.
@@ -431,6 +437,11 @@ class OpenRouterProvider(OpenAIProvider):
             Dict or async generator with OpenAI-normalized response.
         """
         kwargs = self._shape_request(model or self.default_model, kwargs)
+        if context_recovery is not None:
+            if stream or not self.supports_native_context_recovery:
+                context_recovery.refuse_configuration("OpenRouter context recovery requires buffered Chat Completions over the OpenAI SDK")
+            kwargs = self._recovery_request(model or self.default_model, kwargs, context_recovery)
+            kwargs["_context_recovery"] = context_recovery
         if self._backend == "sdk" and self._openrouter_client:
             return await self._chat_completion_sdk(
                 context, model, stream, tools, tool_choice, **kwargs
@@ -438,6 +449,30 @@ class OpenRouterProvider(OpenAIProvider):
         return await super().chat_completion(
             context, model, stream, tools, tool_choice, **kwargs
         )
+
+    @staticmethod
+    def _recovery_request(
+        model: str, kwargs: dict[str, Any], recovery: ContextRecoveryDispatch,
+    ) -> dict[str, Any]:
+        extra = kwargs.get("extra_body") or {}
+        if not isinstance(extra, dict) or {"messages", "tools", "response_format", "model", "stream"} & extra.keys():
+            recovery.refuse_configuration("OpenRouter context recovery requires an unmodified native request body")
+        options = {**extra, **kwargs}
+        preferences = options.get("provider") or {}
+        if (
+            model.startswith("openrouter/") or "@" in model or not isinstance(preferences, dict)
+            or any(options.get(key) for key in ("models", "route", "preset", "plugins", "transforms", "native_search"))
+        ):
+            recovery.refuse_configuration("OpenRouter context recovery requires one model without gateway fallbacks or transforms")
+        for key in ("only", "order"):
+            if key in preferences and (
+                not isinstance(preferences[key], (list, tuple)) or len(preferences[key]) > 1
+                or any(not isinstance(name, str) or not name for name in preferences[key])
+            ):
+                recovery.refuse_configuration("OpenRouter context recovery accepts at most one upstream provider")
+        return {
+            **kwargs, "provider": {**preferences, "allow_fallbacks": False}, "transforms": [],
+        }
 
     def _shape_request(self, model_name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         """OpenRouter-specific request shaping, shared by both backends.
