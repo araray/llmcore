@@ -1751,6 +1751,10 @@ class LLMCore:
                     "observe_tool_results": observe_tool_results,
                 },
             )
+        if spend_guard is None and isinstance(context_recovery, ContextRecovery) and not context_recovery.target:
+            if prior := context_recovery.retry_after:
+                target = Target(provider=prior.provider, instance=prior.instance, model=prior.model).spec()
+                model_name = prior.model
         keyed_tool_stream = bool(completion_key is not None and stream and tools)
         if validate_tool_proposal is not None and (not callable(validate_tool_proposal) or not retain_tool_requests or not tools):
             raise ValueError("Tool proposal validation requires an advertised, retained tool catalog")
@@ -1779,10 +1783,11 @@ class LLMCore:
             chat_session = await self._session_manager.load_or_create_session(
                 session_id, system_message, input_pin=session_input_pin,
             )
+        recorded_context_stream = stream and not guarded_stream and context_recovery is not None
         bound_recovery = context_recovery.target if isinstance(context_recovery, ContextRecovery) else None
         if context_recovery is not None:
-            if not isinstance(context_recovery, ContextRecovery) or stream or spend_guard is not None:
-                raise ValueError("Context recovery requires an unguarded non-streaming chat")
+            if not isinstance(context_recovery, ContextRecovery) or spend_guard is not None:
+                raise ValueError("Context recovery requires an unguarded chat")
             if bound_recovery:
                 if enable_rag or native_search:
                     raise ContextRetryRefused("A bound context recovery call requires caller-provided inputs")
@@ -1793,9 +1798,15 @@ class LLMCore:
                 if selected.spec() != bound_recovery:
                     raise ContextRetryRefused("The authorized context recovery route changed")
                 target, model_name = bound_recovery, selected.model
-            elif prior := context_recovery.retry_after:
-                target = Target(provider=prior.provider, instance=prior.instance, model=prior.model).spec()
-                model_name = prior.model
+            if recorded_context_stream:
+                if (
+                    not (completion_key and session_input_pin)
+                    or bound_recovery or context_recovery.image_limits or enable_rag or native_search
+                    or any(value is not None for value in (pool, lane, profile, complexity, routing))
+                ):
+                    raise ValueError("Recorded stream context recovery requires a saved stream on one direct text route")
+                if not self.can_record_context_stream(provider_name, target=target, model_name=model_name):
+                    raise ConfigError("The selected adapter cannot recover a recorded stream's context")
         if request_schedule is not None and stream and not guarded_stream:
             raise ValueError("Scheduled streaming requires a guarded completion")
         if spend_guard is not None:
@@ -1835,7 +1846,7 @@ class LLMCore:
                 active_provider = self._provider_manager.resolve_target(
                     routing_plan.chosen,
                     autoprovision=routing_settings.autoprovision and not (
-                        bound_recovery or guarded_stream or _guarded_pool_member
+                        bound_recovery or guarded_stream or _guarded_pool_member or recorded_context_stream
                     ),
                     cache=routing_settings.autoprovision_cache,
                 )
@@ -1861,6 +1872,11 @@ class LLMCore:
         chosen = routing_plan.chosen if routing_plan else None
         preferred = (chosen.instance or chosen.provider) if chosen else provider_name
         active_instance = self._provider_manager.configured_name(active_provider, preferred)
+        if recorded_context_stream and (
+            not stream_receipt or not active_instance
+            or getattr(active_provider, "supports_native_stream_context_recovery", False) is not True
+        ):
+            raise ConfigError("The selected adapter cannot recover a recorded stream's context")
         destination_revision = None
         if expected_destinations is not None:
             resolved = Target(provider=adapter_name(active_provider), instance=active_instance, model=actual_model)
@@ -2459,6 +2475,27 @@ class LLMCore:
         return (
             not self._uses_default_routing(self._routing_manager.settings)
             and self._can_seal_native_stream(self._provider_manager.get_provider(provider_name))
+        )
+
+    def can_record_context_stream(
+        self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,
+    ) -> bool:
+        """Check whether a configured text route can seal and recover saved streams."""
+        try:
+            if target is None:
+                if self._uses_default_routing(self._routing_manager.settings):
+                    return False
+                provider = self._provider_manager.get_provider(provider_name)
+            else:
+                selected = self.preview_chat_target(target)
+                if (provider_name and provider_name != selected.instance) or (model_name and model_name != selected.model):
+                    return False
+                provider = self._provider_manager.resolve_target(selected, autoprovision=False)
+        except (ConfigError, ValueError):
+            return False
+        return (
+            getattr(provider, "supports_native_stream_context_recovery", False) is True
+            and self._can_seal_native_stream(provider)
         )
 
     async def _resolve_routing(

@@ -160,13 +160,13 @@ class ContextRecoveryDispatch:
             raise ContextRetryRefused(reason)
         raise ConfigError(reason)
 
-    async def send(self, client: Any, messages: list[dict], params: dict) -> Any:
-        from openai import APIStatusError
-        from openai.types.chat import ChatCompletion
+    async def send(self, client: Any, messages: list[dict], params: dict, *, stream: bool = False) -> Any:
+        from openai import APIStatusError, AsyncStream
+        from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
         params = dict(params)
         extensions = params.pop("extra_body", {})
-        body = {**params, **extensions, "model": self.model, "messages": messages, "stream": False}
+        body = {**params, **extensions, "model": self.model, "messages": messages, "stream": stream}
         encoded = json.dumps(
             {key: body[key] for key in ("messages", "tools", "response_format") if key in body},
             ensure_ascii=False,
@@ -247,6 +247,8 @@ class ContextRecoveryDispatch:
                 cast_to=ChatCompletion,
                 body=body,
                 options={"follow_redirects": False},
+                stream=stream,
+                stream_cls=AsyncStream[ChatCompletionChunk] if stream else None,
             )
         except APIStatusError as exc:
             if exc.status_code == 400 and exc.code == "context_length_exceeded":

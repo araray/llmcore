@@ -403,6 +403,10 @@ class OpenRouterProvider(OpenAIProvider):
     def supports_native_context_recovery(self) -> bool:
         return self._backend == "openai" and self._transport == "sdk"
 
+    @property
+    def supports_native_stream_context_recovery(self) -> bool:
+        return self.supports_native_context_recovery
+
     async def chat_completion(
         self,
         context: ContextPayload,
@@ -438,8 +442,8 @@ class OpenRouterProvider(OpenAIProvider):
         """
         kwargs = self._shape_request(model or self.default_model, kwargs)
         if context_recovery is not None:
-            if stream or not self.supports_native_context_recovery:
-                context_recovery.refuse_configuration("OpenRouter context recovery requires buffered Chat Completions over the OpenAI SDK")
+            if not self.supports_native_context_recovery:
+                context_recovery.refuse_configuration("OpenRouter context recovery requires Chat Completions over the OpenAI SDK")
             kwargs = self._recovery_request(model or self.default_model, kwargs, context_recovery)
             kwargs["_context_recovery"] = context_recovery
         if self._backend == "sdk" and self._openrouter_client:

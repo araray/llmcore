@@ -127,6 +127,13 @@ async def native(tmp_path, monkeypatch, request):
                 receipt["id"] = 8
             if scenario != "no-usage":
                 chunks.append(receipt)
+            if scenario == "context-error-after-text":
+                chunks = [
+                    {**body, "choices": [text]},
+                    {**body, "choices": [], "error": {
+                        "code": "context_length_exceeded", "message": "Late gateway error",
+                    }},
+                ]
             frames = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
             headers = {"Content-Type": "text/event-stream"}
             if scenario in ("transport-failure", "waiting-for-tail"):
@@ -1005,8 +1012,11 @@ async def test_only_a_canonical_400_can_supply_a_retry_receipt(native, status, c
     assert len(sent) == 1
 
 
-async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(native):
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(native, stream):
     llm, sent, failures = native
+    if stream and not llm.can_record_context_stream(target=OPENROUTER_TARGET):
+        pytest.skip("requires the OpenRouter stream receipt adapter")
     old = [Message(role="user", content="Earlier task."), Message(role="assistant", content="Old detail. " * 800)]
     call = Message(role="assistant", content="")
     call.tool_calls = [{"id": "inspection", "type": "function",
@@ -1018,27 +1028,60 @@ async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(
     options = {"session_id": "gateway", "extra_messages": [result], "required_tool_result_ids": (result.id,),
                "retain_tool_requests": True,
                "tools": [Tool(name="read", description="Read a value.", parameters={"type": "object"})]}
+    pin = await llm.get_session_input_pin("gateway") if stream else None
+    completion = "d" * 32
+
+    async def send(**kwargs):
+        if pin is None:
+            return await llm.chat_with_usage("Continue.", **options, **kwargs)
+        parts = await llm.chat("Continue.", stream=True, session_input_pin=pin, completion_key=completion,
+                               **options, **kwargs)
+        text = "".join([part async for part in parts])
+        saved = await llm.get_saved_chat_completion(pin, completion)
+        assert saved.stream_finish_reason == "tool_calls" and saved.assistant.content == text
+        return text, saved.usage
+
     failures.append((400, "context_length_exceeded"))
     with pytest.raises(ContextRequestRejected) as rejection:
-        await llm.chat_with_usage("Continue.", target=OPENROUTER_TARGET, context_recovery=ContextRecovery(), **options)
+        await send(target=OPENROUTER_TARGET, context_recovery=ContextRecovery())
     proof = rejection.value.receipt
     assert (proof.provider, proof.instance, proof.model) == ("openrouter", "openrouter", OPENROUTER_MODEL)
     assert proof.input_bytes > 9_000 and proof.input_tokens > 1 and len(sent) == 1
     retry = ContextRecovery(retry_after=proof)
     with pytest.raises(ContextRetryRefused, match="did not shrink"):
-        await llm.chat_with_usage("Continue.", context_recovery=retry, **options)
+        await send(context_recovery=retry)
     assert len(sent) == 1 and len((await llm.get_session("gateway")).messages) == 5
+    if pin is not None:
+        assert await llm.get_saved_chat_completion(pin, completion) is None
 
     handoff = HistoryHandoff(tuple(message.id for message in old), history_handoff_digest(old), "Previously settled.")
-    answer, usage = await llm.chat_with_usage("Continue.", context_recovery=retry, history_handoff=handoff, **options)
-    assert answer == "Done." and usage.configured_instance == "openrouter"
+    answer, usage = await send(context_recovery=retry, history_handoff=handoff)
+    assert answer == ("Two reads." if stream else "Done.") and usage.configured_instance == "openrouter"
     assert len(sent) == 2 and sent[0]["messages"][-3:] == sent[1]["messages"][-3:]
     assert sent[1]["messages"][-3]["tool_calls"] == call.tool_calls
     assert sent[1]["messages"][-2]["tool_call_id"] == "inspection"
     for body in sent:
-        assert body["model"] == OPENROUTER_MODEL and body["stream"] is False
+        assert body["model"] == OPENROUTER_MODEL and body["stream"] is stream
         assert body["provider"] == {"order": ["z-ai"], "zdr": True, "allow_fallbacks": False}
         assert body["transforms"] == []
+
+
+@pytest.mark.parametrize("scenario", ["context-error-after-text", "transport-failure"])
+async def test_openrouter_partial_stream_cannot_authorize_a_context_retry(native, scenario):
+    llm, sent, _ = native
+    if not llm.can_record_context_stream(target=OPENROUTER_TARGET):
+        pytest.skip("requires the OpenRouter stream receipt adapter")
+    pin = await llm.get_session_input_pin("partial-gateway")
+    completion = "e" * 32
+    parts = await llm.chat(
+        scenario, stream=True, session_id=pin.session_id, target=OPENROUTER_TARGET, completion_key=completion,
+        session_input_pin=pin, context_recovery=ContextRecovery(),
+    )
+    assert await anext(parts) == "Saved stream."
+    with pytest.raises(LLMCoreError) as failure:
+        await anext(parts)
+    assert not isinstance(failure.value, ContextRequestRejected) and len(sent) == 1
+    assert await llm.get_saved_chat_completion(pin, completion) is None
 
 
 @pytest.mark.parametrize(
@@ -1057,6 +1100,8 @@ async def test_openrouter_requires_a_definitive_rejection(native, status, code):
 async def test_openrouter_recovery_declines_fallbacks_and_uncertified_transports(native, monkeypatch):
     llm, sent, _ = native
     assert llm.preview_context_retry_target(OPENROUTER_TARGET).instance == "openrouter"
+    with pytest.raises(ValueError, match="requires a saved stream"):
+        await llm.chat("Check.", target=OPENROUTER_TARGET, stream=True, context_recovery=ContextRecovery())
     with pytest.raises(ConfigError, match="without gateway fallbacks"):
         await llm.chat("Check.", target=OPENROUTER_TARGET, context_recovery=ContextRecovery(), models=["another/model"])
     assert not sent

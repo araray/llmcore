@@ -1159,10 +1159,10 @@ class OpenAIProvider(BaseProvider):
             raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
         attempts = 3 if self._adaptive_params else 1
         if native_recovery is not None:
-            if stream or self._transport != "sdk" or self._use_responses(
+            if self._transport != "sdk" or self._use_responses(
                 model_name, self._apply_model_rules(model_name, kwargs.copy()), context, prefer,
             ):
-                native_recovery.refuse_configuration("Context recovery requires buffered Chat Completions over the OpenAI SDK")
+                native_recovery.refuse_configuration("Context recovery requires Chat Completions over the OpenAI SDK")
             kwargs["_context_recovery"] = native_recovery
             attempts = 1
         last_error: ProviderError | None = None
@@ -1688,7 +1688,7 @@ class OpenAIProvider(BaseProvider):
 
         try:
             if native_recovery is not None:
-                resp = await native_recovery.send(self._client, messages_payload, api_kwargs)
+                resp = await native_recovery.send(self._client, messages_payload, api_kwargs, stream=stream)
             else:
                 resp = await self._client.chat.completions.create(
                     model=model_name, messages=messages_payload, stream=stream, **api_kwargs
