@@ -600,6 +600,40 @@ async def test_stream_attempt_only_finishes_when_consumed(fake_llm, monkeypatch,
     assert final.chunks == (1 if close_early else 2)
     assert final.completion_tokens == (None if close_early else 5)
 
+
+def test_stream_activity_reports_cumulative_payload_counts_and_flushes_before_finish(monkeypatch):
+    from llmcore.routing import observations
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    now = 100
+    monkeypatch.setattr(observations.time, "monotonic_ns", lambda: now)
+    published = []
+    policy = AttemptContextPolicy(b"x" * 32, capture_manifest=False, stream_activity_observer=published.append)
+    request = observations.ObservationRequest(published.append, None, policy)
+    attempt = request.begin("fixture", "fixture", "model", streaming=True)
+    with attempt.consume_stream():
+        attempt.observe_chunk({"choices": [{"delta": {"reasoning_details": [{"text": "private thought"}]}}]})
+        assert published[-1].reasoning_chunks == 1 and published[-1].latest_payload == "reasoning"
+        for _ in range(25):
+            attempt.observe_chunk({"choices": [{"delta": {"reasoning": "private continuation"}}]})
+        assert published[-1].chunks == 1
+        now += 1_000_000_000
+        attempt.observe_chunk({"choices": [{"delta": {"reasoning": "more reasoning"}}]})
+        assert published[-1].chunks == 27
+        attempt.observe_chunk({"choices": [{"delta": {"content": "private text"}}]})
+        assert published[-1].text_chunks == 1 and published[-1].latest_payload == "text"
+        attempt.observe_chunk({"choices": [{"delta": {"tool_calls": [{"function": {"arguments": "private args"}}]}}]})
+        assert published[-1].tool_call_chunks == 1 and published[-1].latest_payload == "tool_call"
+        attempt.observe_chunk({"choices": [{"delta": {"replay_reasoning_content": "private repeat"}}],
+                               "usage": {"completion_tokens": 37}})
+    sample, finished = published[-2:]
+    assert (sample.chunks, sample.reasoning_chunks, sample.text_chunks, sample.tool_call_chunks, sample.usage_chunks) == (
+        30, 27, 1, 1, 1,
+    )
+    assert sample.latest_payload == "tool_call" and sample.attempt_id == finished.attempt_id
+    assert finished.phase == "finished" and finished.chunks == sample.chunks
+    assert "private" not in repr(published)
+
 async def test_saved_answer_retains_its_configured_service(fake_llm, monkeypatch):
     llm, _ = fake_llm
     second = FakeProvider()

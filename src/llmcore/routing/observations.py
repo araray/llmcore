@@ -71,6 +71,24 @@ class AttemptObservation:
 AttemptObserver = Callable[[AttemptObservation], bool | None]
 
 
+@dataclass(frozen=True, slots=True)
+class StreamActivity:
+    """Counts from normalized adapter chunks, before any host text rendering."""
+
+    request_id: str
+    attempt_id: str
+    chunks: int
+    reasoning_chunks: int
+    text_chunks: int
+    tool_call_chunks: int
+    usage_chunks: int
+    latest_payload: Literal["reasoning", "text", "tool_call"] | None
+
+
+StreamActivityObserver = Callable[[StreamActivity], None]
+_STREAM_ACTIVITY_INTERVAL_NS = 1_000_000_000
+
+
 def _label(value):
     # These are configured route identifiers, not URLs or arbitrary provider text.
     if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}", value) and "://" not in value:
@@ -146,6 +164,11 @@ class ResolvedObservation:
         self.reported_model = None
         self.prompt_tokens = self.completion_tokens = self.cached_prompt_tokens = None
         self.http_capture: HttpCapture | None = None
+        self._stream_observer = getattr(request.context_policy, "stream_activity_observer", None) if streaming else None
+        if self._stream_observer is not None:
+            self._stream_counts = {"reasoning_chunks": 0, "text_chunks": 0, "tool_call_chunks": 0, "usage_chunks": 0}
+            self._latest_payload = None
+            self._last_activity_count = self._next_activity_ns = 0
 
     def emit(self, phase, **fields):
         self.request.publish(phase, self, **fields)
@@ -216,6 +239,8 @@ class ResolvedObservation:
         }
 
     def finish(self, outcome: Outcome, error: BaseException | None = None):
+        if self._stream_observer is not None:
+            self._publish_stream_activity()
         if isinstance(error, SpendUnconfirmed):
             error = error.provider_error
         status = error.status_code if isinstance(error, ProviderError) else None
@@ -229,6 +254,47 @@ class ResolvedObservation:
     def observe_chunk(self, chunk):
         self.chunks += 1
         self.received(chunk)
+        if self._stream_observer is not None:
+            first_payload = isinstance(chunk, dict) and self._count_stream_payload(chunk)
+            now = time.monotonic_ns()
+            if first_payload or now >= self._next_activity_ns:
+                self._next_activity_ns = now + _STREAM_ACTIVITY_INTERVAL_NS
+                self._publish_stream_activity()
+
+    def _count_stream_payload(self, chunk):
+        reasoning = text = tools = False
+        choices = chunk.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                delta = choice.get("delta") if isinstance(choice, dict) else None
+                if isinstance(delta, dict):
+                    reasoning |= any(isinstance(delta.get(key), str) and bool(delta[key])
+                                     for key in ("reasoning", "reasoning_content"))
+                    reasoning |= isinstance(delta.get("reasoning_details"), list) and bool(delta["reasoning_details"])
+                    text |= isinstance(delta.get("content"), str) and bool(delta["content"])
+                    tools |= isinstance(delta.get("tool_calls"), list) and bool(delta["tool_calls"])
+        first_payload = False
+        for kind, present in (("reasoning", reasoning), ("text", text), ("tool_call", tools)):
+            if present:
+                key = f"{kind}_chunks"
+                first_payload |= self._stream_counts[key] == 0
+                self._stream_counts[key] += 1
+                self._latest_payload = kind
+        self._stream_counts["usage_chunks"] += int(isinstance(chunk.get("usage"), dict) and bool(chunk["usage"]))
+        return first_payload
+
+    def _publish_stream_activity(self):
+        if self.chunks == self._last_activity_count:
+            return
+        self._last_activity_count = self.chunks
+        activity = StreamActivity(self.request.id, self.id, self.chunks, latest_payload=self._latest_payload,
+                                  **self._stream_counts)
+        try:
+            result = self._stream_observer(activity)
+            if inspect.iscoroutine(result):
+                result.close()
+        except (Exception, asyncio.CancelledError):
+            pass  # This optional sink cannot affect stream consumption.
 
     @contextmanager
     def consume_stream(self) -> Iterator[None]:
