@@ -90,6 +90,7 @@ from .search.models import (
     WebSearchResult,
 )
 from .sessions.completion import (
+    TRUNCATED_NATIVE_TOOL_STREAM,
     SavedChatCompletion,
     NativeStreamEvidence,
     pooled_spend_attempt,
@@ -1394,6 +1395,7 @@ class LLMCore:
         attempt_context: AttemptContextPolicy | None = None,
         retain_tool_requests: bool = False,
         validate_tool_proposal: ToolProposalValidator | None = None,
+        accept_truncated_tool_stream: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
         require_inline_images: bool = False,
         history_handoff: HistoryHandoff | None = None,
@@ -1635,6 +1637,8 @@ class LLMCore:
             completion_key: Save a verified completion with this attempt on buffered chats
                 or on a supported native stream with a confirmed terminal frame.
                 A guarded pool records the serving member's separate reservation ID.
+            accept_truncated_tool_stream: In a pinned unguarded tool stream, save text and
+                discard tool fragments after a verified output-limit ending and clean drain.
             observe_tool_results: Fingerprint requested tool-result message IDs actually sent
                 in a pinned guarded stream. Read the evidence from the saved completion.
             context_recovery: Opt in to a native context rejection receipt.
@@ -1727,6 +1731,10 @@ class LLMCore:
             ):
                 raise SpendError("Destination binding requires an explicit guarded target or pool and revision map")
             expected_destinations = dict(expected_destinations)
+        if type(accept_truncated_tool_stream) is not bool or (accept_truncated_tool_stream and not (
+            stream and tools and completion_key and session_input_pin is not None and spend_guard is None
+        )):
+            raise ValueError("Truncated tool recovery requires an unguarded, pinned native tool stream")
         if spend_guard is not None and pool is not None:
             if not isinstance(pool, str) or not pool or any(value is not None for value in (
                 target, provider_name, model_name, lane, profile, complexity, effort, routing, context_recovery,
@@ -2182,6 +2190,7 @@ class LLMCore:
                     "completion": stream_completion,
                     "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
                     "validate_tool_proposal": validate_tool_proposal,
+                    "accept_truncated_tool_stream": accept_truncated_tool_stream,
                 } if stream_completion else {}),
             )
         else:
@@ -3111,6 +3120,7 @@ class LLMCore:
         allow_stream_tools: bool = False,
         validate_tool_proposal: ToolProposalValidator | None = None,
         guarded: bool = False,
+        accept_truncated_tool_stream: bool = False,
         destination_revision: str | None = None,
         tool_result_capture: NativeToolResultCapture | None = None,
         pool_member: _GuardedPoolMember | None = None,
@@ -3160,7 +3170,11 @@ class LLMCore:
                             full_response += text_delta
                             yield text_delta
                 if evidence is not None:
-                    finish_reason, tool_calls = evidence.require_terminal(validate_tool_proposal)
+                    finish_reason, tool_calls = evidence.require_terminal(
+                        validate_tool_proposal, accept_truncated_tools=accept_truncated_tool_stream,
+                    )
+                    if evidence.truncated_tools:
+                        replay_metadata = {}
                 if guarded and stream_usage is None:
                     raise SpendUnconfirmed("Guarded stream returned without confirmed provider usage")
                 if tool_result_capture is not None:
@@ -3195,6 +3209,7 @@ class LLMCore:
                     "total_tokens": context_details.total_tokens,
                 }
                 assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
+                assistant_metadata.pop(TRUNCATED_NATIVE_TOOL_STREAM, None)
                 if context_details.rag_used:
                     assistant_metadata["rag_used"] = True
                     if context_details.rag_documents_retrieved:
@@ -3216,6 +3231,8 @@ class LLMCore:
                 assistant = session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
                 if evidence and evidence.tool_rejection:
                     assistant.metadata[TOOL_PROPOSAL_REJECTION] = evidence.tool_rejection
+                if evidence and evidence.truncated_tools:
+                    assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] = True
                 if tool_calls:
                     assistant.tool_calls = tool_calls
                 if do_save:

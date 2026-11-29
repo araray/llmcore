@@ -782,6 +782,60 @@ async def test_stream_saves_terminal_provider_usage_only_after_drain(fake_llm, m
     assert PROVIDER_USAGE_METADATA not in metadata
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("termination", ["length", "opt-out", "duplicate-id", "late-reasoning", "disconnect", "missing"])
+async def test_saved_capped_tool_stream_keeps_text_but_discards_the_proposal(fake_llm, monkeypatch, termination):
+    from uuid import uuid4
+
+    from llmcore.exceptions import StreamCompletionUnconfirmed
+    from llmcore.sessions.completion import TRUNCATED_NATIVE_TOOL_STREAM
+
+    llm, fake = fake_llm
+    monkeypatch.setattr(fake, "supports_stream_completion_receipts", True, raising=False)
+    monkeypatch.setattr(fake, "assistant_replay_metadata", lambda _: {"reasoning_details": "opaque fixture"})
+    secret_fragment = '{"path":"private-fixture'
+    tool = Tool(name="read_file", description="Read a file", parameters={"type": "object"})
+
+    async def reply(**kwargs):
+        async def frames():
+            yield {"content": "Partial explanation", "choices": [{"delta": {"content": "Partial explanation"}}]}
+            fragment = {"index": 0, "id": "one", "function": {"name": "read_file", "arguments": secret_fragment}}
+            fragments = [fragment, {**fragment, "index": 1}] if termination == "duplicate-id" else [fragment]
+            yield {"choices": [{"delta": {"tool_calls": fragments}}]}
+            if termination != "missing":
+                yield {"choices": [{"delta": {}, "finish_reason": "length"}]}
+            if termination == "late-reasoning":
+                yield {"choices": [{"delta": {"reasoning": "late"}}]}
+            if termination == "disconnect":
+                raise ConnectionError("fixture lost transport during drain")
+            yield {"usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}}
+
+        return frames()
+
+    monkeypatch.setattr(fake, "chat_completion", reply)
+    pin = await llm.get_session_input_pin("cap")
+    key = uuid4().hex
+    stream = await llm.chat(
+        "inspect", session_id="cap", stream=True, tools=[tool], retain_tool_requests=True,
+        completion_key=key, session_input_pin=pin, accept_truncated_tool_stream=termination != "opt-out",
+        validate_tool_proposal=lambda _: pytest.fail("A cutoff proposal must never reach tool preflight"),
+    )
+    if termination != "length":
+        expected = ConnectionError if termination == "disconnect" else StreamCompletionUnconfirmed
+        with pytest.raises(expected):
+            _ = [part async for part in stream]
+        assert await llm.get_session_input_pin("cap") == pin
+        assert await llm.get_saved_chat_completion(pin, key) is None
+        return
+    assert [part async for part in stream] == ["Partial explanation"]
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.stream_finish_reason == "length" and saved.assistant.tool_calls is None
+    assert saved.assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] is True
+    assert saved.usage.completion_tokens == 5
+    assert "reasoning_details" not in saved.assistant.metadata
+    assert secret_fragment not in (await llm.get_session("cap")).model_dump_json()
+
+
 def test_observation_composes_anthropic_events_and_omits_unknown_cost_currency():
     from llmcore.sessions.usage_observation import StreamUsageObservation
 

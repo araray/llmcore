@@ -17,6 +17,7 @@ from ..usage import ChatUsage, ObservedToolResult
 from .input_pin import SessionInputPin, session_digest
 
 _METADATA_KEY = "llmcore_saved_completion"
+TRUNCATED_NATIVE_TOOL_STREAM = "llmcore_truncated_native_tool_stream"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +78,7 @@ class NativeStreamEvidence:
         self.response_id: str | None = None
         self.invalid = False
         self.tool_rejection: str | None = None
+        self.truncated_tools = False
 
     def observe(self, chunk: dict, text: str, *, reported_usage: bool = False) -> bool:
         """Return true at a recognized terminal frame."""
@@ -113,6 +115,8 @@ class NativeStreamEvidence:
                 self.invalid = True
         reason = choice.get("finish_reason")
         if reason is None:
+            if self.finish_reason is not None and any(value for key, value in delta.items() if key != "role"):
+                self.invalid = True
             return False
         if self.finish_reason is not None:
             if reported_usage and self._usage_trailer(delta, text, reason, ident, model):
@@ -159,11 +163,17 @@ class NativeStreamEvidence:
 
     def require_terminal(
         self, validate: ToolProposalValidator | None = None, *, allow_rejection: bool = False,
+        accept_truncated_tools: bool = False,
     ) -> tuple[str, list[dict] | None]:
         reason = self.finish_reason
         if not self.invalid and reason is not None:
             if reason in ("stop", "length") and not self._calls:
                 return reason, None
+            if reason == "length" and accept_truncated_tools and sorted(self._calls) == list(range(len(self._calls))):
+                identifiers = [call.call_id for call in self._calls.values() if call.call_id is not None]
+                if len(identifiers) == len(set(identifiers)):
+                    self.truncated_tools = True
+                    return reason, None
             if reason == "tool_calls" and sorted(self._calls) == list(range(len(self._calls))):
                 calls = [
                     {"id": call.call_id, "type": "function",
@@ -253,6 +263,9 @@ def read_completion(
             )
             and (marker.get("stream_finish_reason") is None
                  or (marker.get("stream_finish_reason") == "tool_calls") == bool(assistant.tool_calls or rejection))
+            and (TRUNCATED_NATIVE_TOOL_STREAM not in metadata or (
+                metadata[TRUNCATED_NATIVE_TOOL_STREAM] is True and marker.get("stream_finish_reason") == "length"
+            ))
             and tool_results is not None
             and (destination is None or isinstance(destination, str) and re.fullmatch(r"[0-9a-f]{64}", destination))
             and marker.get("output_digest") == _output_digest(session)
