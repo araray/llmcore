@@ -114,15 +114,15 @@ class NativeStreamEvidence:
             if self.finish_reason is not None or not self._append_calls(fragments):
                 self.invalid = True
         reason = choice.get("finish_reason")
-        if reason is None:
-            if self.finish_reason is not None and any(value for key, value in delta.items() if key != "role"):
-                self.invalid = True
-            return False
         if self.finish_reason is not None:
+            if reason is None and not any(value for key, value in delta.items() if key != "role"):
+                return False
             if reported_usage and self._usage_trailer(delta, text, reason, ident, model):
                 self._usage_trailer_seen = True
             else:
                 self.invalid = True
+            return False
+        if reason is None:
             return False
         if reason not in ("stop", "length", "tool_calls"):
             self.invalid = True
@@ -133,15 +133,15 @@ class NativeStreamEvidence:
         return True
 
     def _usage_trailer(self, delta, text, reason, ident, model):
-        # OpenRouter can echo its finish reason on a distinct usage trailer.
-        # No new assistant data or terminal meaning is accepted at this boundary.
+        # OpenRouter can repeat its finish reason. Its adapter can also copy
+        # the terminal replay metadata to an otherwise choice-less usage frame.
         replay = (
             delta.get("replay_reasoning_content"), delta.get("replay_reasoning_details"),
         )
         return (
             self._terminal is not None and not self._usage_trailer_seen
             and isinstance(ident, str) and bool(ident) and isinstance(model, str) and bool(model)
-            and reason == self.finish_reason and (ident, model, *replay) == self._terminal
+            and reason in (None, self.finish_reason) and (ident, model, *replay) == self._terminal
             and not text and not any(
                 value for key, value in delta.items()
                 if key not in ("role", "replay_reasoning_content", "replay_reasoning_details")

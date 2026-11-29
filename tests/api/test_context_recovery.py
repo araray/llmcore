@@ -386,7 +386,8 @@ async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, 
     "usage", "strict-provider", "no-usage", "changed-id", "changed-model", "changed-finish",
     "new-text", "new-tool-fragment", "new-reasoning", "changed-replay", "repeated-trailer",
 ])
-def test_openrouter_usage_trailer_can_repeat_only_the_verified_terminal(scenario):
+@pytest.mark.parametrize("finish_echo", [True, False], ids=["finish-echo", "replay-only"])
+def test_openrouter_usage_trailer_can_repeat_only_the_verified_terminal(scenario, finish_echo):
     from llmcore.sessions.completion import NativeStreamEvidence
 
     evidence = NativeStreamEvidence(allow_tools=True, allow_usage_trailer=scenario != "strict-provider")
@@ -407,9 +408,10 @@ def test_openrouter_usage_trailer_can_repeat_only_the_verified_terminal(scenario
     if scenario == "new-reasoning":
         trailer_delta["reasoning_content"] = "late"
     if scenario == "changed-replay":
-        trailer_delta["replay_reasoning_details"] = []
+        trailer_delta["replay_reasoning_details"] = [{"type": "reasoning.encrypted", "data": "different"}]
+    reason = "tool_calls" if finish_echo else None
     trailer = {**envelope, "choices": [{
-        "delta": trailer_delta, "finish_reason": "stop" if scenario == "changed-finish" else "tool_calls",
+        "delta": trailer_delta, "finish_reason": "stop" if scenario == "changed-finish" else reason,
     }]}
     assert not evidence.observe(trailer, trailer_delta.get("content", ""), reported_usage=scenario != "no-usage")
     if scenario == "repeated-trailer":
