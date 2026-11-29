@@ -198,6 +198,7 @@ class DeepSeekProvider(BaseProvider):
     """
 
     supports_stream_completion_receipts = True
+    supports_usage_trailer_replay = True
     supports_guarded_chat_stream = True
     supports_guarded_context_recovery = True
 
@@ -782,6 +783,7 @@ class DeepSeekProvider(BaseProvider):
                         client, messages_payload, api_kwargs, output_key="max_tokens",
                         chunks=self._stream_chunks, extract_text=self.extract_delta_content,
                         map_error=self._map_error, context_recovery=context_recovery,
+                        allow_usage_trailer=self.supports_usage_trailer_replay,
                     )
                 with http_scope(http_capture):
                     resp = await guarded_attempt.create(

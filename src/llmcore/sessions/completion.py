@@ -133,8 +133,8 @@ class NativeStreamEvidence:
         return True
 
     def _usage_trailer(self, delta, text, reason, ident, model):
-        # OpenRouter can repeat its finish reason. Its adapter can also copy
-        # the terminal replay metadata to an otherwise choice-less usage frame.
+        # Some adapters copy terminal replay metadata to a choice-less usage
+        # frame. OpenRouter can also echo the finish reason.
         replay = (
             delta.get("replay_reasoning_content"), delta.get("replay_reasoning_details"),
         )

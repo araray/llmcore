@@ -126,6 +126,10 @@ async def native(tmp_path, monkeypatch, request):
                 receipt["id"] = "other-reply"
             if scenario == "bad-id":
                 receipt["id"] = 8
+            if scenario == "changed-replay-trailer":
+                receipt["choices"] = [
+                    {"index": 0, "delta": {"replay_reasoning_content": "Changed replay state."}, "finish_reason": None},
+                ]
             if scenario != "no-usage":
                 chunks.append(receipt)
             if scenario == "context-error-after-text":
@@ -723,7 +727,7 @@ async def test_scheduled_guarded_stream_owns_route_until_cleanup(native, priced_
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
-@pytest.mark.parametrize("scenario", ["complete", "tool-json", "no-usage", "rejected-tool-json"])
+@pytest.mark.parametrize("scenario", ["complete", "tool-json", "no-usage", "rejected-tool-json", "changed-replay-trailer"])
 async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(native, priced_guard, provider, scenario):
     llm, sent, _ = native
     pin = await llm.get_session_input_pin("guarded-native-tools")
@@ -1027,7 +1031,9 @@ async def test_native_tool_stream_retains_order_bytes_and_reasoning_for_dependen
     assert [msg["tool_call_id"] for msg in sent[-1]["messages"] if msg["role"] == "tool"] == ["first", "second"]
 
 
-@pytest.mark.parametrize("scenario", ["tool-conflict", "tool-collision", "tool-sparse", "tool-json", "tool-cap", "tool-after"])
+@pytest.mark.parametrize("scenario", [
+    "tool-conflict", "tool-collision", "tool-sparse", "tool-json", "tool-cap", "tool-after", "changed-replay-trailer",
+])
 async def test_ambiguous_native_stream_never_saves_call_fragments(native, scenario):
     llm, sent, _ = native
     key = "8" * 32

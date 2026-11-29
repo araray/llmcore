@@ -310,6 +310,7 @@ class GuardedAttempt:
         extract_text: Callable[[dict[str, Any]], str],
         map_error: Callable[[Exception, str], Exception],
         context_recovery: ContextRecoveryDispatch | None = None,
+        allow_usage_trailer: bool = False,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Open on first pull and settle only after the verified usage trailer drains."""
         stream_options = params.get("stream_options", {"include_usage": True})
@@ -335,7 +336,7 @@ class GuardedAttempt:
             from openai.types.chat import ChatCompletionChunk
 
             send = self._sdk_sender(client)
-            evidence = NativeStreamEvidence(allow_tools=tools)
+            evidence = NativeStreamEvidence(allow_tools=tools, allow_usage_trailer=allow_usage_trailer)
             usage = None
             attempt = await self._admit()
             responded = False
@@ -358,11 +359,12 @@ class GuardedAttempt:
                             or chunk.get("model") != self.quote.model
                         ):
                             raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
-                        evidence.observe(chunk, extract_text(chunk))
+                        counts = reported_token_counts(chunk) if "usage" in chunk else None
+                        evidence.observe(chunk, extract_text(chunk), reported_usage=counts is not None)
                         if evidence.invalid:
                             raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
                         if "usage" in chunk:
-                            usage = reported_token_counts(chunk)
+                            usage = counts
                             if usage is None or not evidence.finish_reason:
                                 raise SpendUnconfirmed("Stream did not supply a valid terminal usage receipt")
                         yield chunk

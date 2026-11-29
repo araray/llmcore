@@ -274,6 +274,7 @@ class KimiProvider(BaseProvider):
     #: Parameters a model refused ("only X is allowed"), learned per model.
     _REJECTED_PARAMS: dict[str, set[str]] = {}
     supports_stream_completion_receipts = True
+    supports_usage_trailer_replay = True
     supports_guarded_chat_stream = True
     supports_guarded_context_recovery = True
 
@@ -938,6 +939,7 @@ class KimiProvider(BaseProvider):
                                 self._client, messages_payload, api_kwargs, output_key="max_completion_tokens",
                                 chunks=self._stream_chunks, extract_text=self.extract_delta_content,
                                 map_error=self._map_error, context_recovery=context_recovery,
+                                allow_usage_trailer=self.supports_usage_trailer_replay,
                             )
                         resp = await guarded_attempt.create(
                             self._client, messages_payload, api_kwargs,
