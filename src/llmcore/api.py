@@ -3907,6 +3907,7 @@ class LLMCore:
         rag_metadata_filter: dict[str, Any] | None = None,
         prompt_template_values: dict[str, str] | None = None,
         local_only: bool = False,
+        guarded_input_limit: int | None = None,
         tools: list[Tool] | None = None,
         extra_messages: list[Message] | None = None,
         history_handoff: HistoryHandoff | None = None,
@@ -3937,6 +3938,9 @@ class LLMCore:
             local_only: Use the adapter's cached/configured context limit and local
                 estimates. Skip model discovery, provider tokenizers and retrieval.
                 Include preparation evidence and the resolved configured instance.
+            guarded_input_limit: Use this positive SpendQuote input limit as the
+                total window for local preparation, as guarded chat does.
+                Requires local_only=True.
             tools: Tool schemas to reserve space for
             extra_messages: Already assembled messages before the draft user query
             history_handoff: Optional replacement of a verified stored history prefix
@@ -3953,13 +3957,19 @@ class LLMCore:
         """
         if local_only and enable_rag:
             raise ValueError("Local context preview cannot run RAG retrieval")
+        if guarded_input_limit is not None and (
+            not local_only or type(guarded_input_limit) is not int or guarded_input_limit <= 0
+        ):
+            raise ValueError("A guarded input limit requires local_only=True and a positive integer")
 
         active_provider = self._provider_manager.get_provider(provider_name)
         actual_model = model_name or active_provider.default_model
         instance = self._provider_manager.configured_name(active_provider, provider_name)
         preparation_options: dict[str, Any] = {}
         if local_only:
-            limit = active_provider.get_max_context_length(actual_model)
+            limit = guarded_input_limit
+            if limit is None:
+                limit = active_provider.get_max_context_length(actual_model)
             if type(limit) is not int or limit <= 0:
                 raise ConfigError("Local context preview requires a positive model context limit")
             preparation_options.update(local_context_limit=limit, observe_preparation=True)

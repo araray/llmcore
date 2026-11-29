@@ -19,7 +19,8 @@ from llmcore.context import (
     history_handoff_digest,
 )
 from llmcore.exceptions import (
-    ConfigError, LLMCoreError, ProviderError, RequestScheduleError, SessionInputChanged, StreamCompletionUnconfirmed,
+    ConfigError, LLMCoreError, ProviderError, RequestScheduleError, RequiredContextOverflow,
+    SessionInputChanged, StreamCompletionUnconfirmed,
 )
 from llmcore.memory.manager import MemoryManager
 from llmcore.model_cards.schema import ModelCard
@@ -277,6 +278,72 @@ async def test_local_preview_matches_prepared_chat_without_provider_io(native, m
     assert planned == [(message["role"], message["content"]) for message in sent[0]["messages"]]
     assert sent[0]["messages"][-2]["tool_call_id"] == "read-1"
     assert sent[0]["messages"][-1]["content"].endswith("Draft request")
+
+
+async def test_guarded_preview_matches_smaller_fallback_sdk_input(native, priced_guard, monkeypatch):
+    core, sent, failures = native
+    original_card = core.get_chat_model_card
+
+    def card(provider, model):
+        result = original_card(provider, model)
+        if provider.get_name() == "deepseek":
+            result.context.max_input_tokens = 2048
+        return result
+
+    monkeypatch.setattr(core, "get_chat_model_card", card)
+    session = ChatSession(id="guarded-preview")
+    old = "Earlier history" + " record" * 3200
+    session.add_message(old, Role.USER)
+    session.add_message("Earlier answer.", Role.ASSISTANT)
+    session.add_message("Recent input.", Role.USER)
+    session.add_message("Recent answer.", Role.ASSISTANT)
+    await core._session_manager.save_session(session)
+    pin = await core.get_session_input_pin(session.id)
+    draft = "Compare the fallback input."
+    common = {"session_id": session.id, "system_message": "Shared system authority.",
+              "request_guidance": "Repository guidance."}
+    offers = core.preview_guarded_pool("proof", guarded_output_tokens=priced_guard.output_limit, stream=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A preview using a quote read the adapter window")
+
+    previews = []
+    with monkeypatch.context() as isolated:
+        for _, quote in offers:
+            adapter = core.get_provider(quote.configured_instance)
+            isolated.setattr(adapter, "get_max_context_length", forbidden)
+            options = {"provider_name": quote.configured_instance, "model_name": quote.model}
+            details = await core.preview_context_for_chat(
+                draft, local_only=True, guarded_input_limit=quote.input_limit, **options, **common,
+            )
+            assert details["max_context_length"] == quote.input_limit
+            previews.append(details)
+        with pytest.raises(RequiredContextOverflow) as refused:
+            await core.preview_context_for_chat(draft, local_only=True, guarded_input_limit=64, **common)
+        assert refused.value.required_input > refused.value.available_input
+        for local_only, limit in [(False, 2048), (True, True), (True, 0), (True, -1), (True, 2.5)]:
+            with pytest.raises(ValueError, match="requires local_only=True and a positive integer"):
+                await core.preview_context_for_chat(draft, local_only=local_only, guarded_input_limit=limit)
+        assert await core.get_session_input_pin(session.id) == pin
+        assert not sent
+        priced_guard.admit.assert_not_awaited()
+
+    failures.append((429, "rate_limit"))
+    text, usage = await core.chat_with_usage(
+        draft, pool="proof", stream=True, spend_guard=priced_guard, save_session=False, **common,
+    )
+    assert text == "Saved stream." and usage.configured_instance == "deepseek"
+    assert [payload["model"] for payload in sent] == ["kimi-fixture", "deepseek-fixture"]
+
+    def text_input(messages):
+        return [(message["role"], message["content"]) for message in messages]
+
+    for details, payload in zip(previews, sent, strict=True):
+        assert text_input(details["prepared_messages"]) == text_input(payload["messages"])
+    assert any(message["content"] == old for message in sent[0]["messages"])
+    assert all(message["content"] != old for message in sent[1]["messages"])
+    assert len(sent[1]["messages"]) < len(sent[0]["messages"])
+    assert sent[1]["messages"][-1]["content"].endswith(draft)
 
 
 async def test_session_input_pin_refuses_before_routing_and_distinguishes_an_empty_session(native, monkeypatch):
