@@ -69,6 +69,9 @@ class AttemptObservation:
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
+# An explicit, synchronous inspection of one bounded query before adapter entry.
+# The text is never part of AttemptObservation or ContextManifest.
+PreparedQueryObserver = Callable[[str, str], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +187,17 @@ class ResolvedObservation:
                 except Exception:
                     # Interpreting optional evidence must not disrupt the provider call.
                     pass
+            if policy.prepared_query_observer is not None and manifest is not None:
+                for match in manifest.prepared_text:
+                    if (match.source == "query" and match.position is not None
+                            and match.status in ("matched", "changed")):
+                        try:
+                            result = policy.prepared_query_observer(self.id, context[match.position - 1].content)
+                            if inspect.iscoroutine(result):
+                                result.close()
+                        except (Exception, asyncio.CancelledError):
+                            pass
+                        break
             if policy.capture_preparation:
                 try:
                     packing = capture_context_packing(context, details, manifest=manifest)

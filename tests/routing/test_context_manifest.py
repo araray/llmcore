@@ -11,6 +11,7 @@ from llmcore.routing.context_manifest import (
     capture_context,
     prepared_text_identity,
 )
+from llmcore.routing.observations import ObservationRequest
 
 
 def test_private_equality_identity_and_tool_schema_changes():
@@ -125,7 +126,9 @@ def test_request_text_uses_verified_source_slots_and_a_separate_bounded_budget()
     system = "Private role\r\n"
     query = "Vérifier la quittance. " * 3000
     probe = PreparedTextProbe(prepared_text_identity(key, system), prepared_text_identity(key, query))
-    policy = AttemptContextPolicy(key, text_probe=probe)
+    selected, events = [], []
+    policy = AttemptContextPolicy(key, text_probe=probe, prepared_query_observer=lambda *args: selected.append(args))
+    request = ObservationRequest(events.append, None, policy)
     messages = [
         Message(role="system", content=system), Message(role="user", content=query),
         Message(role="user", content=query + "!"),
@@ -140,6 +143,13 @@ def test_request_text_uses_verified_source_slots_and_a_separate_bounded_budget()
         result = capture_context(policy, context, None, details)
         assert not any(value in repr(result) for value in ("Private role", "quittance", probe.system, probe.query))
         assert result.messages[-1].fingerprint is None
+        before = len(selected)
+        attempt = request.begin("provider", "instance", "model", streaming=False)
+        attempt.enter_adapter(context, None, details)
+        match = result.prepared_text[-1]
+        expected = [(attempt.id, context[match.position - 1].content)] if match.status in ("matched", "changed") else []
+        assert selected[before:] == expected
+        assert events[-1].phase == "adapter_entered" and "quittance" not in repr(events[-1])
         return [(row.source, row.status, row.position) for row in result.prepared_text]
 
     assert observe() == [("system", "matched", 1), ("query", "changed", 3)]
@@ -148,6 +158,8 @@ def test_request_text_uses_verified_source_slots_and_a_separate_bounded_budget()
     assert observe(("system", "history", "retrieval_query"))[-1] == ("query", "matched", 3)
     assert observe(("system", "query", "retrieval_query"))[-1] == ("query", "unavailable", None)
     assert observe(("system", "history", "history"))[-1] == ("query", "absent", None)
+    context[-1].content = "é" * MAX_PREPARED_TEXT_BYTES
+    assert observe()[-1] == ("query", "unavailable", 3)
     assert not capture_context(policy, list(context), None, details).prepared_text
     assert prepared_text_identity(key, "é" * MAX_PREPARED_TEXT_BYTES) is None
     assert prepared_text_identity(key, "\ud800") is None

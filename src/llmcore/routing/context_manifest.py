@@ -14,7 +14,7 @@ from llmcore.models import ContextPreparationDetails, Message, Tool
 
 if TYPE_CHECKING:
     from llmcore.routing.http_observation import HttpBodyObserver, HttpObserver, HttpProgressObserver
-    from llmcore.routing.observations import StreamActivityObserver
+    from llmcore.routing.observations import PreparedQueryObserver, StreamActivityObserver
 
 MAX_MESSAGES = 32
 MAX_TOOLS = 16
@@ -95,6 +95,7 @@ class AttemptContextPolicy:
     capture_preparation: bool = False
     http_progress_observer: HttpProgressObserver | None = field(default=None, repr=False)
     stream_activity_observer: StreamActivityObserver | None = field(default=None, repr=False)
+    prepared_query_observer: PreparedQueryObserver | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if type(self.key) is not bytes or len(self.key) != 32:
@@ -114,6 +115,10 @@ class AttemptContextPolicy:
             raise ValueError("HTTP live progress requires an HTTP observer and a progress sink")
         if self.stream_activity_observer is not None and not callable(self.stream_activity_observer):
             raise ValueError("Stream activity requires an observation sink")
+        if self.prepared_query_observer is not None and (
+            not callable(self.prepared_query_observer) or self.text_probe is None or not self.capture_manifest
+        ):
+            raise ValueError("Prepared query inspection requires a text probe and context manifest")
         probes = self.feedback_probes
         if (
             not isinstance(probes, tuple) or len(probes) > MAX_PREPARED_FEEDBACK
