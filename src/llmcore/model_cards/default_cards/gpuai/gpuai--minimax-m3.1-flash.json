@@ -32,8 +32,8 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.17,
-      "output": 0.66,
+      "input": 0.16,
+      "output": 0.65,
       "cached_input": 0.02
     }
   },
@@ -55,6 +55,6 @@
     "url": "https://api.gpu.ai/v1/models",
     "matched_key": "gpuai/gpuai/minimax-m3.1-flash",
     "match": "exact key match",
-    "fetched_at": "2026-11-16T09:04:56+00:00"
+    "fetched_at": "2026-11-29T07:17:33+00:00"
   }
 }
