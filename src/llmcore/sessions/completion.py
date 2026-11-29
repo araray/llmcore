@@ -224,8 +224,9 @@ def seal_completion(
         marker.update(version=2, spend_attempt_id=key)
         if tool_results is not None:
             marker.update(version=3, tool_results=[asdict(result) for result in tool_results])
-    elif stream_finish_reason is None and tool_results is not None:
-        marker.update(version=5, tool_results=[asdict(result) for result in tool_results])
+    elif tool_results is not None:
+        marker.update(version=5 if stream_finish_reason is None else 6,
+                      tool_results=[asdict(result) for result in tool_results])
     context = session.messages[-1].metadata
     if pool is not None:
         marker.update(
@@ -297,6 +298,11 @@ def _valid_spending_marker(marker: dict, metadata: dict, key: str) -> bool:
         return "spend_attempt_id" not in marker and "pool" not in marker
     if marker.get("version") == 5:
         return not {"spend_attempt_id", "pool", "stream_finish_reason"}.intersection(marker)
+    if marker.get("version") == 6:
+        return (
+            not {"spend_attempt_id", "pool"}.intersection(marker)
+            and marker.get("stream_finish_reason") in ("stop", "length", "tool_calls")
+        )
     prompt, completion = metadata.get("prompt_tokens"), metadata.get("completion_tokens")
     total = metadata.get("total_tokens")
     model = metadata.get("model")
@@ -320,7 +326,7 @@ def _valid_spending_marker(marker: dict, metadata: dict, key: str) -> bool:
 
 
 def _read_tool_results(marker: dict) -> tuple[ObservedToolResult, ...] | None:
-    if marker.get("version") not in (3, 4, 5):
+    if marker.get("version") not in (3, 4, 5, 6):
         return () if "tool_results" not in marker else None
     entries = marker.get("tool_results")
     if not isinstance(entries, list):

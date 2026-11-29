@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import inspect
+import json
 import time
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager
@@ -12,8 +13,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
+from llmcore.exceptions import StreamCompletionUnconfirmed
+from llmcore.routing.destination import native_chat_request_revision
+
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from llmcore.usage import NativeToolResultCapture
 
 MAX_FINGERPRINT_BYTES = 4 * 1024 * 1024
 MAX_BODY_BYTES = 1024 * 1024
@@ -24,6 +29,7 @@ HttpEndpoint = Literal["chat_completions", "responses", "messages"]
 _CONTENT_ENCODINGS = frozenset({"identity", "gzip", "deflate", "br", "zstd"})
 _EXTENSION = "llmcore.http-observation"
 _active: ContextVar[HttpCapture | None] = ContextVar("llmcore-http-observation", default=None)
+_scheduled_request: ContextVar[ScheduledChatRequest | None] = ContextVar("llmcore-scheduled-chat", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +201,41 @@ def http_scope(capture):
         _active.reset(token)
 
 
+@dataclass(slots=True)
+class ScheduledChatRequest:
+    revision: str
+    tool_results: NativeToolResultCapture | None = None
+    seen: bool = False
+
+    @contextmanager
+    def scope(self):
+        token = _scheduled_request.set(self)
+        try:
+            yield
+            if not self.seen:
+                raise StreamCompletionUnconfirmed("The scheduled stream had no native request boundary")
+        finally:
+            _scheduled_request.reset(token)
+
+    def check(self, url, endpoint, data):
+        if self.seen or endpoint != "chat_completions" or self.revision != native_chat_request_revision(url):
+            raise StreamCompletionUnconfirmed("The stream requires a single request at its pinned Chat Completions destination")
+        self.seen = True
+        if self.tool_results is None:
+            return
+        if not isinstance(data, bytes) or len(data) > MAX_FINGERPRINT_BYTES:
+            raise StreamCompletionUnconfirmed("The native request body could not be checked for tool-result evidence")
+        try:
+            body = json.loads(data)
+        except (ValueError, RecursionError) as exc:
+            raise StreamCompletionUnconfirmed("The native request body is not valid JSON") from exc
+        messages = body.get("messages") if isinstance(body, dict) else None
+        if (not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages)
+                or body.get("stream") is not True):
+            raise StreamCompletionUnconfirmed("Tool-result evidence requires a native streaming message list")
+        self.tool_results.observe(messages)
+
+
 def _stream_tap(source, body, stream_type):
     class ObservedStream(stream_type):
         async def __aiter__(self):
@@ -227,22 +268,29 @@ def _stream_tap(source, body, stream_type):
 
 async def _request(request, http_module, endpoints):
     capture = _active.get()
-    if capture is None:
+    scheduled = _scheduled_request.get()
+    if capture is None and scheduled is None:
         return
     request.extensions.pop(_EXTENSION, None)
     if request.method != "POST":
+        if scheduled is not None:
+            scheduled.check(str(request.url), None, None)
         return
     path = request.url.path
     for suffix, endpoint in endpoints:
         if path.endswith(suffix):
             break
     else:
+        if scheduled is not None:
+            scheduled.check(str(request.url), None, None)
         return
     try:
         data = request.content
     except http_module.RequestNotRead:
         data = None
-    if body := capture.begin(data, endpoint=endpoint):
+    if scheduled is not None:
+        scheduled.check(str(request.url), endpoint, data)
+    if capture is not None and (body := capture.begin(data, endpoint=endpoint)):
         request.extensions[_EXTENSION] = body
 
 

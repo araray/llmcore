@@ -91,7 +91,7 @@ async def native(tmp_path, monkeypatch, request):
         if failures:
             status, code = failures.pop(0)
             if status == 307:
-                return response(307, headers={"Location": "/v1/chat/completions"})
+                return response(307, headers={"Location": code or "/v1/chat/completions"})
             return response(
                 status, json={"error": {"code": code, "message": "maximum context length"}},
                 headers={"Retry-After": "17"} if status == 429 else None,
@@ -813,6 +813,62 @@ async def feedback_session(llm, session_id):
             session.messages.append(result.model_copy(update={"session_id": session_id}))
     await llm._session_manager.save_session(session)
     return await llm.get_session_input_pin(session_id), exchanges
+
+
+@pytest.mark.parametrize("provider,target", [
+    ("deepseek", "deepseek:deepseek-fixture#deepseek"),
+    ("openrouter", f"{OPENROUTER_TARGET}#openrouter"),
+])
+@pytest.mark.parametrize("case", ["complete", "converted", "redirected", "transport-failure"])
+async def test_scheduled_stream_saves_only_tool_results_on_its_one_native_request(native, monkeypatch, provider, target, case):
+    llm, sent, failures = native
+    pin, [(prior, older), (request, result)] = await feedback_session(llm, "worker")
+    if case == "converted":
+        adapter = llm.get_provider(provider)
+        build = adapter._build_message_payload
+
+        def convert(message, *args):
+            wire = build(message, *args)
+            if message.id == older.id:
+                wire["content"] = "Changed in the adapter"
+            return wire
+
+        monkeypatch.setattr(adapter, "_build_message_payload", convert)
+    elif case == "redirected":
+        failures.append((307, "/v1/other"))
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, instance, model):
+            assert instance == provider and model == target.split(":", 1)[1].split("#")[0]
+            assert not sent
+            yield
+
+    assert llm.can_observe_scheduled_stream_results(target)
+    key = "1" * 32
+    stream = await llm.chat(
+        "transport-failure" if case == "transport-failure" else "complete",
+        session_id=pin.session_id, target=target, stream=True, request_schedule=Schedule(),
+        completion_key=key, session_input_pin=pin, retain_tool_requests=True,
+        extra_messages=[result], required_tool_result_ids=(result.id,),
+        observe_tool_results=(older.id, result.id, "unavailable"),
+    )
+    assert not sent and await llm.get_saved_chat_completion(pin, key) is None
+    if case in {"redirected", "transport-failure"}:
+        with pytest.raises(LLMCoreError):
+            _ = [delta async for delta in stream]
+        assert await llm.get_saved_chat_completion(pin, key) is None
+    else:
+        assert [delta async for delta in stream] == ["Saved stream."]
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.spend_attempt_id is None and saved.stream_finish_reason == "stop"
+        expected = [(prior, older), (request, result)] if case == "complete" else [(request, result)]
+        assert saved.usage.tool_results == tuple(
+            ObservedToolResult(message.id, assistant.id, "reused", hashlib.sha256(message.content.encode()).hexdigest())
+            for assistant, message in expected
+        )
+        assert result.content not in json.dumps(saved.assistant.metadata["llmcore_saved_completion"])
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

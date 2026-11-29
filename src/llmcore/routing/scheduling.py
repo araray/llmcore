@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager, nullcontext
 from dataclasses import replace
 from typing import Any, Protocol
 
@@ -13,6 +13,7 @@ from llmcore.context.recovery import (
 )
 from llmcore.exceptions import RequestScheduleError
 from llmcore.providers.base import adapter_name
+from llmcore.routing.http_observation import ScheduledChatRequest
 from llmcore.routing.observations import ObservationRequest
 from llmcore.routing.reservations import SpendUnconfirmed
 
@@ -49,22 +50,24 @@ async def _scheduled_stream(source, schedule: RequestSchedule, provider: str, mo
                 yield chunk
 
 
-async def _scheduled_recorded_stream(invoke, schedule, provider, model, observation):
+async def _scheduled_recorded_stream(invoke, schedule, provider, model, observation, native_request):
     async with _resolved_slot(schedule, provider, model):
-        # Unguarded adapters can open HTTP before returning the iterator.
-        source = await invoke()
-        if observation is not None:
-            observation.emit("stream_opened")
-            observation.emit("stream_consumed")
-        async with aclosing(source):
-            async for chunk in source:
-                yield chunk
+        # The adapter may open HTTP during either invocation or iteration.
+        with native_request.scope() if native_request is not None else nullcontext():
+            source = await invoke()
+            if observation is not None:
+                observation.emit("stream_opened")
+                observation.emit("stream_consumed")
+            async with aclosing(source):
+                async for chunk in source:
+                    yield chunk
 
 
 async def call_provider(
     provider: Any, *, schedule: RequestSchedule | None, model: str, instance: str | None = None,
     observations: ObservationRequest | None = None, observed_context: Any = None,
-    context_recovery: ContextRecovery | None = None, deferred_stream_open: bool = False, **kwargs: Any,
+    context_recovery: ContextRecovery | None = None, deferred_stream_open: bool = False,
+    scheduled_request: ScheduledChatRequest | None = None, **kwargs: Any,
 ) -> Any:
     """Hold the slot through the complete provider reply, including mapped errors."""
     method = provider.chat_completion
@@ -112,7 +115,9 @@ async def call_provider(
         return reply
 
     if deferred_stream_open:
-        return _scheduled_recorded_stream(invoke, schedule, instance or provider.get_name(), model, observation)
+        return _scheduled_recorded_stream(
+            invoke, schedule, instance or provider.get_name(), model, observation, scheduled_request,
+        )
 
     try:
         if schedule is None or stream:

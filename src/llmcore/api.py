@@ -58,6 +58,7 @@ from .exceptions import (
     ProviderError,
     RequiredContextOverflow,
     SessionNotFoundError,
+    StreamCompletionUnconfirmed,
     VectorStorageError,
 )
 from .memory.manager import MemoryManager
@@ -106,6 +107,7 @@ from .sessions.usage_observation import (
 )
 from .storage.manager import StorageManager
 from .usage import ChatUsage, NativeToolResultCapture, ObservedToolResult, observed_tool_results, tool_result_ids
+from .routing.http_observation import ScheduledChatRequest
 
 @dataclass
 class _CompletionReceipt:
@@ -1742,15 +1744,19 @@ class LLMCore:
                 target is None and self._uses_default_routing(self._routing_manager.settings)
             ):
                 raise ValueError("Required inline images need a direct vision route")
+        scheduled_destination = bool(
+            spend_guard is None and stream and request_schedule is not None and completion_key and target
+            and all(value is None for value in (pool, lane, profile, complexity, routing))
+        )
         if expected_destinations is not None:
             if (
-                spend_guard is None or bool(target) == bool(pool)
+                (spend_guard is None and not scheduled_destination) or bool(target) == bool(pool)
                 or not isinstance(expected_destinations, Mapping) or not expected_destinations
                 or any(not isinstance(key, str) or not isinstance(revision, str)
                        or not re.fullmatch(r"[0-9a-f]{64}", revision)
                        for key, revision in expected_destinations.items())
             ):
-                raise SpendError("Destination binding requires an explicit guarded target or pool and revision map")
+                raise SpendError("Destination binding requires a guarded target or pool, or a saved scheduled target")
             expected_destinations = dict(expected_destinations)
         if type(accept_truncated_tool_stream) is not bool or (accept_truncated_tool_stream and not (
             stream and tools and completion_key and session_input_pin is not None and spend_guard is None
@@ -1795,8 +1801,14 @@ class LLMCore:
         guarded_stream = stream and spend_guard is not None
         scheduled_recorded_stream = request_schedule is not None and stream and not guarded_stream
         result_ids = tool_result_ids(observe_tool_results)
-        if result_ids and (not guarded_stream or completion_key is None):
-            raise ValueError("Stream tool result observations require a pinned guarded completion")
+        scheduled_result_proof = bool(result_ids and scheduled_recorded_stream)
+        if result_ids and (
+            completion_key is None or not (guarded_stream or scheduled_recorded_stream)
+            or (scheduled_result_proof and (not target or any(
+                value is not None for value in (pool, lane, profile, complexity, routing)
+            )))
+        ):
+            raise ValueError("Stream tool result observations require a pinned guarded completion or a direct scheduled completion")
         if completion_key is not None:
             validate_completion_key(completion_key)
             if (
@@ -1915,6 +1927,11 @@ class LLMCore:
         stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider)
         if scheduled_recorded_stream and not stream_receipt:
             raise ValueError("Scheduled recorded streaming requires an adapter with terminal stream receipts")
+        native_scheduled_request = scheduled_result_proof or (
+            scheduled_destination and expected_destinations is not None
+        )
+        if native_scheduled_request and not self._can_observe_scheduled_stream_results(active_provider):
+            raise ConfigError("The selected adapter cannot confirm tool results on a scheduled stream")
         if effort_provider is not None and (not stream_receipt or active_provider is not effort_provider):
             raise ValueError("The original pinned effort route cannot save a stream receipt")
         if keyed_tool_stream and not stream_receipt:
@@ -1936,10 +1953,12 @@ class LLMCore:
         ):
             raise ConfigError("The selected adapter cannot recover a recorded stream's context")
         destination_revision = None
-        if expected_destinations is not None:
+        if expected_destinations is not None or native_scheduled_request:
             resolved = Target(provider=adapter_name(active_provider), instance=active_instance, model=actual_model)
             destination_revision = active_provider.chat_destination_revision()
-            if not destination_revision or expected_destinations != {resolved.spec(): destination_revision}:
+            if not destination_revision or (
+                expected_destinations is not None and expected_destinations != {resolved.spec(): destination_revision}
+            ):
                 raise DestinationChanged()
         if bound_recovery and Target(
             provider=adapter_name(active_provider), instance=active_instance, model=actual_model,
@@ -2102,7 +2121,8 @@ class LLMCore:
         tool_result_capture = None
         if result_ids:
             tool_result_capture = NativeToolResultCapture(context_details, result_ids)
-            guarded_attempt = replace(guarded_attempt, tool_result_capture=tool_result_capture)
+            if guarded_attempt is not None:
+                guarded_attempt = replace(guarded_attempt, tool_result_capture=tool_result_capture)
 
         # Pre-populate introspection fields that are known before the LLM call
         context_details.provider = active_provider.get_name()
@@ -2209,6 +2229,8 @@ class LLMCore:
                 active_provider, schedule=request_schedule, instance=active_instance,
                 observations=observations, observed_context=context_details,
                 **({"deferred_stream_open": True} if scheduled_recorded_stream else {}),
+                **({"scheduled_request": ScheduledChatRequest(destination_revision, tool_result_capture)}
+                   if native_scheduled_request else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 context=context_payload,
                 model=actual_model,
@@ -2601,6 +2623,20 @@ class LLMCore:
             not self._uses_default_routing(self._routing_manager.settings)
             and self._can_seal_native_stream(self._provider_manager.get_provider(provider_name))
         )
+
+    @classmethod
+    def _can_observe_scheduled_stream_results(cls, provider: BaseProvider) -> bool:
+        destination = getattr(provider, "chat_destination_revision", None)
+        return (
+            cls._can_seal_native_stream(provider)
+            and getattr(provider, "supports_chat_http_observation", False) is True
+            and callable(destination) and bool(destination())
+        )
+
+    def can_observe_scheduled_stream_results(self, target: str) -> bool:
+        """Check for terminal receipts and a native Chat Completions request boundary."""
+        provider = self._recorded_stream_provider(target, None, None)
+        return provider is not None and self._can_observe_scheduled_stream_results(provider)
 
     def can_record_context_stream(
         self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,
@@ -3303,7 +3339,9 @@ class LLMCore:
                 if tool_result_capture is not None:
                     tool_results = tool_result_capture.results
                     if tool_results is None:
-                        raise SpendUnconfirmed("Guarded stream did not observe its native request body")
+                        if guarded:
+                            raise SpendUnconfirmed("Guarded stream did not observe its native request body")
+                        raise StreamCompletionUnconfirmed("Scheduled stream did not observe its native request body")
                 drained = True
         finally:
             legacy_partial = evidence is None and not guarded and bool(full_response)

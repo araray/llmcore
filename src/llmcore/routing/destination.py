@@ -27,8 +27,17 @@ def native_chat_revision(client) -> str | None:
     url = getattr(client, "base_url", None)
     if url is None:
         return None
+    return _chat_revision(str(url), base=True)
+
+
+def native_chat_request_revision(url: str) -> str | None:
+    """Check an observed native HTTP request against an admitted deployment."""
+    return _chat_revision(url, base=False)
+
+
+def _chat_revision(url: str, *, base: bool) -> str | None:
     try:
-        parts = urlsplit(str(url))
+        parts = urlsplit(url)
         if parts.scheme not in {"http", "https"} or not parts.hostname or parts.fragment:
             return None
         if any(key.lower() not in _AUTH_QUERY_KEYS for key, _ in parse_qsl(
@@ -41,7 +50,7 @@ def native_chat_revision(client) -> str | None:
     except ValueError:
         return None
     path = parts.path
-    if not path.endswith("/"):
-        path += "/"
-    identity = ["native-chat-completions-v1", parts.scheme, parts.hostname, port, path + "chat/completions"]
+    if base:
+        path += ("" if path.endswith("/") else "/") + "chat/completions"
+    identity = ["native-chat-completions-v1", parts.scheme, parts.hostname, port, path]
     return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()

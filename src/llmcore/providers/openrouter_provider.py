@@ -469,6 +469,13 @@ class OpenRouterProvider(OpenAIProvider):
     def supports_native_stream_context_recovery(self) -> bool:
         return self.supports_native_context_recovery
 
+    def chat_destination_revision(self) -> str | None:
+        from llmcore.routing.destination import native_chat_revision
+
+        if not self.supports_native_stream_context_recovery:
+            return None
+        return native_chat_revision(self._client)
+
     async def chat_completion(
         self,
         context: ContextPayload,
