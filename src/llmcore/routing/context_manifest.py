@@ -13,7 +13,7 @@ from llmcore.context.history_handoff import HistoryHandoff, history_handoff_iden
 from llmcore.models import ContextPreparationDetails, Message, Tool
 
 if TYPE_CHECKING:
-    from llmcore.routing.http_observation import HttpBodyObserver, HttpObserver
+    from llmcore.routing.http_observation import HttpBodyObserver, HttpObserver, HttpProgressObserver
 
 MAX_MESSAGES = 32
 MAX_TOOLS = 16
@@ -92,6 +92,7 @@ class AttemptContextPolicy:
     feedback_probes: tuple[PreparedFeedbackProbe, ...] = field(default=(), repr=False)
     history_probes: tuple[PreparedHistoryProbe, ...] = field(default=(), repr=False)
     capture_preparation: bool = False
+    http_progress_observer: HttpProgressObserver | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if type(self.key) is not bytes or len(self.key) != 32:
@@ -105,6 +106,10 @@ class AttemptContextPolicy:
             raise ValueError("Invalid attempt capture policy")
         if self.http_body_observer is not None and (self.http_observer is None or not callable(self.http_body_observer)):
             raise ValueError("HTTP body capture requires an HTTP observer and a body sink")
+        if self.http_progress_observer is not None and (
+            self.http_observer is None or not callable(self.http_progress_observer)
+        ):
+            raise ValueError("HTTP live progress requires an HTTP observer and a progress sink")
         probes = self.feedback_probes
         if (
             not isinstance(probes, tuple) or len(probes) > MAX_PREPARED_FEEDBACK

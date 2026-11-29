@@ -307,3 +307,24 @@ async def test_raw_sse_bytes_keep_a_separate_end_state_from_the_sdk_chunks(monke
     *parts, terminal = [row for row in bodies if row.direction == "response"]
     assert b"".join(part.data for part in parts) == expected
     assert terminal.offset == len(expected) and terminal.outcome == end
+def test_live_response_progress_continues_after_the_private_sample_cap(monkeypatch):
+    from llmcore.routing import http_observation
+
+    now = 1_000
+    monkeypatch.setattr(http_observation.time, "monotonic_ns", lambda: now)
+    records, live = [], []
+    capture = http_observation.HttpCapture("req", "attempt", now, b"x" * 32, records.append,
+                                            progress_observer=live.append)
+    body = capture.begin(b"request")
+    for _ in range(http_observation.MAX_PROGRESS + 5):
+        body.progress(b"data")
+    assert len(live) == 1 and live[0].fragments == http_observation.MAX_PROGRESS + 1
+    assert len([row for row in records if row.phase == "progress"]) == http_observation.MAX_PROGRESS
+    now += 1_000_000_000
+    body.progress(b"tail")
+    assert live[-1].fragments == http_observation.MAX_PROGRESS + 6
+    assert live[-1].byte_count == 4 * live[-1].fragments
+    assert live[-1].elapsed_ns == 1_000_000_000
+    body.end("eof")
+    assert records[-1].fragments == live[-1].fragments
+    assert records[-1].sequence == http_observation.MAX_PROGRESS + 2

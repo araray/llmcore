@@ -19,6 +19,7 @@ MAX_FINGERPRINT_BYTES = 4 * 1024 * 1024
 MAX_BODY_BYTES = 1024 * 1024
 MAX_EXCHANGES = 8
 MAX_PROGRESS = 24
+_LIVE_PROGRESS_INTERVAL_NS = 1_000_000_000
 _CONTENT_ENCODINGS = frozenset({"identity", "gzip", "deflate", "br", "zstd"})
 _EXTENSION = "llmcore.http-observation"
 _active: ContextVar[HttpCapture | None] = ContextVar("llmcore-http-observation", default=None)
@@ -55,16 +56,30 @@ class HttpBodyObservation:
     outcome: Literal["buffered", "eof", "closed", "cancelled", "failed", "unavailable"] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class HttpResponseProgress:
+    """The latest cumulative response measurement for an active exchange."""
+
+    request_id: str
+    attempt_id: str
+    exchange: int
+    elapsed_ns: int
+    byte_count: int
+    fragments: int
+
+
 if TYPE_CHECKING:
     HttpObserver = Callable[[HttpObservation], bool | None]
     HttpBodyObserver = Callable[[HttpBodyObservation], None]
+    HttpProgressObserver = Callable[[HttpResponseProgress], None]
 
 
 class HttpCapture:
-    def __init__(self, request_id, attempt_id, started_ns, key, observer, body_observer=None):
+    def __init__(self, request_id, attempt_id, started_ns, key, observer, body_observer=None, progress_observer=None):
         self.request_id, self.attempt_id = request_id, attempt_id
         self.started_ns, self.key, self.observer = started_ns, key, observer
         self.body_observer = body_observer
+        self.progress_observer = progress_observer
         self.sequence = self.dropped = self.exchanges = 0
         self.reservation_id: str | None = None
 
@@ -106,6 +121,7 @@ class _Body:
         self.byte_count = self.fragments = 0
         self.hash = hmac.new(capture.key, f"http-{direction}\0".encode("ascii"), "sha256")
         self.ended = False
+        self.next_progress_ns = 0
 
     def add(self, data):
         if self.capture.body_observer is not None and self.byte_count < MAX_BODY_BYTES and data:
@@ -139,6 +155,20 @@ class _Body:
         self.add(data)
         if self.fragments <= MAX_PROGRESS:
             self.capture.emit(self.number, "progress", byte_count=self.byte_count, fragments=self.fragments)
+        elif (observer := self.capture.progress_observer) is not None:
+            now = time.monotonic_ns()
+            if now >= self.next_progress_ns:
+                self.next_progress_ns = now + _LIVE_PROGRESS_INTERVAL_NS
+                capture = self.capture
+                try:
+                    result = observer(HttpResponseProgress(
+                        capture.request_id, capture.attempt_id, self.number, now - capture.started_ns,
+                        self.byte_count, self.fragments,
+                    ))
+                    if inspect.iscoroutine(result):
+                        result.close()
+                except (Exception, asyncio.CancelledError):
+                    pass  # Live progress does not participate in the private trace sequence.
 
     def end(self, outcome):
         if not self.ended:
