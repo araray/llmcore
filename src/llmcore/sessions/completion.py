@@ -66,8 +66,11 @@ class _StreamCall:
 class NativeStreamEvidence:
     """Verify the terminal choice and assemble native function calls by index."""
 
-    def __init__(self, *, allow_tools: bool) -> None:
+    def __init__(self, *, allow_tools: bool, allow_usage_trailer: bool = False) -> None:
         self._allow_tools = allow_tools
+        self._allow_usage_trailer = allow_usage_trailer
+        self._terminal: tuple | None = None
+        self._usage_trailer_seen = False
         self._calls: dict[int, _StreamCall] = {}
         self.finish_reason: str | None = None
         self.reported_model: str | None = None
@@ -75,7 +78,7 @@ class NativeStreamEvidence:
         self.invalid = False
         self.tool_rejection: str | None = None
 
-    def observe(self, chunk: dict, text: str) -> bool:
+    def observe(self, chunk: dict, text: str, *, reported_usage: bool = False) -> bool:
         """Return true at a recognized terminal frame."""
         ident = chunk.get("id")
         if isinstance(ident, str) and ident:
@@ -111,11 +114,35 @@ class NativeStreamEvidence:
         reason = choice.get("finish_reason")
         if reason is None:
             return False
-        if self.finish_reason is not None or reason not in ("stop", "length", "tool_calls"):
+        if self.finish_reason is not None:
+            if reported_usage and self._usage_trailer(delta, text, reason, ident, model):
+                self._usage_trailer_seen = True
+            else:
+                self.invalid = True
+            return False
+        if reason not in ("stop", "length", "tool_calls"):
             self.invalid = True
             return False
         self.finish_reason = reason
+        if self._allow_usage_trailer:
+            self._terminal = (ident, model, delta.get("replay_reasoning_content"), delta.get("replay_reasoning_details"))
         return True
+
+    def _usage_trailer(self, delta, text, reason, ident, model):
+        # OpenRouter can echo its finish reason on a distinct usage trailer.
+        # No new assistant data or terminal meaning is accepted at this boundary.
+        replay = (
+            delta.get("replay_reasoning_content"), delta.get("replay_reasoning_details"),
+        )
+        return (
+            self._terminal is not None and not self._usage_trailer_seen
+            and isinstance(ident, str) and bool(ident) and isinstance(model, str) and bool(model)
+            and reason == self.finish_reason and (ident, model, *replay) == self._terminal
+            and not text and not any(
+                value for key, value in delta.items()
+                if key not in ("role", "replay_reasoning_content", "replay_reasoning_details")
+            )
+        )
 
     def _append_calls(self, fragments: object) -> bool:
         if not self._allow_tools or not isinstance(fragments, list):

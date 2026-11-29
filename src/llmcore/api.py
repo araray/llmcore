@@ -3131,7 +3131,9 @@ class LLMCore:
             Text chunks from the LLM response
         """
         full_response = ""
-        evidence = NativeStreamEvidence(allow_tools=allow_stream_tools) if completion else None
+        evidence = NativeStreamEvidence(
+            allow_tools=allow_stream_tools, allow_usage_trailer=adapter_name(provider) == "openrouter",
+        ) if completion else None
         finish_reason = None
         tool_calls = None
         replay_metadata = {}
@@ -3146,14 +3148,14 @@ class LLMCore:
                         if observation is not None:
                             observation.observe_chunk(chunk)
                         text_delta = self._extract_delta_content(chunk, provider)
+                        counts = reported_token_counts(chunk) if evidence is not None or guarded else None
                         if evidence is not None:
-                            terminal = evidence.observe(chunk, text_delta)
+                            terminal = evidence.observe(chunk, text_delta, reported_usage=counts is not None)
                             if terminal and retain_stream_replay:
                                 replay_metadata = provider.assistant_replay_metadata(chunk)
                         usage_observation.observe(chunk)
-                        if evidence is not None or guarded:
-                            if counts := reported_token_counts(chunk):
-                                stream_usage = counts
+                        if counts is not None:
+                            stream_usage = counts
                         if text_delta:
                             full_response += text_delta
                             yield text_delta

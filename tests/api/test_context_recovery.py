@@ -382,6 +382,46 @@ async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, 
     completion.assert_awaited_once()
 
 
+@pytest.mark.parametrize("scenario", [
+    "usage", "strict-provider", "no-usage", "changed-id", "changed-model", "changed-finish",
+    "new-text", "new-tool-fragment", "new-reasoning", "changed-replay", "repeated-trailer",
+])
+def test_openrouter_usage_trailer_can_repeat_only_the_verified_terminal(scenario):
+    from llmcore.sessions.completion import NativeStreamEvidence
+
+    evidence = NativeStreamEvidence(allow_tools=True, allow_usage_trailer=scenario != "strict-provider")
+    envelope = {"id": "fixture", "model": "fixture-model"}
+    tool = {"index": 0, "id": "call", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+    evidence.observe({**envelope, "choices": [{"delta": {"tool_calls": [tool]}}]}, "")
+    delta = {"role": "assistant", "replay_reasoning_details": [{"type": "reasoning.encrypted", "data": "opaque"}]}
+    assert evidence.observe({**envelope, "choices": [{"delta": delta, "finish_reason": "tool_calls"}]}, "")
+    trailer_delta = dict(delta)
+    if scenario == "changed-id":
+        envelope["id"] = "other"
+    if scenario == "changed-model":
+        envelope["model"] = "other"
+    if scenario == "new-text":
+        trailer_delta["content"] = "late"
+    if scenario == "new-tool-fragment":
+        trailer_delta["tool_calls"] = [tool]
+    if scenario == "new-reasoning":
+        trailer_delta["reasoning_content"] = "late"
+    if scenario == "changed-replay":
+        trailer_delta["replay_reasoning_details"] = []
+    trailer = {**envelope, "choices": [{
+        "delta": trailer_delta, "finish_reason": "stop" if scenario == "changed-finish" else "tool_calls",
+    }]}
+    assert not evidence.observe(trailer, trailer_delta.get("content", ""), reported_usage=scenario != "no-usage")
+    if scenario == "repeated-trailer":
+        assert not evidence.observe(trailer, "", reported_usage=True)
+    if scenario == "usage":
+        reason, [call] = evidence.require_terminal()
+        assert reason == "tool_calls" and call["id"] == "call"
+    else:
+        with pytest.raises(StreamCompletionUnconfirmed):
+            evidence.require_terminal()
+
+
 @pytest.mark.parametrize(("provider", "scenario", "reason"), [
     ("deepseek", "complete", "stop"),
     ("kimi", "cap", "length"),
