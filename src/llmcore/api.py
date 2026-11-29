@@ -290,7 +290,10 @@ class LLMCore:
 
     supports_saved_text_streams = True
     supports_scheduled_guarded_streams = True
+    supports_scheduled_recorded_streams = True
     supports_saved_guarded_streams = True
+    supports_guarded_context_recovery = True
+    supports_guarded_pool_context_recovery = True
     supports_guarded_chat_pools = True
     supports_saved_stream_tool_results = True
     supports_saved_buffered_tool_results = True
@@ -1620,6 +1623,9 @@ class LLMCore:
                 and model on each non-streaming generation attempt, including failover.
                 Guarded text streams acquire on first pull and hold the selected
                 slot through provider close and budget settlement.
+                Unguarded native streams require a saved completion bound to a
+                session input pin. They acquire before opening the adapter and
+                hold their slot until the provider stream closes.
             attempt_observer: Optional synchronous sink for call-local provider
                 metadata. Returning False records a dropped observation. The
                 sink receives no prompt, tool arguments or transport bodies.
@@ -1737,15 +1743,20 @@ class LLMCore:
             raise ValueError("Truncated tool recovery requires an unguarded, pinned native tool stream")
         if spend_guard is not None and pool is not None:
             if not isinstance(pool, str) or not pool or any(value is not None for value in (
-                target, provider_name, model_name, lane, profile, complexity, effort, routing, context_recovery,
+                target, provider_name, model_name, lane, profile, complexity, effort, routing,
                 _guarded_pool_member,
             )) or native_search or enable_rag:
                 raise SpendError("Guarded pooling requires one explicit pool and caller-provided text inputs")
             if completion_key is not None and not stream:
                 raise SpendError("Saved guarded pooled completions require native streaming")
+            if context_recovery is not None and not (
+                isinstance(context_recovery, ContextRecovery) and stream and completion_key and session_input_pin
+                and expected_destinations and context_recovery.target is None and context_recovery.image_limits is None
+            ):
+                raise SpendError("Guarded pool context recovery requires a saved text stream and pinned destinations")
             return await self._chat_guarded_pool(
                 pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs,
-                expected_destinations=expected_destinations,
+                expected_destinations=expected_destinations, context_recovery=context_recovery,
                 options={
                     "save_session": save_session, "tool_choice": tool_choice, "extra_messages": extra_messages,
                     "active_context_item_ids": active_context_item_ids,
@@ -1767,6 +1778,7 @@ class LLMCore:
         if validate_tool_proposal is not None and (not callable(validate_tool_proposal) or not retain_tool_requests or not tools):
             raise ValueError("Tool proposal validation requires an advertised, retained tool catalog")
         guarded_stream = stream and spend_guard is not None
+        scheduled_recorded_stream = request_schedule is not None and stream and not guarded_stream
         result_ids = tool_result_ids(observe_tool_results)
         if result_ids and (not guarded_stream or completion_key is None):
             raise ValueError("Stream tool result observations require a pinned guarded completion")
@@ -1778,8 +1790,18 @@ class LLMCore:
                 or (stream and native_search)
             ):
                 raise ValueError("Saved completions require pinned, persistent chat with retained tools and a supported transport")
+        effort_provider = None
+        if stream and completion_key is not None and not guarded_stream and (
+            effort is not None or provider_kwargs.get("reasoning_effort") is not None
+        ):
+            effort_provider = self._recorded_stream_provider(target, provider_name, model_name)
+            if effort_provider is None or any(
+                value is not None for value in (pool, lane, profile, complexity, routing)
+            ):
+                raise ValueError("Recorded effort requires one pinned provider instance and model")
         if keyed_tool_stream and (
-            any(value is not None for value in (pool, lane, profile, complexity, effort, routing))
+            any(value is not None for value in (pool, lane, profile, complexity, routing))
+            or (effort is not None and effort_provider is None)
             or (target is None and self._uses_default_routing(self._routing_manager.settings))
         ):
             raise ValueError("A recorded tool stream requires a direct configured route")
@@ -1794,8 +1816,14 @@ class LLMCore:
         recorded_context_stream = stream and not guarded_stream and context_recovery is not None
         bound_recovery = context_recovery.target if isinstance(context_recovery, ContextRecovery) else None
         if context_recovery is not None:
-            if not isinstance(context_recovery, ContextRecovery) or spend_guard is not None:
-                raise ValueError("Context recovery requires an unguarded chat")
+            if not isinstance(context_recovery, ContextRecovery):
+                raise ValueError("Invalid native context recovery policy")
+            if spend_guard is not None:
+                if not (
+                    guarded_stream and target and completion_key and session_input_pin and expected_destinations
+                    and not bound_recovery and context_recovery.image_limits is None
+                ):
+                    raise ValueError("Guarded context recovery requires a saved stream on one pinned text destination")
             if bound_recovery:
                 if enable_rag or native_search:
                     raise ContextRetryRefused("A bound context recovery call requires caller-provided inputs")
@@ -1815,8 +1843,8 @@ class LLMCore:
                     raise ValueError("Recorded stream context recovery requires a saved stream on one direct text route")
                 if not self.can_record_context_stream(provider_name, target=target, model_name=model_name):
                     raise ConfigError("The selected adapter cannot recover a recorded stream's context")
-        if request_schedule is not None and stream and not guarded_stream:
-            raise ValueError("Scheduled streaming requires a guarded completion")
+        if scheduled_recorded_stream and completion_key is None:
+            raise ValueError("Scheduled streaming requires a guarded or saved native completion")
         if spend_guard is not None:
             if native_search or enable_rag or any((pool, lane, profile, complexity, routing)):
                 raise SpendError("A shared spending guard requires an exact text route")
@@ -1870,12 +1898,19 @@ class LLMCore:
             actual_model = model_name or active_provider.default_model
 
         stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider)
+        if scheduled_recorded_stream and not stream_receipt:
+            raise ValueError("Scheduled recorded streaming requires an adapter with terminal stream receipts")
+        if effort_provider is not None and (not stream_receipt or active_provider is not effort_provider):
+            raise ValueError("The original pinned effort route cannot save a stream receipt")
         if keyed_tool_stream and not stream_receipt:
-            raise ValueError("A recorded tool stream requires a native Chat Completions adapter")
+            raise ValueError("A recorded tool stream requires an adapter with terminal stream receipts")
         if guarded_stream:
             self._require_guarded_stream_provider(active_provider)
             if completion_key is not None and not stream_receipt:
                 raise SpendError("The selected adapter cannot save a guarded stream")
+            if (context_recovery is not None
+                    and getattr(active_provider, "supports_guarded_context_recovery", False) is not True):
+                raise ConfigError("The selected adapter cannot recover a guarded stream's context")
 
         chosen = routing_plan.chosen if routing_plan else None
         preferred = (chosen.instance or chosen.provider) if chosen else provider_name
@@ -1914,6 +1949,9 @@ class LLMCore:
             settings=routing_settings,
             from_pool=bool(_guarded_pool_member or (routing_plan is not None and routing_plan.pool)),
         )
+
+        if stream_receipt and (receipt_options := getattr(active_provider, "stream_receipt_options", None)):
+            provider_kwargs.update(receipt_options())
 
         guarded_attempt = None
         if spend_guard is not None:
@@ -2155,6 +2193,7 @@ class LLMCore:
             response_data = await call_provider(
                 active_provider, schedule=request_schedule, instance=active_instance,
                 observations=observations, observed_context=context_details,
+                **({"deferred_stream_open": True} if scheduled_recorded_stream else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 context=context_payload,
                 model=actual_model,
@@ -2184,6 +2223,7 @@ class LLMCore:
                 guarded=guarded_stream,
                 destination_revision=destination_revision,
                 instance=active_instance,
+                **({"deferred_open": True} if scheduled_recorded_stream else {}),
                 **({"pool_member": _guarded_pool_member} if _guarded_pool_member else {}),
                 **({"tool_result_capture": tool_result_capture} if tool_result_capture is not None else {}),
                 **({
@@ -2194,6 +2234,15 @@ class LLMCore:
                 } if stream_completion else {}),
             )
         else:
+            proposed = response_message(response_data).get("tool_calls") if retain_tool_requests and tools else None
+            if proposed:
+                choices = response_data.get("choices")
+                if (
+                    isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                    and choices[0].get("finish_reason") in ("length", "content_filter")
+                ):
+                    raise ProviderError(active_provider.get_name(), "Provider returned an incomplete native tool proposal")
+
             full_content = self._extract_full_content(response_data, active_provider)
 
             # Cache raw response for tool-call inspection by callers
@@ -2220,6 +2269,7 @@ class LLMCore:
 
             # Build assistant message metadata (Issue 3 fix: track provider/model)
             assistant_metadata: dict[str, Any] = {
+                **(active_provider.assistant_replay_metadata(response_data) if retain_tool_requests else {}),
                 "provider": active_provider.get_name(),
                 "model": actual_model,
                 "prompt_tokens": context_details.prompt_tokens,
@@ -2240,15 +2290,20 @@ class LLMCore:
                 if context_details.rag_documents_retrieved:
                     assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
 
-            if observed_usage := observed_provider_usage(response_data, adapter_name(active_provider)):
+            if observed_usage := observed_provider_usage(
+                response_data, adapter_name(active_provider),
+                default_currency=getattr(active_provider, "usage_cost_currency", None),
+            ):
                 assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
+            assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
             assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
             rejection = None
             if retain_tool_requests and tools:
-                proposed = response_message(response_data).get("tool_calls")
                 calls = response_tool_calls(response_data)
                 rejection = tool_proposal_rejection(proposed, calls, validate_tool_proposal)
                 if rejection:
+                    # Native Anthropic replay can contain the rejected tool_use blocks.
+                    assistant.metadata.pop("anthropic_content", None)
                     assistant.metadata[TOOL_PROPOSAL_REJECTION] = rejection
                 else:
                     assistant.tool_calls = calls
@@ -2286,7 +2341,7 @@ class LLMCore:
     # =========================================================================
 
     def preview_guarded_pool(
-        self, pool: str, *, guarded_output_tokens: int, stream: bool = False,
+        self, pool: str, *, guarded_output_tokens: int, stream: bool = False, context_recovery: bool = False,
     ) -> tuple[tuple[Target, SpendQuote], ...]:
         """Resolve and quote every explicit member of a guarded pool locally."""
         specs = self._routing_manager.pools().get(pool)
@@ -2307,6 +2362,10 @@ class LLMCore:
             seen.add((instance, member.model))
             if stream:
                 self._require_guarded_stream_provider(provider)
+            if context_recovery and (
+                not stream or getattr(provider, "supports_guarded_context_recovery", False) is not True
+            ):
+                raise SpendError("Every pool member must support guarded stream context recovery")
             quote = self._quote_chat_request(provider, member.model, guarded_output_tokens)
             members.append((
                 Target(provider=adapter_name(provider), instance=instance, model=member.model),
@@ -2316,7 +2375,7 @@ class LLMCore:
 
     async def _chat_guarded_pool(
         self, pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs, *,
-        options, expected_destinations,
+        options, expected_destinations, context_recovery=None,
     ):
         key = options["completion_key"]
         if key is not None:
@@ -2334,6 +2393,7 @@ class LLMCore:
             )
             for target, quote in self.preview_guarded_pool(
                 pool, guarded_output_tokens=min(limit, spend_guard.output_limit), stream=stream,
+                context_recovery=context_recovery is not None,
             )
         }
         if expected_destinations is not None:
@@ -2343,6 +2403,11 @@ class LLMCore:
             }
             if expected_destinations != current:
                 raise DestinationChanged()
+        retry_member = None
+        if context_recovery is not None and (proof := context_recovery.retry_after):
+            retry_member = members.get((proof.instance, proof.model))
+            if retry_member is None or retry_member.target.provider != proof.provider:
+                raise ContextRetryRefused("The rejected route is outside the guarded pool")
         request = self._build_routing_request(
             message, system_message=system_message, session_id=session_id, tools=tools,
         )
@@ -2353,12 +2418,15 @@ class LLMCore:
                 member = members.get((instance, target.model))
                 if member is None or adapter_name(provider) != member.target.provider:
                     raise SpendError("The selected route is outside the guarded pool preview")
+                if retry_member is not None and member is not retry_member:
+                    raise ContextRetryRefused("The guarded pool retry selected a different member")
                 reply = await self.chat(
                     message, session_id=session_id, system_message=system_message, tools=tools,
                     target=member.target.spec(), stream=stream, spend_guard=spend_guard,
                     _guarded_pool_member=member,
                     expected_destinations={member.target.spec(): expected_destinations[member.target.spec()]}
                     if expected_destinations is not None else None,
+                    **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                     **options, **params,
                 )
                 if stack is None:
@@ -2368,9 +2436,15 @@ class LLMCore:
                 first = await anext(source, None)
                 return first, source
 
-            return await self._routing_manager.execute(
-                request, run, pool=pool, call_params=provider_kwargs, guarded_pool=True,
-            )
+            try:
+                return await self._routing_manager.execute(
+                    request, run, pool=pool, call_params=provider_kwargs, guarded_pool=True,
+                    guarded_member_key=retry_member.target.key if retry_member else None,
+                )
+            except NoTargetAvailableError as exc:
+                if retry_member is None:
+                    raise
+                raise ContextRetryRefused("The rejected guarded pool member is unavailable") from exc
 
         async def consume():
             async with AsyncExitStack() as stack:
@@ -2418,13 +2492,14 @@ class LLMCore:
             status="resolved" if revision is not None else "unsupported", revision=revision,
         )
 
-    def preview_context_retry_target(self, target: str) -> Target:
+    def preview_context_retry_target(self, target: str, *, guarded: bool = False) -> Target:
         """Resolve an already configured native Chat Completions recovery target."""
         selected = self.preview_chat_target(target)
         provider = self._provider_manager.resolve_target(selected, autoprovision=False)
         if (
             not selected.instance or not supports_recovery_dispatch(provider)
             or getattr(provider, "responses_api", None) == "always"
+            or (guarded and getattr(provider, "supports_guarded_context_recovery", False) is not True)
         ):
             raise ConfigError("The context recovery route must support native Chat Completions")
         return selected
@@ -2480,8 +2555,32 @@ class LLMCore:
     def _uses_default_routing(settings: RoutingSettings) -> bool:
         return bool(settings.enabled and (settings.default_pool or settings.default_lane or settings.classifier_chain))
 
-    def can_record_tool_stream(self, provider_name: str | None = None) -> bool:
-        """Check the direct route used by ordinary chat, without planning or dispatching."""
+    def _recorded_stream_provider(
+        self, target: str | None, provider_name: str | None, model_name: str | None,
+    ) -> BaseProvider | None:
+        if target is None:
+            return None
+        try:
+            pinned = Target.parse(target)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if (
+            not pinned.instance or not pinned.model or pinned.params
+            or (provider_name and provider_name != pinned.instance)
+            or (model_name and model_name != pinned.model)
+            or pinned.instance not in self._provider_manager.get_available_providers()
+        ):
+            return None
+        provider = self._provider_manager.get_provider(pinned.instance)
+        return provider if pinned.provider in (pinned.instance, adapter_name(provider)) else None
+
+    def can_record_tool_stream(
+        self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,
+    ) -> bool:
+        """Check direct stream receipts without planning, dispatching or provisioning a target."""
+        if target is not None:
+            provider = self._recorded_stream_provider(target, provider_name, model_name)
+            return provider is not None and self._can_seal_native_stream(provider)
         return (
             not self._uses_default_routing(self._routing_manager.settings)
             and self._can_seal_native_stream(self._provider_manager.get_provider(provider_name))
@@ -3124,6 +3223,7 @@ class LLMCore:
         destination_revision: str | None = None,
         tool_result_capture: NativeToolResultCapture | None = None,
         pool_member: _GuardedPoolMember | None = None,
+        deferred_open: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -3149,12 +3249,16 @@ class LLMCore:
         tool_calls = None
         replay_metadata = {}
         stream_usage = None
-        usage_observation = StreamUsageObservation(adapter_name(provider))
+        usage_observation = StreamUsageObservation(
+            adapter_name(provider), default_currency=getattr(provider, "usage_cost_currency", None),
+        )
         tool_results = None
         drained = False
+        observed_http = observation is not None and observation.http_capture is not None
         try:
-            with observation.consume_stream() if observation is not None else nullcontext():
-                async with aclosing(provider_stream) if evidence is not None or guarded else nullcontext():
+            with observation.consume_stream(emit_consumed=not deferred_open) if observation is not None else nullcontext():
+                stream_close = aclosing(provider_stream) if evidence is not None or guarded or observed_http else nullcontext()
+                async with stream_close:
                     async for chunk in provider_stream:
                         if observation is not None:
                             observation.observe_chunk(chunk)
@@ -3176,6 +3280,8 @@ class LLMCore:
                     )
                     if evidence.truncated_tools:
                         replay_metadata = {}
+                    if evidence.tool_rejection:
+                        replay_metadata.pop("anthropic_content", None)
                 if guarded and stream_usage is None:
                     raise SpendUnconfirmed("Guarded stream returned without confirmed provider usage")
                 if tool_result_capture is not None:
@@ -3186,6 +3292,8 @@ class LLMCore:
         finally:
             legacy_partial = evidence is None and not guarded and bool(full_response)
             if (drained and (finish_reason is not None or guarded)) or legacy_partial:
+                if drained and evidence is None and not guarded:
+                    stream_usage = usage_observation.latest
                 if stream_usage is not None:
                     context_details.prompt_tokens = stream_usage["prompt_tokens"]
                     completion_tokens = stream_usage["completion_tokens"]
@@ -3221,8 +3329,9 @@ class LLMCore:
                     assistant_metadata["configured_instance"] = instance
                 if drained and usage_observation.latest is not None:
                     assistant_metadata[PROVIDER_USAGE_METADATA] = usage_observation.latest
-                if evidence is not None or guarded:
+                if evidence is not None or guarded or stream_usage is not None:
                     assistant_metadata["token_usage_source"] = "provider" if stream_usage is not None else "local_estimate"
+                if evidence is not None or guarded:
                     reported = model if guarded else evidence.reported_model
                     if reported:
                         assistant_metadata["reported_model"] = reported

@@ -22,7 +22,7 @@ def _usd(value):
     return None
 
 
-def observed_provider_usage(response, adapter: str) -> dict | None:
+def observed_provider_usage(response, adapter: str, *, default_currency: str | None = None) -> dict | None:
     """Return complete measured counts and optional fields with known semantics.
 
     Input includes cache reads and writes when the provider contract confirms
@@ -59,7 +59,12 @@ def observed_provider_usage(response, adapter: str) -> dict | None:
         # The Kimi adapter documents that both reads and writes are included.
         if (messages_usage or adapter == "kimi") and written + (cached or 0) <= prompt:
             result["cache_write_in_prompt"] = True
-    if usage.get("cost_currency", usage.get("currency")) == "USD":
+    output_details = usage.get("completion_tokens_details")
+    output_details = output_details if isinstance(output_details, dict) else {}
+    reasoning = _count(output_details.get("reasoning_tokens", usage.get("reasoning_tokens")))
+    if reasoning is not None and reasoning <= output:
+        result["reasoning_tokens"] = reasoning
+    if usage.get("cost_currency", usage.get("currency", default_currency)) == "USD":
         if (fee := _usd(usage.get("cost"))) is not None:
             result["reported_cost_usd"] = fee
     return result
@@ -68,8 +73,9 @@ def observed_provider_usage(response, adapter: str) -> dict | None:
 class StreamUsageObservation:
     """Track the complete observation of the finishing provider stream."""
 
-    def __init__(self, adapter: str):
+    def __init__(self, adapter: str, *, default_currency: str | None = None):
         self._adapter = adapter
+        self._default_currency = default_currency
         self._message_usage: dict = {}
         self.latest: dict | None = None
 
@@ -88,5 +94,5 @@ class StreamUsageObservation:
             if frame["type"] == "message_delta" and isinstance(usage, dict) and "output_tokens" in usage:
                 self.latest = observed_provider_usage({"usage": self._message_usage}, "anthropic")
             return
-        if observed := observed_provider_usage(frame, self._adapter):
+        if observed := observed_provider_usage(frame, self._adapter, default_currency=self._default_currency):
             self.latest = observed

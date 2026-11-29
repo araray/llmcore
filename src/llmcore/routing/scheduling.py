@@ -49,10 +49,22 @@ async def _scheduled_stream(source, schedule: RequestSchedule, provider: str, mo
                 yield chunk
 
 
+async def _scheduled_recorded_stream(invoke, schedule, provider, model, observation):
+    async with _resolved_slot(schedule, provider, model):
+        # Unguarded adapters can open HTTP before returning the iterator.
+        source = await invoke()
+        if observation is not None:
+            observation.emit("stream_opened")
+            observation.emit("stream_consumed")
+        async with aclosing(source):
+            async for chunk in source:
+                yield chunk
+
+
 async def call_provider(
     provider: Any, *, schedule: RequestSchedule | None, model: str, instance: str | None = None,
     observations: ObservationRequest | None = None, observed_context: Any = None,
-    context_recovery: ContextRecovery | None = None, **kwargs: Any,
+    context_recovery: ContextRecovery | None = None, deferred_stream_open: bool = False, **kwargs: Any,
 ) -> Any:
     """Hold the slot through the complete provider reply, including mapped errors."""
     method = provider.chat_completion
@@ -80,7 +92,7 @@ async def call_provider(
         kwargs["disable_sdk_retries"] = True
     stream = bool(kwargs.get("stream"))
     observation = observations.begin(adapter_name(provider), instance, model, streaming=stream) if observations else None
-    if stream and schedule is not None and kwargs.get("guarded_attempt") is None:
+    if stream and schedule is not None and not deferred_stream_open and kwargs.get("guarded_attempt") is None:
         raise RequestScheduleError("Streaming schedules require a lazy guarded provider attempt")
 
     async def invoke():
@@ -98,6 +110,9 @@ async def call_provider(
         if observation is not None and not stream:
             observation.received(reply)
         return reply
+
+    if deferred_stream_open:
+        return _scheduled_recorded_stream(invoke, schedule, instance or provider.get_name(), model, observation)
 
     try:
         if schedule is None or stream:

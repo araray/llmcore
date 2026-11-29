@@ -36,6 +36,7 @@ import inspect
 import logging
 import os
 from collections.abc import AsyncGenerator
+from contextlib import nullcontext
 from typing import Any
 
 try:
@@ -57,6 +58,7 @@ except ImportError:
 from ..context.recovery import ContextRecoveryDispatch
 from ..exceptions import ConfigError, ProviderError
 from ..models import ModelDetails, Tool
+from ..routing.http_observation import HttpCapture, chat_http_hooks, http_scope
 from .base import ContextPayload
 
 # We inherit from OpenAIProvider for the core chat logic.
@@ -100,6 +102,8 @@ class OpenRouterProvider(OpenAIProvider):
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
     # This stream dialect applies to every configured OpenRouter instance.
     supports_usage_trailer_replay = True
+    _VENDOR_PROFILE_NAME = "openrouter"
+    usage_cost_currency = "USD"
 
 
     # OpenRouter-specific state
@@ -107,9 +111,18 @@ class OpenRouterProvider(OpenAIProvider):
     _app_title: str | None = None
     _backend: str = "openai"  # "openai" or "sdk"
     _openrouter_client: Any | None = None  # openrouter.OpenRouter SDK client
+    _openrouter_http: Any | None = None  # caller-owned native SDK HTTP client
     _models_cache: list[dict[str, Any]] | None = None
     _app_categories: str | None = None
     _provider_preferences: dict[str, Any] = {}  # replaced per instance
+
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        return type(self) is OpenRouterProvider
+
+    @property
+    def supports_stream_completion_receipts(self) -> bool:
+        return not self._native_openai and self._responses_policy == "never"
 
     def _listed(self, model_id: str) -> dict[str, Any] | None:
         """The cached listing entry for ``model_id`` (indexed lazily)."""
@@ -216,6 +229,11 @@ class OpenRouterProvider(OpenAIProvider):
                         sdk_kwargs["x_open_router_categories"] = str(self._app_categories)
                     if openai_config["base_url"].rstrip("/") != OPENROUTER_BASE_URL:
                         sdk_kwargs["server_url"] = openai_config["base_url"]
+                    if self.supports_chat_http_observation:
+                        self._openrouter_http = httpx.AsyncClient(
+                            follow_redirects=True, event_hooks=chat_http_hooks(httpx),
+                        )
+                        sdk_kwargs["async_client"] = self._openrouter_http
                     self._openrouter_client = openrouter_sdk.OpenRouter(**sdk_kwargs)
                     logger.debug("OpenRouter SDK client initialized.")
                 except Exception as e:
@@ -248,6 +266,9 @@ class OpenRouterProvider(OpenAIProvider):
         Returns:
             List of ``ModelDetails`` populated with OpenRouter metadata.
         """
+        if self._direct_base_url() != OPENROUTER_BASE_URL:
+            return await super().get_models_details()
+
         details_list = []
         try:
             models_data = await self._fetch_models()
@@ -256,7 +277,9 @@ class OpenRouterProvider(OpenAIProvider):
                 if not model_id:
                     continue
 
-                context_length = model.get("context_length") or self.get_max_context_length(model_id)
+                context_length = model.get("context_length")
+                if type(context_length) is not int or context_length < 1:
+                    context_length = None
                 top_provider = model.get("top_provider", {}) or {}
                 max_output = top_provider.get("max_completion_tokens")
                 architecture = model.get("architecture", {}) or {}
@@ -288,7 +311,7 @@ class OpenRouterProvider(OpenAIProvider):
                 details = ModelDetails(
                     id=model_id,
                     display_name=model.get("name"),
-                    context_length=int(context_length),
+                    context_length=context_length,
                     max_output_tokens=int(max_output) if max_output else None,
                     supports_streaming=True,
                     supports_tools=supports_tools,
@@ -384,15 +407,16 @@ class OpenRouterProvider(OpenAIProvider):
 
             registry = get_model_card_registry()
             card = registry.get("openrouter", model_name)
-            if card is not None:
-                return card.get_context_length()
+            window = card.get_context_length() if card is not None else None
+            if type(window) is int and window > 0:
+                return window
         except Exception:
             pass
 
         # 2. Cached models from API
-        cached = self._listed(model_name)
-        if cached and cached.get("context_length"):
-            return int(cached["context_length"])
+        window = (self._listed(model_name) or {}).get("context_length")
+        if type(window) is int and window > 0:
+            return window
 
         # 3. Fallback
         return 128000
@@ -417,6 +441,8 @@ class OpenRouterProvider(OpenAIProvider):
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
         context_recovery: ContextRecoveryDispatch | None = None,
+        verify_stream_terminal: bool = False,
+        http_capture: HttpCapture | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Sends a chat completion request via OpenRouter.
@@ -442,7 +468,11 @@ class OpenRouterProvider(OpenAIProvider):
         Returns:
             Dict or async generator with OpenAI-normalized response.
         """
-        kwargs = self._shape_request(model or self.default_model, kwargs)
+        kwargs = self._shape_request(model or self.default_model, kwargs, exact_effort=verify_stream_terminal)
+        if verify_stream_terminal:
+            kwargs["verify_stream_terminal"] = True
+        if http_capture is not None:
+            kwargs["http_capture"] = http_capture
         if context_recovery is not None:
             if not self.supports_native_context_recovery:
                 context_recovery.refuse_configuration("OpenRouter context recovery requires Chat Completions over the OpenAI SDK")
@@ -480,7 +510,9 @@ class OpenRouterProvider(OpenAIProvider):
             **kwargs, "provider": {**preferences, "allow_fallbacks": False}, "transforms": [],
         }
 
-    def _shape_request(self, model_name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    def _shape_request(
+        self, model_name: str, kwargs: dict[str, Any], *, exact_effort: bool = False,
+    ) -> dict[str, Any]:
         """OpenRouter-specific request shaping, shared by both backends.
 
         - ``provider_preferences`` from config merge under a caller's
@@ -491,8 +523,10 @@ class OpenRouterProvider(OpenAIProvider):
         kwargs = dict(kwargs)
         if self._provider_preferences:
             kwargs["provider"] = {**self._provider_preferences, **dict(kwargs.get("provider") or {})}
+        if exact_effort or "effort" not in kwargs:
+            return kwargs
         listed = self._listed(model_name)
-        if "effort" in kwargs and listed is not None:
+        if listed is not None:
             efforts = (listed.get("reasoning") or {}).get("supported_efforts") or []
             requested = str(kwargs["effort"]).strip().lower()
             if not listed.get("reasoning"):
@@ -509,6 +543,8 @@ class OpenRouterProvider(OpenAIProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        verify_stream_terminal: bool = False,
+        http_capture: HttpCapture | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Chat completion through the ``openrouter`` SDK.
@@ -542,7 +578,8 @@ class OpenRouterProvider(OpenAIProvider):
         if unknown:
             raise ValueError(f"The openrouter SDK has no parameter {unknown[0]!r}; use backend='openai'.")
         try:
-            result = await self._openrouter_client.chat.send_async(**body)
+            with http_scope(http_capture) if http_capture is not None else nullcontext():
+                result = await self._openrouter_client.chat.send_async(**body)
         except Exception as e:
             raise ProviderError(
                 self.get_name(),
@@ -558,8 +595,10 @@ class OpenRouterProvider(OpenAIProvider):
 
         async def _chunks() -> AsyncGenerator[dict[str, Any], None]:
             try:
-                async for event in result:
-                    yield _sdk_dump(getattr(event, "data", event))
+                close_stream = verify_stream_terminal or http_capture is not None
+                async with result if close_stream else nullcontext():
+                    async for event in result:
+                        yield _sdk_dump(getattr(event, "data", event))
             except ProviderError:
                 raise
             except Exception as e:
@@ -567,7 +606,7 @@ class OpenRouterProvider(OpenAIProvider):
                     self.get_name(), f"OpenRouter SDK stream error: {e}", model_name=model_name
                 ) from e
 
-        return self._compat_stream(_chunks(), model_name)
+        return self._compat_stream(_chunks(), model_name, verify_stream_terminal=verify_stream_terminal)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -585,6 +624,14 @@ class OpenRouterProvider(OpenAIProvider):
             except Exception as e:
                 logger.debug(f"Error closing OpenRouter SDK client: {e}")
             self._openrouter_client = None
+
+        # The SDK only closes HTTP clients it creates itself.
+        if client := self._openrouter_http:
+            self._openrouter_http = None
+            try:
+                await client.aclose()
+            except Exception as e:
+                logger.debug("Error closing OpenRouter HTTP client (%s)", type(e).__name__)
 
         # Close the OpenAI base client
         await super().close()

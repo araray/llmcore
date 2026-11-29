@@ -332,9 +332,9 @@ def normalize_usage(usage: Mapping[str, Any] | None) -> dict[str, Any]:
     if cache_write is not None:
         prompt_details["cache_write_tokens"] = int(cache_write)
     out["prompt_tokens_details"] = prompt_details
-    out["completion_tokens_details"] = {
-        "reasoning_tokens": int(out_details.get("reasoning_tokens") or 0)
-    }
+    reasoning = out_details.get("reasoning_tokens")
+    if type(reasoning) is int and reasoning >= 0:
+        out["completion_tokens_details"] = {"reasoning_tokens": reasoning}
     return out
 
 
@@ -441,11 +441,43 @@ class ResponsesStreamNormalizer:
         ResponsesFailed: On ``response.failed`` or an ``error`` event.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, verify_terminal: bool = False) -> None:
         self.response_id: str | None = None
         self.model: str | None = None
         self._tool_index: dict[int, int] = {}
         self._text: list[str] = []
+        self._verify_terminal = verify_terminal
+        self._finished = False
+        self._calls: list[tuple[str, str, str, list[str]]] = []
+
+    def _unconfirmed(self, message: str) -> ResponsesFailed:
+        return ResponsesFailed({"message": message}, partial="".join(self._text) or None)
+
+    def _verify_identity(self, response: Mapping[str, Any]) -> None:
+        for key, previous in (("id", self.response_id), ("model", self.model)):
+            value = response.get(key)
+            if not isinstance(value, str) or not value or (previous is not None and value != previous):
+                raise self._unconfirmed("Responses stream identity changed or was missing")
+
+    def _verify_output(self, kind: str, response: Mapping[str, Any], message: Mapping[str, Any]) -> None:
+        self._verify_identity(response)
+        status = "completed" if kind == "response.completed" else "incomplete"
+        if response.get("status") != status or not isinstance(response.get("output"), list):
+            raise self._unconfirmed("Responses stream had an invalid terminal snapshot")
+        calls = [
+            (item.get("id"), item.get("call_id"), item.get("name"), item.get("arguments"))
+            for item in response["output"] if isinstance(item, Mapping) and item.get("type") == "function_call"
+        ]
+        if (
+            (message.get("content") or "") != "".join(self._text)
+            or calls != [(item, call, name, "".join(args)) for item, call, name, args in self._calls]
+            or message.get("refusal")
+            or (status == "incomplete" and calls)
+        ):
+            raise self._unconfirmed("Responses terminal output did not verify the streamed reply")
+        self.response_id = response["id"]
+        self.model = response["model"]
+        self._finished = True
 
     def _chunk(self, delta: dict[str, Any], finish: str | None = None, **extra: Any) -> dict[str, Any]:
         chunk: dict[str, Any] = {
@@ -459,8 +491,12 @@ class ResponsesStreamNormalizer:
 
     def feed(self, event: Mapping[str, Any]) -> list[dict[str, Any]]:
         kind = event.get("type")
+        if self._verify_terminal and self._finished:
+            raise self._unconfirmed("Responses stream contained an event after its terminal snapshot")
         if kind in ("response.created", "response.in_progress"):
             resp = event.get("response") or {}
+            if self._verify_terminal:
+                self._verify_identity(resp)
             self.response_id = resp.get("id") or self.response_id
             self.model = resp.get("model") or self.model
             return []
@@ -478,7 +514,21 @@ class ResponsesStreamNormalizer:
             if item.get("type") != "function_call":
                 return []
             index = len(self._tool_index)
-            self._tool_index[int(event.get("output_index", index))] = index
+            output_index = event.get("output_index", index)
+            call_id, name = item.get("call_id") or item.get("id"), item.get("name")
+            arguments = ""
+            if self._verify_terminal:
+                arguments = item.get("arguments", "")
+                item_id = item.get("id")
+                if (
+                    type(output_index) is not int or output_index < 0 or output_index in self._tool_index
+                    or not isinstance(item_id, str) or not item_id
+                    or not isinstance(item.get("call_id"), str) or not call_id
+                    or not isinstance(name, str) or not name or not isinstance(arguments, str)
+                ):
+                    raise self._unconfirmed("Responses stream had an invalid function call")
+                self._calls.append((item_id, call_id, name, [arguments]))
+            self._tool_index[int(output_index)] = index
             return [
                 self._chunk(
                     {
@@ -486,23 +536,33 @@ class ResponsesStreamNormalizer:
                         "tool_calls": [
                             {
                                 "index": index,
-                                "id": item.get("call_id") or item.get("id"),
+                                "id": call_id,
                                 "type": "function",
-                                "function": {"name": item.get("name"), "arguments": ""},
+                                "function": {"name": name, "arguments": arguments},
                             }
                         ],
                     }
                 )
             ]
         if kind == "response.function_call_arguments.delta":
-            index = self._tool_index.get(int(event.get("output_index", -1)))
+            output_index = event.get("output_index", -1)
+            if self._verify_terminal and type(output_index) is not int:
+                raise self._unconfirmed("Responses stream had an invalid function output index")
+            index = self._tool_index.get(int(output_index))
+            arguments = event.get("delta", "")
+            if self._verify_terminal:
+                if index is None or event.get("item_id") != self._calls[index][0] or not isinstance(arguments, str):
+                    raise self._unconfirmed("Responses stream had an unmatched function argument delta")
+                self._calls[index][3].append(arguments)
+            else:
+                arguments = arguments or ""
             if index is None:
                 return []
             return [
                 self._chunk(
                     {
                         "role": "assistant",
-                        "tool_calls": [{"index": index, "function": {"arguments": event.get("delta") or ""}}],
+                        "tool_calls": [{"index": index, "function": {"arguments": arguments}}],
                     }
                 )
             ]
@@ -510,6 +570,8 @@ class ResponsesStreamNormalizer:
             resp = event.get("response") or {}
             final = normalize_response(resp)
             message = final["choices"][0]["message"]
+            if self._verify_terminal:
+                self._verify_output(kind, resp, message)
             delta: dict[str, Any] = {"role": "assistant", "content": ""}
             if message.get("reasoning_items"):
                 delta["reasoning_items"] = message["reasoning_items"]

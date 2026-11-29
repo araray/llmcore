@@ -1,4 +1,4 @@
-"""Bounded observations at an SDK's HTTPX2 request and response-body boundaries."""
+"""Bounded observations at model HTTP request and response-body boundaries."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ MAX_BODY_BYTES = 1024 * 1024
 MAX_EXCHANGES = 8
 MAX_PROGRESS = 24
 _LIVE_PROGRESS_INTERVAL_NS = 1_000_000_000
+HttpEndpoint = Literal["chat_completions", "responses", "messages"]
 _CONTENT_ENCODINGS = frozenset({"identity", "gzip", "deflate", "br", "zstd"})
 _EXTENSION = "llmcore.http-observation"
 _active: ContextVar[HttpCapture | None] = ContextVar("llmcore-http-observation", default=None)
@@ -42,11 +43,15 @@ class HttpObservation:
     outcome: Literal["eof", "closed", "cancelled", "failed", "unavailable"] | None = None
     content_encoding: Literal["identity", "gzip", "deflate", "br", "zstd", "other"] | None = None
     reservation_id: str | None = None
+    endpoint: HttpEndpoint | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class HttpBodyObservation:
-    """Private body-only ingress. Terminal observations carry the observed byte count as offset."""
+    """Private body-only ingress with an optional endpoint category for requests.
+
+    Terminal observations carry the observed byte count as their offset.
+    """
 
     attempt_id: str
     exchange: int
@@ -54,6 +59,7 @@ class HttpBodyObservation:
     offset: int
     data: bytes | None = field(repr=False)
     outcome: Literal["buffered", "eof", "closed", "cancelled", "failed", "unavailable"] | None = None
+    endpoint: HttpEndpoint | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,25 +105,26 @@ class HttpCapture:
         except (Exception, asyncio.CancelledError):
             self.dropped += 1
 
-    def begin(self, data):
+    def begin(self, data, *, endpoint: HttpEndpoint | None = None):
         self.exchanges += 1
         number = self.exchanges
         if number == MAX_EXCHANGES + 1:
             self.emit(number, "exchange_limit")
         if number > MAX_EXCHANGES:
             return None
-        body = _Body(self, number, "request")
+        body = _Body(self, number, "request", endpoint=endpoint)
         if isinstance(data, bytes):
             body.add(data)
-        self.emit(number, "request", **body.summary() if isinstance(data, bytes) else {})
+        self.emit(number, "request", endpoint=endpoint, **body.summary() if isinstance(data, bytes) else {})
         body.deliver(body.byte_count, None, "buffered" if isinstance(data, bytes) else "unavailable")
         return _Body(self, number, "response")
 
 
 class _Body:
-    def __init__(self, capture, number, direction):
+    def __init__(self, capture, number, direction, *, endpoint=None):
         self.capture, self.number = capture, number
         self.direction = direction
+        self.endpoint = endpoint
         self.byte_count = self.fragments = 0
         self.hash = hmac.new(capture.key, f"http-{direction}\0".encode("ascii"), "sha256")
         self.ended = False
@@ -137,8 +144,9 @@ class _Body:
         if (observer := self.capture.body_observer) is None:
             return
         try:
-            result = observer(HttpBodyObservation(self.capture.attempt_id, self.number, self.direction,
-                                                  offset, data, outcome))
+            result = observer(HttpBodyObservation(
+                self.capture.attempt_id, self.number, self.direction, offset, data, outcome, endpoint=self.endpoint,
+            ))
             if inspect.iscoroutine(result):
                 result.close()
         except (Exception, asyncio.CancelledError):
@@ -187,11 +195,8 @@ def http_scope(capture):
         _active.reset(token)
 
 
-def _stream_tap(source, body):
-    # Import the SDK's HTTP dependency only on the supported provider path.
-    from httpx2 import AsyncByteStream
-
-    class ObservedStream(AsyncByteStream):
+def _stream_tap(source, body, stream_type):
+    class ObservedStream(stream_type):
         async def __aiter__(self):
             iterator = source.__aiter__()
             try:
@@ -220,37 +225,40 @@ def _stream_tap(source, body):
     return ObservedStream()
 
 
-async def _request(request):
+async def _request(request, http_module, endpoints):
     capture = _active.get()
     if capture is None:
         return
     request.extensions.pop(_EXTENSION, None)
-    if request.method != "POST" or not request.url.path.endswith("/chat/completions"):
+    if request.method != "POST":
         return
-    from httpx2 import RequestNotRead
-
+    path = request.url.path
+    for suffix, endpoint in endpoints:
+        if path.endswith(suffix):
+            break
+    else:
+        return
     try:
         data = request.content
-    except RequestNotRead:
+    except http_module.RequestNotRead:
         data = None
-    if body := capture.begin(data):
+    if body := capture.begin(data, endpoint=endpoint):
         request.extensions[_EXTENSION] = body
 
 
-async def _response(response):
+async def _response(response, http_module):
     body = response.request.extensions.pop(_EXTENSION, None)
     if body is None:
         return
-    from httpx2 import AsyncByteStream, ResponseNotRead
 
     if response.is_stream_consumed:
         try:
             data = response.content
-        except ResponseNotRead:
+        except http_module.ResponseNotRead:
             mode = "unavailable"
         else:
             mode = "buffered"
-    elif isinstance(response.stream, AsyncByteStream):
+    elif isinstance(response.stream, http_module.AsyncByteStream):
         mode = "raw_stream"
     else:
         mode = "unavailable"
@@ -260,7 +268,7 @@ async def _response(response):
         content_encoding=encoding if encoding in _CONTENT_ENCODINGS else "other",
     )
     if mode == "raw_stream":
-        response.stream = _stream_tap(response.stream, body)
+        response.stream = _stream_tap(response.stream, body, http_module.AsyncByteStream)
     elif mode == "buffered":
         body.add(data)
         body.end("eof")
@@ -268,8 +276,34 @@ async def _response(response):
         body.end("unavailable")
 
 
-def native_chat_http_client(timeout):
-    """Use the SDK defaults with passive hooks for native chat completions."""
+def _http_hooks(http_module, endpoints):
+    """Adapt to the HTTP library's own request errors and async stream type."""
+    async def request_hook(request):
+        await _request(request, http_module, endpoints)
+
+    async def response_hook(response):
+        await _response(response, http_module)
+
+    return {"request": [request_hook], "response": [response_hook]}
+
+
+def chat_http_hooks(http_module, *, observe_responses=False):
+    endpoints = (("/chat/completions", "chat_completions"),)
+    if observe_responses:
+        endpoints += (("/responses", "responses"),)
+    return _http_hooks(http_module, endpoints)
+
+
+def messages_http_hooks(http_module):
+    """Observe Claude generation traffic at the Messages boundary."""
+    return _http_hooks(http_module, (("/messages", "messages"),))
+
+
+def native_chat_http_client(timeout, *, observe_responses=False):
+    """Use the SDK defaults with passive model exchange hooks."""
+    import httpx2
     from openai import DefaultAsyncHttpxClient
 
-    return DefaultAsyncHttpxClient(timeout=timeout, event_hooks={"request": [_request], "response": [_response]})
+    return DefaultAsyncHttpxClient(timeout=timeout, event_hooks=chat_http_hooks(
+        httpx2, observe_responses=observe_responses,
+    ))

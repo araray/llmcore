@@ -214,8 +214,10 @@ class ResolvedObservation:
 
     def received(self, response, *, sdk=False):
         if isinstance(response, dict):
-            if reported := _label(response.get("model")):
-                self.reported_model = reported
+            model = response.get("model")
+            if isinstance(model, str) and model != self.reported_model:
+                if reported := _label(model):
+                    self.reported_model = reported
             usage = response.get("usage")
             if isinstance(usage, dict):
                 details = usage.get("prompt_tokens_details")
@@ -297,8 +299,9 @@ class ResolvedObservation:
             pass  # This optional sink cannot affect stream consumption.
 
     @contextmanager
-    def consume_stream(self) -> Iterator[None]:
-        self.emit("stream_consumed")
+    def consume_stream(self, *, emit_consumed: bool = True) -> Iterator[None]:
+        if emit_consumed:
+            self.emit("stream_consumed")
         try:
             yield
         except GeneratorExit:

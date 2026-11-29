@@ -12,12 +12,14 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from typing import TYPE_CHECKING, Any, Protocol
 
+from llmcore.context.recovery import ContextRequestRejected, is_native_context_rejection
 from llmcore.exceptions import ProviderError
 from llmcore.model_cards.schema import ModelCard
 from llmcore.routing.http_observation import http_scope
 from llmcore.sessions.completion import NativeStreamEvidence
 
 if TYPE_CHECKING:
+    from llmcore.context.recovery import ContextRecoveryDispatch
     from llmcore.routing.observations import ResolvedObservation
     from llmcore.usage import NativeToolResultCapture
 
@@ -307,6 +309,7 @@ class GuardedAttempt:
         chunks: Callable[[Any, str], AsyncGenerator[dict[str, Any], None]],
         extract_text: Callable[[dict[str, Any]], str],
         map_error: Callable[[Exception, str], Exception],
+        context_recovery: ContextRecoveryDispatch | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Open on first pull and settle only after the verified usage trailer drains."""
         stream_options = params.get("stream_options", {"include_usage": True})
@@ -323,6 +326,7 @@ class GuardedAttempt:
             output_key, stream=True,
         )
         body["stream_options"] = {"include_usage": True}
+        context_evidence = context_recovery.check(body) if context_recovery is not None else None
         if self.tool_result_capture is not None:
             self.tool_result_capture.observe(body["messages"])
 
@@ -367,6 +371,8 @@ class GuardedAttempt:
                     raise SpendUnconfirmed("Stream ended without a provider usage receipt")
             except BaseException as exc:
                 await self._finish(attempt, usage=None, model=None)
+                if context_evidence is not None and not responded and is_native_context_rejection(exc):
+                    raise ContextRequestRejected(context_evidence) from None
                 if isinstance(exc, (GeneratorExit, asyncio.CancelledError, SpendUnconfirmed)):
                     raise
                 if not isinstance(exc, Exception):

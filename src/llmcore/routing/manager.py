@@ -31,6 +31,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
+from ..context.recovery import ContextRetryRefused
 from ..exceptions import (
     ConfigError,
     ContextLengthError,
@@ -674,6 +675,7 @@ class RoutingManager:
         call_params: Mapping[str, Any] | None = None,
         cascade: str | None = None,
         guarded_pool: bool = False,
+        guarded_member_key: str | None = None,
     ) -> RoutingResult:
         """Route and call, failing over as the failure taxonomy dictates.
 
@@ -687,6 +689,7 @@ class RoutingManager:
             profile: Apply a named parameter profile.
             call_params: Per-call parameters — the highest precedence layer.
             cascade: Name of a cascade to run after a successful answer.
+            guarded_member_key: Restrict a guarded request to one member of its pool.
 
         Returns:
             A :class:`RoutingResult`.
@@ -709,6 +712,11 @@ class RoutingManager:
                 attempts_limit = min(attempts_limit, self._pools[pool].max_attempts)
         attempts: list[Outcome] = []
         tried: set[str] = set()
+        if guarded_member_key is not None:
+            if not guarded_pool or not any(target.key == guarded_member_key for target in self._pools[pool].targets):
+                raise SpendError("A pinned guarded member must belong to the configured pool")
+            tried.update(target.key for target in self._pools[pool].targets if target.key != guarded_member_key)
+            attempts_limit = 1
         reasons: dict[str, str] = {}
         last_error: BaseException | None = None
         min_context_tokens: int | None = None
@@ -915,7 +923,7 @@ class RoutingManager:
                 raise
             except Exception as exc:
                 if guarded_pool and (
-                    isinstance(exc, RequiredContextOverflow)
+                    isinstance(exc, (RequiredContextOverflow, ContextRetryRefused))
                     or (isinstance(exc, SpendError) and not isinstance(exc, SpendUnconfirmed))
                 ):
                     # Local budget and context policy are not provider health.

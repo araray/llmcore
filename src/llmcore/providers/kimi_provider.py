@@ -275,6 +275,7 @@ class KimiProvider(BaseProvider):
     _REJECTED_PARAMS: dict[str, set[str]] = {}
     supports_stream_completion_receipts = True
     supports_guarded_chat_stream = True
+    supports_guarded_context_recovery = True
 
     default_model: str
     _client: AsyncOpenAI | None
@@ -936,7 +937,7 @@ class KimiProvider(BaseProvider):
                             return guarded_attempt.stream(
                                 self._client, messages_payload, api_kwargs, output_key="max_completion_tokens",
                                 chunks=self._stream_chunks, extract_text=self.extract_delta_content,
-                                map_error=self._map_error,
+                                map_error=self._map_error, context_recovery=context_recovery,
                             )
                         resp = await guarded_attempt.create(
                             self._client, messages_payload, api_kwargs,

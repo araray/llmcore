@@ -28,6 +28,7 @@ import os
 import re
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from typing import Any, ClassVar
 
 try:
@@ -81,7 +82,9 @@ except ImportError:
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
+from ..routing.http_observation import HttpCapture, http_scope, messages_http_hooks
 from ..tokens import EstimateCounter as _EstimateCounter
+from .anthropic_stream_receipt import verified_message_chunks, verified_sse_events
 from .base import BaseProvider, ContextPayload
 
 # ---------------------------------------------------------------------------
@@ -181,6 +184,12 @@ class AnthropicProvider(BaseProvider):
       in the message (e.g., ``{"type": "ephemeral"}``).
     """
 
+    supports_stream_completion_receipts = True
+    supports_chat_http_observation = True
+
+    def stream_receipt_options(self) -> dict[str, Any]:
+        return {"verify_stream_terminal": True}
+
     _client: AsyncAnthropic | None = None
     _api_key_env_var: str | None = None
     _discovered_context_lengths: dict[str, int] | None = None
@@ -230,10 +239,15 @@ class AnthropicProvider(BaseProvider):
             )
 
         try:
+            import httpx2
+
             self._client = AsyncAnthropic(
                 api_key=self.api_key,
                 base_url=self.base_url,
                 timeout=self.timeout,
+                http_client=anthropic.DefaultAsyncHttpxClient(
+                    timeout=self.timeout, event_hooks=messages_http_hooks(httpx2),
+                ),
             )
             logger.debug("Anthropic async client initialized.")
         except Exception as e:
@@ -287,6 +301,7 @@ class AnthropicProvider(BaseProvider):
                     "content-type": "application/json",
                 },
                 timeout=self.timeout,
+                event_hooks=messages_http_hooks(httpx),
             )
         return self._http
 
@@ -364,21 +379,26 @@ class AnthropicProvider(BaseProvider):
         )
 
     @staticmethod
-    async def _sdk_message_events(raw_stream: Any) -> AsyncGenerator[dict[str, Any], None]:
+    async def _sdk_message_events(
+        raw_stream: Any, *, verify_stream_terminal: bool = False, close_stream: bool = False,
+    ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield SDK stream events as plain dicts.
 
         The counterpart to :meth:`_direct_message_events`: both produce the same
         event dicts so the OpenAI-shaped normalization is written once.
         """
-        async for event in raw_stream:
-            yield event.model_dump(exclude_none=True)
+        async with raw_stream if close_stream else nullcontext():
+            dump_options = {"exclude_unset": True} if verify_stream_terminal else {"exclude_none": True}
+            async for event in raw_stream:
+                yield event.model_dump(**dump_options)
 
     async def _direct_messages(
-        self, body: dict[str, Any], model_name: str
+        self, body: dict[str, Any], model_name: str, *, http_capture: HttpCapture | None = None,
     ) -> dict[str, Any]:
         """POST ``/v1/messages`` and return the SDK-equivalent response dict."""
         try:
-            resp = await self._get_http().post("/v1/messages", json=body)
+            with http_scope(http_capture):
+                resp = await self._get_http().post("/v1/messages", json=body)
         except httpx.TimeoutException as e:
             raise ProviderError(self.get_name(), f"Timeout: {e}") from e
         except httpx.HTTPError as e:
@@ -388,7 +408,8 @@ class AnthropicProvider(BaseProvider):
         return self._drop_none(resp.json())
 
     async def _direct_message_events(
-        self, body: dict[str, Any], model_name: str
+        self, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
+        http_capture: HttpCapture | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield raw Messages-API stream events as dicts.
 
@@ -397,12 +418,18 @@ class AnthropicProvider(BaseProvider):
         rather than written twice.
         """
         client = self._get_http()
-        async with client.stream(
-            "POST", "/v1/messages", json={**body, "stream": True}
-        ) as resp:
+        async with AsyncExitStack() as stack:
+            with http_scope(http_capture):
+                resp = await stack.enter_async_context(client.stream(
+                    "POST", "/v1/messages", json={**body, "stream": True},
+                ))
             if resp.status_code >= 400:
                 await resp.aread()
                 self._raise_direct_status(resp.status_code, resp.text, model_name)
+            if verify_stream_terminal:
+                async for event in verified_sse_events(resp.aiter_lines()):
+                    yield event
+                return
             async for line in resp.aiter_lines():
                 if not line or not line.startswith("data:"):
                     # SSE also carries `event:` lines, which duplicate the
@@ -1475,6 +1502,9 @@ class AnthropicProvider(BaseProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        *,
+        verify_stream_terminal: bool = False,
+        http_capture: HttpCapture | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send one chat completion request to the Anthropic API.
@@ -1597,11 +1627,12 @@ class AnthropicProvider(BaseProvider):
         try:
             if stream:
                 return await self._handle_streaming(
-                    model_name, messages_payload, system_prompt, api_kwargs
+                    model_name, messages_payload, system_prompt, api_kwargs,
+                    verify_stream_terminal=verify_stream_terminal, http_capture=http_capture,
                 )
             else:
                 return await self._handle_non_streaming(
-                    model_name, messages_payload, system_prompt, api_kwargs
+                    model_name, messages_payload, system_prompt, api_kwargs, http_capture=http_capture,
                 )
 
         except AnthropicBadRequestError as e:
@@ -1656,6 +1687,8 @@ class AnthropicProvider(BaseProvider):
         messages_payload: list[dict[str, Any]],
         system_prompt: str | list[dict[str, Any]] | None,
         api_kwargs: dict[str, Any],
+        *,
+        http_capture: HttpCapture | None = None,
     ) -> dict[str, Any]:
         """Process a non-streaming messages.create call and normalize response.
 
@@ -1673,7 +1706,7 @@ class AnthropicProvider(BaseProvider):
             if system_prompt is not None:
                 body["system"] = system_prompt
             body.update(api_kwargs)
-            response_dict = await self._direct_messages(body, model_name)
+            response_dict = await self._direct_messages(body, model_name, http_capture=http_capture)
         else:
             # `system` is omitted rather than passed as None. The SDK
             # serialises an explicit None into the body as `"system": null`,
@@ -1684,11 +1717,12 @@ class AnthropicProvider(BaseProvider):
             sdk_kwargs: dict[str, Any] = dict(api_kwargs)
             if system_prompt is not None:
                 sdk_kwargs["system"] = system_prompt
-            response = await self._client.messages.create(  # type: ignore[union-attr]
-                model=model_name,
-                messages=messages_payload,  # type: ignore[arg-type]
-                **sdk_kwargs,
-            )
+            with http_scope(http_capture):
+                response = await self._client.messages.create(  # type: ignore[union-attr]
+                    model=model_name,
+                    messages=messages_payload,  # type: ignore[arg-type]
+                    **sdk_kwargs,
+                )
             response_dict = response.model_dump(exclude_none=True)
 
         if self.log_raw_payloads_enabled:
@@ -1764,6 +1798,9 @@ class AnthropicProvider(BaseProvider):
         messages_payload: list[dict[str, Any]],
         system_prompt: str | list[dict[str, Any]] | None,
         api_kwargs: dict[str, Any],
+        *,
+        verify_stream_terminal: bool = False,
+        http_capture: HttpCapture | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Process a streaming messages.create call.
 
@@ -1779,20 +1816,29 @@ class AnthropicProvider(BaseProvider):
             if system_prompt is not None:
                 body["system"] = system_prompt
             body.update(api_kwargs)
-            event_source = self._direct_message_events(body, model_name)
+            event_source = self._direct_message_events(
+                body, model_name, verify_stream_terminal=verify_stream_terminal, http_capture=http_capture,
+            )
         else:
             # Omitted when absent, for the same reason as the non-streaming
             # path: an explicit None becomes `"system": null` and is rejected.
             sdk_kwargs: dict[str, Any] = dict(api_kwargs)
             if system_prompt is not None:
                 sdk_kwargs["system"] = system_prompt
-            raw_stream = await self._client.messages.create(  # type: ignore[union-attr]
-                model=model_name,
-                messages=messages_payload,  # type: ignore[arg-type]
-                stream=True,
-                **sdk_kwargs,
+            with http_scope(http_capture):
+                raw_stream = await self._client.messages.create(  # type: ignore[union-attr]
+                    model=model_name,
+                    messages=messages_payload,  # type: ignore[arg-type]
+                    stream=True,
+                    **sdk_kwargs,
+                )
+
+            event_source = self._sdk_message_events(
+                raw_stream, verify_stream_terminal=verify_stream_terminal,
+                close_stream=verify_stream_terminal or http_capture is not None,
             )
-            event_source = self._sdk_message_events(raw_stream)
+        if verify_stream_terminal:
+            return verified_message_chunks(event_source, self._normalize_usage)
 
         # Track state for streaming tool calls
         current_tool_id: str | None = None
@@ -1971,7 +2017,15 @@ class AnthropicProvider(BaseProvider):
                 # Pass through any unknown events
                 yield event_dict
 
-        return stream_wrapper()
+        if http_capture is None:
+            return stream_wrapper()
+
+        async def observed_stream():
+            async with aclosing(event_source), aclosing(stream_wrapper()) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+
+        return observed_stream()
 
     # ------------------------------------------------------------------
     # Response Extraction

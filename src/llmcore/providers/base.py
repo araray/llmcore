@@ -81,6 +81,8 @@ class BaseProvider(abc.ABC):
     model_card_provider: ClassVar[str | None] = None
     # Opt in when text streams expose a provider terminal choice, even on empty replies.
     supports_stream_completion_receipts: ClassVar[bool] = False
+    # Default denomination of the adapter's documented usage.cost field.
+    usage_cost_currency: ClassVar[str | None] = None
     log_raw_payloads_enabled: bool
 
     @abc.abstractmethod
