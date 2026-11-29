@@ -98,6 +98,8 @@ class OpenRouterProvider(OpenAIProvider):
     #: OpenRouter is a chat-completions gateway; it exposes no image or audio
     #: endpoints of its own.
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
+    # This stream dialect applies to every configured OpenRouter instance.
+    supports_usage_trailer_replay = True
 
 
     # OpenRouter-specific state

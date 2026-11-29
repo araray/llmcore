@@ -3142,7 +3142,8 @@ class LLMCore:
         """
         full_response = ""
         evidence = NativeStreamEvidence(
-            allow_tools=allow_stream_tools, allow_usage_trailer=adapter_name(provider) == "openrouter",
+            allow_tools=allow_stream_tools,
+            allow_usage_trailer=getattr(provider, "supports_usage_trailer_replay", False) is True,
         ) if completion else None
         finish_reason = None
         tool_calls = None
