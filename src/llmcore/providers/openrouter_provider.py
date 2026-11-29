@@ -32,11 +32,14 @@ Backends:
 Audited against the live API and openrouter SDK 1.3.179 on 2026-11-16.
 """
 
+import asyncio
 import inspect
+import json
 import logging
 import os
 from collections.abc import AsyncGenerator
 from contextlib import nullcontext
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 try:
@@ -60,6 +63,7 @@ from ..exceptions import ConfigError, ProviderError
 from ..models import ModelDetails, Tool
 from ..routing.http_observation import HttpCapture, chat_http_hooks, http_scope
 from .base import ContextPayload
+from .openrouter_key_usage import key_usage
 
 # We inherit from OpenAIProvider for the core chat logic.
 # Import is deferred to avoid circular imports if needed.
@@ -72,6 +76,8 @@ except ImportError:
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 DEFAULT_OPENROUTER_MODEL = "openai/gpt-5.4-mini"
+_KEY_USAGE_TIMEOUT = 8.0
+_KEY_USAGE_MAX_BYTES = 256 * 1024
 
 
 class OpenRouterProvider(OpenAIProvider):
@@ -251,6 +257,36 @@ class OpenRouterProvider(OpenAIProvider):
     def get_name(self) -> str:
         """Returns 'openrouter' as the provider name."""
         return self._provider_instance_name or "openrouter"
+
+    async def get_key_usage(self) -> dict[str, Any]:
+        """Read the current key's reported usage and limits at the configured API root."""
+        body = bytearray()
+        headers = {"Authorization": f"Bearer {self.api_key}", "Accept": "application/json", "Accept-Encoding": "identity"}
+        # Isolate account traffic from model retries, event hooks, and captures.
+        try:
+            async with asyncio.timeout(_KEY_USAGE_TIMEOUT):
+                async with httpx.AsyncClient(base_url=self._direct_base_url(), follow_redirects=False) as client:
+                    async with client.stream("GET", "key", headers=headers) as response:
+                        if response.status_code != 200:
+                            raise ProviderError(self.get_name(), "Current key lookup refused",
+                                                status_code=response.status_code)
+                        if response.headers.get("content-encoding", "identity").casefold() != "identity":
+                            raise ProviderError(self.get_name(), "Unexpected encoding in current key response")
+                        async for chunk in response.aiter_bytes():
+                            if len(body) + len(chunk) > _KEY_USAGE_MAX_BYTES:
+                                raise ProviderError(self.get_name(), "Current key response exceeds the byte limit")
+                            body.extend(chunk)
+        except (TimeoutError, httpx.TimeoutException):
+            raise TimeoutError("Current key lookup timed out") from None
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            raise ProviderError(self.get_name(), "Could not read current key usage") from None
+        try:
+            report = key_usage(json.loads(body, parse_float=Decimal))
+        except (ValueError, InvalidOperation, RecursionError):
+            raise ProviderError(self.get_name(), "Invalid current key response") from None
+        if not report:
+            raise ProviderError(self.get_name(), "Current key response contains no usage or limit data")
+        return report
 
     # ------------------------------------------------------------------
     # Model Discovery (overrides OpenAIProvider)

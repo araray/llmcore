@@ -17,6 +17,7 @@ All tests use mocking — no live API calls.
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 # Plain imports. These used to happen inside patch.dict(sys.modules), which
@@ -33,6 +34,7 @@ from llmcore.providers.openrouter_provider import (  # noqa: E402
 
 from llmcore.models import Message
 from llmcore.models import Role as LLMCoreRole
+from llmcore.exceptions import ProviderError
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +88,63 @@ class TestProviderIdentity:
 
     def test_base_url(self):
         assert OPENROUTER_BASE_URL == "https://openrouter.ai/api/v1"
+
+
+class TestKeyUsage:
+    @staticmethod
+    def intercept(monkeypatch, handler):
+        original = httpx.AsyncClient
+
+        def client(*args, **kwargs):
+            return original(*args, **kwargs, transport=httpx.MockTransport(handler))
+
+        monkeypatch.setattr(httpx, "AsyncClient", client)
+
+    @pytest.mark.asyncio
+    async def test_key_usage_keeps_exact_observations_and_discards_identifiers(self, provider, monkeypatch):
+        provider.base_url = "https://router.example/tenant/api/v1/"
+
+        def answer(request):
+            assert request.method == "GET" and str(request.url) == "https://router.example/tenant/api/v1/key"
+            assert request.headers["authorization"] == "Bearer sk-or-test-key" and not request.content
+            return httpx.Response(200, content=b'''{"data":{
+                "label":"credential-ish label","creator_user_id":"private user","limit":null,
+                "limit_remaining":null,"usage":0.0012000,"usage_daily":0,"usage_weekly":true,
+                "usage_monthly":1e40,"byok_usage":0.023,"byok_usage_daily":-4,
+                "limit_reset":null,"effective_budget":{"scope":"member","limit_usd":10.25,
+                "spend_usd":10.5,"remaining_usd":-0.25,"reset_interval":"weekly","include_byok":false,
+                "resets_at":"2026-12-07T01:00:00+01:00","guardrail_id":"private guardrail"},
+                "free_model_daily_requests":{"remaining":0,"used":50,"limit":50,"noise":true}}}''')
+
+        self.intercept(monkeypatch, answer)
+        assert await provider.get_key_usage() == {
+            "limit": None, "limit_remaining": None, "limit_reset": None, "usage": "0.0012000", "usage_daily": "0",
+            "byok_usage": "0.023", "effective_budget": {"scope": "member", "reset_interval": "weekly",
+            "limit_usd": "10.25", "spend_usd": "10.5", "remaining_usd": "-0.25", "include_byok": False,
+            "resets_at": "2026-12-07T00:00:00+00:00"}, "free_model_daily_requests": {
+                "remaining": 0, "used": 50, "limit": 50,
+            },
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code, expected", ((302, "refused"), (401, "refused"), (200, "byte limit")))
+    async def test_key_lookup_has_a_single_bounded_request(self, provider, monkeypatch, code, expected):
+        requests = []
+
+        def answer(request):
+            requests.append(request.url)
+            if code == 200:
+                return httpx.Response(code, content=b"x" * (256 * 1024 + 1))
+            return httpx.Response(code, headers={"location": "https://other.example/private"},
+                                  content=b"private body")
+
+        self.intercept(monkeypatch, answer)
+        with pytest.raises(ProviderError, match=expected) as error:
+            await provider.get_key_usage()
+        assert requests == [httpx.URL(f"{OPENROUTER_BASE_URL}/key")]
+        assert "private body" not in str(error.value) and error.value.original_exception is None
+        if code != 200:
+            assert error.value.status_code == code
 
 
 # ---------------------------------------------------------------------------
