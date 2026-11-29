@@ -331,6 +331,7 @@ class LLMCore:
         self._original_config_dict = {}
         self._observability = None
         self._provider_api_key_resolver: ProviderAPIKeyResolver | None = None
+        self._load_dotenv_file = True
         self._media_manager: Any | None = None
         self._runtime_manager: Any | None = None
         self._routing_manager: Any | None = None
@@ -457,6 +458,7 @@ class LLMCore:
         defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
         *,
         provider_api_key_resolver: ProviderAPIKeyResolver | None = None,
+        load_dotenv_file: bool = True,
     ) -> "LLMCore":
         """
         Asynchronously creates and initializes an LLMCore instance.
@@ -484,6 +486,8 @@ class LLMCore:
             provider_api_key_resolver: Optional host callback that resolves missing provider API
                 keys from a private store. The returned key is used only to construct that
                 provider instance and is absent from the exported configuration.
+            load_dotenv_file: Whether to discover dotenv files during construction and
+                subsequent configuration reloads. The inherited environment remains available.
 
         Returns:
             Fully initialized LLMCore instance
@@ -498,6 +502,7 @@ class LLMCore:
             raise ConfigError("Deferring a required rune needs an injected Grimoire instance")
         instance = cls()
         instance._provider_api_key_resolver = provider_api_key_resolver
+        instance._load_dotenv_file = load_dotenv_file
         await instance._initialize_from_config(
             config_overrides,
             config_file_path,
@@ -716,7 +721,8 @@ class LLMCore:
         logger.debug("Initializing LLMCore components from configuration...")
         try:
             self.config = self.load_config(
-                config_file_path, config_overrides=config_overrides, env_prefix=env_prefix
+                config_file_path, config_overrides=config_overrides, env_prefix=env_prefix,
+                load_dotenv_file=self._load_dotenv_file,
             )
 
             # Phase 7: Track configuration state for diff/sync operations
