@@ -625,8 +625,13 @@ class LLMCore:
         *,
         config_overrides: dict[str, Any] | None = None,
         env_prefix: str | None = "LLMCORE",
+        load_dotenv_file: bool = True,
     ) -> ConfyConfig:
-        """Read effective configuration without opening providers, stores, or sessions."""
+        """Read configuration without opening providers, stores, or sessions.
+
+        Pass ``load_dotenv_file=False`` to use the inherited environment
+        without discovering a dotenv file or adding its entries to the process.
+        """
         from confy.loader import Config as ActualConfyConfig
 
         if not tomllib:
@@ -670,6 +675,7 @@ class LLMCore:
             file_paths=effective_file_paths if effective_file_paths else None,
             prefix=env_prefix,
             overrides_dict=config_overrides,
+            load_dotenv_file=load_dotenv_file,
             app_defaults=app_defaults if app_defaults else None,
             app_prefixes=app_prefixes if app_prefixes else None,
         )

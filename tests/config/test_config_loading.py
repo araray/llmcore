@@ -14,6 +14,7 @@ wrong names silently became extra dict entries instead of being
 used as config sources.
 """
 
+import os
 import textwrap
 from pathlib import Path
 
@@ -57,6 +58,26 @@ def _make_user_config(tmp_path: Path, **overrides) -> str:
 
 class TestConfyParameterNames:
     """Verify LLMCore passes the correct parameter names to confy.Config."""
+
+    def test_read_config_without_discovering_dotenv(self, tmp_path, monkeypatch):
+        from llmcore.api import LLMCore
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("LLMCORE_PROVIDERS__OPENROUTER__DEFAULT_MODEL", "inherited/model")
+        monkeypatch.delenv("LLMCORE_PROVIDERS__OPENROUTER__BASE_URL", raising=False)
+        profile = _write_toml(tmp_path / "profile.toml", '''
+            [providers.openrouter]
+            type = "openrouter"
+            base_url = "https://intended.example/v1"
+        ''')
+        variable = "LLMCORE_PROVIDERS__OPENROUTER__BASE_URL"
+        (tmp_path / ".env").write_text(f"{variable}=https://ambient.example/v1\n")
+
+        selected = LLMCore.load_config(profile, load_dotenv_file=False)["providers"]["openrouter"]
+        assert selected["base_url"] == "https://intended.example/v1"
+        assert selected["default_model"] == "inherited/model"
+        assert variable not in os.environ
 
     def test_file_path_is_used_not_config_file_path(self, tmp_path):
         """Config file values must override defaults when file_path is correct."""
