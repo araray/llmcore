@@ -18,6 +18,7 @@ from llmcore.context import (
     HistoryHandoff,
     history_handoff_digest,
 )
+from llmcore.context.tool_feedback import ToolProposalIssue, ToolProposalIssueCode
 from llmcore.exceptions import (
     ConfigError, LLMCoreError, ProviderError, RequestScheduleError, RequiredContextOverflow,
     SessionInputChanged, StreamCompletionUnconfirmed,
@@ -410,8 +411,14 @@ async def test_saved_completion_binds_the_attempt_and_complete_session_head(nati
     assert len(sent) == 1
 
 
-@pytest.mark.parametrize("arguments,reason", [("not JSON", "malformed"), ('{"unexpected":1}', "rejected")])
-async def test_a_rejected_native_group_is_saved_without_its_calls(native, monkeypatch, arguments, reason):
+@pytest.mark.parametrize("arguments,reason,decision,issue", [
+    ("not JSON", "malformed", False, None),
+    ('{"unexpected":1}', "rejected", False, None),
+    ('{"unexpected":1}', "rejected", ToolProposalIssue(ToolProposalIssueCode.ARGUMENT_SCHEMA, 1),
+     {"code": "argument_schema", "call": 1}),
+    ('{"unexpected":1}', "rejected", ToolProposalIssue(ToolProposalIssueCode.EXCLUSIVE_TOOL, 2), None),
+])
+async def test_a_rejected_native_group_is_saved_without_its_calls(native, monkeypatch, arguments, reason, decision, issue):
     llm, _, _ = native
     adapter = llm.get_provider("kimi")
     monkeypatch.setattr(adapter, "chat_completion", AsyncMock(return_value={
@@ -424,11 +431,18 @@ async def test_a_rejected_native_group_is_saved_without_its_calls(native, monkey
     tool = Tool(name="read", description="Read a file.", parameters={"type": "object"})
     await llm.chat_with_usage(
         "Read it.", target="kimi:kimi-fixture", session_id=pin.session_id, tools=[tool],
-        retain_tool_requests=True, session_input_pin=pin, completion_key=key, validate_tool_proposal=lambda calls: False,
+        retain_tool_requests=True, session_input_pin=pin, completion_key=key, validate_tool_proposal=lambda calls: decision,
     )
     saved = await llm.get_saved_chat_completion(pin, key)
     assert saved.assistant.tool_calls is None and saved.assistant.metadata["llmcore_tool_proposal_rejection"] == reason
+    assert saved.assistant.metadata.get("llmcore_tool_proposal_issue") == issue
     assert arguments not in (await llm.get_session(pin.session_id)).model_dump_json()
+    if issue is not None:
+        session = await llm.get_session(pin.session_id)
+        session.messages[-1].metadata["llmcore_tool_proposal_issue"]["call"] = 2
+        await llm._session_manager.save_session(session)
+        with pytest.raises(SessionInputChanged):
+            await llm.get_saved_chat_completion(pin, key)
 
 
 async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, monkeypatch):
@@ -727,23 +741,34 @@ async def test_scheduled_guarded_stream_owns_route_until_cleanup(native, priced_
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
-@pytest.mark.parametrize("scenario", ["complete", "tool-json", "no-usage", "rejected-tool-json", "changed-replay-trailer"])
+@pytest.mark.parametrize("scenario", [
+    "complete", "tool-json", "no-usage", "rejected-tool-json", "rejected-tool-schema", "changed-replay-trailer",
+])
 async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(native, priced_guard, provider, scenario):
     llm, sent, _ = native
     pin = await llm.get_session_input_pin("guarded-native-tools")
     key = "9" * 32
     tool = Tool(name="read", description="Read fixture data", parameters={"type": "object"})
+    validations = []
+
+    def validate(calls):
+        validations.append(len(calls))
+        if scenario == "rejected-tool-schema":
+            return ToolProposalIssue(ToolProposalIssueCode.ARGUMENT_SCHEMA, 2)
+        return True
+
+    prompt = {"rejected-tool-schema": "complete", "rejected-tool-json": "tool-json"}.get(scenario, scenario)
     stream = await llm.chat(
-        "tool-json" if scenario == "rejected-tool-json" else scenario,
+        prompt,
         stream=True, session_id=pin.session_id, target=f"{provider}:{provider}-fixture",
         tools=[tool], retain_tool_requests=True, completion_key=key, session_input_pin=pin,
         spend_guard=priced_guard,
-        **({"validate_tool_proposal": lambda calls: True} if scenario in {"rejected-tool-json", "no-usage"} else {}),
+        **({"validate_tool_proposal": validate} if scenario in {"rejected-tool-json", "rejected-tool-schema", "no-usage"} else {}),
     )
     priced_guard.admit.assert_not_awaited()
     assert await anext(stream) == "Two reads."
     priced_guard.finish.assert_not_awaited()
-    if scenario in ("complete", "rejected-tool-json"):
+    if scenario in ("complete", "rejected-tool-json", "rejected-tool-schema"):
         assert [piece async for piece in stream] == []
         priced_guard.finish.assert_awaited_once_with(
             key, model=f"{provider}-fixture", usage={"prompt_tokens": 11, "completion_tokens": 2},
@@ -754,8 +779,13 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
         if scenario == "complete":
             assert [call["id"] for call in saved.assistant.tool_calls] == ["first", "second"]
             assert saved.assistant.tool_calls[1]["function"]["arguments"] == '{"color": "green"}'
-        else:
+        elif scenario == "rejected-tool-json":
             assert saved.assistant.tool_calls is None and saved.assistant.metadata["llmcore_tool_proposal_rejection"] == "malformed"
+        else:
+            assert saved.assistant.tool_calls is None
+            assert saved.assistant.metadata["llmcore_tool_proposal_rejection"] == "rejected"
+            assert saved.assistant.metadata["llmcore_tool_proposal_issue"] == {"code": "argument_schema", "call": 2}
+            assert '"green"' not in (await llm.get_session(pin.session_id)).model_dump_json()
     else:
         with pytest.raises(SpendUnconfirmed):
             async for _ in stream:
@@ -764,6 +794,7 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
         assert await llm.get_saved_chat_completion(pin, key) is None
     assert priced_guard.admit.await_args.args[0] == key
     assert len(sent) == 1 and sent[0]["stream_options"] == {"include_usage": True}
+    assert validations == ([2] if scenario == "rejected-tool-schema" else [])
 
 
 async def feedback_session(llm, session_id):

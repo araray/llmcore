@@ -41,6 +41,7 @@ from .context.recovery import (
     verify_recovery_input,
 )
 from .context.tool_feedback import (
+    TOOL_PROPOSAL_ISSUE,
     TOOL_PROPOSAL_REJECTION,
     ToolProposalValidator,
     reconcile_feedback,
@@ -298,6 +299,7 @@ class LLMCore:
     supports_saved_stream_tool_results = True
     supports_saved_buffered_tool_results = True
     supports_tool_proposal_validation = True
+    supports_tool_proposal_issues = True
     supports_portable_session_imports = True
 
     config: ConfyConfig
@@ -1591,6 +1593,7 @@ class LLMCore:
 
             validate_tool_proposal: Optional synchronous whole-group predicate for retained native
                 function calls. Rejected groups leave a typed assistant observation with no tool calls.
+                Return True to accept, False to reject, or a ToolProposalIssue to save a bounded diagnosis.
 
             extra_messages: Optional list of fully-formed Message objects appended to the
                 session history *before* this turn's user message. This is the additive
@@ -2308,6 +2311,7 @@ class LLMCore:
             ):
                 assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
             assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
+            assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
             assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
             rejection = None
             if retain_tool_requests and tools:
@@ -2316,7 +2320,7 @@ class LLMCore:
                 if rejection:
                     # Native Anthropic replay can contain the rejected tool_use blocks.
                     assistant.metadata.pop("anthropic_content", None)
-                    assistant.metadata[TOOL_PROPOSAL_REJECTION] = rejection
+                    assistant.metadata.update(rejection.metadata())
                 else:
                     assistant.tool_calls = calls
             receipt = _completion_receipt.get()
@@ -3330,6 +3334,7 @@ class LLMCore:
                     "total_tokens": context_details.total_tokens,
                 }
                 assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
+                assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
                 assistant_metadata.pop(TRUNCATED_NATIVE_TOOL_STREAM, None)
                 if context_details.rag_used:
                     assistant_metadata["rag_used"] = True
@@ -3352,7 +3357,7 @@ class LLMCore:
                     assistant_metadata["destination_revision"] = destination_revision
                 assistant = session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
                 if evidence and evidence.tool_rejection:
-                    assistant.metadata[TOOL_PROPOSAL_REJECTION] = evidence.tool_rejection
+                    assistant.metadata.update(evidence.tool_rejection.metadata())
                 if evidence and evidence.truncated_tools:
                     assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] = True
                 if tool_calls:

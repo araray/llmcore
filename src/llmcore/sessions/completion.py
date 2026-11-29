@@ -6,10 +6,13 @@ from dataclasses import asdict, dataclass, field
 from uuid import NAMESPACE_URL, uuid5
 
 from ..context.tool_feedback import (
+    TOOL_PROPOSAL_ISSUE,
     TOOL_PROPOSAL_REJECTION,
+    ToolProposalRejection,
     ToolProposalValidator,
     response_tool_calls,
     tool_proposal_rejection,
+    valid_tool_proposal_issue,
 )
 from ..exceptions import SessionInputChanged, StreamCompletionUnconfirmed
 from ..models import ChatSession, Message, Role
@@ -77,7 +80,7 @@ class NativeStreamEvidence:
         self.reported_model: str | None = None
         self.response_id: str | None = None
         self.invalid = False
-        self.tool_rejection: str | None = None
+        self.tool_rejection: ToolProposalRejection | None = None
         self.truncated_tools = False
 
     def observe(self, chunk: dict, text: str, *, reported_usage: bool = False) -> bool:
@@ -183,7 +186,7 @@ class NativeStreamEvidence:
                 verified = response_tool_calls({"message": {"tool_calls": calls}})
                 self.tool_rejection = tool_proposal_rejection(calls, verified, validate)
                 if calls and verified is None and allow_rejection:
-                    self.tool_rejection = "malformed"
+                    self.tool_rejection = ToolProposalRejection("malformed")
                 if self.tool_rejection:
                     return reason, None
                 if verified:
@@ -261,6 +264,8 @@ def read_completion(
                     and marker.get("stream_finish_reason") in (None, "tool_calls")
                 )
             )
+            and (TOOL_PROPOSAL_ISSUE not in metadata or
+                 (rejection == "rejected" and valid_tool_proposal_issue(metadata[TOOL_PROPOSAL_ISSUE])))
             and (marker.get("stream_finish_reason") is None
                  or (marker.get("stream_finish_reason") == "tool_calls") == bool(assistant.tool_calls or rejection))
             and (TRUNCATED_NATIVE_TOOL_STREAM not in metadata or (

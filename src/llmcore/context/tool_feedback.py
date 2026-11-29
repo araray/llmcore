@@ -5,22 +5,68 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from copy import deepcopy
-from typing import Any
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Literal
 
 from llmcore.context.messages import tool_exchange_spans
 from llmcore.exceptions import ContextError
 from llmcore.models import Message
 
 TOOL_PROPOSAL_REJECTION = "llmcore_tool_proposal_rejection"
-ToolProposalValidator = Callable[[list[dict]], bool]
+TOOL_PROPOSAL_ISSUE = "llmcore_tool_proposal_issue"
 
 
-def tool_proposal_rejection(raw, calls, validate: ToolProposalValidator | None) -> str | None:
+class ToolProposalIssueCode(StrEnum):
+    EXCLUSIVE_TOOL = "exclusive_tool"
+    UNADVERTISED_TOOL = "unadvertised_tool"
+    ARGUMENT_SCHEMA = "argument_schema"
+
+
+_ISSUE_CODES = frozenset(code.value for code in ToolProposalIssueCode)
+
+
+def valid_tool_proposal_issue(issue: Any) -> bool:
+    return (isinstance(issue, dict) and issue.keys() == {"code", "call"}
+            and type(issue["code"]) is str and issue["code"] in _ISSUE_CODES
+            and type(issue["call"]) is int and 1 <= issue["call"] <= 128)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolProposalIssue:
+    """A host validation failure at a one-based position in a native group."""
+
+    code: ToolProposalIssueCode
+    call: int
+
+
+@dataclass(frozen=True, slots=True)
+class ToolProposalRejection:
+    reason: Literal["malformed", "rejected"]
+    issue: ToolProposalIssue | None = None
+
+    def metadata(self) -> dict[str, Any]:
+        result: dict[str, Any] = {TOOL_PROPOSAL_REJECTION: self.reason}
+        if self.issue is not None:
+            result[TOOL_PROPOSAL_ISSUE] = {"code": self.issue.code.value, "call": self.issue.call}
+        return result
+
+
+ToolProposalValidator = Callable[[list[dict]], bool | ToolProposalIssue]
+
+
+def tool_proposal_rejection(raw, calls, validate: ToolProposalValidator | None) -> ToolProposalRejection | None:
     if validate is None or raw is None or raw == []:
         return None
     if calls is None:
-        return "malformed"
-    return None if validate(deepcopy(calls)) is True else "rejected"
+        return ToolProposalRejection("malformed")
+    decision = validate(deepcopy(calls))
+    if decision is True:
+        return None
+    if (type(decision) is ToolProposalIssue and isinstance(decision.code, ToolProposalIssueCode)
+            and type(decision.call) is int and 1 <= decision.call <= min(128, len(calls))):
+        return ToolProposalRejection("rejected", decision)
+    return ToolProposalRejection("rejected")
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict:
