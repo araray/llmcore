@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from typing import Literal
 
 from llmcore.exceptions import ProviderError, RequestScheduleError
-from llmcore.routing.context_manifest import AttemptContextPolicy, ContextManifest, capture_context
+from llmcore.routing.context_manifest import (
+    AttemptContextPolicy,
+    ContextManifest,
+    ContextPacking,
+    capture_context,
+    capture_context_packing,
+)
 from llmcore.routing.http_observation import HttpCapture
 from llmcore.routing.reservations import SpendUnconfirmed
 
@@ -59,6 +65,7 @@ class AttemptObservation:
     required_context_source: Literal["history_handoff", "request_guidance"] | None = None
     destination_revision: str | None = None
     http_observation: Literal["enabled", "unsupported"] | None = None
+    context_packing: ContextPacking | None = None
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
@@ -145,6 +152,7 @@ class ResolvedObservation:
 
     def enter_adapter(self, context, tools, details=None, *, supports_http=False):
         manifest = None
+        packing = None
         http_observation = None
         if (policy := self.request.context_policy) is not None:
             if policy.capture_manifest:
@@ -152,6 +160,11 @@ class ResolvedObservation:
                     manifest = capture_context(policy, context, tools, details)
                 except Exception:
                     # Interpreting optional evidence must not disrupt the provider call.
+                    pass
+            if policy.capture_preparation:
+                try:
+                    packing = capture_context_packing(context, details, manifest=manifest)
+                except Exception:
                     pass
             if policy.http_observer is not None:
                 http_observation = "enabled" if supports_http else "unsupported"
@@ -165,6 +178,7 @@ class ResolvedObservation:
             messages=len(context) if isinstance(context, (list, tuple)) else None,
             tools=len(tools) if isinstance(tools, (list, tuple)) else 0 if tools is None else None,
             context_manifest=manifest,
+            context_packing=packing,
             http_observation=http_observation,
         )
 

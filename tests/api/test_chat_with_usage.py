@@ -530,6 +530,50 @@ async def test_attempt_sinks_are_call_local_and_fail_without_changing_provider_i
         first[-1].outcome = "failed"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+async def test_packing_only_uses_prepared_input_without_fingerprints(fake_llm, monkeypatch, stream):
+    from llmcore.routing import context_manifest
+
+    llm, fake = fake_llm
+    sent = []
+
+    async def chunks():
+        yield {"content": "reply"}
+
+    async def send(**options):
+        sent.append([(message.role, message.content) for message in options["context"]])
+        return chunks() if stream else {"content": "reply"}
+
+    async def ask(**options):
+        reply = await llm.chat("private prompt", stream=stream, save_session=False, **options)
+        if stream:
+            return "".join([part async for part in reply])
+        return reply
+
+    monkeypatch.setattr(fake, "chat_completion", send)
+    assert await ask() == "reply"
+    full = []
+    full_policy = context_manifest.AttemptContextPolicy(b"f" * 32)
+    assert await ask(attempt_context=full_policy, attempt_observer=full.append) == "reply"
+    [manifest] = [event.context_manifest for event in full if event.phase == "adapter_entered"]
+
+    def fingerprints(*args):
+        pytest.fail("packing-only observation attempted to construct fingerprints")
+
+    monkeypatch.setattr(context_manifest, "_Fingerprints", fingerprints)
+    summary = []
+    lean = context_manifest.AttemptContextPolicy(b"l" * 32, capture_manifest=False, capture_preparation=True)
+    assert await ask(attempt_context=lean, attempt_observer=summary.append) == "reply"
+    [entered] = [event for event in summary if event.phase == "adapter_entered"]
+    assert entered.context_manifest is None
+    assert entered.context_packing.estimated_budget == manifest.estimated_budget
+    assert entered.context_packing.truncation_observed == manifest.truncation_observed
+    assert entered.context_packing.source_counts == manifest.preparation.source_counts == (("query", 1),)
+    assert entered.context_packing.changes == manifest.preparation.changes
+    assert "private prompt" not in repr(entered)
+    assert sent[0] == sent[1] == sent[2]
+
+
 @pytest.mark.parametrize("close_early", [False, True])
 async def test_stream_attempt_only_finishes_when_consumed(fake_llm, monkeypatch, close_early):
     llm, fake = fake_llm

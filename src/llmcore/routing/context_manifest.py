@@ -91,6 +91,7 @@ class AttemptContextPolicy:
     http_body_observer: HttpBodyObserver | None = field(default=None, repr=False)
     feedback_probes: tuple[PreparedFeedbackProbe, ...] = field(default=(), repr=False)
     history_probes: tuple[PreparedHistoryProbe, ...] = field(default=(), repr=False)
+    capture_preparation: bool = False
 
     def __post_init__(self):
         if type(self.key) is not bytes or len(self.key) != 32:
@@ -99,7 +100,8 @@ class AttemptContextPolicy:
             raise ValueError("Public tool names must be a frozen set")
         if self.text_probe is not None and not isinstance(self.text_probe, PreparedTextProbe):
             raise ValueError("Expected a prepared text probe")
-        if type(self.capture_manifest) is not bool or (self.http_observer is not None and not callable(self.http_observer)):
+        if (type(self.capture_manifest) is not bool or type(self.capture_preparation) is not bool
+                or (self.http_observer is not None and not callable(self.http_observer))):
             raise ValueError("Invalid attempt capture policy")
         if self.http_body_observer is not None and (self.http_observer is None or not callable(self.http_body_observer)):
             raise ValueError("HTTP body capture requires an HTTP observer and a body sink")
@@ -141,6 +143,16 @@ class PreparationShape:
     source_counts: tuple[tuple[str, int], ...]
     positions: tuple[str, ...]
     changes: tuple[tuple[str, str, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ContextPacking:
+    """Estimated budget and preparation counts for the input at adapter entry."""
+
+    estimated_budget: tuple[tuple[str, int], ...]
+    truncation_observed: bool | None
+    source_counts: tuple[tuple[str, int], ...] | None = None
+    changes: tuple[tuple[str, str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,50 +533,71 @@ def _tools(tools, indices, hashes, public_names):
     return tuple(rows)
 
 
+def _packing_evidence(context, details):
+    if not isinstance(details, ContextPreparationDetails):
+        return (), None, None
+    budget = tuple(
+        (name, value) for name in _BUDGET_FIELDS if name in details.model_fields_set
+        and type(value := getattr(details, name)) is int and 0 <= value <= 2**63 - 1
+    )
+    truncation = None
+    if "context_truncation_applied" in details.model_fields_set:
+        truncation = details.context_truncation_applied
+    elif "truncation_actions_taken" in details.model_fields_set:
+        truncation = bool(details.truncation_actions_taken.get("details"))
+    evidence = details.preparation_evidence
+    if (
+        evidence is not None and context is details.prepared_messages
+        and len(evidence.sources) == len(evidence._message_objects) == len(context)
+        and all(original is current for original, current in zip(evidence._message_objects, context, strict=True))
+    ):
+        return budget, truncation, evidence
+    return budget, truncation, None
+
+
+def capture_context_packing(context, details, *, manifest=None) -> ContextPacking | None:
+    if manifest is not None:
+        budget, truncation, preparation = manifest.estimated_budget, manifest.truncation_observed, manifest.preparation
+        if preparation is not None:
+            return ContextPacking(budget, truncation, preparation.source_counts, preparation.changes)
+    else:
+        budget, truncation, evidence = _packing_evidence(context, details)
+        if evidence is not None:
+            return ContextPacking(budget, truncation, tuple(sorted(Counter(evidence.sources).items())), evidence.changes)
+    if budget or truncation is not None:
+        return ContextPacking(budget, truncation)
+    return None
+
+
 def capture_context(policy: AttemptContextPolicy, context, tools, details) -> ContextManifest:
     hashes = _Fingerprints(policy.key)
     message_count, message_indices, omitted_messages = _selection(context, MAX_MESSAGES)
     if tools is None:
         tools = ()
     tool_count, tool_indices, omitted_tools = _selection(tools, MAX_TOOLS)
-    budget = ()
-    truncation = None
+    budget, truncation, evidence = _packing_evidence(context, details)
     preparation = None
     handoff = None
     prepared_text = ()
     prepared_feedback = ()
     prepared_history = ()
-    if isinstance(details, ContextPreparationDetails):
-        budget = tuple(
-            (name, value) for name in _BUDGET_FIELDS if name in details.model_fields_set
-            and type(value := getattr(details, name)) is int and 0 <= value <= 2**63 - 1
+    if evidence is not None:
+        preparation = PreparationShape(
+            tuple(sorted(Counter(evidence.sources).items())),
+            tuple(evidence.sources[index] for index in message_indices),
+            evidence.changes,
         )
-        if "context_truncation_applied" in details.model_fields_set:
-            truncation = details.context_truncation_applied
-        elif "truncation_actions_taken" in details.model_fields_set:
-            truncation = bool(details.truncation_actions_taken.get("details"))
-        evidence = details.preparation_evidence
-        if (
-            evidence is not None and context is details.prepared_messages
-            and len(evidence.sources) == len(evidence._message_objects) == message_count
-            and all(original is current for original, current in zip(evidence._message_objects, context, strict=True))
-        ):
-            preparation = PreparationShape(
-                tuple(sorted(Counter(evidence.sources).items())),
-                tuple(evidence.sources[index] for index in message_indices),
-                evidence.changes,
-            )
-            if policy.text_probe is not None:
-                prepared_text = _match_prepared_text(policy, context, evidence.sources)
-            if policy.feedback_probes:
-                prepared_feedback = _match_prepared_feedback(policy, context)
-            if evidence._handoff_range is not None and evidence.sources.count("compacted_history") == 1:
-                index = evidence.sources.index("compacted_history")
-                identity = _identity(hashes.key, b"message-id", context[index].id)
-                if identity is not None:
-                    handoff = HandoffShape(*evidence._handoff_range, index + 1, identity)
-            if policy.history_probes:
-                prepared_history = _match_prepared_history(policy, context, evidence, handoff)
+        if policy.text_probe is not None:
+            prepared_text = _match_prepared_text(policy, context, evidence.sources)
+        if policy.feedback_probes:
+            prepared_feedback = _match_prepared_feedback(policy, context)
+        if evidence._handoff_range is not None and evidence.sources.count("compacted_history") == 1:
+            index = evidence.sources.index("compacted_history")
+            identity = _identity(hashes.key, b"message-id", context[index].id)
+            if identity is not None:
+                handoff = HandoffShape(*evidence._handoff_range, index + 1, identity)
+        if policy.history_probes:
+            prepared_history = _match_prepared_history(policy, context, evidence, handoff)
     return ContextManifest(
         message_count, tool_count, _messages(context, message_indices, hashes),
         _tools(tools, tool_indices, hashes, policy.public_tool_names),
