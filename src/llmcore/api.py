@@ -115,6 +115,7 @@ class _CompletionReceipt:
     requested_buffered_results: frozenset[str] = frozenset()
     details: ContextPreparationDetails | None = None
     raw: Any = None
+    provider_usage: dict | None = None
     assistant_message_id: str | None = None
     configured_instance: str | None = None
     adapter_provider: str | None = None
@@ -2370,6 +2371,7 @@ class LLMCore:
                 receipt.details = context_details
                 receipt.tool_results = observed or ()
                 receipt.raw = response_data
+                receipt.provider_usage = observed_usage
                 receipt.configured_instance = active_instance
                 receipt.destination_revision = destination_revision
                 receipt.adapter_provider = adapter_name(active_provider)
@@ -3208,6 +3210,8 @@ class LLMCore:
                     details, reported_model=reported, configured_instance=receipt.configured_instance,
                     assistant_message_id=receipt.assistant_message_id, adapter_provider=receipt.adapter_provider,
                 )
+            if receipt.provider_usage is not None:
+                usage = replace(usage, provider_usage=dict(receipt.provider_usage))
             if requested_results:
                 usage = replace(usage, tool_results=receipt.tool_results)
             return text, usage
@@ -3422,6 +3426,7 @@ class LLMCore:
                     if receipt is not None and receipt.session_id == session.id:
                         receipt.details = context_details
                         receipt.raw = {"model": model, "usage": stream_usage}
+                        receipt.provider_usage = usage_observation.latest if drained else None
                         receipt.configured_instance = instance
                         receipt.destination_revision = destination_revision
                         receipt.adapter_provider = adapter_name(provider)

@@ -169,6 +169,7 @@ class ChatUsage:
         pool: Explicit guarded pool that admitted the serving route, when used.
         spend_attempt_id: Reservation ID of the serving guarded pool member, when used.
         destination_revision: Opaque revision verified at the native guarded send boundary.
+        provider_usage: Call-local normalized wire usage, independent of local context counts.
     """
 
     prompt_tokens: int | None = None
@@ -184,6 +185,7 @@ class ChatUsage:
     pool: str | None = None
     spend_attempt_id: str | None = None
     destination_revision: str | None = None
+    provider_usage: dict[str, int | bool | float] | None = None
 
     @property
     def tokens_in(self) -> int | None:

@@ -336,7 +336,9 @@ async def test_concurrent_calls_keep_their_own_usage_receipts(fake_llm, monkeypa
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def reply(*args, model=None, **kwargs):
-        return {"content": _FAKE_REPLY, "model": f"{model}-revision"}
+        return {"content": _FAKE_REPLY, "model": f"{model}-revision", "usage": {
+            "prompt_tokens": 101 if model == "first" else 202, "completion_tokens": 9,
+        }}
 
     saved = {}
 
@@ -370,6 +372,8 @@ async def test_concurrent_calls_keep_their_own_usage_receipts(fake_llm, monkeypa
         _, original = await first
     assert (original.model, original.reported_model) == ("first", "first-revision")
     assert (second.model, second.reported_model) == ("second", "second-revision")
+    assert original.provider_usage["prompt_tokens"] == 101
+    assert second.provider_usage["prompt_tokens"] == 202
     assert original.assistant_message_id == saved["first"]
     assert second.assistant_message_id == saved["second"]
     assert original.assistant_message_id != second.assistant_message_id
@@ -751,6 +755,8 @@ async def test_buffered_provider_usage_is_saved_without_overwriting_context_esti
         "cached_tokens": 20, "reported_cost_usd": 0.0012,
     }
     assert usage.completion_tokens == metadata["completion_tokens"] == len(_FAKE_REPLY.split())
+    assert usage.provider_usage == metadata[PROVIDER_USAGE_METADATA]
+    assert usage.provider_usage is not metadata[PROVIDER_USAGE_METADATA]
 
 
 @pytest.mark.asyncio
