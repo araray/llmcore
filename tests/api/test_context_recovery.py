@@ -377,6 +377,92 @@ async def test_native_size_only_observer_does_not_require_http_capture(native):
     assert events[-1].prompt_tokens == 11
 
 
+@pytest.mark.parametrize("dispatch", ["chat", "usage", "stream", "fallback"])
+async def test_separate_conversation_and_active_handoffs_reach_native_sdk(native, dispatch):
+    from llmcore.exceptions import ContextError
+    from llmcore.routing.context_manifest import AttemptContextPolicy, handoff_context_identity
+
+    core, sent, failures = native
+    session = ChatSession(id="two-cuts")
+    system = session.add_message("Original system authority.", Role.SYSTEM)
+    prior = [session.add_message("Previous turn.", Role.USER), session.add_message("Previous reply.", Role.ASSISTANT)]
+    task = session.add_message("Original task with exact whitespace. \nKeep this paragraph.", Role.USER)
+
+    def exchange(path, result):
+        request = session.add_message("", Role.ASSISTANT)
+        request.tool_calls = [{"id": "read", "type": "function",
+                               "function": {"name": "read", "arguments": json.dumps({"path": path})}}]
+        reply = session.add_message(result, Role.TOOL)
+        reply.tool_call_id = "read"
+        return request, reply
+
+    settled = exchange("old.py", "Retired native result.")
+    current = exchange("live.py", "Current native result.")
+    await core._session_manager.save_session(session)
+    original = (await core.get_session(session.id)).model_dump(mode="json")
+
+    def cut(messages, text):
+        return HistoryHandoff(tuple(m.id for m in messages), history_handoff_digest(messages), text)
+
+    older = cut(prior, "Saved prior conversation summary.")
+    active = cut(settled, "Settled active work summary.")
+    base = {"session_id": session.id, "history_handoff": older, "active_history_handoff": active,
+            "request_guidance": "Scoped workspace guidance."}
+    query = "Continue the admitted task."
+    planned = await core.preview_context_for_chat(query, local_only=True, provider_name="deepseek", **base)
+    assert not sent and planned["preparation_evidence"]["sources"].count("compacted_active_history") == 1
+    expected = [
+        system.content, older.text, task.content, active.text, None, current[1].content,
+        f"{base['request_guidance']}\n\n{query}",
+    ]
+    assert [item["content"] for item in planned["prepared_messages"] if item["role"] != "assistant"
+            or item["content"]] == [content for content in expected if content is not None]
+
+    key = b"a" * 32
+    events = []
+    options = {**base, "attempt_observer": events.append, "attempt_context": AttemptContextPolicy(key),
+               "save_session": False, "required_tool_result_ids": (current[1].id,)}
+    if dispatch == "fallback":
+        failures.append((429, "rate_limit_exceeded"))
+        await core.chat(query, pool="proof", context_recovery=ContextRecovery(), **options)
+        assert [body["model"] for body in sent] == ["kimi-fixture", "deepseek-fixture"]
+    elif dispatch == "usage":
+        await core.chat_with_usage(query, target="deepseek:deepseek-fixture", **options)
+    elif dispatch == "stream":
+        reply = await core.chat(query, target="deepseek:deepseek-fixture", stream=True, **options)
+        async for _ in reply:
+            pass
+    else:
+        await core.chat(query, target="deepseek:deepseek-fixture", **options)
+    assert sent
+    for body in sent:
+        assert [m["content"] for m in body["messages"] if not m.get("tool_calls")] == [
+            text for text in expected if text is not None
+        ]
+        assert [m["tool_calls"] for m in body["messages"] if m.get("tool_calls")] == [current[0].tool_calls]
+        assert body["messages"][-2]["tool_call_id"] == current[1].tool_call_id
+    manifests = [event.context_manifest for event in events if event.phase == "adapter_entered"]
+    assert len(manifests) == len(sent)
+    for manifest in manifests:
+        a, b = manifest.history_handoff, manifest.active_history_handoff
+        assert (a.start, a.end, a.position) == (1, 3, 2)
+        assert (b.start, b.end, b.position) == (4, 6, 4)
+        assert a.identity == handoff_context_identity(key, older)
+        assert b.identity == handoff_context_identity(key, active)
+    assert (await core.get_session(session.id)).model_dump(mode="json") == original
+
+    sent.clear()
+    for invalid, match in (
+        ({"history_handoff": active}, "overlap"),
+        ({"history_handoff": cut([*prior, task], "Covered task.")}, "cover the active task"),
+        ({"active_history_handoff": cut(current, "No task before this interval.")}, "after its saved user task"),
+        ({"active_history_handoff": HistoryHandoff(active.source_message_ids, "changed", active.text)}, "digest changed"),
+    ):
+        with pytest.raises(ContextError, match=match):
+            await core.chat(query, target="deepseek:deepseek-fixture", **{**options, **invalid})
+    assert not sent
+
+
 async def test_guarded_preview_matches_smaller_fallback_sdk_input(native, priced_guard, monkeypatch):
     core, sent, failures = native
     original_card = core.get_chat_model_card

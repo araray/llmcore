@@ -217,6 +217,7 @@ class ContextManifest:
     prepared_text: tuple[PreparedTextMatch, ...] = ()
     prepared_feedback: tuple[PreparedFeedbackMatch, ...] = ()
     prepared_history: tuple[PreparedHistoryMatch, ...] = ()
+    active_history_handoff: HandoffShape | None = None
 
 
 def _selection(items, cap):
@@ -484,34 +485,34 @@ def _history_match(probe, position, messages, pairs, hashes):
     return PreparedHistoryMatch(status, position, request)
 
 
-def _match_prepared_history(policy, context, evidence, handoff):
+def _match_prepared_history(policy, context, evidence, handoffs):
     selected = {probe.message_id for probe in policy.history_probes}
     retained = _history_occurrences(context, selected)
-    sources = evidence._handoff_sources
-    replaced = _history_occurrences(sources, selected)
     pairs = _tool_pairs(context, range(len(context)))
-    source_pairs = _tool_pairs(sources, range(len(sources)))
     hashes = _Fingerprints(policy.key)
-    replacement = None
-    if handoff and (note := evidence._handoff_note) is not None:
-        actual = context[handoff.position - 1]
-        if actual.id == note.id and (actual.role, actual.content) == (note.role, note.content) and not _message_calls(actual):
-            replacement = handoff.position
+    replaced = {}
+    for key, (_, _, _, sources) in evidence._handoffs.items():
+        handoff = handoffs.get(key)
+        source_pairs = _tool_pairs(sources, range(len(sources)))
+        for message_id, position in _history_occurrences(sources, selected).items():
+            replaced[message_id] = ((position, sources, source_pairs, handoff.position)
+                                    if handoff and position and message_id not in replaced else None)
     rows = []
     for probe in policy.history_probes:
         current = retained.get(probe.message_id)
-        original = replaced.get(probe.message_id)
-        if current == 0 or original == 0 or (current is not None and original is not None):
+        covered = probe.message_id in replaced
+        if current == 0 or (current is not None and covered):
             rows.append(PreparedHistoryMatch("unavailable"))
         elif current is not None and evidence.sources[current - 1] in ("history", "tool_exchange"):
             rows.append(_history_match(probe, current, context, pairs, hashes))
         elif current is not None:
             rows.append(PreparedHistoryMatch("unavailable"))
-        elif original is not None and replacement is not None:
-            match = _history_match(probe, original, sources, source_pairs, hashes)
+        elif source := replaced.get(probe.message_id):
+            position, sources, source_pairs, replacement = source
+            match = _history_match(probe, position, sources, source_pairs, hashes)
             rows.append(PreparedHistoryMatch("replaced", replacement) if match.status == "matched"
                         else PreparedHistoryMatch("unavailable"))
-        elif original is not None:
+        elif covered:
             rows.append(PreparedHistoryMatch("unavailable"))
         else:
             rows.append(PreparedHistoryMatch("absent"))
@@ -593,7 +594,7 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
     tool_count, tool_indices, omitted_tools = _selection(tools, MAX_TOOLS)
     budget, truncation, evidence = _packing_evidence(context, details)
     preparation = None
-    handoff = None
+    handoffs = {}
     prepared_text = ()
     prepared_feedback = ()
     prepared_history = ()
@@ -607,16 +608,22 @@ def capture_context(policy: AttemptContextPolicy, context, tools, details) -> Co
             prepared_text = _match_prepared_text(policy, context, evidence.sources)
         if policy.feedback_probes:
             prepared_feedback = _match_prepared_feedback(policy, context)
-        if evidence._handoff_range is not None and evidence.sources.count("compacted_history") == 1:
-            index = evidence.sources.index("compacted_history")
-            identity = _identity(hashes.key, b"message-id", context[index].id)
-            if identity is not None:
-                handoff = HandoffShape(*evidence._handoff_range, index + 1, identity)
+        for key, label in (("history_handoff", "compacted_history"),
+                           ("active_history_handoff", "compacted_active_history")):
+            if key not in evidence._handoffs or evidence.sources.count(label) != 1:
+                continue
+            start, end, note, _ = evidence._handoffs[key]
+            index = evidence.sources.index(label)
+            actual = context[index]
+            if (actual.id, actual.role, actual.content) != (note.id, note.role, note.content) or _message_calls(actual):
+                continue
+            if identity := _identity(hashes.key, b"message-id", note.id):
+                handoffs[key] = HandoffShape(start, end, index + 1, identity)
         if policy.history_probes:
-            prepared_history = _match_prepared_history(policy, context, evidence, handoff)
+            prepared_history = _match_prepared_history(policy, context, evidence, handoffs)
     return ContextManifest(
         message_count, tool_count, _messages(context, message_indices, hashes),
         _tools(tools, tool_indices, hashes, policy.public_tool_names),
-        omitted_messages, omitted_tools, budget, truncation, preparation, handoff, prepared_text, prepared_feedback,
-        prepared_history,
+        omitted_messages, omitted_tools, budget, truncation, preparation, handoffs.get("history_handoff"),
+        prepared_text, prepared_feedback, prepared_history, active_history_handoff=handoffs.get("active_history_handoff"),
     )

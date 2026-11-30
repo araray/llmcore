@@ -32,7 +32,7 @@ from typing import (
 
 from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
 from .context.guidance import prepend_request_guidance, validate_request_guidance
-from .context.history_handoff import HistoryHandoff, resolve_history_handoff
+from .context.history_handoff import HistoryHandoff, resolve_history_handoffs
 from .context.recovery import (
     ContextRecovery,
     ContextRequestRejected,
@@ -1418,6 +1418,7 @@ class LLMCore:
         required_tool_result_ids: tuple[str, ...] = (),
         require_inline_images: bool = False,
         history_handoff: HistoryHandoff | None = None,
+        active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
@@ -1653,6 +1654,8 @@ class LLMCore:
                 to llmcore messages in the reconciled session.
             history_handoff: Optional literal replacement for a verified interval
                 of saved messages. Preparation pins the handoff on each route.
+            active_history_handoff: Optional later replacement starting after
+                the saved user task, which remains required on each route.
                 The original interval remains in the stored transcript.
             request_guidance: User-role guidance prepended only to the prepared
                 query. It is required on every route and stays out of saved messages.
@@ -1786,7 +1789,8 @@ class LLMCore:
                     "attempt_observer": attempt_observer, "attempt_context": attempt_context,
                     "retain_tool_requests": retain_tool_requests, "required_tool_result_ids": required_tool_result_ids,
                     "validate_tool_proposal": validate_tool_proposal,
-                    "history_handoff": history_handoff, "request_guidance": request_guidance,
+                    "history_handoff": history_handoff, "active_history_handoff": active_history_handoff,
+                    "request_guidance": request_guidance,
                     "session_input_pin": session_input_pin, "completion_key": completion_key,
                     "observe_tool_results": observe_tool_results,
                 },
@@ -2019,9 +2023,8 @@ class LLMCore:
             # A losing candidate must leave the pinned session untouched even
             # with a storage implementation that returns shared objects.
             chat_session = chat_session.model_copy(deep=True)
-        handoff = None
-        if history_handoff is not None:
-            handoff = resolve_history_handoff(chat_session, history_handoff)
+        handoff, active_handoff = resolve_history_handoffs(chat_session, history_handoff, active_history_handoff)
+        if handoff is not None or active_handoff is not None:
             chat_session = chat_session.model_copy(update={"messages": list(chat_session.messages)})
         chat_session = self._with_initial_system_message(chat_session, system_message)
         if not session_id:  # If it was a temporary session, cache it
@@ -2083,6 +2086,8 @@ class LLMCore:
             preparation_options["required_inline_image_ids"] = image_ids
         if handoff is not None:
             preparation_options["history_handoff"] = handoff
+        if active_handoff is not None:
+            preparation_options["active_history_handoff"] = active_handoff
         if request_guidance is not None:
             preparation_options["request_guidance"] = request_guidance
         observations = None
@@ -2837,7 +2842,7 @@ class LLMCore:
                 try:
                     attempt_context_kwargs = context_kwargs
                     if any(context_kwargs.get(field) for field in (
-                        "required_tool_result_ids", "history_handoff", "request_guidance"
+                        "required_tool_result_ids", "history_handoff", "active_history_handoff", "request_guidance"
                     )):
                         attempt_context_kwargs = {
                             **context_kwargs, "tool_schema_tokens": estimate_tool_schema_tokens(tools, model=attempt_model),
@@ -2994,6 +2999,7 @@ class LLMCore:
         required_tool_result_ids: tuple[str, ...] = (),
         require_inline_images: bool = False,
         history_handoff: HistoryHandoff | None = None,
+        active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
@@ -3063,6 +3069,7 @@ class LLMCore:
             require_inline_images: Require current extra user images on a direct vision route.
             history_handoff: Pass a verified preparation-only history replacement
                 to :meth:`chat`.
+            active_history_handoff: Pass a verified replacement for settled active-turn history to :meth:`chat`.
             request_guidance: Pass required guidance for the current query to :meth:`chat`.
             context_recovery: Forward native input rejection and retry policy to :meth:`chat`.
             session_input_pin: Require the saved session to match before routing.
@@ -3153,6 +3160,7 @@ class LLMCore:
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
                 **({"require_inline_images": True} if require_inline_images else {}),
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
+                **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
@@ -3954,6 +3962,7 @@ class LLMCore:
         tools: list[Tool] | None = None,
         extra_messages: list[Message] | None = None,
         history_handoff: HistoryHandoff | None = None,
+        active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
     ) -> dict[str, Any]:
         """
@@ -3987,6 +3996,7 @@ class LLMCore:
             tools: Tool schemas to reserve space for
             extra_messages: Already assembled messages before the draft user query
             history_handoff: Optional replacement of a verified stored history prefix
+            active_history_handoff: Optional verified active-turn interval after the saved task.
             request_guidance: Guidance prepended to this request's user query
 
         Returns:
@@ -4028,8 +4038,11 @@ class LLMCore:
             chat_session = chat_session.model_copy(deep=True)
         else:
             chat_session = ChatSession(id=str(uuid.uuid4()), name="preview_session")
-        if history_handoff is not None:
-            preparation_options["history_handoff"] = resolve_history_handoff(chat_session, history_handoff)
+        handoff, active_handoff = resolve_history_handoffs(chat_session, history_handoff, active_history_handoff)
+        if handoff is not None:
+            preparation_options["history_handoff"] = handoff
+        if active_handoff is not None:
+            preparation_options["active_history_handoff"] = active_handoff
         if request_guidance is not None:
             preparation_options["request_guidance"] = request_guidance
         chat_session = self._with_initial_system_message(chat_session, system_message)

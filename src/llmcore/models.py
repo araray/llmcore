@@ -360,11 +360,11 @@ class ContextDocument(BaseModel):
 
 PreparationSource = Literal[
     "system", "history", "tool_exchange", "staged", "active_item", "retrieval", "query", "retrieval_query",
-    "compacted_history",
+    "compacted_history", "compacted_active_history",
 ]
 PreparationAction = Literal[
     "history_policy", "history_budget", "late_budget", "item_clipped", "orphan_result", "request_repaired",
-    "history_handoff",
+    "history_handoff", "active_history_handoff",
 ]
 
 
@@ -375,9 +375,9 @@ class ContextPreparationEvidence(BaseModel):
     sources: tuple[PreparationSource, ...]
     changes: tuple[tuple[PreparationAction, PreparationSource, int], ...]
     _message_objects: tuple[Message, ...] = PrivateAttr(default=())
-    _handoff_range: tuple[int, int] | None = PrivateAttr(default=None)
-    _handoff_sources: tuple[Message, ...] = PrivateAttr(default=())
-    _handoff_note: Message | None = PrivateAttr(default=None)
+    _handoffs: dict[PreparationAction, tuple[int, int, Message, tuple[Message, ...]]] = PrivateAttr(
+        default_factory=dict,
+    )
 
 
 class ContextPreparationDetails(BaseModel):

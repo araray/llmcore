@@ -57,6 +57,7 @@ async def build_context_payload(
     required_tool_result_ids: tuple[str, ...] = (),
     required_inline_image_ids: tuple[str, ...] = (),
     history_handoff: ResolvedHistoryHandoff | None = None,
+    active_history_handoff: ResolvedHistoryHandoff | None = None,
     request_guidance: str | None = None,
 ) -> ContextPreparationDetails:
     """
@@ -77,6 +78,7 @@ async def build_context_payload(
         message_inclusion_map: A map to filter chat history messages.
         final_user_query_content: The final, potentially RAG-formatted, user query.
         history_handoff: A verified interval replacement in the prepared history.
+        active_history_handoff: A later verified interval following the saved task.
         request_guidance: Literal guidance for the prepared query only.
 
     Returns:
@@ -96,7 +98,14 @@ async def build_context_payload(
     ):
         raise ContextError("Required inline images have ambiguous or missing source messages")
     required = (*feedback, *images)
-    history, required_history, note, covered = _project_history(session, required, history_handoff)
+    intervals = tuple(
+        (action, label, handoff) for action, label, handoff in (
+            ("history_handoff", "compacted_history", history_handoff),
+            ("active_history_handoff", "compacted_active_history", active_history_handoff),
+        ) if handoff is not None
+    )
+    task = session.messages[active_history_handoff.start - 1] if active_history_handoff else None
+    history, required_history, note_sources = _project_history(session, required, intervals, task)
     protected = frozenset(map(id, required_history))
     preserve_query = bool(protected or request_guidance)
     if preserve_query:
@@ -109,7 +118,7 @@ async def build_context_payload(
             message_inclusion_map and not message_inclusion_map.get(message.id, True) for message in required_history
         ):
             raise ContextError("Context policy excludes mandatory history or instructions")
-        if (note is not None or images or request_guidance) and any(
+        if (intervals or images or request_guidance) and any(
             inclusion_priority.count(category) != 1 for category in required_categories
         ):
             raise ContextError("Context policy repeats a mandatory context component")
@@ -141,8 +150,8 @@ async def build_context_payload(
         if category == "system_history":
             return "system"
         if category == "history_chat":
-            if message is note:
-                return "compacted_history"
+            if label := note_sources.get(id(message)):
+                return label
             if label := history_sources.get(id(message)):
                 return label
             return "tool_exchange" if is_native_tool_message(message) else "history"
@@ -173,11 +182,13 @@ async def build_context_payload(
         ]
 
     # 1. Gather and Prepare All Potential Components
-    if covered:
-        truncation_actions["details"].append(f"History handoff replaced {len(covered)} message(s).")
+    for action, _, handoff in intervals:
+        covered = session.messages[handoff.start:handoff.end]
+        name = "History handoff" if action == "history_handoff" else "Active history handoff"
+        truncation_actions["details"].append(f"{name} replaced {len(covered)} message(s).")
         truncation_applied = True
         if observe_preparation:
-            changes.update(("history_handoff", source("history_chat", message)) for message in covered)
+            changes.update((action, source("history_chat", message)) for message in covered)
     # System messages from session history
     for msg in history:
         if msg.role == LLMCoreRole.SYSTEM:
@@ -246,7 +257,7 @@ async def build_context_payload(
                 raise RequiredFeedbackOverflow(
                     target_model, max_model_tokens, essential_count, available_tokens_for_prompt, reserved,
                 )
-            source_name = "inline_images" if images else "history_handoff" if note is not None else "request_guidance"
+            source_name = "inline_images" if images else "history_handoff" if intervals else "request_guidance"
             raise RequiredContextOverflow(
                 target_model, max_model_tokens, essential_count, available_tokens_for_prompt, reserved,
                 source=source_name,
@@ -404,10 +415,10 @@ async def build_context_payload(
             changes=tuple((action, label, count) for (action, label), count in sorted(changes.items())),
         )
         evidence._message_objects = tuple(final_payload_messages)
-        if history_handoff is not None:
-            evidence._handoff_range = (history_handoff.start, history_handoff.end)
-            evidence._handoff_sources = tuple(covered)
-            evidence._handoff_note = history_handoff.message
+        evidence._handoffs = {
+            action: (handoff.start, handoff.end, handoff.message, tuple(session.messages[handoff.start:handoff.end]))
+            for action, _, handoff in intervals
+        }
 
     return ContextPreparationDetails(
         prepared_messages=final_payload_messages,
@@ -426,30 +437,39 @@ async def build_context_payload(
 def _project_history(
     session: ChatSession,
     required: tuple[Message, ...],
-    handoff: ResolvedHistoryHandoff | None,
-) -> tuple[list[Message], tuple[Message, ...], Message | None, list[Message]]:
-    if handoff is None:
-        return session.messages, required, None, []
+    intervals: tuple[tuple[PreparationAction, PreparationSource, ResolvedHistoryHandoff], ...],
+    task: Message | None,
+) -> tuple[list[Message], tuple[Message, ...], dict[int, PreparationSource]]:
+    if not intervals:
+        return session.messages, required, {}
 
     messages = session.messages
-    covered = messages[handoff.start:handoff.end]
     current = next((message for message in reversed(messages) if message.role == LLMCoreRole.USER), None)
     mandatory_ids = {message.id for message in required}
-    if any(message is current or message.id in mandatory_ids for message in covered):
-        raise ContextError("History handoff overlaps the current request or required tool exchange")
-    if any(message.id == handoff.message.id for message in messages):
-        raise ContextError("History handoff message identity already exists in the transcript")
-
-    # Token estimates and adapter preparation belong to the current attempt.
-    # Leave the saved transcript and the handoff object shared by the pool intact.
-    note = handoff.message.model_copy(deep=True)
-    projected = [
-        *(message.model_copy(deep=True) for message in messages[:handoff.start]),
-        note,
-        *(message.model_copy(deep=True) for message in messages[handoff.end:]),
-    ]
-    mandatory = tuple(message for message in projected if message is note or message.id in mandatory_ids)
-    return projected, mandatory, note, covered
+    if task is not None:
+        if task is current or task.role != LLMCoreRole.USER or sum(m.id == task.id for m in messages) != 1:
+            raise ContextError("The active history handoff has no distinct saved task")
+        mandatory_ids.add(task.id)
+    projected, note_sources = [], {}
+    cursor = 0
+    existing = {message.id for message in messages}
+    for _, label, handoff in intervals:
+        if handoff.start < cursor or any(
+            message is current or message.id in mandatory_ids for message in messages[handoff.start:handoff.end]
+        ):
+            raise ContextError("History handoff overlaps the current request or required history")
+        if handoff.message.id in existing:
+            raise ContextError("History handoff message identity already exists in the transcript")
+        # Copy attempt-local token estimates, including when a pool prepares another route.
+        projected.extend(message.model_copy(deep=True) for message in messages[cursor:handoff.start])
+        note = handoff.message.model_copy(deep=True)
+        projected.append(note)
+        note_sources[id(note)] = label
+        existing.add(note.id)
+        cursor = handoff.end
+    projected.extend(message.model_copy(deep=True) for message in messages[cursor:])
+    mandatory = tuple(message for message in projected if id(message) in note_sources or message.id in mandatory_ids)
+    return projected, mandatory, note_sources
 
 
 async def _format_and_tokenize_item_as_message(

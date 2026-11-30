@@ -109,6 +109,20 @@ def resolve_history_handoff(session: ChatSession, handoff: HistoryHandoff) -> Re
     ))
 
 
+def resolve_history_handoffs(
+    session: ChatSession, history: HistoryHandoff | None, active: HistoryHandoff | None,
+) -> tuple[ResolvedHistoryHandoff | None, ResolvedHistoryHandoff | None]:
+    """Verify both intervals against the same saved transcript."""
+    prior = resolve_history_handoff(session, history) if history is not None else None
+    current = resolve_history_handoff(session, active) if active is not None else None
+    if current is not None:
+        if prior is not None and prior.end >= current.start:
+            raise ContextError("History handoffs overlap, are out of order, or cover the active task")
+        if not current.start or session.messages[current.start - 1].role != Role.USER:
+            raise ContextError("The active history handoff must start immediately after its saved user task")
+    return prior, current
+
+
 def _verify_covered_exchanges(messages: list[Message]) -> None:
     def reject_repair(*_):
         raise ContextError("History handoff includes an incomplete native tool exchange")

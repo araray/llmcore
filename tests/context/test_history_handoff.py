@@ -100,7 +100,7 @@ class FixedCounter:
         return 10 * len(messages)
 
 
-def preparation(session, handoff, *, window, required=()):
+def preparation(session, handoff, *, window, required=(), active=None):
     return build_context_payload(
         session, FixedCounter(), "fixture", window,
         config={
@@ -110,7 +110,7 @@ def preparation(session, handoff, *, window, required=()):
         },
         explicitly_staged_items=[Message(role="user", content="optional")],
         final_user_query_content="continue", required_tool_result_ids=required,
-        history_handoff=handoff, observe_preparation=True,
+        history_handoff=handoff, active_history_handoff=active, observe_preparation=True,
     )
 
 
@@ -191,3 +191,35 @@ async def test_handoff_only_refusal_and_protected_interval_conflicts():
     bad = resolve_history_handoff(session, handoff_for([query]))
     with pytest.raises(ContextError, match="overlaps"):
         await preparation(session, bad, window=100)
+
+
+@pytest.mark.asyncio
+async def test_two_handoffs_and_original_task_survive_budget_pressure():
+    from llmcore.context.history_handoff import resolve_history_handoffs
+
+    prior = exchange("earlier conversation result")
+    active = exchange("settled active result")
+    current = exchange("required live result")
+    task = Message(role="user", content="Original task, exactly.")
+    session = ChatSession(messages=[
+        Message(role="system", content="authority"), *prior,
+        Message(role="user", content="Optional earlier context."), task, *active, *current,
+        Message(role="user", content="continue"),
+    ])
+    history_cut, active_cut = resolve_history_handoffs(
+        session, handoff_for(prior, "Prior summary."), handoff_for(active, "Active summary."),
+    )
+    details = await preparation(session, history_cut, active=active_cut, required=(current[1].id,), window=75)
+    assert [m.content for m in details.prepared_messages] == [
+        "authority", "Prior summary.", task.content, "Active summary.", *[m.content for m in current], "continue",
+    ]
+    selection = prepared_history_selection(b"p" * 32, [*prior, *active, *current])
+    policy = AttemptContextPolicy(b"p" * 32, history_probes=tuple(probe for _, probe in selection))
+    manifest = capture_context(policy, details.prepared_messages, [], details)
+    assert manifest.history_handoff.position == 2 and manifest.active_history_handoff.position == 4
+    assert [(row.status, row.position) for row in manifest.prepared_history] == [
+        ("replaced", 2), ("replaced", 2), ("replaced", 4), ("replaced", 4), ("matched", 5), ("matched", 6),
+    ]
+    with pytest.raises(RequiredFeedbackOverflow) as caught:
+        await preparation(session, history_cut, active=active_cut, required=(current[1].id,), window=74)
+    assert (caught.value.required_input, caught.value.available_input) == (70, 69)

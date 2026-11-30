@@ -243,6 +243,7 @@ class MemoryManager:
         required_tool_result_ids: tuple[str, ...] = (),
         required_inline_image_ids: tuple[str, ...] = (),
         history_handoff: ResolvedHistoryHandoff | None = None,
+        active_history_handoff: ResolvedHistoryHandoff | None = None,
         request_guidance: str | None = None,
     ) -> ContextPreparationDetails:
         """
@@ -322,6 +323,7 @@ class MemoryManager:
             required_tool_result_ids=required_tool_result_ids,
             **({"required_inline_image_ids": required_inline_image_ids} if required_inline_image_ids else {}),
             **({"history_handoff": history_handoff} if history_handoff is not None else {}),
+            **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
             **({"request_guidance": request_guidance} if request_guidance is not None else {}),
         )
 
