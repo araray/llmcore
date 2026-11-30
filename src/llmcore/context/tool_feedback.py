@@ -28,6 +28,11 @@ _ISSUE_CODES = frozenset(code.value for code in ToolProposalIssueCode)
 _TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 _PROPERTY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 _BOUND_RULES = ("minimum", "maximum")
+_TYPE_RULES = ("type", "additional_type")
+_JSON_TYPES = {
+    "array": (list,), "boolean": (bool,), "integer": (int,), "null": (type(None),),
+    "number": (int, float), "object": (dict,), "string": (str,),
+}
 MAX_TOOL_SCHEMA_VIOLATIONS = 4
 
 
@@ -46,16 +51,30 @@ def valid_tool_proposal_issue(issue: Any) -> bool:
         return False
     seen = set()
     for violation in violations:
-        if (not isinstance(violation, dict) or violation.keys() != {"path", "rule", "bound"}
-                or not _valid_schema_path(violation["path"])
-                or violation["rule"] not in _BOUND_RULES
-                or type(violation["bound"]) is not int or not -(2**63) <= violation["bound"] < 2**63):
+        if not _valid_schema_violation(violation):
             return False
         key = (tuple(violation["path"]), violation["rule"])
         if key in seen:
             return False
         seen.add(key)
     return True
+
+
+def _valid_schema_violation(violation: Any) -> bool:
+    if not isinstance(violation, dict) or not {"path", "rule"} <= violation.keys():
+        return False
+    rule, path = violation["rule"], violation["path"]
+    if type(rule) is not str:
+        return False
+    if not _valid_schema_path(path) and not (rule == "additional_type" and path == []):
+        return False
+    if rule in _BOUND_RULES:
+        return (violation.keys() == {"path", "rule", "bound"} and type(violation["bound"]) is int
+                and -(2**63) <= violation["bound"] < 2**63)
+    if rule in _TYPE_RULES:
+        return (violation.keys() == {"path", "rule", "expected"} and type(violation["expected"]) is str
+                and violation["expected"] in _JSON_TYPES)
+    return rule == "required" and violation.keys() == {"path", "rule"} and isinstance(path[-1], str)
 
 
 def _valid_schema_path(path: Any) -> bool:
@@ -79,11 +98,19 @@ class ToolProposalIssue:
 
 @dataclass(frozen=True, slots=True)
 class ToolSchemaViolation:
-    """A declared integer bound at a path in the proposed arguments."""
+    """A declared schema constraint at a path in the proposed arguments."""
 
     path: tuple[str | int, ...]
-    rule: Literal["minimum", "maximum"]
-    bound: int
+    rule: Literal["minimum", "maximum", "type", "additional_type", "required"]
+    bound: int | None = None
+    expected: str | None = None
+
+    def packet(self) -> dict[str, Any]:
+        return {
+            "path": list(self.path), "rule": self.rule,
+            **({"bound": self.bound} if self.bound is not None else {}),
+            **({"expected": self.expected} if self.expected is not None else {}),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,10 +131,7 @@ class ToolProposalRejection:
         if self.issue is not None:
             issue: dict[str, Any] = {"code": self.issue.code.value, "call": self.issue.call}
             if isinstance(self.issue, ToolProposalSchemaIssue):
-                issue.update(tool=self.issue.tool, violations=[
-                    {"path": list(item.path), "rule": item.rule, "bound": item.bound}
-                    for item in self.issue.violations
-                ])
+                issue.update(tool=self.issue.tool, violations=[item.packet() for item in self.issue.violations])
             result[TOOL_PROPOSAL_ISSUE] = issue
         return result
 
@@ -146,25 +170,59 @@ def _verified_schema_issue(issue: ToolProposalSchemaIssue, function: dict, tools
     if not valid_tool_proposal_issue(packet):
         return False
     arguments = json.loads(function["arguments"])
-    return all(_violates_bound(item, schemas[0], arguments) for item in issue.violations)
+    return all(_violates_constraint(item, schemas[0], arguments) for item in issue.violations)
 
 
-def _violates_bound(violation: ToolSchemaViolation, schema: dict, value: Any) -> bool:
-    for segment in violation.path:
+def _schema_subject(path: tuple[str | int, ...], schema: dict, value: Any) -> tuple[dict, Any] | None:
+    for segment in path:
         if not isinstance(schema, dict):
-            return False
+            return None
         if isinstance(segment, str):
             properties = schema.get("properties")
             if not isinstance(properties, dict) or not isinstance(value, dict) or segment not in value:
-                return False
+                return None
             schema, value = properties.get(segment), value[segment]
         else:
             if "prefixItems" in schema or not isinstance(value, list) or segment >= len(value):
-                return False
+                return None
             schema, value = schema.get("items"), value[segment]
-    if not isinstance(schema, dict) or type(bound := schema.get(violation.rule)) is not int or bound != violation.bound:
+    return (schema, value) if isinstance(schema, dict) else None
+
+
+def _matches_type(value: Any, expected: str) -> bool:
+    return (
+        type(value) in _JSON_TYPES[expected]
+        or (expected == "integer" and type(value) is float and value.is_integer())
+    )
+
+
+def _violates_constraint(violation: ToolSchemaViolation, schema: dict, value: Any) -> bool:
+    rule, path = violation.rule, violation.path
+    subject = _schema_subject(path[:-1] if rule == "required" else path, schema, value)
+    if subject is None:
         return False
-    return type(value) in (int, float) and (value < bound if violation.rule == "minimum" else value > bound)
+    declared, argument = subject
+    if rule == "required":
+        # Only a declared property may be named in a diagnosis.
+        properties, required = declared.get("properties"), declared.get("required")
+        return (isinstance(properties, dict) and isinstance(required, list) and isinstance(argument, dict)
+                and path[-1] in properties and path[-1] in required and path[-1] not in argument)
+    if rule == "type":
+        expected = violation.expected
+        return expected is not None and declared.get("type") == expected and not _matches_type(argument, expected)
+    if rule == "additional_type":
+        expected = violation.expected
+        properties = declared.get("properties", {})
+        additional = declared.get("additionalProperties")
+        return (expected is not None and isinstance(properties, dict) and isinstance(additional, dict)
+                and not declared.get("patternProperties") and additional.get("type") == expected
+                and isinstance(argument, dict)
+                and any(key not in properties and not _matches_type(item, expected)
+                        for key, item in argument.items()))
+    bound = declared.get(rule)
+    if type(bound) is not int or bound != violation.bound:
+        return False
+    return type(argument) in (int, float) and (argument < bound if rule == "minimum" else argument > bound)
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict:

@@ -304,6 +304,7 @@ class LLMCore:
     supports_tool_proposal_validation = True
     supports_tool_proposal_issues = True
     supports_tool_proposal_schema_limits = True
+    supports_tool_proposal_schema_fields = True
     supports_portable_session_imports = True
 
     config: ConfyConfig
@@ -1599,7 +1600,7 @@ class LLMCore:
             validate_tool_proposal: Optional synchronous whole-group predicate for retained native
                 function calls. Rejected groups leave a typed assistant observation with no tool calls.
                 Return True to accept, False to reject, or a ToolProposalIssue to save a bounded diagnosis.
-                A ToolProposalSchemaIssue can include declared integer limits from the advertised tool.
+                A ToolProposalSchemaIssue can include declared constraints from the advertised tool.
 
             extra_messages: Optional list of fully-formed Message objects appended to the
                 session history *before* this turn's user message. This is the additive

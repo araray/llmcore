@@ -663,6 +663,54 @@ async def test_saved_schema_diagnosis_contains_only_proven_limits(native, monkey
     assert "raw-marker" not in (await llm.get_session(pin.session_id)).model_dump_json()
 
 
+@pytest.mark.parametrize(("case", "valid_detail"), [
+    ("field-type", True), ("missing", True), ("dictionary-value", True),
+    ("forged-type", False), ("already-present", False), ("unknown-path", False), ("valid-dictionary", False),
+])
+async def test_saved_schema_diagnosis_verifies_types_and_required_properties(native, monkeypatch, case, valid_detail):
+    llm, _, _ = native
+    schema = {"type": "object", "required": ["path"], "properties": {
+        "path": {"type": "string"},
+        "edits": {"type": "array", "items": {"type": "object", "additionalProperties": {"type": "string"}}},
+    }}
+    arguments = {"edits": [{"private-property-marker": "private-value-marker"}]}
+    if case not in ("missing", "field-type", "forged-type"):
+        arguments["path"] = "answer.txt"
+    if case in ("field-type", "forged-type"):
+        arguments["path"] = 42
+        violation = ToolSchemaViolation(("path",), "type", expected="array" if case == "forged-type" else "string")
+    elif case in ("missing", "already-present"):
+        violation = ToolSchemaViolation(("path",), "required")
+    elif case == "unknown-path":
+        violation = ToolSchemaViolation(("edits", 0, "private-property-marker"), "type", expected="string")
+    else:
+        if case == "dictionary-value":
+            arguments["edits"][0]["private-property-marker"] = ["private-value-marker"]
+        violation = ToolSchemaViolation(("edits", 0), "additional_type", expected="string")
+    adapter = llm.get_provider("kimi")
+    monkeypatch.setattr(adapter, "chat_completion", AsyncMock(return_value={
+        "model": "kimi-fixture", "message": {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "wire_call", "type": "function",
+            "function": {"name": "edit", "arguments": json.dumps(arguments)},
+        }]},
+    }))
+    pin = await llm.get_session_input_pin("schema-field")
+    key = "b" * 32
+    issue = ToolProposalSchemaIssue(ToolProposalIssueCode.ARGUMENT_SCHEMA, 1, "edit", (violation,))
+    await llm.chat_with_usage(
+        "Edit a file.", target="kimi:kimi-fixture", session_id=pin.session_id,
+        tools=[Tool(name="edit", description="Edit the file.", parameters=schema)],
+        retain_tool_requests=True, session_input_pin=pin, completion_key=key, validate_tool_proposal=lambda calls: issue,
+    )
+    saved = await llm.get_saved_chat_completion(pin, key)
+    expected = {"code": "argument_schema", "call": 1}
+    if valid_detail:
+        expected.update(tool="edit", violations=[violation.packet()])
+    assert saved.assistant.metadata["llmcore_tool_proposal_issue"] == expected
+    assert saved.assistant.tool_calls is None
+    assert "private-" not in (await llm.get_session(pin.session_id)).model_dump_json()
+
+
 async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, monkeypatch):
     llm, _, _ = native
     adapter = llm.get_provider("kimi")
@@ -960,7 +1008,7 @@ async def test_scheduled_guarded_stream_owns_route_until_cleanup(native, priced_
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
 @pytest.mark.parametrize("scenario", [
-    "complete", "tool-json", "no-usage", "rejected-tool-json", "rejected-tool-schema", "tool-schema-bound",
+    "complete", "tool-json", "no-usage", "rejected-tool-json", "rejected-tool-schema", "tool-schema-bound", "tool-schema-type",
     "changed-replay-trailer",
 ])
 async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(native, priced_guard, provider, scenario):
@@ -969,7 +1017,7 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
     key = "9" * 32
     tool = Tool(name="read", description="Read fixture data", parameters={
         "type": "object", "properties": {"color": {"type": "integer", "maximum": 24}},
-    } if scenario == "tool-schema-bound" else {"type": "object"})
+    } if scenario in ("tool-schema-bound", "tool-schema-type") else {"type": "object"})
     validations = []
 
     def validate(calls):
@@ -980,6 +1028,11 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
             return ToolProposalSchemaIssue(
                 ToolProposalIssueCode.ARGUMENT_SCHEMA, 2, "read", (ToolSchemaViolation(("color",), "maximum", 24),),
             )
+        if scenario == "tool-schema-type":
+            return ToolProposalSchemaIssue(
+                ToolProposalIssueCode.ARGUMENT_SCHEMA, 2, "read",
+                (ToolSchemaViolation(("color",), "type", expected="integer"),),
+            )
         return True
 
     prompt = {"rejected-tool-schema": "complete", "rejected-tool-json": "tool-json"}.get(scenario, scenario)
@@ -989,12 +1042,13 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
         tools=[tool], retain_tool_requests=True, completion_key=key, session_input_pin=pin,
         spend_guard=priced_guard,
         **({"validate_tool_proposal": validate}
-           if scenario in {"rejected-tool-json", "rejected-tool-schema", "tool-schema-bound", "no-usage"} else {}),
+           if scenario in {"rejected-tool-json", "rejected-tool-schema", "tool-schema-bound", "tool-schema-type", "no-usage"}
+           else {}),
     )
     priced_guard.admit.assert_not_awaited()
     assert await anext(stream) == "Two reads."
     priced_guard.finish.assert_not_awaited()
-    if scenario in ("complete", "rejected-tool-json", "rejected-tool-schema", "tool-schema-bound"):
+    if scenario in ("complete", "rejected-tool-json", "rejected-tool-schema", "tool-schema-bound", "tool-schema-type"):
         assert [piece async for piece in stream] == []
         priced_guard.finish.assert_awaited_once_with(
             key, model=f"{provider}-fixture", usage={"prompt_tokens": 11, "completion_tokens": 2},
@@ -1013,6 +1067,8 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
             expected = {"code": "argument_schema", "call": 2}
             if scenario == "tool-schema-bound":
                 expected.update(tool="read", violations=[{"path": ["color"], "rule": "maximum", "bound": 24}])
+            if scenario == "tool-schema-type":
+                expected.update(tool="read", violations=[{"path": ["color"], "rule": "type", "expected": "integer"}])
             assert saved.assistant.metadata["llmcore_tool_proposal_issue"] == expected
             assert '"green"' not in (await llm.get_session(pin.session_id)).model_dump_json()
     else:
@@ -1023,7 +1079,7 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
         assert await llm.get_saved_chat_completion(pin, key) is None
     assert priced_guard.admit.await_args.args[0] == key
     assert len(sent) == 1 and sent[0]["stream_options"] == {"include_usage": True}
-    assert validations == ([2] if scenario in {"rejected-tool-schema", "tool-schema-bound"} else [])
+    assert validations == ([2] if scenario in {"rejected-tool-schema", "tool-schema-bound", "tool-schema-type"} else [])
 
 
 async def feedback_session(llm, session_id):
