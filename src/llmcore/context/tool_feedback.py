@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from typing import Any, Literal
 
 from llmcore.context.messages import tool_exchange_spans
 from llmcore.exceptions import ContextError
-from llmcore.models import Message
+from llmcore.models import Message, Tool
 
 TOOL_PROPOSAL_REJECTION = "llmcore_tool_proposal_rejection"
 TOOL_PROPOSAL_ISSUE = "llmcore_tool_proposal_issue"
@@ -24,12 +25,48 @@ class ToolProposalIssueCode(StrEnum):
 
 
 _ISSUE_CODES = frozenset(code.value for code in ToolProposalIssueCode)
+_TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
+_PROPERTY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
+_BOUND_RULES = ("minimum", "maximum")
+MAX_TOOL_SCHEMA_VIOLATIONS = 4
 
 
 def valid_tool_proposal_issue(issue: Any) -> bool:
-    return (isinstance(issue, dict) and issue.keys() == {"code", "call"}
-            and type(issue["code"]) is str and issue["code"] in _ISSUE_CODES
-            and type(issue["call"]) is int and 1 <= issue["call"] <= 128)
+    if (not isinstance(issue, dict) or not {"code", "call"} <= issue.keys()
+            or type(issue["code"]) is not str or issue["code"] not in _ISSUE_CODES
+            or type(issue["call"]) is not int or not 1 <= issue["call"] <= 128):
+        return False
+    if issue.keys() == {"code", "call"}:
+        return True
+    if (issue.keys() != {"code", "call", "tool", "violations"}
+            or issue["code"] != ToolProposalIssueCode.ARGUMENT_SCHEMA
+            or not isinstance(issue["tool"], str) or not _TOOL_NAME.fullmatch(issue["tool"])
+            or not isinstance(violations := issue["violations"], list)
+            or not 1 <= len(violations) <= MAX_TOOL_SCHEMA_VIOLATIONS):
+        return False
+    seen = set()
+    for violation in violations:
+        if (not isinstance(violation, dict) or violation.keys() != {"path", "rule", "bound"}
+                or not _valid_schema_path(violation["path"])
+                or violation["rule"] not in _BOUND_RULES
+                or type(violation["bound"]) is not int or not -(2**63) <= violation["bound"] < 2**63):
+            return False
+        key = (tuple(violation["path"]), violation["rule"])
+        if key in seen:
+            return False
+        seen.add(key)
+    return True
+
+
+def _valid_schema_path(path: Any) -> bool:
+    return (
+        isinstance(path, list) and 1 <= len(path) <= 8 and isinstance(path[0], str)
+        and all(
+            isinstance(segment, str) and _PROPERTY_NAME.fullmatch(segment)
+            or type(segment) is int and 0 <= segment < 1024
+            for segment in path
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +78,23 @@ class ToolProposalIssue:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolSchemaViolation:
+    """A declared integer bound at a path in the proposed arguments."""
+
+    path: tuple[str | int, ...]
+    rule: Literal["minimum", "maximum"]
+    bound: int
+
+
+@dataclass(frozen=True, slots=True)
+class ToolProposalSchemaIssue(ToolProposalIssue):
+    """A schema rejection with a bounded diagnosis derived from an advertised tool."""
+
+    tool: str
+    violations: tuple[ToolSchemaViolation, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ToolProposalRejection:
     reason: Literal["malformed", "rejected"]
     issue: ToolProposalIssue | None = None
@@ -48,14 +102,22 @@ class ToolProposalRejection:
     def metadata(self) -> dict[str, Any]:
         result: dict[str, Any] = {TOOL_PROPOSAL_REJECTION: self.reason}
         if self.issue is not None:
-            result[TOOL_PROPOSAL_ISSUE] = {"code": self.issue.code.value, "call": self.issue.call}
+            issue: dict[str, Any] = {"code": self.issue.code.value, "call": self.issue.call}
+            if isinstance(self.issue, ToolProposalSchemaIssue):
+                issue.update(tool=self.issue.tool, violations=[
+                    {"path": list(item.path), "rule": item.rule, "bound": item.bound}
+                    for item in self.issue.violations
+                ])
+            result[TOOL_PROPOSAL_ISSUE] = issue
         return result
 
 
 ToolProposalValidator = Callable[[list[dict]], bool | ToolProposalIssue]
 
 
-def tool_proposal_rejection(raw, calls, validate: ToolProposalValidator | None) -> ToolProposalRejection | None:
+def tool_proposal_rejection(
+    raw, calls, validate: ToolProposalValidator | None, *, tools: list[Tool] | None = None,
+) -> ToolProposalRejection | None:
     if validate is None or raw is None or raw == []:
         return None
     if calls is None:
@@ -63,10 +125,46 @@ def tool_proposal_rejection(raw, calls, validate: ToolProposalValidator | None) 
     decision = validate(deepcopy(calls))
     if decision is True:
         return None
-    if (type(decision) is ToolProposalIssue and isinstance(decision.code, ToolProposalIssueCode)
+    if (type(decision) in (ToolProposalIssue, ToolProposalSchemaIssue) and isinstance(decision.code, ToolProposalIssueCode)
             and type(decision.call) is int and 1 <= decision.call <= min(128, len(calls))):
+        if type(decision) is ToolProposalSchemaIssue:
+            function = calls[decision.call - 1]["function"]
+            if not _verified_schema_issue(decision, function, tools or []):
+                decision = ToolProposalIssue(decision.code, decision.call)
         return ToolProposalRejection("rejected", decision)
     return ToolProposalRejection("rejected")
+
+
+def _verified_schema_issue(issue: ToolProposalSchemaIssue, function: dict, tools: list[Tool]) -> bool:
+    schemas = [tool.parameters for tool in tools if tool.name == issue.tool]
+    if (issue.tool != function["name"] or len(schemas) != 1
+            or type(issue.violations) is not tuple or not 1 <= len(issue.violations) <= MAX_TOOL_SCHEMA_VIOLATIONS
+            or any(type(item) is not ToolSchemaViolation or type(item.path) is not tuple or len(item.path) > 8
+                   for item in issue.violations)):
+        return False
+    packet = ToolProposalRejection("rejected", issue).metadata()[TOOL_PROPOSAL_ISSUE]
+    if not valid_tool_proposal_issue(packet):
+        return False
+    arguments = json.loads(function["arguments"])
+    return all(_violates_bound(item, schemas[0], arguments) for item in issue.violations)
+
+
+def _violates_bound(violation: ToolSchemaViolation, schema: dict, value: Any) -> bool:
+    for segment in violation.path:
+        if not isinstance(schema, dict):
+            return False
+        if isinstance(segment, str):
+            properties = schema.get("properties")
+            if not isinstance(properties, dict) or not isinstance(value, dict) or segment not in value:
+                return False
+            schema, value = properties.get(segment), value[segment]
+        else:
+            if "prefixItems" in schema or not isinstance(value, list) or segment >= len(value):
+                return False
+            schema, value = schema.get("items"), value[segment]
+    if not isinstance(schema, dict) or type(bound := schema.get(violation.rule)) is not int or bound != violation.bound:
+        return False
+    return type(value) in (int, float) and (value < bound if violation.rule == "minimum" else value > bound)
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict:

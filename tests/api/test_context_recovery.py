@@ -18,7 +18,12 @@ from llmcore.context import (
     HistoryHandoff,
     history_handoff_digest,
 )
-from llmcore.context.tool_feedback import ToolProposalIssue, ToolProposalIssueCode
+from llmcore.context.tool_feedback import (
+    ToolProposalIssue,
+    ToolProposalIssueCode,
+    ToolProposalSchemaIssue,
+    ToolSchemaViolation,
+)
 from llmcore.exceptions import (
     ConfigError, LLMCoreError, ProviderError, RequestScheduleError, RequiredContextOverflow,
     SessionInputChanged, StreamCompletionUnconfirmed,
@@ -47,7 +52,8 @@ def _tool_stream_choices(scenario):
         index_one["function"]["name"] = "different"
     index_zero = fragment(0, '{ "key": ', id="second" if scenario == "tool-collision" else "first")
     index_zero["function"]["name"] = "read"
-    end_index_one = fragment(1, 'lor": "green"}', id="second")
+    end = 'lor": 25}' if scenario == "tool-schema-bound" else 'lor": "green"}'
+    end_index_one = fragment(1, end, id="second")
     end_index_one["function"]["name"] = "read"
     chunks = [
         choice(content="Two reads.", reasoning_content="Fixture replay state."),
@@ -623,6 +629,40 @@ async def test_a_rejected_native_group_is_saved_without_its_calls(native, monkey
             await llm.get_saved_chat_completion(pin, key)
 
 
+@pytest.mark.parametrize("case", ["declared", "wrong-bound", "unknown-property", "other-tool", "within-bounds"])
+async def test_saved_schema_diagnosis_contains_only_proven_limits(native, monkeypatch, case):
+    llm, _, _ = native
+    adapter = llm.get_provider("kimi")
+    arguments = json.dumps({"ranges": [{"offset": 1 if case == "within-bounds" else 0}], "private": "raw-marker"})
+    monkeypatch.setattr(adapter, "chat_completion", AsyncMock(return_value={
+        "model": "kimi-fixture", "message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "wire_call", "type": "function", "function": {"name": "read", "arguments": arguments}},
+        ]},
+    }))
+    pin = await llm.get_session_input_pin("schema-bound")
+    key = "a" * 32
+    schema = {"type": "object", "properties": {"ranges": {"type": "array", "items": {
+        "type": "object", "properties": {"offset": {"type": "integer", "minimum": 1}},
+    }}}}
+    path = ("private",) if case == "unknown-property" else ("ranges", 0, "offset")
+    issue = ToolProposalSchemaIssue(
+        ToolProposalIssueCode.ARGUMENT_SCHEMA, 1, "other" if case == "other-tool" else "read",
+        (ToolSchemaViolation(path, "minimum", 2 if case == "wrong-bound" else 1),),
+    )
+    await llm.chat_with_usage(
+        "Read it.", target="kimi:kimi-fixture", session_id=pin.session_id,
+        tools=[Tool(name="read", description="Read a range.", parameters=schema)],
+        retain_tool_requests=True, session_input_pin=pin, completion_key=key, validate_tool_proposal=lambda calls: issue,
+    )
+    saved = await llm.get_saved_chat_completion(pin, key)
+    expected = {"code": "argument_schema", "call": 1}
+    if case == "declared":
+        expected.update(tool="read", violations=[{"path": ["ranges", 0, "offset"], "rule": "minimum", "bound": 1}])
+    assert saved.assistant.metadata["llmcore_tool_proposal_issue"] == expected
+    assert saved.assistant.tool_calls is None
+    assert "raw-marker" not in (await llm.get_session(pin.session_id)).model_dump_json()
+
+
 async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, monkeypatch):
     llm, _, _ = native
     adapter = llm.get_provider("kimi")
@@ -920,19 +960,26 @@ async def test_scheduled_guarded_stream_owns_route_until_cleanup(native, priced_
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
 @pytest.mark.parametrize("scenario", [
-    "complete", "tool-json", "no-usage", "rejected-tool-json", "rejected-tool-schema", "changed-replay-trailer",
+    "complete", "tool-json", "no-usage", "rejected-tool-json", "rejected-tool-schema", "tool-schema-bound",
+    "changed-replay-trailer",
 ])
 async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(native, priced_guard, provider, scenario):
     llm, sent, _ = native
     pin = await llm.get_session_input_pin("guarded-native-tools")
     key = "9" * 32
-    tool = Tool(name="read", description="Read fixture data", parameters={"type": "object"})
+    tool = Tool(name="read", description="Read fixture data", parameters={
+        "type": "object", "properties": {"color": {"type": "integer", "maximum": 24}},
+    } if scenario == "tool-schema-bound" else {"type": "object"})
     validations = []
 
     def validate(calls):
         validations.append(len(calls))
         if scenario == "rejected-tool-schema":
             return ToolProposalIssue(ToolProposalIssueCode.ARGUMENT_SCHEMA, 2)
+        if scenario == "tool-schema-bound":
+            return ToolProposalSchemaIssue(
+                ToolProposalIssueCode.ARGUMENT_SCHEMA, 2, "read", (ToolSchemaViolation(("color",), "maximum", 24),),
+            )
         return True
 
     prompt = {"rejected-tool-schema": "complete", "rejected-tool-json": "tool-json"}.get(scenario, scenario)
@@ -941,12 +988,13 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
         stream=True, session_id=pin.session_id, target=f"{provider}:{provider}-fixture",
         tools=[tool], retain_tool_requests=True, completion_key=key, session_input_pin=pin,
         spend_guard=priced_guard,
-        **({"validate_tool_proposal": validate} if scenario in {"rejected-tool-json", "rejected-tool-schema", "no-usage"} else {}),
+        **({"validate_tool_proposal": validate}
+           if scenario in {"rejected-tool-json", "rejected-tool-schema", "tool-schema-bound", "no-usage"} else {}),
     )
     priced_guard.admit.assert_not_awaited()
     assert await anext(stream) == "Two reads."
     priced_guard.finish.assert_not_awaited()
-    if scenario in ("complete", "rejected-tool-json", "rejected-tool-schema"):
+    if scenario in ("complete", "rejected-tool-json", "rejected-tool-schema", "tool-schema-bound"):
         assert [piece async for piece in stream] == []
         priced_guard.finish.assert_awaited_once_with(
             key, model=f"{provider}-fixture", usage={"prompt_tokens": 11, "completion_tokens": 2},
@@ -962,7 +1010,10 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
         else:
             assert saved.assistant.tool_calls is None
             assert saved.assistant.metadata["llmcore_tool_proposal_rejection"] == "rejected"
-            assert saved.assistant.metadata["llmcore_tool_proposal_issue"] == {"code": "argument_schema", "call": 2}
+            expected = {"code": "argument_schema", "call": 2}
+            if scenario == "tool-schema-bound":
+                expected.update(tool="read", violations=[{"path": ["color"], "rule": "maximum", "bound": 24}])
+            assert saved.assistant.metadata["llmcore_tool_proposal_issue"] == expected
             assert '"green"' not in (await llm.get_session(pin.session_id)).model_dump_json()
     else:
         with pytest.raises(SpendUnconfirmed):
@@ -972,7 +1023,7 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
         assert await llm.get_saved_chat_completion(pin, key) is None
     assert priced_guard.admit.await_args.args[0] == key
     assert len(sent) == 1 and sent[0]["stream_options"] == {"include_usage": True}
-    assert validations == ([2] if scenario == "rejected-tool-schema" else [])
+    assert validations == ([2] if scenario in {"rejected-tool-schema", "tool-schema-bound"} else [])
 
 
 async def feedback_session(llm, session_id):

@@ -15,7 +15,7 @@ from ..context.tool_feedback import (
     valid_tool_proposal_issue,
 )
 from ..exceptions import SessionInputChanged, StreamCompletionUnconfirmed
-from ..models import ChatSession, Message, Role
+from ..models import ChatSession, Message, Role, Tool
 from ..usage import ChatUsage, ObservedToolResult
 from .input_pin import SessionInputPin, session_digest
 
@@ -166,7 +166,7 @@ class NativeStreamEvidence:
 
     def require_terminal(
         self, validate: ToolProposalValidator | None = None, *, allow_rejection: bool = False,
-        accept_truncated_tools: bool = False,
+        accept_truncated_tools: bool = False, proposal_tools: list[Tool] | None = None,
     ) -> tuple[str, list[dict] | None]:
         reason = self.finish_reason
         if not self.invalid and reason is not None:
@@ -184,7 +184,7 @@ class NativeStreamEvidence:
                     for _, call in sorted(self._calls.items())
                 ]
                 verified = response_tool_calls({"message": {"tool_calls": calls}})
-                self.tool_rejection = tool_proposal_rejection(calls, verified, validate)
+                self.tool_rejection = tool_proposal_rejection(calls, verified, validate, tools=proposal_tools)
                 if calls and verified is None and allow_rejection:
                     self.tool_rejection = ToolProposalRejection("malformed")
                 if self.tool_rejection:

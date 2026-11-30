@@ -303,6 +303,7 @@ class LLMCore:
     supports_saved_buffered_tool_results = True
     supports_tool_proposal_validation = True
     supports_tool_proposal_issues = True
+    supports_tool_proposal_schema_limits = True
     supports_portable_session_imports = True
 
     config: ConfyConfig
@@ -1598,6 +1599,7 @@ class LLMCore:
             validate_tool_proposal: Optional synchronous whole-group predicate for retained native
                 function calls. Rejected groups leave a typed assistant observation with no tool calls.
                 Return True to accept, False to reject, or a ToolProposalIssue to save a bounded diagnosis.
+                A ToolProposalSchemaIssue can include declared integer limits from the advertised tool.
 
             extra_messages: Optional list of fully-formed Message objects appended to the
                 session history *before* this turn's user message. This is the additive
@@ -2273,6 +2275,7 @@ class LLMCore:
                     "completion": stream_completion,
                     "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
                     "validate_tool_proposal": validate_tool_proposal,
+                    "proposal_tools": tools,
                     "accept_truncated_tool_stream": accept_truncated_tool_stream,
                 } if stream_completion else {}),
             )
@@ -2344,7 +2347,7 @@ class LLMCore:
             rejection = None
             if retain_tool_requests and tools:
                 calls = response_tool_calls(response_data)
-                rejection = tool_proposal_rejection(proposed, calls, validate_tool_proposal)
+                rejection = tool_proposal_rejection(proposed, calls, validate_tool_proposal, tools=tools)
                 if rejection:
                     # Native Anthropic replay can contain the rejected tool_use blocks.
                     assistant.metadata.pop("anthropic_content", None)
@@ -3282,6 +3285,7 @@ class LLMCore:
         retain_stream_replay: bool = False,
         allow_stream_tools: bool = False,
         validate_tool_proposal: ToolProposalValidator | None = None,
+        proposal_tools: list[Tool] | None = None,
         guarded: bool = False,
         accept_truncated_tool_stream: bool = False,
         destination_revision: str | None = None,
@@ -3341,6 +3345,7 @@ class LLMCore:
                 if evidence is not None:
                     finish_reason, tool_calls = evidence.require_terminal(
                         validate_tool_proposal, accept_truncated_tools=accept_truncated_tool_stream,
+                        proposal_tools=proposal_tools,
                     )
                     if evidence.truncated_tools:
                         replay_metadata = {}
