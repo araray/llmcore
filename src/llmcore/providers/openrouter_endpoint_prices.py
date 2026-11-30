@@ -1,0 +1,74 @@
+"""Typed observations of the public OpenRouter endpoint catalog."""
+
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+import re
+
+_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
+_ENDPOINT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(/[A-Za-z0-9][A-Za-z0-9_.-]*)*")
+_FIELD = re.compile(r"[a-z][a-z0-9_]*")
+
+
+@dataclass(frozen=True)
+class OpenRouterEndpointPrice:
+    """Published metadata for one endpoint, with exact decimal price fields."""
+
+    model: str
+    tag: str
+    provider_name: str
+    context_length: int
+    max_completion_tokens: int | None
+    supported_parameters: tuple[str, ...]
+    pricing: tuple[tuple[str, Decimal], ...]
+
+
+def exact_model_slug(model: str) -> str:
+    if not isinstance(model, str) or len(model) > 160 or not _SLUG.fullmatch(model):
+        raise ValueError("Use an exact OpenRouter author/model slug")
+    return model
+
+
+def _parse_price(value: object) -> Decimal:
+    if type(value) not in (str, int, Decimal) or len(str(value)) > 64:
+        raise ValueError("OpenRouter endpoint price is not a decimal")
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("OpenRouter endpoint price is not a decimal") from exc
+    if (not amount.is_finite() or amount < 0 or amount >= Decimal("1e24")
+            or amount.as_tuple().exponent < -24):
+        raise ValueError("OpenRouter endpoint price is outside supported bounds")
+    return amount
+
+
+def parse_endpoint_prices(payload: object, model: str) -> tuple[OpenRouterEndpointPrice, ...]:
+    """Require the selected model and retain each named price dimension."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or data.get("id") != model:
+        raise ValueError("OpenRouter endpoint catalog did not confirm the selected model")
+    endpoints = data.get("endpoints")
+    if not isinstance(endpoints, list):
+        raise ValueError("OpenRouter endpoint catalog has no endpoint list")
+    observed = []
+    for row in endpoints:
+        if not isinstance(row, dict) or row.get("model_id") != model:
+            raise ValueError("OpenRouter endpoint did not confirm the selected model")
+        tag, provider = row.get("tag"), row.get("provider_name")
+        if (not isinstance(tag, str) or len(tag) > 160 or not _ENDPOINT.fullmatch(tag)
+                or not isinstance(provider, str) or not 1 <= len(provider) <= 160 or not provider.isprintable()):
+            raise ValueError("OpenRouter endpoint is missing its identity")
+        context, output = row.get("context_length"), row.get("max_completion_tokens")
+        if (type(context) is not int or not 0 < context <= 2**31 - 1
+                or (output is not None and (type(output) is not int or not 0 < output <= context))):
+            raise ValueError("OpenRouter endpoint token limits are invalid")
+        parameters, pricing = row.get("supported_parameters"), row.get("pricing")
+        if (not isinstance(parameters, list) or not isinstance(pricing, dict)
+                or any(not isinstance(p, str) or not _FIELD.fullmatch(p) for p in parameters)
+                or any(not isinstance(key, str) or not _FIELD.fullmatch(key) for key in pricing)
+                or not {"prompt", "completion"}.issubset(pricing)):
+            raise ValueError("OpenRouter endpoint lacks supported text pricing metadata")
+        observed.append(OpenRouterEndpointPrice(
+            model, tag, provider, context, output, tuple(sorted(set(parameters))),
+            tuple(sorted((key, _parse_price(value)) for key, value in pricing.items())),
+        ))
+    return tuple(observed)
