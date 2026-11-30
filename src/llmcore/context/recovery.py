@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import inspect
-import json
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
+from llmcore.context.native_input import measure_native_input
 from llmcore.exceptions import ConfigError, ContextLengthError
 from llmcore.models import Message
-from llmcore.tokens import EstimateCounter
 
 
 def supports_recovery_dispatch(adapter: Any) -> bool:
@@ -169,18 +168,11 @@ class ContextRecoveryDispatch:
     def check(self, body: dict) -> ChatInputRejection:
         """Check and measure the final native body before any spend admission."""
         messages = body["messages"]
-        encoded = json.dumps(
-            {key: body[key] for key in ("messages", "tools", "response_format") if key in body},
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
         measurement = (
             self.provider,
             self.instance,
             self.model,
-            EstimateCounter().count(encoded),
-            len(encoded.encode("utf-8")),
+            *measure_native_input(body),
             self.context_window,
             self.reserved_tokens,
         )

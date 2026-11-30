@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
 
+from llmcore.context.native_input import PreparedNativeInput
 from llmcore.exceptions import ProviderError, RequestScheduleError
 from llmcore.routing.context_manifest import (
     AttemptContextPolicy,
@@ -25,7 +26,7 @@ from llmcore.routing.reservations import SpendUnconfirmed
 
 Phase = Literal[
     "resolved", "adapter_entered", "budget_denied", "sdk_entered", "sdk_returned",
-    "stream_opened", "stream_consumed", "finished",
+    "stream_opened", "stream_consumed", "finished", "native_input_prepared",
 ]
 Outcome = Literal[
     "returned", "failed", "cancelled", "closed", "schedule_denied", "schedule_release_failed",
@@ -66,6 +67,7 @@ class AttemptObservation:
     destination_revision: str | None = None
     http_observation: Literal["enabled", "unsupported"] | None = None
     context_packing: ContextPacking | None = None
+    native_input: PreparedNativeInput | None = None
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
@@ -205,11 +207,12 @@ class ResolvedObservation:
                     pass
             if policy.http_observer is not None:
                 http_observation = "enabled" if supports_http else "unsupported"
-                if supports_http:
-                    self.http_capture = HttpCapture(
-                        self.request.id, self.id, self.request.started_ns, policy.key, policy.http_observer,
-                        policy.http_body_observer, policy.http_progress_observer,
-                    )
+            if supports_http and (policy.http_observer is not None or policy.capture_native_input):
+                self.http_capture = HttpCapture(
+                    self.request.id, self.id, self.request.started_ns, policy.key, policy.http_observer,
+                    policy.http_body_observer, policy.http_progress_observer,
+                    self._observe_native_input if policy.capture_native_input else None,
+                )
         self.emit(
             "adapter_entered",
             messages=len(context) if isinstance(context, (list, tuple)) else None,
@@ -218,6 +221,9 @@ class ResolvedObservation:
             context_packing=packing,
             http_observation=http_observation,
         )
+
+    def _observe_native_input(self, estimate: PreparedNativeInput):
+        self.emit("native_input_prepared", native_input=estimate)
 
     def reserve(self, reservation_id, *, denied=False):
         self.reservation_id = reservation_id

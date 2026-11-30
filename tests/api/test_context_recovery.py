@@ -285,6 +285,98 @@ async def test_local_preview_matches_prepared_chat_without_provider_io(native, m
     assert sent[0]["messages"][-1]["content"].endswith("Draft request")
 
 
+@pytest.mark.parametrize("provider", ["openrouter", "kimi", "deepseek"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_prepared_native_input_matches_chat_completions_before_dispatch(native, provider, stream):
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    core, requests, _ = native
+    model = OPENROUTER_MODEL if provider == "openrouter" else f"{provider}-fixture"
+    session = ChatSession(id="native-size")
+    session.add_message("Original task.", Role.USER)
+    old = session.add_message("Earlier read.", Role.ASSISTANT)
+    old.tool_calls = [{"id": "read-old", "type": "function", "function": {
+        "name": "read", "arguments": json.dumps({"path": "old.py", "data": "á" * 1600}, ensure_ascii=False),
+    }}]
+    old.metadata["reasoning_content"] = "Native reasoning replay. " * 100
+    if provider == "openrouter":
+        old.metadata["reasoning_details"] = [{"type": "reasoning.encrypted", "data": "opaque-replay" * 80}]
+    old_result = session.add_message("Earlier feedback. " * 100, Role.TOOL)
+    old_result.tool_call_id = "read-old"
+    current = session.add_message("Current read.", Role.ASSISTANT)
+    current.tool_calls = [{"id": "read-live", "type": "function",
+                           "function": {"name": "read", "arguments": '{"path":"current.py"}'}}]
+    result = session.add_message("Current live tool result.", Role.TOOL)
+    result.tool_call_id = "read-live"
+    await core._session_manager.save_session(session)
+    compacted = HistoryHandoff(
+        (old.id, old_result.id), history_handoff_digest([old, old_result]), "Earlier read summary.",
+    )
+
+    measurements = []
+    for handoff in (None, compacted):
+        events = []
+        policy = AttemptContextPolicy(b"o" * 32, http_observer=events.append, capture_native_input=True)
+        options = {
+            "target": f"{provider}:{model}", "session_id": session.id, "stream": stream,
+            "save_session": False, "history_handoff": handoff,
+            "tools": [Tool(name="read", description="Read a file", parameters={"type": "object"})],
+            "response_format": {"type": "json_object"},
+            "attempt_context": policy, "attempt_observer": events.append,
+        }
+        reply = await core.chat("Continue the original task.", **options)
+        if stream:
+            async for _ in reply:
+                pass
+        event, = [item for item in events if item.phase == "native_input_prepared"]
+        post, = [item for item in events if item.phase == "request"]
+        assert events.index(event) < events.index(post)
+        assert (event.request_id, event.attempt_id) == (post.request_id, post.attempt_id)
+        estimate = event.native_input
+        body = requests[-1]
+        assert event.provider == provider and event.model == body["model"] == model
+        assert estimate.version == 1 and estimate.exchange == post.exchange == 1
+        encoded = json.dumps({key: body[key] for key in ("messages", "tools", "response_format")},
+                             ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        assert estimate.input_bytes == len(encoded.encode())
+        assert estimate.input_tokens == (len(encoded) + 3) // 4
+        assert post.byte_count > estimate.input_bytes
+        assert "current.py" not in repr(event) and "opaque-replay" not in repr(event)
+        assert any(item.get("tool_call_id") == "read-live" and item["content"] == result.content
+                   for item in body["messages"])
+        assert any(item.get("tool_calls") == current.tool_calls for item in body["messages"])
+        if handoff is None:
+            replay, = [item for item in body["messages"] if item.get("tool_calls") == old.tool_calls]
+            if provider == "openrouter":
+                assert replay["reasoning"] == old.metadata["reasoning_content"]
+                assert replay["reasoning_details"] == old.metadata["reasoning_details"]
+            else:
+                assert replay["reasoning_content"] == old.metadata["reasoning_content"]
+        else:
+            assert not any(item.get("tool_calls") == old.tool_calls for item in body["messages"])
+        measurements.append(estimate)
+    assert measurements[0].input_bytes - measurements[1].input_bytes > 6000
+    assert measurements[0].input_tokens > measurements[1].input_tokens
+
+
+async def test_native_size_only_observer_does_not_require_http_capture(native):
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    core, requests, _ = native
+    events = []
+    policy = AttemptContextPolicy(b"s" * 32, capture_manifest=False, capture_native_input=True)
+    await core.chat("Text in português.", target=OPENROUTER_TARGET, save_session=False,
+                    attempt_context=policy, attempt_observer=events.append)
+    assert all(event.http_observation is None and event.context_manifest is None for event in events)
+    prepared, = [event for event in events if event.phase == "native_input_prepared"]
+    body, = requests
+    encoded = json.dumps({"messages": body["messages"]}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert prepared.native_input.input_bytes == len(encoded.encode())
+    assert prepared.native_input.input_tokens == (len(encoded) + 3) // 4
+    assert prepared.attempt_id == events[-1].attempt_id
+    assert events[-1].prompt_tokens == 11
+
+
 async def test_guarded_preview_matches_smaller_fallback_sdk_input(native, priced_guard, monkeypatch):
     core, sent, failures = native
     original_card = core.get_chat_model_card

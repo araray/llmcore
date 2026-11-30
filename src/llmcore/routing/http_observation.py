@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
+from llmcore.context.native_input import PreparedNativeInput, measure_native_input
 from llmcore.exceptions import StreamCompletionUnconfirmed
 from llmcore.routing.destination import native_chat_request_revision
 
@@ -87,15 +88,19 @@ if TYPE_CHECKING:
 
 
 class HttpCapture:
-    def __init__(self, request_id, attempt_id, started_ns, key, observer, body_observer=None, progress_observer=None):
+    def __init__(self, request_id, attempt_id, started_ns, key, observer, body_observer=None,
+                 progress_observer=None, native_input_observer=None):
         self.request_id, self.attempt_id = request_id, attempt_id
         self.started_ns, self.key, self.observer = started_ns, key, observer
         self.body_observer = body_observer
         self.progress_observer = progress_observer
+        self.native_input_observer = native_input_observer
         self.sequence = self.dropped = self.exchanges = 0
         self.reservation_id: str | None = None
 
     def emit(self, exchange, phase, **fields):
+        if self.observer is None:
+            return
         self.sequence += 1
         event = HttpObservation(
             self.request_id, self.attempt_id, self.sequence, self.dropped, exchange,
@@ -118,12 +123,25 @@ class HttpCapture:
             self.emit(number, "exchange_limit")
         if number > MAX_EXCHANGES:
             return None
+        if (self.native_input_observer is not None and endpoint == "chat_completions"
+                and isinstance(data, bytes) and len(data) <= MAX_FINGERPRINT_BYTES):
+            self._measure_native_input(data, number)
+        if self.observer is None:
+            return None
         body = _Body(self, number, "request", endpoint=endpoint)
         if isinstance(data, bytes):
             body.add(data)
         self.emit(number, "request", endpoint=endpoint, **body.summary() if isinstance(data, bytes) else {})
         body.deliver(body.byte_count, None, "buffered" if isinstance(data, bytes) else "unavailable")
         return _Body(self, number, "response")
+
+    def _measure_native_input(self, data, number):
+        try:
+            body = json.loads(data)
+            if isinstance(body, dict) and isinstance(body.get("messages"), list):
+                self.native_input_observer(PreparedNativeInput(number, *measure_native_input(body)))
+        except (ValueError, RecursionError):
+            pass  # Optional counts have no bearing on dispatch.
 
 
 class _Body:

@@ -96,6 +96,7 @@ class AttemptContextPolicy:
     http_progress_observer: HttpProgressObserver | None = field(default=None, repr=False)
     stream_activity_observer: StreamActivityObserver | None = field(default=None, repr=False)
     prepared_query_observer: PreparedQueryObserver | None = field(default=None, repr=False)
+    capture_native_input: bool = False
 
     def __post_init__(self):
         if type(self.key) is not bytes or len(self.key) != 32:
@@ -105,6 +106,7 @@ class AttemptContextPolicy:
         if self.text_probe is not None and not isinstance(self.text_probe, PreparedTextProbe):
             raise ValueError("Expected a prepared text probe")
         if (type(self.capture_manifest) is not bool or type(self.capture_preparation) is not bool
+                or type(self.capture_native_input) is not bool
                 or (self.http_observer is not None and not callable(self.http_observer))):
             raise ValueError("Invalid attempt capture policy")
         if self.http_body_observer is not None and (self.http_observer is None or not callable(self.http_body_observer)):
