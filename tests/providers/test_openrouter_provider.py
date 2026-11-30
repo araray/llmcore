@@ -15,6 +15,7 @@ Validates:
 All tests use mocking — no live API calls.
 """
 
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -145,6 +146,55 @@ class TestKeyUsage:
         assert "private body" not in str(error.value) and error.value.original_exception is None
         if code != 200:
             assert error.value.status_code == code
+
+
+class TestGenerationUsage:
+    @pytest.mark.asyncio
+    async def test_generation_usage_preserves_exact_fee_and_route(self, provider, monkeypatch):
+        provider.base_url = "https://router.example/tenant/api/v1/"
+        calls = []
+
+        def answer(request):
+            calls.append(request)
+            assert request.method == "GET" and not request.content
+            assert str(request.url) == "https://router.example/tenant/api/v1/generation?id=gen-observed"
+            assert request.headers["authorization"] == "Bearer sk-or-test-key"
+            return httpx.Response(200, content=b'''{"data":{
+                "id":"gen-observed","model":"z-ai/glm-5.3-flash-20260826","provider_name":"Relace",
+                "total_cost":0.000257931,"is_byok":false,"cancelled":false,
+                "native_tokens_prompt":1823,"native_tokens_completion":0,
+                "prompt":"private prompt","external_user":"private user"}}''')
+
+        TestKeyUsage.intercept(monkeypatch, answer)
+        usage = await provider.get_generation_usage("gen-observed")
+        assert len(calls) == 1
+        assert usage.generation_id == "gen-observed" and usage.provider_name == "Relace"
+        assert usage.model == "z-ai/glm-5.3-flash-20260826"
+        assert usage.total_cost_usd == Decimal("0.000257931")
+        assert (usage.native_prompt_tokens, usage.native_completion_tokens) == (1823, 0)
+        assert not usage.is_byok and not usage.cancelled and "private" not in repr(usage)
+
+    @pytest.mark.asyncio
+    async def test_generation_usage_refuses_credential_redirect_and_wrong_id(self, provider, monkeypatch):
+        outcomes = iter([
+            httpx.Response(302, headers={"location": "https://elsewhere.invalid/"}),
+            httpx.Response(200, json={"data": {"id": "gen-other", "total_cost": 0}}),
+        ])
+        calls = []
+
+        def answer(request):
+            calls.append(request.url)
+            return next(outcomes)
+
+        TestKeyUsage.intercept(monkeypatch, answer)
+        with pytest.raises(ValueError, match="exact OpenRouter generation ID"):
+            await provider.get_generation_usage("gen-observed&outside")
+        with pytest.raises(ProviderError, match="lookup refused") as redirect:
+            await provider.get_generation_usage("gen-observed")
+        assert redirect.value.status_code == 302
+        with pytest.raises(ProviderError, match="Invalid generation usage response"):
+            await provider.get_generation_usage("gen-observed")
+        assert len(calls) == 2 and all(url.host == "openrouter.ai" for url in calls)
 
 
 # ---------------------------------------------------------------------------
