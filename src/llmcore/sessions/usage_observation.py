@@ -13,7 +13,8 @@ def _count(value):
     return value if type(value) is int and value >= 0 else None
 
 
-def _usd(value):
+def observed_usd(value):
+    """Accept a finite, nonnegative numeric amount reported in USD."""
     if type(value) in (int, float) and value >= 0:
         try:
             return float(value) if math.isfinite(value) else None
@@ -65,7 +66,7 @@ def observed_provider_usage(response, adapter: str, *, default_currency: str | N
     if reasoning is not None and reasoning <= output:
         result["reasoning_tokens"] = reasoning
     if usage.get("cost_currency", usage.get("currency", default_currency)) == "USD":
-        if (fee := _usd(usage.get("cost"))) is not None:
+        if (fee := observed_usd(usage.get("cost"))) is not None:
             result["reported_cost_usd"] = fee
     return result
 

@@ -360,6 +360,21 @@ class TestRecordAgentUsage:
         assert llm._session_manager.saved
 
     @pytest.mark.asyncio
+    async def test_reported_fees_stay_distinct_from_catalog_cost(self):
+        from llmcore.api import LLMCore
+
+        llm, session = self._llm_with_session()
+        await LLMCore.record_agent_usage(llm, session.id, [
+            {"cost": 0.1, "reported_cost_usd": fee}
+            for fee in (0.02, 0.0, None, -1, True, float("nan"), float("inf"), "0.1")
+        ])
+
+        rows = session.metadata["interactions"]
+        assert all(row["cost"] == 0.1 for row in rows)
+        assert [row["reported_cost_usd"] for row in rows[:2]] == [0.02, 0.0]
+        assert all("reported_cost_usd" not in row for row in rows[2:])
+
+    @pytest.mark.asyncio
     async def test_token_stats_report_darwin_turns(self):
         from llmcore.api import LLMCore
 

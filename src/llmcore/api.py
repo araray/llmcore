@@ -103,7 +103,7 @@ from .sessions.completion import (
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
 from .sessions.usage_observation import (
-    PROVIDER_USAGE_METADATA, StreamUsageObservation, observed_provider_usage,
+    PROVIDER_USAGE_METADATA, StreamUsageObservation, observed_provider_usage, observed_usd,
 )
 from .storage.manager import StorageManager
 from .usage import ChatUsage, NativeToolResultCapture, ObservedToolResult, observed_tool_results, tool_result_ids
@@ -3558,7 +3558,7 @@ class LLMCore:
         Each record is normalized to::
 
             {timestamp, provider, model, prompt_tokens, completion_tokens,
-             total_tokens, cached_tokens, cache_write_tokens, cost,
+             total_tokens, cached_tokens, cache_write_tokens, cost, reported_cost_usd,
              source: "darwin"}
 
         The two cache counts matter for more than reporting: on cache-heavy
@@ -3573,7 +3573,8 @@ class LLMCore:
                 defaults to now), ``provider``/``model`` (default
                 ``"unknown"``), ``prompt_tokens``/``completion_tokens``/
                 ``total_tokens`` (default 0; a missing total is computed),
-                and ``cost`` (None when pricing is unknown). Non-dict
+                ``cost`` (model-card estimate), and optional
+                ``reported_cost_usd`` (a validated provider fee). Non-dict
                 entries are skipped.
 
         Raises:
@@ -3622,6 +3623,7 @@ class LLMCore:
                 cost = float(raw_cost) if raw_cost is not None else None
             except (TypeError, ValueError):
                 cost = None
+            fee = observed_usd(record.get("reported_cost_usd"))
             interactions.append(
                 {
                     "timestamp": str(record.get("timestamp") or now_iso),
@@ -3633,6 +3635,7 @@ class LLMCore:
                     "cached_tokens": cached_tokens,
                     "cache_write_tokens": cache_write_tokens,
                     "cost": cost,
+                    **({"reported_cost_usd": fee} if fee is not None else {}),
                     "source": "darwin",
                 }
             )
