@@ -241,6 +241,8 @@ def seal_completion(
 def read_completion(
     session: ChatSession | None, pin: SessionInputPin, key: str,
 ) -> SavedChatCompletion | None:
+    from .usage_observation import PROVIDER_USAGE_METADATA
+
     validate_completion_key(key)
     output = SessionInputPin.from_session(pin.session_id, session)
     if output == pin:
@@ -276,9 +278,11 @@ def read_completion(
             and (destination is None or isinstance(destination, str) and re.fullmatch(r"[0-9a-f]{64}", destination))
             and marker.get("output_digest") == _output_digest(session)
         ):
+            observed_usage = metadata.get(PROVIDER_USAGE_METADATA)
             usage = ChatUsage(
                 assistant_message_id=assistant.id, adapter_provider=marker["adapter_provider"],
                 tool_results=tool_results, destination_revision=destination,
+                provider_usage=dict(observed_usage) if isinstance(observed_usage, dict) else None,
                 **({"pool": marker["pool"], "spend_attempt_id": marker["spend_attempt_id"]}
                    if marker.get("version") == 4 else {}),
                 **{key: metadata.get(key) for key in (

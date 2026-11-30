@@ -2336,6 +2336,7 @@ class LLMCore:
                 if context_details.rag_documents_retrieved:
                     assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
 
+            assistant_metadata.pop(PROVIDER_USAGE_METADATA, None)
             if observed_usage := observed_provider_usage(
                 response_data, adapter_name(active_provider),
                 default_currency=getattr(active_provider, "usage_cost_currency", None),
@@ -3391,6 +3392,7 @@ class LLMCore:
                 assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
                 assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
                 assistant_metadata.pop(TRUNCATED_NATIVE_TOOL_STREAM, None)
+                assistant_metadata.pop(PROVIDER_USAGE_METADATA, None)
                 if context_details.rag_used:
                     assistant_metadata["rag_used"] = True
                     if context_details.rag_documents_retrieved:

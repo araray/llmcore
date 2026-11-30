@@ -62,8 +62,8 @@ def _valid_schema_path(path: Any) -> bool:
     return (
         isinstance(path, list) and 1 <= len(path) <= 8 and isinstance(path[0], str)
         and all(
-            isinstance(segment, str) and _PROPERTY_NAME.fullmatch(segment)
-            or type(segment) is int and 0 <= segment < 1024
+            (isinstance(segment, str) and _PROPERTY_NAME.fullmatch(segment))
+            or (type(segment) is int and 0 <= segment < 1024)
             for segment in path
         )
     )
