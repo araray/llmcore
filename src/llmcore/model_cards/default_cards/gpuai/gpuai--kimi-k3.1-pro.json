@@ -32,9 +32,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 2.16,
-      "output": 10.8,
-      "cached_input": 0.22
+      "input": 2.3,
+      "output": 11.5,
+      "cached_input": 0.23
     }
   },
   "lifecycle": {
@@ -55,6 +55,6 @@
     "url": "https://api.gpu.ai/v1/models",
     "matched_key": "gpuai/gpuai/kimi-k3.1-pro",
     "match": "exact key match",
-    "fetched_at": "2026-11-29T07:17:33+00:00"
+    "fetched_at": "2026-12-01T23:17:02+00:00"
   }
 }

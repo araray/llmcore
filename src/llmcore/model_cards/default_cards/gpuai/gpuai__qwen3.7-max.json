@@ -11,9 +11,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 2.7,
-      "output": 8.1,
-      "cached_input": 0.54
+      "input": 2.88,
+      "output": 8.63,
+      "cached_input": 0.58
     }
   },
   "provider_metadata": {
@@ -32,6 +32,6 @@
     "url": "https://api.gpu.ai/v1/models",
     "matched_key": "gpuai/gpuai/qwen3.7-max",
     "match": "exact key match",
-    "fetched_at": "2026-11-29T07:17:33+00:00"
+    "fetched_at": "2026-12-01T23:17:02+00:00"
   }
 }
