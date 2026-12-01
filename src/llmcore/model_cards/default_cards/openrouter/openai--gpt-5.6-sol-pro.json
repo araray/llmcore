@@ -33,10 +33,10 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 4.0,
-      "output": 20.0,
-      "cached_input": 0.4,
-      "cache_write": 5.0
+      "input": 5.0,
+      "output": 30.0,
+      "cached_input": 0.5,
+      "cache_write": 6.25
     }
   },
   "lifecycle": {
@@ -55,13 +55,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/openai/gpt-5.6-sol-pro",
     "match": "exact key match",
-    "fetched_at": "2026-11-29T07:17:00+00:00",
+    "fetched_at": "2026-12-01T15:17:00+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/openai/gpt-5.6-sol-pro",
-      "fetched_at": "2026-11-29T07:17:41+00:00"
+      "fetched_at": "2026-12-01T15:17:15+00:00"
     }
   }
 }
