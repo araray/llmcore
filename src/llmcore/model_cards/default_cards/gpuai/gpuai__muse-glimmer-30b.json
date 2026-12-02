@@ -11,8 +11,8 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.4,
-      "output": 1.73,
+      "input": 0.42,
+      "output": 1.8,
       "cached_input": 0.05
     }
   },
@@ -32,6 +32,6 @@
     "url": "https://api.gpu.ai/v1/models",
     "matched_key": "gpuai/gpuai/muse-glimmer-30b",
     "match": "exact key match",
-    "fetched_at": "2026-12-01T23:17:02+00:00"
+    "fetched_at": "2026-12-02T11:17:01+00:00"
   }
 }
