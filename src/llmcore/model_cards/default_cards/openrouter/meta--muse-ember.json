@@ -6,7 +6,7 @@
   "architecture": null,
   "context": {
     "max_input_tokens": 1048576,
-    "max_output_tokens": 943718
+    "max_output_tokens": 524288
   },
   "capabilities": {
     "streaming": true,
@@ -35,8 +35,7 @@
     "per_million_tokens": {
       "input": 0.1,
       "output": 0.5,
-      "cached_input": 0.004,
-      "cache_write": 0.125
+      "cached_input": 0.004
     }
   },
   "lifecycle": {
@@ -55,13 +54,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/meta/muse-ember",
     "match": "exact key match",
-    "fetched_at": "2026-12-01T23:17:00+00:00",
+    "fetched_at": "2026-12-02T15:17:00+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/meta/muse-ember",
-      "fetched_at": "2026-12-01T23:17:08+00:00"
+      "fetched_at": "2026-12-02T15:18:11+00:00"
     }
   }
 }
