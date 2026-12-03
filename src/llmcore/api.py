@@ -4284,7 +4284,9 @@ class LLMCore:
                 raise SpendUnconfirmed("The accounting lookup ID differs from the pending reply")
             try:
                 charge = await provider.get_generation_usage(generation_id, wait_for_record=True)
-            except (ProviderError, TimeoutError):
+            except (ProviderError, TimeoutError) as exc:
+                if isinstance(exc, ProviderError) and exc.status_code != 404:
+                    raise
                 raise OpenRouterAccountingPending("OpenRouter accounting is pending for the saved native reply") from None
             receipt, _ = managed_charge_receipt(quote.record(), generation, charge)
             await spend_guard.finish(completion_key, usage=None, model=None, charge=charge)
