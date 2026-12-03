@@ -302,6 +302,7 @@ class LLMCore:
     supports_managed_openrouter_streams = True
     supports_saved_managed_openrouter_streams = True
     supports_deferred_openrouter_accounting = True
+    supports_deferred_openrouter_text_accounting = True
     supports_managed_openrouter_context_recovery = True
     supports_scheduled_recorded_streams = True
     supports_saved_guarded_streams = True

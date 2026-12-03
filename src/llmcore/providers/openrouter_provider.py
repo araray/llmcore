@@ -817,14 +817,17 @@ class OpenRouterProvider(OpenAIProvider):
                 generation = await guard.bind_openrouter_generation(reservation, generation_id)
                 staged = False
             defer = getattr(guard, "defer_openrouter_accounting", None)
-            host_recovery = native_staged and callable(defer) and defer(reservation) is True
+            host_recovery = (staged or native_staged) and callable(defer) and defer(reservation) is True
             try:
                 charge = await self.get_generation_usage(
                     generation_id, wait_for_record=not host_recovery, **openrouter_lookup_options(guard, reservation),
                 )
             except (ProviderError, TimeoutError) as exc:
                 if staged or (native_staged and (isinstance(exc, TimeoutError) or exc.status_code == 404)):
-                    raise OpenRouterAccountingPending("OpenRouter accounting is pending for the saved completion") from None
+                    raise OpenRouterAccountingPending(
+                        "OpenRouter accounting is pending for the saved completion",
+                        provider_error=exc if staged and host_recovery and isinstance(exc, ProviderError) else None,
+                    ) from None
                 raise
             record, _ = managed_charge_receipt(quote.record(), generation, charge)
             await guard.finish(reservation, usage=None, model=None, charge=charge)
