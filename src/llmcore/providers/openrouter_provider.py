@@ -119,7 +119,8 @@ def _openrouter_throttle(provider: str, model: str, body: Any, headers: Mapping 
     detail = body.get("error", body)
     detail = detail if isinstance(detail, Mapping) else {}
     metadata = detail.get("metadata")
-    source = metadata.get("limit_source") if isinstance(metadata, Mapping) else None
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    source = metadata.get("limit_source")
     scope = None
     if source == "upstream_provider_shared_pool":
         scope = "route"
@@ -132,7 +133,8 @@ def _openrouter_throttle(provider: str, model: str, body: Any, headers: Mapping 
     return ProviderError(
         provider, "OpenRouter throttled the generation request", model_name=model, status_code=429,
         rate_limit_scope=scope, retry_after_seconds=retry_after,
-        retryable=False if detail.get("code") in ("insufficient_quota", "billing_hard_limit_reached") else None,
+        retryable=False if any(code in ("insufficient_quota", "billing_hard_limit_reached")
+                               for code in (detail.get("code"), metadata.get("provider_code"))) else None,
     )
 
 
@@ -733,11 +735,13 @@ class OpenRouterProvider(OpenAIProvider):
                 raise ContextRequestRejected(context_evidence) from None
             if isinstance(exc, SpendUnconfirmed):
                 raise
-            throttle = self._sdk_rate_limit_error(exc, model) if isinstance(exc, APIStatusError) and exc.status_code == 429 else None
+            http_throttle = isinstance(exc, APIStatusError) and exc.status_code == 429
+            throttle = self._sdk_rate_limit_error(exc, model) if http_throttle else None
             if isinstance(exc, ProviderError) and exc.status_code == 429:
                 throttle = exc
             raise SpendUnconfirmed(
                 "The dispatched OpenRouter stream has no verified managed settlement", provider_error=throttle,
+                rejected_before_response=response is None and http_throttle,
             ) from None
         managed = await self._settle_managed_text(
             attempt, reservation, generation_id, "".join(pieces), evidence.reported_model,
