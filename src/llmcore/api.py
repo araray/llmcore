@@ -301,6 +301,7 @@ class LLMCore:
     supports_scheduled_guarded_streams = True
     supports_managed_openrouter_streams = True
     supports_saved_managed_openrouter_streams = True
+    supports_deferred_openrouter_accounting = True
     supports_managed_openrouter_context_recovery = True
     supports_scheduled_recorded_streams = True
     supports_saved_guarded_streams = True
@@ -4257,9 +4258,12 @@ class LLMCore:
 
     async def recover_openrouter_native_completion(
         self, input_pin: SessionInputPin, completion_key: str, *, quote: OpenRouterTextQuote,
-        destination_revision: str, spend_guard,
+        destination_revision: str, spend_guard, wait_for_accounting: bool = True,
     ) -> SavedChatCompletion | None:
-        """Publish the same staged reply after verifying its original account charge."""
+        """Publish a staged reply after verifying its charge.
+
+        Hosts that pace their own recovery can ask for one accounting lookup.
+        """
         saved = await self.get_saved_chat_completion(input_pin, completion_key)
         if saved is not None:
             return saved
@@ -4284,7 +4288,8 @@ class LLMCore:
                 raise SpendUnconfirmed("The accounting lookup ID differs from the pending reply")
             try:
                 charge = await provider.get_generation_usage(
-                    generation_id, wait_for_record=True, **openrouter_lookup_options(spend_guard, completion_key),
+                    generation_id, wait_for_record=wait_for_accounting,
+                    **openrouter_lookup_options(spend_guard, completion_key),
                 )
             except (ProviderError, TimeoutError) as exc:
                 if isinstance(exc, ProviderError) and exc.status_code != 404:

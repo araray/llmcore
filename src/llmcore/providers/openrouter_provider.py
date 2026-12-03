@@ -802,9 +802,11 @@ class OpenRouterProvider(OpenAIProvider):
             else:
                 generation = await guard.bind_openrouter_generation(reservation, generation_id)
                 staged = False
+            defer = getattr(guard, "defer_openrouter_accounting", None)
+            host_recovery = native_staged and callable(defer) and defer(reservation) is True
             try:
                 charge = await self.get_generation_usage(
-                    generation_id, wait_for_record=True, **openrouter_lookup_options(guard, reservation),
+                    generation_id, wait_for_record=not host_recovery, **openrouter_lookup_options(guard, reservation),
                 )
             except (ProviderError, TimeoutError) as exc:
                 if staged or (native_staged and (isinstance(exc, TimeoutError) or exc.status_code == 404)):
