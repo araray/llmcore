@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
@@ -236,7 +237,10 @@ class ContextRecoveryDispatch:
                 raise ContextRetryRefused("The prepared native context did not shrink")
         return evidence
 
-    async def send(self, client: Any, messages: list[dict], params: dict, *, stream: bool = False) -> Any:
+    async def send(
+        self, client: Any, messages: list[dict], params: dict, *, stream: bool = False,
+        classify_rejection: Callable[[BaseException], bool] = is_native_context_rejection,
+    ) -> Any:
         from openai import APIStatusError, AsyncStream
         from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
@@ -254,7 +258,7 @@ class ContextRecoveryDispatch:
                 stream_cls=AsyncStream[ChatCompletionChunk] if stream else None,
             )
         except APIStatusError as exc:
-            if is_native_context_rejection(exc):
+            if classify_rejection(exc):
                 raise ContextRequestRejected(evidence) from None
             raise
 

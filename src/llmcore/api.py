@@ -297,6 +297,7 @@ class LLMCore:
     supports_scheduled_guarded_streams = True
     supports_managed_openrouter_streams = True
     supports_saved_managed_openrouter_streams = True
+    supports_managed_openrouter_context_recovery = True
     supports_scheduled_recorded_streams = True
     supports_saved_guarded_streams = True
     supports_guarded_context_recovery = True
@@ -1738,7 +1739,7 @@ class LLMCore:
         if openrouter_quote is not None:
             if (
                 not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
-                or not expected_destinations or enable_rag or native_search or context_recovery is not None
+                or not expected_destinations or enable_rag or native_search
                 or any(value is not None for value in (pool, lane, profile, complexity, effort, routing)) or provider_kwargs
             ):
                 raise SpendError("Managed OpenRouter spending requires a pinned request with its quoted cap")
@@ -1746,7 +1747,7 @@ class LLMCore:
                 if not (stream and save_session and completion_key and session_input_pin and retain_tool_requests
                         and tool_choice in (None, "auto")):
                     raise SpendError("Managed OpenRouter function tools require a pinned saved stream")
-            elif save_session or tools or tool_choice is not None or completion_key is not None:
+            elif save_session or tools or tool_choice is not None or completion_key is not None or context_recovery is not None:
                 raise SpendError("An OpenRouter text quote only admits a transient text request")
         image_ids = ()
         if require_inline_images:

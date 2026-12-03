@@ -60,7 +60,7 @@ try:
 except ImportError:
     openrouter_sdk = None  # type: ignore
 
-from ..context.recovery import ContextRecoveryDispatch
+from ..context.recovery import ContextRecoveryDispatch, ContextRequestRejected, is_native_context_rejection
 from ..exceptions import ConfigError, ProviderError
 from ..models import ModelDetails, Tool
 from ..routing.http_observation import HttpCapture, chat_http_hooks, http_scope
@@ -564,6 +564,24 @@ class OpenRouterProvider(OpenAIProvider):
     def supports_native_stream_context_recovery(self) -> bool:
         return self.supports_native_context_recovery
 
+    @property
+    def supports_guarded_context_recovery(self) -> bool:
+        return self.supports_native_context_recovery and bool(self._guarded_endpoint) and self._responses_policy == "never"
+
+    @staticmethod
+    def _is_context_input_rejection(error: BaseException) -> bool:
+        from openai import APIStatusError
+
+        if not isinstance(error, APIStatusError) or error.status_code != 400 or not isinstance(error.body, Mapping):
+            return False
+        detail = error.body.get("error", error.body)
+        if not isinstance(detail, Mapping):
+            return False
+        metadata = detail.get("metadata")
+        if isinstance(metadata, Mapping) and "error_type" in metadata:
+            return detail.get("code") == 400 and metadata["error_type"] == "context_length_exceeded"
+        return is_native_context_rejection(error)
+
     def chat_destination_revision(self) -> str | None:
         from llmcore.routing.destination import native_chat_revision
 
@@ -646,15 +664,20 @@ class OpenRouterProvider(OpenAIProvider):
         )
         return raw
 
-    async def _managed_text_stream(self, context, model, attempt: GuardedAttempt, http_capture, tools=None) -> AsyncGenerator[dict, None]:
+    async def _managed_text_stream(
+        self, context, model, attempt: GuardedAttempt, http_capture, tools=None,
+        context_recovery: ContextRecoveryDispatch | None = None,
+    ) -> AsyncGenerator[dict, None]:
         from openai import APIStatusError, AsyncAPIResponse
 
         quote = attempt.quote
         body, send = await self._prepare_managed_text(context, model, attempt, stream=True, tools=tools)
+        context_evidence = context_recovery.check(body) if context_recovery is not None else None
         evidence = NativeStreamEvidence(allow_tools=bool(tools), allow_usage_trailer=True)
         pieces = []
         trailer_seen = False
         reservation = await attempt._admit()
+        response = None
         try:
             with http_scope(http_capture) if http_capture is not None else nullcontext():
                 response = await send(
@@ -706,6 +729,8 @@ class OpenRouterProvider(OpenAIProvider):
             raise
         except Exception as exc:
             await attempt._finish(reservation, usage=None, model=None)
+            if response is None and context_evidence is not None and self._is_context_input_rejection(exc):
+                raise ContextRequestRejected(context_evidence) from None
             if isinstance(exc, SpendUnconfirmed):
                 raise
             throttle = self._sdk_rate_limit_error(exc, model) if isinstance(exc, APIStatusError) and exc.status_code == 429 else None
@@ -794,12 +819,16 @@ class OpenRouterProvider(OpenAIProvider):
             if (
                 (local_tools and not (stream and guarded_attempt.completion_key))
                 or (tools and not local_tools) or tool_choice not in (None, "auto")
-                or (verify_stream_terminal and not local_tools) or context_recovery is not None or kwargs
+                or (verify_stream_terminal and not local_tools) or kwargs
             ):
                 raise SpendError("Managed OpenRouter requires a pinned text or local-function request")
+            if context_recovery is not None and (
+                not local_tools or context_recovery.policy.target or context_recovery.policy.image_limits
+            ):
+                context_recovery.refuse_configuration("Managed OpenRouter context recovery requires its original text route")
             model_name = model or self.default_model
             if stream:
-                return self._managed_text_stream(context, model_name, guarded_attempt, http_capture, tools)
+                return self._managed_text_stream(context, model_name, guarded_attempt, http_capture, tools, context_recovery)
             return await self._managed_text_completion(context, model_name, guarded_attempt, http_capture)
         kwargs = self._shape_request(model or self.default_model, kwargs, exact_effort=verify_stream_terminal)
         if verify_stream_terminal:

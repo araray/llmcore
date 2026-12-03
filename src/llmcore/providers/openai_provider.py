@@ -82,7 +82,7 @@ except ImportError:
     tiktoken_available = False
     tiktoken = None  # type: ignore
 
-from ..context.recovery import ContextRequestRejected, ContextRetryRefused
+from ..context.recovery import ContextRequestRejected, ContextRetryRefused, is_native_context_rejection
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
@@ -1478,6 +1478,8 @@ class OpenAIProvider(BaseProvider):
         """Hook: interpret vendor-specific metadata on an SDK HTTP 429."""
         return None
 
+    _is_context_input_rejection = staticmethod(is_native_context_rejection)
+
     def _responses_failed(self, exc: rsp.ResponsesFailed, model_name: str) -> ProviderError:
         """Hook: the error for a response whose ``status`` is ``failed``."""
         code = str(exc.error.get("code") or "")
@@ -1761,7 +1763,10 @@ class OpenAIProvider(BaseProvider):
 
         try:
             if native_recovery is not None:
-                resp = await native_recovery.send(self._client, messages_payload, api_kwargs, stream=stream)
+                resp = await native_recovery.send(
+                    self._client, messages_payload, api_kwargs, stream=stream,
+                    classify_rejection=self._is_context_input_rejection,
+                )
             else:
                 client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
                 resp = await client.chat.completions.create(

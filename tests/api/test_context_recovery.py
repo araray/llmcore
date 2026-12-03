@@ -100,8 +100,9 @@ async def native(tmp_path, monkeypatch, request):
             status, code = failures.pop(0)
             if status == 307:
                 return response(307, headers={"Location": code or "/v1/chat/completions"})
+            error = code if isinstance(code, dict) else {"code": code}
             return response(
-                status, json={"error": {"code": code, "message": "maximum context length"}},
+                status, json={"error": {**error, "message": "maximum context length"}},
                 headers={"Retry-After": "17"} if status == 429 else None,
             )
         if payload.get("stream"):
@@ -1575,7 +1576,11 @@ async def test_only_a_canonical_400_can_supply_a_retry_receipt(native, status, c
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
-async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(native, stream):
+@pytest.mark.parametrize("code", [
+    "context_length_exceeded",
+    {"code": 400, "metadata": {"error_type": "context_length_exceeded"}},
+], ids=["compat-code", "typed-metadata"])
+async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(native, stream, code):
     llm, sent, failures = native
     if stream and not llm.can_record_context_stream(target=OPENROUTER_TARGET):
         pytest.skip("requires the OpenRouter stream receipt adapter")
@@ -1603,7 +1608,7 @@ async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(
         assert saved.stream_finish_reason == "tool_calls" and saved.assistant.content == text
         return text, saved.usage
 
-    failures.append((400, "context_length_exceeded"))
+    failures.append((400, code))
     with pytest.raises(ContextRequestRejected) as rejection:
         await send(target=OPENROUTER_TARGET, context_recovery=ContextRecovery())
     proof = rejection.value.receipt
@@ -1648,7 +1653,9 @@ async def test_openrouter_partial_stream_cannot_authorize_a_context_retry(native
 
 @pytest.mark.parametrize(
     "status,code",
-    [(400, "other_code"), (307, ""), (429, "context_length_exceeded"), (200, "context_length_exceeded")],
+    [(400, "other_code"), (307, ""), (429, "context_length_exceeded"), (200, "context_length_exceeded"),
+     (400, {"code": 400, "metadata": {"error_type": "max_tokens_exceeded"}}),
+     (200, {"code": 400, "metadata": {"error_type": "context_length_exceeded"}})],
 )
 async def test_openrouter_requires_a_definitive_rejection(native, status, code):
     llm, sent, failures = native
