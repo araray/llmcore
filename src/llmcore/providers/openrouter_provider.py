@@ -86,6 +86,7 @@ from .openrouter_spending import (
     OpenRouterTextQuote,
     managed_charge_receipt,
 )
+from ..sessions.openrouter_pending import OpenRouterStreamTerminal
 
 # We inherit from OpenAIProvider for the core chat logic.
 # Import is deferred to avoid circular imports if needed.
@@ -743,6 +744,8 @@ class OpenRouterProvider(OpenAIProvider):
                 "The dispatched OpenRouter stream has no verified managed settlement", provider_error=throttle,
                 rejected_before_response=response is None and http_throttle,
             ) from None
+        if attempt.stage_native_openrouter:
+            yield OpenRouterStreamTerminal(generation_id)
         managed = await self._settle_managed_text(
             attempt, reservation, generation_id, "".join(pieces), evidence.reported_model,
         )

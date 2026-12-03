@@ -19,7 +19,7 @@ import uuid
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AsyncExitStack, aclosing, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import (
     TYPE_CHECKING,
@@ -81,7 +81,10 @@ from .models import (
 )
 from .providers.base import BaseProvider, adapter_name
 from .providers.manager import ProviderAPIKeyResolver, ProviderManager
-from .providers.openrouter_spending import OPENROUTER_CHARGE_METADATA, OpenRouterTextQuote, managed_spend_proof
+from .providers.openrouter_spending import (
+    OPENROUTER_CHARGE_METADATA, OpenRouterAccountingPending, OpenRouterTextQuote,
+    generation_fingerprint, managed_charge_receipt, managed_spend_proof,
+)
 from .search.base import BaseSearchProvider
 from .search.manager import SearchProviderManager
 from .search.models import (
@@ -103,6 +106,7 @@ from .sessions.completion import (
 )
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
+from .sessions.openrouter_pending import OpenRouterStreamTerminal, restore_payload, stage_payload
 from .sessions.usage_observation import (
     PROVIDER_USAGE_METADATA, StreamUsageObservation, observed_provider_usage, observed_usd,
 )
@@ -2044,6 +2048,10 @@ class LLMCore:
                 spend_guard, quote, completion_key=spend_attempt,
                 expected_destination_revision=destination_revision,
                 allow_tool_proposal_rejection=validate_tool_proposal is not None,
+                stage_native_openrouter=bool(
+                    openrouter_quote is not None and openrouter_quote.local_tools
+                    and callable(getattr(spend_guard, "stage_openrouter_native_completion", None))
+                ),
             )
 
         # Load or create session
@@ -2294,6 +2302,8 @@ class LLMCore:
                 observation=observations.latest if observations else None,
                 guarded=guarded_stream,
                 **({"managed_openrouter": True} if openrouter_quote is not None else {}),
+                **({"native_openrouter_attempt": guarded_attempt}
+                   if guarded_attempt and guarded_attempt.stage_native_openrouter else {}),
                 destination_revision=destination_revision,
                 instance=active_instance,
                 **({"deferred_open": True} if scheduled_recorded_stream else {}),
@@ -3324,6 +3334,7 @@ class LLMCore:
         proposal_tools: list[Tool] | None = None,
         guarded: bool = False,
         managed_openrouter: bool = False,
+        native_openrouter_attempt: GuardedAttempt | None = None,
         accept_truncated_tool_stream: bool = False,
         destination_revision: str | None = None,
         tool_result_capture: NativeToolResultCapture | None = None,
@@ -3366,6 +3377,22 @@ class LLMCore:
                 stream_close = aclosing(provider_stream) if evidence is not None or guarded or observed_http else nullcontext()
                 async with stream_close:
                     async for chunk in provider_stream:
+                        if isinstance(chunk, OpenRouterStreamTerminal):
+                            if native_openrouter_attempt is None or evidence is None or completion is None:
+                                raise SpendUnconfirmed("The native OpenRouter stream has no staging scope")
+                            finish_reason, tool_calls = evidence.require_terminal(
+                                validate_tool_proposal, accept_truncated_tools=accept_truncated_tool_stream,
+                                proposal_tools=proposal_tools,
+                            )
+                            if evidence.truncated_tools:
+                                replay_metadata = {}
+                            if evidence.tool_rejection:
+                                replay_metadata.pop("anthropic_content", None)
+                            await self._stage_openrouter_native_reply(
+                                native_openrouter_attempt, session, completion, chunk, full_response, evidence,
+                                finish_reason, tool_calls, replay_metadata,
+                            )
+                            continue
                         if observation is not None:
                             observation.observe_chunk(chunk)
                         text_delta = self._extract_delta_content(chunk, provider)
@@ -3382,7 +3409,7 @@ class LLMCore:
                         if text_delta:
                             full_response += text_delta
                             yield text_delta
-                if evidence is not None:
+                if evidence is not None and finish_reason is None:
                     finish_reason, tool_calls = evidence.require_terminal(
                         validate_tool_proposal, accept_truncated_tools=accept_truncated_tool_stream,
                         proposal_tools=proposal_tools,
@@ -3473,6 +3500,8 @@ class LLMCore:
                                               if managed_receipt is not None else None),
                         )
                     await self._session_manager.save_session(session)
+                    if native_openrouter_attempt is not None and completion is not None:
+                        await self._discard_pending_openrouter_reply(native_openrouter_attempt.guard, completion[1])
                 if guarded:
                     receipt = _completion_receipt.get()
                     if receipt is not None and receipt.session_id == session.id:
@@ -3487,6 +3516,41 @@ class LLMCore:
                         if pool_member:
                             receipt.pool = pool_member.pool
                             receipt.spend_attempt_id = pool_member.spend_attempt_id
+
+    async def _stage_openrouter_native_reply(
+        self, attempt, session, completion, terminal, text, evidence, finish_reason, tool_calls, replay_metadata,
+    ):
+        pin, key = completion
+        if attempt.tool_result_capture is None:
+            results = ()
+        else:
+            results = attempt.tool_result_capture.results
+            if results is None:
+                raise SpendUnconfirmed("Guarded stream did not observe its native request body")
+        draft = session.model_copy(deep=True)
+        assistant = draft.add_message(text, Role.ASSISTANT, metadata={
+            **replay_metadata, "provider": attempt.quote.configured_instance,
+            "configured_instance": attempt.quote.configured_instance, "model": attempt.quote.model,
+            "reported_model": evidence.reported_model, "destination_revision": attempt.expected_destination_revision,
+        })
+        if evidence.tool_rejection:
+            assistant.metadata.update(evidence.tool_rejection.metadata())
+        if evidence.truncated_tools:
+            assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] = True
+        if tool_calls:
+            assistant.tool_calls = tool_calls
+        prior = await self._session_manager.get_session_if_exists(pin.session_id)
+        payload = stage_payload(draft, prior, pin, key, attempt.quote, terminal, finish_reason, results)
+        await attempt.guard.stage_openrouter_native_completion(key, terminal.generation_id, payload)
+
+    @staticmethod
+    async def _discard_pending_openrouter_reply(guard, key):
+        discard = getattr(guard, "discard_openrouter_native_completion", None)
+        if callable(discard):
+            try:
+                await discard(key)
+            except Exception:
+                logger.warning("Could not discard an already published OpenRouter draft")
 
     def _extract_full_content(self, response_data: dict[str, Any], provider: BaseProvider) -> str:
         """
@@ -4190,6 +4254,53 @@ class LLMCore:
             raise ValueError("Reading a saved completion requires a session input pin")
         session = await self._session_manager.get_session_if_exists(input_pin.session_id)
         return read_completion(session, input_pin, completion_key)
+
+    async def recover_openrouter_native_completion(
+        self, input_pin: SessionInputPin, completion_key: str, *, quote: OpenRouterTextQuote,
+        destination_revision: str, spend_guard,
+    ) -> SavedChatCompletion | None:
+        """Publish the same staged reply after verifying its original account charge."""
+        saved = await self.get_saved_chat_completion(input_pin, completion_key)
+        if saved is not None:
+            return saved
+        lookup = getattr(spend_guard, "read_openrouter_native_completion", None)
+        if not callable(lookup):
+            return None
+        draft = await lookup(completion_key)
+        if draft is None:
+            return None
+        pending, generation_id, receipt = draft
+        provider = self.get_provider(quote.configured_instance)
+        if (
+            not quote.local_tools or adapter_name(provider) != "openrouter"
+            or provider.chat_destination_revision() != destination_revision
+            or pending.get("pin") != asdict(input_pin) or pending.get("key") != completion_key
+            or pending.get("destination") != destination_revision or pending.get("quote") != quote.record()
+        ):
+            raise SpendUnconfirmed("The pending OpenRouter reply differs from its admitted route or input")
+        generation = pending["generation"]
+        if receipt is None:
+            if generation_fingerprint(generation_id) != generation:
+                raise SpendUnconfirmed("The accounting lookup ID differs from the pending reply")
+            try:
+                charge = await provider.get_generation_usage(generation_id, wait_for_record=True)
+            except (ProviderError, TimeoutError):
+                raise OpenRouterAccountingPending("OpenRouter accounting is pending for the saved native reply") from None
+            receipt, _ = managed_charge_receipt(quote.record(), generation, charge)
+            await spend_guard.finish(completion_key, usage=None, model=None, charge=charge)
+        await spend_guard.require_settled(
+            attempt=completion_key, model=quote.model, quote=quote.record(), generation_sha256=generation,
+            reported_fee_usd=receipt["reported_fee_usd"], **receipt["usage"],
+        )
+        prior = await self._session_manager.get_session_if_exists(input_pin.session_id)
+        if saved := read_completion(prior, input_pin, completion_key):
+            return saved
+        session, saved = restore_payload(
+            pending, prior, input_pin, completion_key, quote, destination_revision, receipt,
+        )
+        await self._session_manager.save_session(session)
+        await self._discard_pending_openrouter_reply(spend_guard, completion_key)
+        return saved
 
     async def delete_session(self, session_id: str) -> None:
         """

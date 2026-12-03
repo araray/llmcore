@@ -174,6 +174,7 @@ class GuardedAttempt:
     tool_result_capture: NativeToolResultCapture | None = None
     expected_destination_revision: str | None = None
     allow_tool_proposal_rejection: bool = False
+    stage_native_openrouter: bool = False
 
     def _sdk_sender(self, client: Any):
         sdk = client.with_options(max_retries=0)
