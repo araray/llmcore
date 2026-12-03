@@ -86,6 +86,7 @@ from .openrouter_spending import (
     OpenRouterAccountingPending,
     OpenRouterTextQuote,
     managed_charge_receipt,
+    openrouter_lookup_options,
 )
 from ..sessions.openrouter_pending import OpenRouterStreamTerminal
 
@@ -802,7 +803,9 @@ class OpenRouterProvider(OpenAIProvider):
                 generation = await guard.bind_openrouter_generation(reservation, generation_id)
                 staged = False
             try:
-                charge = await self.get_generation_usage(generation_id, wait_for_record=True)
+                charge = await self.get_generation_usage(
+                    generation_id, wait_for_record=True, **openrouter_lookup_options(guard, reservation),
+                )
             except (ProviderError, TimeoutError) as exc:
                 if staged or (native_staged and (isinstance(exc, TimeoutError) or exc.status_code == 404)):
                     raise OpenRouterAccountingPending("OpenRouter accounting is pending for the saved completion") from None

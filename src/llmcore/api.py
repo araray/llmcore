@@ -83,7 +83,7 @@ from .providers.base import BaseProvider, adapter_name
 from .providers.manager import ProviderAPIKeyResolver, ProviderManager
 from .providers.openrouter_spending import (
     OPENROUTER_CHARGE_METADATA, OpenRouterAccountingPending, OpenRouterTextQuote,
-    generation_fingerprint, managed_charge_receipt, managed_spend_proof,
+    generation_fingerprint, managed_charge_receipt, managed_spend_proof, openrouter_lookup_options,
 )
 from .search.base import BaseSearchProvider
 from .search.manager import SearchProviderManager
@@ -4283,7 +4283,9 @@ class LLMCore:
             if generation_fingerprint(generation_id) != generation:
                 raise SpendUnconfirmed("The accounting lookup ID differs from the pending reply")
             try:
-                charge = await provider.get_generation_usage(generation_id, wait_for_record=True)
+                charge = await provider.get_generation_usage(
+                    generation_id, wait_for_record=True, **openrouter_lookup_options(spend_guard, completion_key),
+                )
             except (ProviderError, TimeoutError) as exc:
                 if isinstance(exc, ProviderError) and exc.status_code != 404:
                     raise

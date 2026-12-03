@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import json
 import re
 from collections.abc import Iterable
@@ -29,6 +31,18 @@ _OTHER_FIELDS = frozenset({"request", "discount", "web_search", "internal_reason
 
 class OpenRouterAccountingPending(SpendUnconfirmed):
     """A verified completion was retained while its accounting record was unavailable."""
+
+
+def openrouter_lookup_options(guard, attempt: str) -> dict:
+    """Bind optional lookup telemetry to the guard's exact reservation."""
+    try:
+        factory = getattr(guard, "openrouter_lookup_observer", None)
+        observer = factory(attempt) if callable(factory) else None
+        if inspect.iscoroutine(observer):
+            observer.close()
+    except (Exception, asyncio.CancelledError):
+        return {}
+    return {"lookup_observer": observer} if callable(observer) else {}
 
 
 def _valid_amount(amount: Decimal) -> bool:
