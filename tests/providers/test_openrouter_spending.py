@@ -1,13 +1,16 @@
 """Verify qualified text catalog arithmetic and refuse ambiguous spending routes."""
 
+import json
 from dataclasses import replace
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from llmcore.providers.openrouter_endpoint_prices import OpenRouterEndpointPrice
 from llmcore.providers.openrouter_spending import OpenRouterTextQuote
-from llmcore.routing.reservations import SpendError
+from llmcore.routing.reservations import GuardedAttempt, SpendError
 
 
 @pytest.fixture
@@ -65,3 +68,43 @@ def test_openrouter_quote_pins_canonical_identity_and_preserves_legacy_records(e
     assert OpenRouterTextQuote.from_record(pinned.record()) == pinned
     assert pinned.ceiling_nusd == revised.ceiling_nusd == legacy.ceiling_nusd
     assert len({legacy.price_revision, pinned.price_revision, revised.price_revision}) == 3
+
+
+async def test_managed_stream_opens_on_pull_and_closes_an_unconfirmed_attempt(endpoint, monkeypatch):
+    pytest.importorskip("openai")
+    from llmcore.providers.openrouter_provider import OpenRouterProvider
+
+    provider = OpenRouterProvider.__new__(OpenRouterProvider)
+    quote = OpenRouterTextQuote.from_catalog([endpoint], endpoint.model, endpoint.tag, 64,
+                                             configured_instance="router-fixture")
+    guard = SimpleNamespace(admit=AsyncMock(), finish=AsyncMock())
+    attempt = GuardedAttempt(guard, quote, completion_key="original")
+
+    async def lines():
+        frame = {"id": "gen-fixture", "model": quote.model, "provider": quote.serving_provider,
+                 "choices": [{"index": 0, "delta": {"content": "An unconfirmed prefix."}}]}
+        yield "data: " + json.dumps(frame)
+        yield ""
+        pytest.fail("Closing a stream must not drain any remaining provider data")
+
+    closed = AsyncMock()
+    response = SimpleNamespace(headers={"content-type": "text/event-stream"}, iter_lines=lines, close=closed)
+    send = AsyncMock(return_value=response)
+    prepare = AsyncMock(return_value=({}, send))
+    settle = AsyncMock()
+    monkeypatch.setattr(provider, "_prepare_managed_text", prepare)
+    monkeypatch.setattr(provider, "_settle_managed_text", settle)
+    unused = await provider.chat_completion([], quote.model, stream=True, guarded_attempt=attempt)
+    await unused.aclose()
+    prepare.assert_not_awaited()
+    guard.admit.assert_not_awaited()
+    send.assert_not_awaited()
+
+    live = await provider.chat_completion([], quote.model, stream=True, guarded_attempt=attempt)
+    prefix = await anext(live)
+    assert prefix["choices"][0]["delta"]["content"] == "An unconfirmed prefix."
+    guard.admit.assert_awaited_once_with("original", quote)
+    await live.aclose()
+    closed.assert_awaited_once()
+    guard.finish.assert_awaited_once_with("original", usage=None, model=None)
+    settle.assert_not_awaited()

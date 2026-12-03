@@ -295,6 +295,7 @@ class LLMCore:
 
     supports_saved_text_streams = True
     supports_scheduled_guarded_streams = True
+    supports_managed_openrouter_streams = True
     supports_scheduled_recorded_streams = True
     supports_saved_guarded_streams = True
     supports_guarded_context_recovery = True
@@ -1735,11 +1736,11 @@ class LLMCore:
         validate_request_guidance(request_guidance)
         if openrouter_quote is not None and (
             not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
-            or not expected_destinations or stream or save_session or enable_rag or native_search
+            or not expected_destinations or save_session or enable_rag or native_search
             or tools or tool_choice is not None or completion_key is not None or context_recovery is not None
             or any(value is not None for value in (pool, lane, profile, complexity, effort, routing)) or provider_kwargs
         ):
-            raise SpendError("Managed OpenRouter spending requires a pinned buffered text request with its quoted cap")
+            raise SpendError("Managed OpenRouter spending requires a pinned text request with its quoted cap")
         image_ids = ()
         if require_inline_images:
             from .providers.inline_media import inline_image_data_url
@@ -1954,7 +1955,8 @@ class LLMCore:
         if keyed_tool_stream and not stream_receipt:
             raise ValueError("A recorded tool stream requires an adapter with terminal stream receipts")
         if guarded_stream:
-            self._require_guarded_stream_provider(active_provider)
+            if openrouter_quote is None:
+                self._require_guarded_stream_provider(active_provider)
             if completion_key is not None and not stream_receipt:
                 raise SpendError("The selected adapter cannot save a guarded stream")
             if (context_recovery is not None
@@ -2283,6 +2285,7 @@ class LLMCore:
                 actual_model,
                 observation=observations.latest if observations else None,
                 guarded=guarded_stream,
+                **({"managed_openrouter": True} if openrouter_quote is not None else {}),
                 destination_revision=destination_revision,
                 instance=active_instance,
                 **({"deferred_open": True} if scheduled_recorded_stream else {}),
@@ -3314,6 +3317,7 @@ class LLMCore:
         validate_tool_proposal: ToolProposalValidator | None = None,
         proposal_tools: list[Tool] | None = None,
         guarded: bool = False,
+        managed_openrouter: bool = False,
         accept_truncated_tool_stream: bool = False,
         destination_revision: str | None = None,
         tool_result_capture: NativeToolResultCapture | None = None,
@@ -3344,6 +3348,7 @@ class LLMCore:
         tool_calls = None
         replay_metadata = {}
         stream_usage = None
+        managed_receipt = None
         usage_observation = StreamUsageObservation(
             adapter_name(provider), default_currency=getattr(provider, "usage_cost_currency", None),
         )
@@ -3359,6 +3364,8 @@ class LLMCore:
                             observation.observe_chunk(chunk)
                         text_delta = self._extract_delta_content(chunk, provider)
                         counts = reported_token_counts(chunk) if evidence is not None or guarded else None
+                        if managed_openrouter and OPENROUTER_CHARGE_METADATA in chunk:
+                            managed_receipt = chunk
                         if evidence is not None:
                             terminal = evidence.observe(chunk, text_delta, reported_usage=counts is not None)
                             if terminal and retain_stream_replay:
@@ -3380,6 +3387,8 @@ class LLMCore:
                         replay_metadata.pop("anthropic_content", None)
                 if guarded and stream_usage is None:
                     raise SpendUnconfirmed("Guarded stream returned without confirmed provider usage")
+                if managed_openrouter and managed_receipt is None:
+                    raise SpendUnconfirmed("OpenRouter stream returned without a managed charge receipt")
                 if tool_result_capture is not None:
                     tool_results = tool_result_capture.results
                     if tool_results is None:
@@ -3432,7 +3441,9 @@ class LLMCore:
                 if evidence is not None or guarded or stream_usage is not None:
                     assistant_metadata["token_usage_source"] = "provider" if stream_usage is not None else "local_estimate"
                 if evidence is not None or guarded:
-                    reported = model if guarded else evidence.reported_model
+                    reported = managed_receipt["model"] if managed_receipt is not None else (
+                        model if guarded else evidence.reported_model
+                    )
                     if reported:
                         assistant_metadata["reported_model"] = reported
 
@@ -3458,7 +3469,7 @@ class LLMCore:
                     receipt = _completion_receipt.get()
                     if receipt is not None and receipt.session_id == session.id:
                         receipt.details = context_details
-                        receipt.raw = {"model": model, "usage": stream_usage}
+                        receipt.raw = managed_receipt or {"model": model, "usage": stream_usage}
                         receipt.provider_usage = usage_observation.latest if drained else None
                         receipt.configured_instance = instance
                         receipt.destination_revision = destination_revision

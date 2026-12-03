@@ -74,7 +74,7 @@ class OpenRouterTextQuote(SpendQuote):
             canonical_model_slug(quote.model, quote.canonical_model)
         return quote
 
-    def body(self, messages: list[dict]) -> dict:
+    def body(self, messages: list[dict], *, stream: bool = False) -> dict:
         if not messages or any(set(row) != {"role", "content"}
                                or row["role"] not in {"system", "user", "assistant"}
                                or not isinstance(row["content"], str) for row in messages):
@@ -85,7 +85,8 @@ class OpenRouterTextQuote(SpendQuote):
             return f"{whole}.{fraction:03d}"
 
         return {
-            "model": self.model, "messages": messages, "stream": False, "max_tokens": self.output_limit,
+            "model": self.model, "messages": messages, "stream": stream, "max_tokens": self.output_limit,
+            **({"stream_options": {"include_usage": True}} if stream else {}),
             "provider": {"only": [self.endpoint], "allow_fallbacks": False, "require_parameters": True,
                          "max_price": {"prompt": per_million(self.input_nusd), "completion": per_million(self.output_nusd),
                                        "request": "0"}},
