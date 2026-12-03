@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -14,6 +15,7 @@ from .openrouter_endpoint_prices import OpenRouterEndpointPrice, exact_model_slu
 from .openrouter_generation import OpenRouterGenerationUsage, generation_identifier
 
 OPENROUTER_MANAGED_BILLING = "openrouter_managed_v1"
+OPENROUTER_CHARGE_METADATA = "_llmcore_openrouter_charge"
 _MAX_NUSD = 2**63 - 1
 _INPUT_RATES = frozenset({"prompt", "input_cache_read", "input_cache_write", "input_cache_write_1h"})
 _OTHER_FIELDS = frozenset({"request", "discount", "web_search", "internal_reasoning"})
@@ -36,6 +38,43 @@ class OpenRouterTextQuote(SpendQuote):
     endpoint: str
     serving_provider: str
     charge_basis: str = field(default=OPENROUTER_MANAGED_BILLING, init=False)
+
+    @classmethod
+    def from_record(cls, record: dict) -> OpenRouterTextQuote:
+        if not isinstance(record, dict) or record.get("charge_basis") != OPENROUTER_MANAGED_BILLING:
+            raise SpendError("Invalid recorded OpenRouter quote")
+        try:
+            quote = cls(**{key: value for key, value in record.items() if key != "charge_basis"})
+        except TypeError:
+            raise SpendError("Invalid recorded OpenRouter quote") from None
+        if (quote.provider != "openrouter" or not isinstance(quote.configured_instance, str)
+                or not quote.configured_instance or not isinstance(quote.endpoint, str) or not quote.endpoint
+                or not isinstance(quote.serving_provider, str) or not quote.serving_provider
+                or not isinstance(quote.price_revision, str) or not re.fullmatch(r"[0-9a-f]{64}", quote.price_revision)
+                or any(type(value) is not int or not 0 <= value <= _MAX_NUSD for value in (
+                    quote.input_limit, quote.output_limit, quote.input_nusd, quote.output_nusd,
+                )) or not 0 < quote.output_limit <= quote.input_limit or quote.ceiling_nusd > _MAX_NUSD):
+            raise SpendError("Invalid recorded OpenRouter quote")
+        exact_model_slug(quote.model)
+        return quote
+
+    def body(self, messages: list[dict]) -> dict:
+        if not messages or any(set(row) != {"role", "content"}
+                               or row["role"] not in {"system", "user", "assistant"}
+                               or not isinstance(row["content"], str) for row in messages):
+            raise SpendError("Managed OpenRouter requests require plain text messages")
+
+        def per_million(nusd: int) -> str:
+            whole, fraction = divmod(nusd, 1000)
+            return f"{whole}.{fraction:03d}"
+
+        return {
+            "model": self.model, "messages": messages, "stream": False, "max_tokens": self.output_limit,
+            "provider": {"only": [self.endpoint], "allow_fallbacks": False, "require_parameters": True,
+                         "max_price": {"prompt": per_million(self.input_nusd), "completion": per_million(self.output_nusd),
+                                       "request": "0"}},
+            "transforms": [], "plugins": [],
+        }
 
     @classmethod
     def from_catalog(

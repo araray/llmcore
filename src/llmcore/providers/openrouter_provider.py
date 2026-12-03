@@ -39,6 +39,7 @@ import logging
 import os
 from collections.abc import AsyncGenerator
 from contextlib import nullcontext
+from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -62,10 +63,12 @@ from ..context.recovery import ContextRecoveryDispatch
 from ..exceptions import ConfigError, ProviderError
 from ..models import ModelDetails, Tool
 from ..routing.http_observation import HttpCapture, chat_http_hooks, http_scope
+from ..routing.reservations import GuardedAttempt, SpendError, SpendUnconfirmed
 from .base import ContextPayload
 from .openrouter_endpoint_prices import OPENROUTER_MODELS_URL, OpenRouterEndpointPrice, read_endpoint_prices
 from .openrouter_generation import OpenRouterGenerationUsage, generation_identifier, generation_usage
 from .openrouter_key_usage import key_usage
+from .openrouter_spending import OPENROUTER_CHARGE_METADATA, OpenRouterTextQuote, managed_charge_receipt
 
 # We inherit from OpenAIProvider for the core chat logic.
 # Import is deferred to avoid circular imports if needed.
@@ -122,6 +125,7 @@ class OpenRouterProvider(OpenAIProvider):
     _models_cache: list[dict[str, Any]] | None = None
     _app_categories: str | None = None
     _provider_preferences: dict[str, Any] = {}  # replaced per instance
+    requires_explicit_managed_quote = True
 
     @property
     def supports_chat_http_observation(self) -> bool:
@@ -177,6 +181,7 @@ class OpenRouterProvider(OpenAIProvider):
         self._app_categories = config.get("app_categories")
         self._backend = config.get("backend", "openai")
         self._provider_preferences = dict(config.get("provider_preferences") or {})
+        self._guarded_endpoint = config.get("guarded_endpoint")
         self._models_by_id: dict[str, dict[str, Any]] = {}
 
         # Build config for OpenAIProvider base class
@@ -493,6 +498,67 @@ class OpenRouterProvider(OpenAIProvider):
             return None
         return native_chat_revision(self._client)
 
+    async def prepare_managed_text_quote(self, model: str, output_limit: int) -> OpenRouterTextQuote:
+        """Pin this configured instance and verify its public catalog before a guarded send."""
+        endpoint = self._guarded_endpoint
+        if not isinstance(endpoint, str) or not endpoint:
+            raise SpendError("OpenRouter lacks guarded transport for this instance. Configure guarded_endpoint.")
+        if (not self.supports_native_context_recovery or self._responses_policy != "never" or self._client is None
+                or str(self._client.base_url).rstrip("/") != OPENROUTER_BASE_URL
+                or self._direct_base_url() != OPENROUTER_BASE_URL):
+            raise SpendError("Managed OpenRouter spending requires the official Chat Completions destination over the OpenAI SDK")
+        try:
+            catalog = await self.get_model_endpoint_prices(model)
+        except ProviderError:
+            raise SpendError("Could not verify the configured OpenRouter endpoint tariff") from None
+        return OpenRouterTextQuote.from_catalog(catalog, model, endpoint, output_limit, configured_instance=self.get_name())
+
+    async def _managed_text_completion(self, context, model, attempt: GuardedAttempt, http_capture) -> dict:
+        from openai.types.chat import ChatCompletion
+
+        quote = attempt.quote
+        guard = attempt.guard
+        if (not isinstance(quote, OpenRouterTextQuote) or quote.model != model or not attempt.expected_destination_revision
+                or not all(callable(getattr(guard, name, None)) for name in ("bind_openrouter_generation", "require_settled"))
+                or "charge" not in inspect.signature(guard.finish).parameters):
+            raise SpendError("Managed OpenRouter requires a pinned text quote, destination and charge-aware guard")
+        if quote != await self.prepare_managed_text_quote(model, quote.output_limit):
+            raise SpendError("The OpenRouter endpoint tariff changed after preview")
+        messages = [self._build_message_payload(message, model) for message in context]
+        body = quote.body(messages)
+        send = attempt._sdk_sender(self._client)
+        reservation = await attempt._admit()
+        try:
+            with http_scope(http_capture) if http_capture is not None else nullcontext():
+                completion = await send("/chat/completions", cast_to=ChatCompletion, body=body,
+                                        options={"follow_redirects": False})
+            raw = completion.model_dump(exclude_none=True)
+            if attempt.observation is not None:
+                attempt.observation.received(raw, sdk=True)
+            choice, = raw["choices"]
+            if (raw.get("model") != quote.model or raw.get("provider") != quote.serving_provider
+                    or choice.get("finish_reason") not in {"stop", "length"}
+                    or not isinstance(choice["message"].get("content"), str)
+                    or choice["message"].get("tool_calls") or choice["message"].get("function_call")):
+                raise SpendUnconfirmed("The OpenRouter completion did not confirm the pinned text route")
+            generation_id = generation_identifier(raw.get("id"))
+            generation = await guard.bind_openrouter_generation(reservation, generation_id)
+            charge = await self.get_generation_usage(generation_id)
+            record, _ = managed_charge_receipt(asdict(quote), generation, charge)
+            await guard.finish(reservation, usage=None, model=None, charge=charge)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await attempt._finish(reservation, usage=None, model=None)
+            raise SpendUnconfirmed("The dispatched OpenRouter generation has no verified managed settlement") from None
+        try:
+            await guard.require_settled(attempt=reservation, model=model, quote=asdict(quote), generation_sha256=generation,
+                                        **record["usage"])
+        except Exception:
+            raise SpendUnconfirmed("The OpenRouter charge exceeded or could not confirm its reservation") from None
+        raw[OPENROUTER_CHARGE_METADATA] = {**record, "attempt": reservation}
+        return raw
+
     async def chat_completion(
         self,
         context: ContextPayload,
@@ -503,6 +569,7 @@ class OpenRouterProvider(OpenAIProvider):
         context_recovery: ContextRecoveryDispatch | None = None,
         verify_stream_terminal: bool = False,
         http_capture: HttpCapture | None = None,
+        guarded_attempt: GuardedAttempt | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Sends a chat completion request via OpenRouter.
@@ -528,6 +595,10 @@ class OpenRouterProvider(OpenAIProvider):
         Returns:
             Dict or async generator with OpenAI-normalized response.
         """
+        if guarded_attempt is not None:
+            if stream or tools or tool_choice is not None or context_recovery is not None or verify_stream_terminal or kwargs:
+                raise SpendError("Managed OpenRouter spending supports a buffered text request with its quoted output cap")
+            return await self._managed_text_completion(context, model or self.default_model, guarded_attempt, http_capture)
         kwargs = self._shape_request(model or self.default_model, kwargs, exact_effort=verify_stream_terminal)
         if verify_stream_terminal:
             kwargs["verify_stream_terminal"] = True

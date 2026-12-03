@@ -81,6 +81,7 @@ from .models import (
 )
 from .providers.base import BaseProvider, adapter_name
 from .providers.manager import ProviderAPIKeyResolver, ProviderManager
+from .providers.openrouter_spending import OPENROUTER_CHARGE_METADATA, OpenRouterTextQuote
 from .search.base import BaseSearchProvider
 from .search.manager import SearchProviderManager
 from .search.models import (
@@ -1412,6 +1413,7 @@ class LLMCore:
         effort: str | None = None,
         routing: dict[str, Any] | None = None,
         spend_guard: SpendGuard | None = None,
+        openrouter_quote: OpenRouterTextQuote | None = None,
         request_schedule: RequestSchedule | None = None,
         attempt_observer: AttemptObserver | None = None,
         attempt_context: AttemptContextPolicy | None = None,
@@ -1731,6 +1733,13 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        if openrouter_quote is not None and (
+            not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
+            or not expected_destinations or stream or save_session or enable_rag or native_search
+            or tools or tool_choice is not None or completion_key is not None or context_recovery is not None
+            or any(value is not None for value in (pool, lane, profile, complexity, effort, routing)) or provider_kwargs
+        ):
+            raise SpendError("Managed OpenRouter spending requires a pinned buffered text request with its quoted cap")
         image_ids = ()
         if require_inline_images:
             from .providers.inline_media import inline_image_data_url
@@ -1917,7 +1926,7 @@ class LLMCore:
                 active_provider = self._provider_manager.resolve_target(
                     routing_plan.chosen,
                     autoprovision=routing_settings.autoprovision and not (
-                        bound_recovery or guarded_stream or _guarded_pool_member or recorded_context_stream
+                        bound_recovery or guarded_stream or _guarded_pool_member or recorded_context_stream or openrouter_quote
                     ),
                     cache=routing_settings.autoprovision_cache,
                 )
@@ -2000,7 +2009,14 @@ class LLMCore:
             limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
             if type(limit) is not int or type(spend_guard.output_limit) is not int:
                 raise SpendError("Invalid shared output-token limit")
-            quote = self._quote_chat_request(active_provider, actual_model, min(limit, spend_guard.output_limit))
+            if openrouter_quote is not None:
+                if (getattr(active_provider, "requires_explicit_managed_quote", False) is not True
+                    or (active_instance, actual_model) != (openrouter_quote.configured_instance, openrouter_quote.model)
+                    or Target.parse(target).params or openrouter_quote.output_limit > spend_guard.output_limit):
+                    raise SpendError("The managed OpenRouter request differs from its pinned quote")
+                quote = openrouter_quote
+            else:
+                quote = self._quote_chat_request(active_provider, actual_model, min(limit, spend_guard.output_limit))
             spend_attempt = completion_key
             if _guarded_pool_member:
                 expected = _guarded_pool_member
@@ -2299,7 +2315,8 @@ class LLMCore:
             if guarded_attempt:
                 # The SDK receipt is the settlement authority. When usage is
                 # missing keep local introspection estimates, never a remote count.
-                usage = reported_token_counts(response_data)
+                usage = (response_data[OPENROUTER_CHARGE_METADATA]["usage"] if openrouter_quote is not None
+                         else reported_token_counts(response_data))
                 completion_tokens = EstimateCounter().count(full_content)
                 if usage is not None:
                     context_details.prompt_tokens = usage["prompt_tokens"]
@@ -2556,6 +2573,8 @@ class LLMCore:
 
     def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int) -> SpendQuote:
         name = provider.get_name()
+        if getattr(provider, "requires_explicit_managed_quote", False) is True:
+            raise SpendError(f"Provider {name} lacks guarded transport without an explicit managed OpenRouter quote")
         if "guarded_attempt" not in inspect.signature(provider.chat_completion).parameters:
             raise SpendError(f"Provider {name} lacks guarded transport")
         card = self.get_chat_model_card(provider, model)
@@ -2998,6 +3017,7 @@ class LLMCore:
         native_search: bool = False,
         target: str | None = None,
         spend_guard: SpendGuard | None = None,
+        openrouter_quote: OpenRouterTextQuote | None = None,
         request_schedule: RequestSchedule | None = None,
         attempt_observer: AttemptObserver | None = None,
         attempt_context: AttemptContextPolicy | None = None,
@@ -3160,6 +3180,7 @@ class LLMCore:
                 native_search=native_search,
                 **({"target": target} if target is not None else {}),
                 **({"spend_guard": spend_guard} if spend_guard is not None else {}),
+                **({"openrouter_quote": openrouter_quote} if openrouter_quote is not None else {}),
                 **({"expected_destinations": expected_destinations} if expected_destinations is not None else {}),
                 **({"request_schedule": request_schedule} if request_schedule is not None else {}),
                 **({"attempt_observer": attempt_observer} if attempt_observer is not None else {}),
@@ -3194,7 +3215,8 @@ class LLMCore:
             if spend_guard is not None:
                 # Context sizing tolerates local estimates. A metered caller
                 # needs to distinguish those from an authoritative wire receipt.
-                counts = reported_token_counts(raw or {})
+                managed = raw[OPENROUTER_CHARGE_METADATA] if openrouter_quote is not None else None
+                counts = managed["usage"] if managed is not None else reported_token_counts(raw or {})
                 if stream and (counts is None or details is None or not receipt.configured_instance):
                     raise SpendUnconfirmed("Guarded stream returned no call-local usage and route receipt")
                 usage = ChatUsage(
@@ -3205,7 +3227,10 @@ class LLMCore:
                     assistant_message_id=receipt.assistant_message_id,
                     adapter_provider=receipt.adapter_provider,
                     pool=receipt.pool,
-                    spend_attempt_id=receipt.spend_attempt_id,
+                    spend_attempt_id=managed["attempt"] if managed is not None else receipt.spend_attempt_id,
+                    openrouter_spend=({key: managed[key] for key in (
+                        "attempt", "openrouter_generation_sha256", "reported_fee_usd", "charge_basis",
+                    )} if managed is not None else None),
                     destination_revision=receipt.destination_revision,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),

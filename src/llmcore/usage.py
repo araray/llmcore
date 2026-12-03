@@ -167,9 +167,10 @@ class ChatUsage:
         tool_results: Fingerprints for explicitly requested results present in this call.
         adapter_provider: Native model namespace of the serving adapter when reported.
         pool: Explicit guarded pool that admitted the serving route, when used.
-        spend_attempt_id: Reservation ID of the serving guarded pool member, when used.
+        spend_attempt_id: Reservation ID for a guarded pool member or a managed OpenRouter completion.
         destination_revision: Opaque revision verified at the native guarded send boundary.
         provider_usage: Call-local normalized wire usage, independent of local context counts.
+        openrouter_spend: Verified OpenRouter generation fingerprint and ledger charge.
     """
 
     prompt_tokens: int | None = None
@@ -186,6 +187,7 @@ class ChatUsage:
     spend_attempt_id: str | None = None
     destination_revision: str | None = None
     provider_usage: dict[str, int | bool | float] | None = None
+    openrouter_spend: dict[str, str] | None = None
 
     @property
     def tokens_in(self) -> int | None:
