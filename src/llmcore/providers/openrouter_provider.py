@@ -797,7 +797,8 @@ class OpenRouterProvider(OpenAIProvider):
         if attempt.observation is not None:
             attempt.observation.received({"model": evidence.reported_model, "usage": managed["usage"]}, sdk=True)
         yield {
-            "model": evidence.reported_model, "usage": managed["usage"], OPENROUTER_CHARGE_METADATA: managed,
+            "model": evidence.reported_model, "provider": quote.serving_provider, "usage": managed["usage"],
+            OPENROUTER_CHARGE_METADATA: managed,
             OPENROUTER_FINISH_REASON_METADATA: evidence.finish_reason,
         }
 

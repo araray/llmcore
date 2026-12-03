@@ -872,3 +872,20 @@ def test_observation_preserves_known_cache_write_semantics_and_rejects_invalid_c
     assert "cache_write_in_prompt" not in unknown
     assert observed_provider_usage({"usage": {**usage, "total_tokens": 500}}, "openai") is None
     assert observed_provider_usage({"usage": {**usage, "prompt_tokens": True}}, "openai") is None
+
+
+def test_openrouter_usage_keeps_only_the_serving_provider_on_the_usage_reply():
+    from llmcore.sessions.usage_observation import StreamUsageObservation, observed_provider_usage
+
+    reply = {"provider": "Example Compute", "usage": {"prompt_tokens": 100, "completion_tokens": 4}}
+    observed = observed_provider_usage(reply, "openrouter")
+    assert observed == {"version": 1, "prompt_tokens": 100, "completion_tokens": 4,
+                        "upstream_provider": "Example Compute"}
+    assert "upstream_provider" not in observed_provider_usage(reply, "openai")
+    assert "upstream_provider" not in observed_provider_usage({**reply, "provider": "Fixture\nextra"}, "openrouter")
+    observer = StreamUsageObservation("openrouter")
+    observer.observe({"provider": "Other Provider", "choices": [{"delta": {"content": "text"}}]})
+    observer.observe({**reply, "choices": []})
+    assert observer.latest == observed
+    observer.observe({"usage": {"prompt_tokens": 200, "completion_tokens": 5}})
+    assert "upstream_provider" not in observer.latest

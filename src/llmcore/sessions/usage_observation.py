@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import re
 
 from ..routing.reservations import reported_token_counts
 
 PROVIDER_USAGE_METADATA = "llmcore_provider_usage"
+_UPSTREAM_PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+()/-]{0,79}")
 
 
 def _count(value):
@@ -68,6 +70,10 @@ def observed_provider_usage(response, adapter: str, *, default_currency: str | N
     if usage.get("cost_currency", usage.get("currency", default_currency)) == "USD":
         if (fee := observed_usd(usage.get("cost"))) is not None:
             result["reported_cost_usd"] = fee
+    if adapter == "openrouter":
+        upstream = response.get("provider")
+        if isinstance(upstream, str) and _UPSTREAM_PROVIDER.fullmatch(upstream):
+            result["upstream_provider"] = upstream
     return result
 
 
