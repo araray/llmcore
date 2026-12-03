@@ -100,7 +100,8 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_MODEL = "openai/gpt-5.4-mini"
 _KEY_USAGE_TIMEOUT = 8.0
 _KEY_USAGE_MAX_BYTES = 256 * 1024
-_GENERATION_RETRY_DELAYS = (0.25, 0.75, 1.5)
+_GENERATION_LOOKUP_TIMEOUT = 20.0
+_GENERATION_RETRY_DELAYS = (0.25, 0.75, 1.5, 2.5, 4.0, 5.0)
 _generation_in_lookup: ContextVar[str | None] = ContextVar("openrouter_generation_in_lookup", default=None)
 
 
@@ -340,7 +341,7 @@ class OpenRouterProvider(OpenAIProvider):
         try:
             if not wait_for_record:
                 return await self._generation_usage_once(selected)
-            async with asyncio.timeout(_KEY_USAGE_TIMEOUT):
+            async with asyncio.timeout(_GENERATION_LOOKUP_TIMEOUT):
                 for delay in _GENERATION_RETRY_DELAYS:
                     try:
                         return await self._generation_usage_once(selected)
