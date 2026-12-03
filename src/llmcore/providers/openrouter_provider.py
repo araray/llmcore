@@ -37,6 +37,7 @@ import inspect
 import json
 import logging
 import os
+import time
 from collections.abc import AsyncGenerator
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -108,6 +109,28 @@ def _redact_generation_log(record: logging.LogRecord) -> bool:
             record.msg = message.replace(generation, "[redacted]")
             record.args = ()
     return True
+
+
+def _managed_throttle(provider: str, error) -> ProviderError:
+    # OpenAI SDK versions can hand us either the error object or its envelope.
+    body = error.body if isinstance(error.body, dict) else {}
+    detail = body.get("error", body)
+    metadata = detail.get("metadata") if isinstance(detail, dict) else None
+    source = metadata.get("limit_source") if isinstance(metadata, dict) else None
+    scope = None
+    if source == "upstream_provider_shared_pool":
+        scope = "route"
+    elif source in ("openrouter_free_tier_per_minute", "openrouter_free_tier_daily"):
+        scope = "account"
+    retry_after = error.response.headers.get("retry-after")
+    reset = error.response.headers.get("x-ratelimit-reset", "")
+    reset_delay = None
+    if retry_after is None and scope == "account" and len(reset) == 13 and reset.isascii() and reset.isdecimal():
+        reset_delay = max(0.0, int(reset) / 1000 - time.time())
+    return ProviderError(
+        provider, "OpenRouter throttled the generation request", status_code=429, rate_limit_scope=scope,
+        retry_after_seconds=reset_delay, headers={"retry-after": retry_after} if retry_after is not None else None,
+    )
 
 
 class OpenRouterProvider(OpenAIProvider):
@@ -565,6 +588,7 @@ class OpenRouterProvider(OpenAIProvider):
         )
 
     async def _managed_text_completion(self, context, model, attempt: GuardedAttempt, http_capture) -> dict:
+        from openai import APIStatusError
         from openai.types.chat import ChatCompletion
 
         quote = attempt.quote
@@ -616,9 +640,14 @@ class OpenRouterProvider(OpenAIProvider):
             await guard.finish(reservation, usage=None, model=None, charge=charge)
         except (asyncio.CancelledError, OpenRouterAccountingPending):
             raise
-        except Exception:
+        except Exception as exc:
             await attempt._finish(reservation, usage=None, model=None)
-            raise SpendUnconfirmed("The dispatched OpenRouter generation has no verified managed settlement") from None
+            throttle = None
+            if isinstance(exc, APIStatusError) and exc.status_code == 429:
+                throttle = _managed_throttle(self.get_name(), exc)
+            raise SpendUnconfirmed(
+                "The dispatched OpenRouter generation has no verified managed settlement", provider_error=throttle,
+            ) from None
         try:
             await guard.require_settled(attempt=reservation, model=model, quote=quote.record(), generation_sha256=generation,
                                         **record["usage"])

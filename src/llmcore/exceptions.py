@@ -94,6 +94,7 @@ class ProviderError(LLMCoreError):
         status_code: int | None = None,
         retryable: bool | None = None,
         retry_after_seconds: float | None = None,
+        rate_limit_scope: str | None = None,
         original_exception: Exception | None = None,
         headers: Any | None = None,
     ):
@@ -114,6 +115,7 @@ class ProviderError(LLMCoreError):
             self.retry_after_seconds = self._parse_retry_after(self.headers)
 
         self.retryable = self._infer_retryable(message, retryable)
+        self.rate_limit_scope = rate_limit_scope if rate_limit_scope in ("route", "account") else None
 
         details: list[str] = []
         if self.model_name:
@@ -249,6 +251,7 @@ class ProviderError(LLMCoreError):
             "status_code": self.status_code,
             "retryable": self.retryable,
             "retry_after_seconds": self.retry_after_seconds,
+            **({"rate_limit_scope": self.rate_limit_scope} if self.rate_limit_scope else {}),
             "original_exception_type": (
                 type(self.original_exception).__name__ if self.original_exception else None
             ),
