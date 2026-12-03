@@ -39,7 +39,6 @@ import logging
 import os
 from collections.abc import AsyncGenerator
 from contextlib import nullcontext
-from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -65,10 +64,23 @@ from ..models import ModelDetails, Tool
 from ..routing.http_observation import HttpCapture, chat_http_hooks, http_scope
 from ..routing.reservations import GuardedAttempt, SpendError, SpendUnconfirmed
 from .base import ContextPayload
-from .openrouter_endpoint_prices import OPENROUTER_MODELS_URL, OpenRouterEndpointPrice, read_endpoint_prices
-from .openrouter_generation import OpenRouterGenerationUsage, generation_identifier, generation_usage
+from .openrouter_endpoint_prices import (
+    OPENROUTER_MODELS_URL,
+    OpenRouterEndpointPrice,
+    read_canonical_model,
+    read_endpoint_prices,
+)
+from .openrouter_generation import (
+    OpenRouterGenerationUsage,
+    generation_identifier,
+    generation_usage,
+)
 from .openrouter_key_usage import key_usage
-from .openrouter_spending import OPENROUTER_CHARGE_METADATA, OpenRouterTextQuote, managed_charge_receipt
+from .openrouter_spending import (
+    OPENROUTER_CHARGE_METADATA,
+    OpenRouterTextQuote,
+    managed_charge_receipt,
+)
 
 # We inherit from OpenAIProvider for the core chat logic.
 # Import is deferred to avoid circular imports if needed.
@@ -498,7 +510,9 @@ class OpenRouterProvider(OpenAIProvider):
             return None
         return native_chat_revision(self._client)
 
-    async def prepare_managed_text_quote(self, model: str, output_limit: int) -> OpenRouterTextQuote:
+    async def prepare_managed_text_quote(
+        self, model: str, output_limit: int, *, bind_canonical: bool = True,
+    ) -> OpenRouterTextQuote:
         """Pin this configured instance and verify its public catalog before a guarded send."""
         endpoint = self._guarded_endpoint
         if not isinstance(endpoint, str) or not endpoint:
@@ -508,10 +522,13 @@ class OpenRouterProvider(OpenAIProvider):
                 or self._direct_base_url() != OPENROUTER_BASE_URL):
             raise SpendError("Managed OpenRouter spending requires the official Chat Completions destination over the OpenAI SDK")
         try:
+            canonical = await read_canonical_model(model) if bind_canonical else None
             catalog = await self.get_model_endpoint_prices(model)
-        except ProviderError:
-            raise SpendError("Could not verify the configured OpenRouter endpoint tariff") from None
-        return OpenRouterTextQuote.from_catalog(catalog, model, endpoint, output_limit, configured_instance=self.get_name())
+        except ProviderError as exc:
+            raise SpendError(exc.message) from None
+        return OpenRouterTextQuote.from_catalog(
+            catalog, model, endpoint, output_limit, configured_instance=self.get_name(), canonical_model=canonical,
+        )
 
     async def _managed_text_completion(self, context, model, attempt: GuardedAttempt, http_capture) -> dict:
         from openai.types.chat import ChatCompletion
@@ -522,8 +539,11 @@ class OpenRouterProvider(OpenAIProvider):
                 or not all(callable(getattr(guard, name, None)) for name in ("bind_openrouter_generation", "require_settled"))
                 or "charge" not in inspect.signature(guard.finish).parameters):
             raise SpendError("Managed OpenRouter requires a pinned text quote, destination and charge-aware guard")
-        if quote != await self.prepare_managed_text_quote(model, quote.output_limit):
-            raise SpendError("The OpenRouter endpoint tariff changed after preview")
+        current = await self.prepare_managed_text_quote(
+            model, quote.output_limit, bind_canonical=quote.canonical_model is not None,
+        )
+        if quote != current:
+            raise SpendError("The OpenRouter model revision or endpoint tariff changed after preview")
         messages = [self._build_message_payload(message, model) for message in context]
         body = quote.body(messages)
         send = attempt._sdk_sender(self._client)
@@ -536,7 +556,8 @@ class OpenRouterProvider(OpenAIProvider):
             if attempt.observation is not None:
                 attempt.observation.received(raw, sdk=True)
             choice, = raw["choices"]
-            if (raw.get("model") != quote.model or raw.get("provider") != quote.serving_provider
+            if (raw.get("model") not in (quote.model, quote.canonical_model or quote.model)
+                    or raw.get("provider") != quote.serving_provider
                     or choice.get("finish_reason") not in {"stop", "length"}
                     or not isinstance(choice["message"].get("content"), str)
                     or choice["message"].get("tool_calls") or choice["message"].get("function_call")):
@@ -544,7 +565,7 @@ class OpenRouterProvider(OpenAIProvider):
             generation_id = generation_identifier(raw.get("id"))
             generation = await guard.bind_openrouter_generation(reservation, generation_id)
             charge = await self.get_generation_usage(generation_id)
-            record, _ = managed_charge_receipt(asdict(quote), generation, charge)
+            record, _ = managed_charge_receipt(quote.record(), generation, charge)
             await guard.finish(reservation, usage=None, model=None, charge=charge)
         except asyncio.CancelledError:
             raise
@@ -552,7 +573,7 @@ class OpenRouterProvider(OpenAIProvider):
             await attempt._finish(reservation, usage=None, model=None)
             raise SpendUnconfirmed("The dispatched OpenRouter generation has no verified managed settlement") from None
         try:
-            await guard.require_settled(attempt=reservation, model=model, quote=asdict(quote), generation_sha256=generation,
+            await guard.require_settled(attempt=reservation, model=model, quote=quote.record(), generation_sha256=generation,
                                         **record["usage"])
         except Exception:
             raise SpendUnconfirmed("The OpenRouter charge exceeded or could not confirm its reservation") from None

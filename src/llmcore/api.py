@@ -3229,8 +3229,8 @@ class LLMCore:
                     pool=receipt.pool,
                     spend_attempt_id=managed["attempt"] if managed is not None else receipt.spend_attempt_id,
                     openrouter_spend=({key: managed[key] for key in (
-                        "attempt", "openrouter_generation_sha256", "reported_fee_usd", "charge_basis",
-                    )} if managed is not None else None),
+                        "attempt", "openrouter_generation_sha256", "reported_fee_usd", "charge_basis", "billed_model",
+                    ) if key in managed} if managed is not None else None),
                     destination_revision=receipt.destination_revision,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),

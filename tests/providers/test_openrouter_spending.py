@@ -49,3 +49,19 @@ def test_openrouter_quote_requires_a_published_output_cap_and_parameter(endpoint
             OpenRouterTextQuote.from_catalog([unpriced], endpoint.model, endpoint.tag, 512)
     with pytest.raises(SpendError, match="must fit"):
         OpenRouterTextQuote.from_catalog([endpoint], endpoint.model, endpoint.tag, 8193)
+
+
+def test_openrouter_quote_pins_canonical_identity_and_preserves_legacy_records(endpoint):
+    args = ([endpoint], endpoint.model, endpoint.tag, 512)
+    legacy = OpenRouterTextQuote.from_catalog(*args, configured_instance="openrouter")
+    pinned = OpenRouterTextQuote.from_catalog(
+        *args, configured_instance="openrouter", canonical_model=f"{endpoint.model}-20260826",
+    )
+    revised = OpenRouterTextQuote.from_catalog(
+        *args, configured_instance="openrouter", canonical_model=f"{endpoint.model}-20261002",
+    )
+    assert "canonical_model" not in legacy.record()
+    assert OpenRouterTextQuote.from_record(legacy.record()) == legacy
+    assert OpenRouterTextQuote.from_record(pinned.record()) == pinned
+    assert pinned.ceiling_nusd == revised.ceiling_nusd == legacy.ceiling_nusd
+    assert len({legacy.price_revision, pinned.price_revision, revised.price_revision}) == 3

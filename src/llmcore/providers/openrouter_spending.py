@@ -6,12 +6,15 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 
-from llmcore.routing.reservations import SpendError, SpendQuote
-
-from .openrouter_endpoint_prices import OpenRouterEndpointPrice, exact_model_slug
+from ..routing.reservations import SpendError, SpendQuote
+from .openrouter_endpoint_prices import (
+    OpenRouterEndpointPrice,
+    canonical_model_slug,
+    exact_model_slug,
+)
 from .openrouter_generation import OpenRouterGenerationUsage, generation_identifier
 
 OPENROUTER_MANAGED_BILLING = "openrouter_managed_v1"
@@ -37,7 +40,14 @@ class OpenRouterTextQuote(SpendQuote):
 
     endpoint: str
     serving_provider: str
+    canonical_model: str | None = None
     charge_basis: str = field(default=OPENROUTER_MANAGED_BILLING, init=False)
+
+    def record(self) -> dict:
+        record = asdict(self)
+        if self.canonical_model is None:
+            record.pop("canonical_model")
+        return record
 
     @classmethod
     def from_record(cls, record: dict) -> OpenRouterTextQuote:
@@ -56,6 +66,8 @@ class OpenRouterTextQuote(SpendQuote):
                 )) or not 0 < quote.output_limit <= quote.input_limit or quote.ceiling_nusd > _MAX_NUSD):
             raise SpendError("Invalid recorded OpenRouter quote")
         exact_model_slug(quote.model)
+        if "canonical_model" in record:
+            canonical_model_slug(quote.model, quote.canonical_model)
         return quote
 
     def body(self, messages: list[dict]) -> dict:
@@ -79,9 +91,11 @@ class OpenRouterTextQuote(SpendQuote):
     @classmethod
     def from_catalog(
         cls, catalog: Iterable[OpenRouterEndpointPrice], model: str, endpoint: str, output_limit: int,
-        *, configured_instance: str | None = None,
+        *, configured_instance: str | None = None, canonical_model: str | None = None,
     ) -> OpenRouterTextQuote:
         model = exact_model_slug(model)
+        if canonical_model is not None:
+            canonical_model = canonical_model_slug(model, canonical_model)
         catalog = tuple(catalog)
         if any(row.model != model for row in catalog):
             raise SpendError("The endpoint catalog differs from the requested OpenRouter model")
@@ -111,6 +125,7 @@ class OpenRouterTextQuote(SpendQuote):
         input_rate = max(prices[field] for field in _INPUT_RATES if field in prices)
         revision = json.dumps(
             {"basis": OPENROUTER_MANAGED_BILLING, "model": model, "endpoint": row.tag, "serving_provider": row.provider_name,
+             **({"canonical_model": canonical_model} if canonical_model is not None else {}),
              "context": row.context_length, "output": row.max_completion_tokens, "parameters": sorted(row.supported_parameters),
              "pricing": {name: rate.as_integer_ratio() for name, rate in prices.items()}},
             sort_keys=True, separators=(",", ":"),
@@ -119,7 +134,7 @@ class OpenRouterTextQuote(SpendQuote):
             provider="openrouter", model=model, price_revision=hashlib.sha256(revision.encode()).hexdigest(),
             input_limit=row.context_length, output_limit=output_limit, input_nusd=_ceil_nusd(input_rate),
             output_nusd=_ceil_nusd(prices["completion"]), configured_instance=configured_instance,
-            endpoint=row.tag, serving_provider=row.provider_name,
+            endpoint=row.tag, serving_provider=row.provider_name, canonical_model=canonical_model,
         )
         if quote.ceiling_nusd > _MAX_NUSD:
             raise SpendError("The OpenRouter reservation exceeds the ledger's range")
@@ -132,9 +147,10 @@ def generation_fingerprint(identifier: str) -> str:
 
 def managed_charge_receipt(quote: dict, generation: str, charge: OpenRouterGenerationUsage) -> tuple[dict, int]:
     """Verify a generation lookup against its pinned charge target and return the conservative debit."""
+    canonical = quote.get("canonical_model")
     if (not isinstance(charge, OpenRouterGenerationUsage) or charge.is_byok is not False or charge.cancelled is not False
             or quote.get("charge_basis") != OPENROUTER_MANAGED_BILLING or quote.get("provider") != "openrouter"
-            or charge.model != quote["model"] or charge.provider_name != quote["serving_provider"]
+            or charge.model != (canonical or quote["model"]) or charge.provider_name != quote["serving_provider"]
             or generation_fingerprint(charge.generation_id) != generation or not _valid_amount(charge.total_cost_usd)):
         raise SpendError("OpenRouter did not confirm the pinned managed generation charge")
     usage = {"prompt_tokens": charge.native_prompt_tokens, "completion_tokens": charge.native_completion_tokens}
@@ -146,6 +162,7 @@ def managed_charge_receipt(quote: dict, generation: str, charge: OpenRouterGener
     fee = format(charge.total_cost_usd, "f")
     if "." in fee:
         fee = fee.rstrip("0").rstrip(".")
-    record = {"usage": usage, "model": charge.model, "openrouter_generation_sha256": generation,
+    record = {"usage": usage, "model": quote["model"], "openrouter_generation_sha256": generation,
+              **({"billed_model": charge.model} if canonical is not None else {}),
               "reported_fee_usd": fee if amount else "0", "charge_basis": OPENROUTER_MANAGED_BILLING}
     return record, amount

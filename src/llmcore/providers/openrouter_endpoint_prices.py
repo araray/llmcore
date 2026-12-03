@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-import re
 
 from ..exceptions import ProviderError
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+_MODEL_URL = "https://openrouter.ai/api/v1/model"
 _TIMEOUT_SECONDS = 8
 _MAX_BYTES = 512 * 1024
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -33,6 +34,14 @@ def exact_model_slug(model: str) -> str:
     if not isinstance(model, str) or len(model) > 160 or not _SLUG.fullmatch(model):
         raise ValueError("Use an exact OpenRouter author/model slug")
     return model
+
+
+def canonical_model_slug(model: str, canonical: str) -> str:
+    """Validate the canonical ID from an exact model's published metadata."""
+    selected = exact_model_slug(canonical)
+    if selected.partition("/")[0] != model.partition("/")[0]:
+        raise ValueError("The OpenRouter canonical model has a different author")
+    return selected
 
 
 def _parse_price(value: object) -> Decimal:
@@ -86,6 +95,28 @@ async def read_endpoint_prices(model: str) -> tuple[OpenRouterEndpointPrice, ...
     selected = exact_model_slug(model)
     url = f"{OPENROUTER_MODELS_URL}/{selected}/endpoints"
     message = "Could not verify the public OpenRouter endpoint catalog"
+    payload = await _read_public_json(url, message)
+    try:
+        return parse_endpoint_prices(payload, selected)
+    except ValueError:
+        raise ProviderError("openrouter", message) from None
+
+
+async def read_canonical_model(model: str) -> str:
+    """Read the canonical ID published for the exact requested model."""
+    selected = exact_model_slug(model)
+    message = "Could not verify the public OpenRouter canonical model"
+    payload = await _read_public_json(f"{_MODEL_URL}/{selected}", message)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or data.get("id") != selected:
+        raise ProviderError("openrouter", message)
+    try:
+        return canonical_model_slug(selected, data.get("canonical_slug"))
+    except ValueError:
+        raise ProviderError("openrouter", message) from None
+
+
+async def _read_public_json(url: str, message: str) -> object:
     try:
         import httpx
     except ImportError:
@@ -101,6 +132,6 @@ async def read_endpoint_prices(model: str) -> tuple[OpenRouterEndpointPrice, ...
                         if len(wire) + len(chunk) > _MAX_BYTES:
                             raise ValueError("OpenRouter endpoint catalog exceeded its byte limit")
                         wire.extend(chunk)
-        return parse_endpoint_prices(json.loads(wire, parse_float=Decimal), selected)
+        return json.loads(wire, parse_float=Decimal)
     except (TimeoutError, ValueError, httpx.HTTPError, RecursionError):
         raise ProviderError("openrouter", message) from None

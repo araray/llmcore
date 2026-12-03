@@ -127,3 +127,26 @@ async def test_public_endpoint_reader_cancels_a_stalled_response(routed_catalog,
         await openrouter_endpoint_prices.read_endpoint_prices(MODEL)
     assert streamed == ["closed"]
     await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("published_id", "canonical"),
+    [(MODEL, "vendor/model-20260826"), ("vendor/different", "vendor/model-20260826"),
+     (MODEL, "unrelated/model"), (MODEL, None)],
+)
+async def test_canonical_model_comes_from_the_exact_anonymous_model_record(routed_catalog, published_id, canonical):
+    provider, install = routed_catalog
+
+    def answer(request):
+        assert request.method == "GET" and str(request.url) == f"https://openrouter.ai/api/v1/model/{MODEL}"
+        assert "Authorization" not in request.headers
+        return httpx.Response(200, json={"data": {"id": published_id, "canonical_slug": canonical}})
+
+    install(answer)
+    if published_id == MODEL and canonical == "vendor/model-20260826":
+        assert await openrouter_endpoint_prices.read_canonical_model(MODEL) == canonical
+    else:
+        with pytest.raises(ProviderError, match="Could not verify the public OpenRouter canonical model"):
+            await openrouter_endpoint_prices.read_canonical_model(MODEL)
+    await provider.close()
