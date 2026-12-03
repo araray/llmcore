@@ -640,8 +640,8 @@ class OpenRouterProvider(OpenAIProvider):
                 or str(self._client.base_url).rstrip("/") != OPENROUTER_BASE_URL
                 or self._direct_base_url() != OPENROUTER_BASE_URL):
             raise SpendError("Managed OpenRouter spending requires the official Chat Completions destination over the OpenAI SDK")
-        if reasoning_effort is not None and (not bind_canonical or local_tools):
-            raise SpendError("Managed reasoning effort requires a canonical OpenRouter text quote")
+        if reasoning_effort is not None and not bind_canonical:
+            raise SpendError("Managed reasoning effort requires a canonical OpenRouter quote")
         try:
             canonical = await read_canonical_model(model, reasoning_effort=reasoning_effort) if bind_canonical else None
             catalog = await self.get_model_endpoint_prices(model)

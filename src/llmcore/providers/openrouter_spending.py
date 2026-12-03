@@ -68,11 +68,11 @@ class OpenRouterTextQuote(SpendQuote):
     reasoning_effort: str | None = None
     charge_basis: str = field(default=OPENROUTER_MANAGED_BILLING, init=False)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.reasoning_effort is not None and (
-            self.reasoning_effort not in OPENROUTER_REASONING_EFFORTS or self.local_tools or self.canonical_model is None
+            self.reasoning_effort not in OPENROUTER_REASONING_EFFORTS or self.canonical_model is None
         ):
-            raise SpendError("Managed reasoning effort requires a canonical OpenRouter text quote")
+            raise SpendError("Managed reasoning effort requires a canonical OpenRouter quote")
 
     def record(self) -> dict:
         record = asdict(self)
