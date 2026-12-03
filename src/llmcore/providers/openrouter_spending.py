@@ -15,6 +15,7 @@ from ..context.tool_feedback import response_tool_calls
 from ..models import Tool
 from ..routing.reservations import SpendError, SpendQuote, SpendUnconfirmed
 from .openrouter_endpoint_prices import (
+    OPENROUTER_REASONING_EFFORTS,
     OpenRouterEndpointPrice,
     canonical_model_slug,
     exact_model_slug,
@@ -64,7 +65,14 @@ class OpenRouterTextQuote(SpendQuote):
     serving_provider: str
     canonical_model: str | None = None
     local_tools: bool = False
+    reasoning_effort: str | None = None
     charge_basis: str = field(default=OPENROUTER_MANAGED_BILLING, init=False)
+
+    def __post_init__(self):
+        if self.reasoning_effort is not None and (
+            self.reasoning_effort not in OPENROUTER_REASONING_EFFORTS or self.local_tools or self.canonical_model is None
+        ):
+            raise SpendError("Managed reasoning effort requires a canonical OpenRouter text quote")
 
     def record(self) -> dict:
         record = asdict(self)
@@ -72,6 +80,8 @@ class OpenRouterTextQuote(SpendQuote):
             record.pop("canonical_model")
         if not self.local_tools:
             record.pop("local_tools")
+        if self.reasoning_effort is None:
+            record.pop("reasoning_effort")
         return record
 
     @classmethod
@@ -86,6 +96,7 @@ class OpenRouterTextQuote(SpendQuote):
                 or not quote.configured_instance or not isinstance(quote.endpoint, str) or not quote.endpoint
                 or not isinstance(quote.serving_provider, str) or not quote.serving_provider
                 or ("local_tools" in record and quote.local_tools is not True)
+                or ("reasoning_effort" in record and quote.reasoning_effort is None)
                 or not isinstance(quote.price_revision, str) or not re.fullmatch(r"[0-9a-f]{64}", quote.price_revision)
                 or any(type(value) is not int or not 0 <= value <= _MAX_NUSD for value in (
                     quote.input_limit, quote.output_limit, quote.input_nusd, quote.output_nusd,
@@ -108,6 +119,7 @@ class OpenRouterTextQuote(SpendQuote):
 
         return {
             "model": self.model, "messages": messages, "stream": stream, "max_tokens": self.output_limit,
+            **({"reasoning": {"effort": self.reasoning_effort}} if self.reasoning_effort is not None else {}),
             **({"stream_options": {"include_usage": True}} if stream else {}),
             **({"tools": [{"type": "function", "function": tool.model_dump()} for tool in tools]} if tools else {}),
             "provider": {"only": [self.endpoint], "allow_fallbacks": False, "require_parameters": True,
@@ -139,6 +151,7 @@ class OpenRouterTextQuote(SpendQuote):
     def from_catalog(
         cls, catalog: Iterable[OpenRouterEndpointPrice], model: str, endpoint: str, output_limit: int,
         *, configured_instance: str | None = None, canonical_model: str | None = None, local_tools: bool = False,
+        reasoning_effort: str | None = None,
     ) -> OpenRouterTextQuote:
         model = exact_model_slug(model)
         if canonical_model is not None:
@@ -164,6 +177,8 @@ class OpenRouterTextQuote(SpendQuote):
             raise SpendError("The output-token limit must fit the selected OpenRouter endpoint")
         if type(local_tools) is not bool or (local_tools and "tools" not in row.supported_parameters):
             raise SpendError("The OpenRouter endpoint does not advertise local function tools")
+        if reasoning_effort is not None and "reasoning" not in row.supported_parameters:
+            raise SpendError("The exact OpenRouter endpoint does not advertise reasoning controls")
         prices = dict(row.pricing)
         if (len(prices) != len(row.pricing) or not {"prompt", "completion"} <= prices.keys()
                 or any(not _valid_amount(value) for value in prices.values())
@@ -185,6 +200,7 @@ class OpenRouterTextQuote(SpendQuote):
             input_limit=row.context_length, output_limit=output_limit, input_nusd=_ceil_nusd(input_rate),
             output_nusd=_ceil_nusd(prices["completion"]), configured_instance=configured_instance,
             endpoint=row.tag, serving_provider=row.provider_name, canonical_model=canonical_model, local_tools=local_tools,
+            reasoning_effort=reasoning_effort,
         )
         if quote.ceiling_nusd > _MAX_NUSD:
             raise SpendError("The OpenRouter reservation exceeds the ledger's range")

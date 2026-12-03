@@ -630,6 +630,7 @@ class OpenRouterProvider(OpenAIProvider):
 
     async def prepare_managed_text_quote(
         self, model: str, output_limit: int, *, bind_canonical: bool = True, local_tools: bool = False,
+        reasoning_effort: str | None = None,
     ) -> OpenRouterTextQuote:
         """Pin this configured instance and verify its public catalog before a guarded send."""
         endpoint = self._guarded_endpoint
@@ -639,14 +640,17 @@ class OpenRouterProvider(OpenAIProvider):
                 or str(self._client.base_url).rstrip("/") != OPENROUTER_BASE_URL
                 or self._direct_base_url() != OPENROUTER_BASE_URL):
             raise SpendError("Managed OpenRouter spending requires the official Chat Completions destination over the OpenAI SDK")
+        if reasoning_effort is not None and (not bind_canonical or local_tools):
+            raise SpendError("Managed reasoning effort requires a canonical OpenRouter text quote")
         try:
-            canonical = await read_canonical_model(model) if bind_canonical else None
+            canonical = await read_canonical_model(model, reasoning_effort=reasoning_effort) if bind_canonical else None
             catalog = await self.get_model_endpoint_prices(model)
         except ProviderError as exc:
             raise SpendError(exc.message) from None
         return OpenRouterTextQuote.from_catalog(
             catalog, model, endpoint, output_limit, configured_instance=self.get_name(), canonical_model=canonical,
             local_tools=local_tools,
+            reasoning_effort=reasoning_effort,
         )
 
     async def _prepare_managed_text(self, context, model, attempt: GuardedAttempt, *, stream: bool = False, tools=None):
@@ -659,6 +663,7 @@ class OpenRouterProvider(OpenAIProvider):
         current = await self.prepare_managed_text_quote(
             model, quote.output_limit, bind_canonical=quote.canonical_model is not None,
             local_tools=quote.local_tools,
+            reasoning_effort=quote.reasoning_effort,
         )
         if quote != current:
             raise SpendError("The OpenRouter model revision or endpoint tariff changed after preview")

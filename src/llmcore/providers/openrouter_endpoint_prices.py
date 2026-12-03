@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from ..exceptions import ProviderError
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+OPENROUTER_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _MODEL_URL = "https://openrouter.ai/api/v1/model"
 _TIMEOUT_SECONDS = 8
 _MAX_BYTES = 512 * 1024
@@ -102,14 +103,24 @@ async def read_endpoint_prices(model: str) -> tuple[OpenRouterEndpointPrice, ...
         raise ProviderError("openrouter", message) from None
 
 
-async def read_canonical_model(model: str) -> str:
-    """Read the canonical ID published for the exact requested model."""
+async def read_canonical_model(model: str, *, reasoning_effort: str | None = None) -> str:
+    """Read the exact canonical ID and verify an explicitly requested effort."""
     selected = exact_model_slug(model)
     message = "Could not verify the public OpenRouter canonical model"
     payload = await _read_public_json(f"{_MODEL_URL}/{selected}", message)
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, dict) or data.get("id") != selected:
         raise ProviderError("openrouter", message)
+    if reasoning_effort is not None:
+        reasoning = data.get("reasoning")
+        if not isinstance(reasoning, dict) or "supported_efforts" not in reasoning:
+            raise ProviderError("openrouter", "OpenRouter did not publish reasoning efforts for this model")
+        levels = reasoning["supported_efforts"]
+        mandatory = reasoning.get("mandatory", False)
+        if (reasoning_effort not in OPENROUTER_REASONING_EFFORTS or type(mandatory) is not bool
+                or (mandatory and reasoning_effort == "none")
+                or (levels is not None and (not isinstance(levels, list) or reasoning_effort not in levels))):
+            raise ProviderError("openrouter", "The requested reasoning effort is unavailable for this OpenRouter model")
     try:
         return canonical_model_slug(selected, data.get("canonical_slug"))
     except ValueError:
