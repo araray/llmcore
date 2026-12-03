@@ -3,11 +3,21 @@
 from dataclasses import dataclass
 from decimal import Decimal
 import re
+from typing import Literal
 
 from .openrouter_endpoint_prices import exact_model_slug
 from .openrouter_key_usage import _amount
 
 _GENERATION = re.compile(r"gen-[A-Za-z0-9][A-Za-z0-9_-]{0,155}")
+
+
+@dataclass(frozen=True, slots=True)
+class OpenRouterAccountingLookup:
+    """Metadata for one generation lookup without its ID or response contents."""
+
+    elapsed_ns: int
+    outcome: Literal["received", "refused", "unavailable", "timed_out", "interrupted"]
+    status_code: int | None = None
 
 
 @dataclass(frozen=True)

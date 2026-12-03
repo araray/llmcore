@@ -38,7 +38,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import nullcontext
 from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
@@ -74,6 +74,7 @@ from .openrouter_endpoint_prices import (
     read_endpoint_prices,
 )
 from .openrouter_generation import (
+    OpenRouterAccountingLookup,
     OpenRouterGenerationUsage,
     generation_identifier,
     generation_usage,
@@ -333,25 +334,57 @@ class OpenRouterProvider(OpenAIProvider):
 
     async def get_generation_usage(
         self, generation_id: str, *, wait_for_record: bool = False,
+        lookup_observer: Callable[[OpenRouterAccountingLookup], None] | None = None,
     ) -> OpenRouterGenerationUsage:
-        """Read accounting, optionally waiting briefly for a missing generation record."""
+        """Read accounting, optionally waiting briefly for a missing generation record.
+
+        A synchronous lookup observer receives metadata for each completed or
+        interrupted read. Its output and failures do not affect the accounting result.
+        """
         selected = generation_identifier(generation_id)
         logging.getLogger("httpx").addFilter(_redact_generation_log)
         active = _generation_in_lookup.set(selected)
         try:
             if not wait_for_record:
-                return await self._generation_usage_once(selected)
+                return await self._observe_generation_lookup(selected, lookup_observer)
             async with asyncio.timeout(_GENERATION_LOOKUP_TIMEOUT):
                 for delay in _GENERATION_RETRY_DELAYS:
                     try:
-                        return await self._generation_usage_once(selected)
+                        return await self._observe_generation_lookup(selected, lookup_observer)
                     except ProviderError as exc:
                         if exc.status_code != 404:
                             raise
                     await asyncio.sleep(delay)
-                return await self._generation_usage_once(selected)
+                return await self._observe_generation_lookup(selected, lookup_observer)
         finally:
             _generation_in_lookup.reset(active)
+
+    async def _observe_generation_lookup(self, selected, observer):
+        if observer is None:
+            return await self._generation_usage_once(selected)
+        started = time.monotonic_ns()
+        outcome, status = "interrupted", None
+        try:
+            usage = await self._generation_usage_once(selected)
+        except TimeoutError:
+            outcome = "timed_out"
+            raise
+        except ProviderError as exc:
+            status = exc.status_code
+            outcome = "refused" if status is not None else "unavailable"
+            raise
+        else:
+            outcome, status = "received", 200
+            return usage
+        finally:
+            event = OpenRouterAccountingLookup(time.monotonic_ns() - started, outcome, status)
+            try:
+                result = observer(event)
+                if inspect.iscoroutine(result):
+                    result.close()
+            except (Exception, asyncio.CancelledError):
+                # An optional observer does not change fee validation or the retry policy.
+                pass
 
     async def _generation_usage_once(self, selected: str) -> OpenRouterGenerationUsage:
         try:

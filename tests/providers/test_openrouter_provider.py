@@ -15,6 +15,7 @@ Validates:
 All tests use mocking — no live API calls.
 """
 
+import asyncio
 import importlib.util
 import json
 import time
@@ -263,6 +264,7 @@ class TestGenerationUsage:
         monkeypatch.setattr(f"{module}._GENERATION_RETRY_DELAYS", (0, 0, 0))
         expected = iter(statuses)
         seen = []
+        observed = []
 
         def answer(request):
             assert request.method == "GET" and request.url.params["id"] == "gen-observed"
@@ -275,14 +277,42 @@ class TestGenerationUsage:
             }})
 
         TestKeyUsage.intercept(monkeypatch, answer)
+
+        def failing_observer(event):
+            observed.append(event)
+            raise ValueError("Observer failure does not change accounting")
+
         if statuses[-1] == 200:
-            usage = await provider.get_generation_usage("gen-observed", wait_for_record=True)
+            usage = await provider.get_generation_usage(
+                "gen-observed", wait_for_record=True, lookup_observer=failing_observer,
+            )
             assert usage.total_cost_usd == Decimal("0.000001")
         else:
             with pytest.raises(ProviderError) as refused:
-                await provider.get_generation_usage("gen-observed", wait_for_record=True)
+                await provider.get_generation_usage(
+                    "gen-observed", wait_for_record=True, lookup_observer=failing_observer,
+                )
             assert refused.value.status_code == statuses[-1]
         assert len(seen) == attempts
+        assert [event.status_code for event in observed] == statuses
+        assert [event.outcome for event in observed] == ["received" if status == 200 else "refused" for status in statuses]
+        assert all(event.elapsed_ns >= 0 and "gen-observed" not in repr(event) for event in observed)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("error", "outcome"), [
+        (TimeoutError, "timed_out"),
+        (asyncio.CancelledError, "interrupted"),
+    ])
+    async def test_generation_lookup_observer_preserves_transport_interruption(self, provider, monkeypatch, error, outcome):
+        async def abort(_):
+            raise error
+
+        monkeypatch.setattr(provider, "_generation_usage_once", abort)
+        observed = []
+        with pytest.raises(error):
+            await provider.get_generation_usage("gen-observed", lookup_observer=observed.append)
+        [event] = observed
+        assert event.outcome == outcome and event.status_code is None and event.elapsed_ns >= 0
 
 
 # ---------------------------------------------------------------------------
