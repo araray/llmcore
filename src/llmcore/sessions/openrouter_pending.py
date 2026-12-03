@@ -12,11 +12,12 @@ from .completion import read_completion, seal_completion
 from .input_pin import SessionInputPin
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class OpenRouterStreamTerminal:
     """Internal stream boundary after validation and before the accounting GET."""
 
     generation_id: str
+    staged: bool = False
 
 
 def stage_payload(session, prior, pin, key, quote, terminal, finish_reason, tool_results):

@@ -745,16 +745,19 @@ class OpenRouterProvider(OpenAIProvider):
                 "The dispatched OpenRouter stream has no verified managed settlement", provider_error=throttle,
                 rejected_before_response=response is None and http_throttle,
             ) from None
+        terminal = OpenRouterStreamTerminal(generation_id)
         if attempt.stage_native_openrouter:
-            yield OpenRouterStreamTerminal(generation_id)
+            yield terminal
         managed = await self._settle_managed_text(
-            attempt, reservation, generation_id, "".join(pieces), evidence.reported_model,
+            attempt, reservation, generation_id, "".join(pieces), evidence.reported_model, native_staged=terminal.staged,
         )
         if attempt.observation is not None:
             attempt.observation.received({"model": evidence.reported_model, "usage": managed["usage"]}, sdk=True)
         yield {"model": evidence.reported_model, "usage": managed["usage"], OPENROUTER_CHARGE_METADATA: managed}
 
-    async def _settle_managed_text(self, attempt: GuardedAttempt, reservation, generation_id, response, reported_model) -> dict:
+    async def _settle_managed_text(
+        self, attempt: GuardedAttempt, reservation, generation_id, response, reported_model, *, native_staged=False,
+    ) -> dict:
         quote, guard = attempt.quote, attempt.guard
         try:
             stage = getattr(guard, "stage_openrouter_completion", None)
@@ -767,8 +770,8 @@ class OpenRouterProvider(OpenAIProvider):
                 staged = False
             try:
                 charge = await self.get_generation_usage(generation_id, wait_for_record=True)
-            except (ProviderError, TimeoutError):
-                if staged:
+            except (ProviderError, TimeoutError) as exc:
+                if staged or (native_staged and (isinstance(exc, TimeoutError) or exc.status_code == 404)):
                     raise OpenRouterAccountingPending("OpenRouter accounting is pending for the saved completion") from None
                 raise
             record, _ = managed_charge_receipt(quote.record(), generation, charge)

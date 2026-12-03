@@ -3541,7 +3541,7 @@ class LLMCore:
             assistant.tool_calls = tool_calls
         prior = await self._session_manager.get_session_if_exists(pin.session_id)
         payload = stage_payload(draft, prior, pin, key, attempt.quote, terminal, finish_reason, results)
-        await attempt.guard.stage_openrouter_native_completion(key, terminal.generation_id, payload)
+        terminal.staged = await attempt.guard.stage_openrouter_native_completion(key, terminal.generation_id, payload) is True
 
     @staticmethod
     async def _discard_pending_openrouter_reply(guard, key):
