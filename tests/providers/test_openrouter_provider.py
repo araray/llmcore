@@ -150,7 +150,7 @@ class TestKeyUsage:
 
 class TestGenerationUsage:
     @pytest.mark.asyncio
-    async def test_generation_usage_preserves_exact_fee_and_route(self, provider, monkeypatch):
+    async def test_generation_usage_preserves_exact_fee_and_route(self, provider, monkeypatch, caplog):
         provider.base_url = "https://router.example/tenant/api/v1/"
         calls = []
 
@@ -166,13 +166,15 @@ class TestGenerationUsage:
                 "prompt":"private prompt","external_user":"private user"}}''')
 
         TestKeyUsage.intercept(monkeypatch, answer)
-        usage = await provider.get_generation_usage("gen-observed")
+        with caplog.at_level("INFO", logger="httpx"):
+            usage = await provider.get_generation_usage("gen-observed")
         assert len(calls) == 1
         assert usage.generation_id == "gen-observed" and usage.provider_name == "Relace"
         assert usage.model == "z-ai/glm-5.3-flash-20260826"
         assert usage.total_cost_usd == Decimal("0.000257931")
         assert (usage.native_prompt_tokens, usage.native_completion_tokens) == (1823, 0)
         assert not usage.is_byok and not usage.cancelled and "private" not in repr(usage)
+        assert "gen-observed" not in caplog.text and "id=[redacted]" in caplog.text
 
     @pytest.mark.asyncio
     async def test_generation_usage_refuses_credential_redirect_and_wrong_id(self, provider, monkeypatch):
@@ -195,6 +197,34 @@ class TestGenerationUsage:
         with pytest.raises(ProviderError, match="Invalid generation usage response"):
             await provider.get_generation_usage("gen-observed")
         assert len(calls) == 2 and all(url.host == "openrouter.ai" for url in calls)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("statuses", "attempts"), [([404, 404, 200], 3), ([404] * 4, 4), ([401], 1)])
+    async def test_generation_wait_retries_only_missing_account_records(self, provider, monkeypatch, statuses, attempts):
+        module = "llmcore.providers.openrouter_provider"
+        monkeypatch.setattr(f"{module}._GENERATION_RETRY_DELAYS", (0, 0, 0))
+        expected = iter(statuses)
+        seen = []
+
+        def answer(request):
+            assert request.method == "GET" and request.url.params["id"] == "gen-observed"
+            status = next(expected)
+            seen.append(status)
+            return httpx.Response(status, json={"data": {
+                "id": "gen-observed", "model": "vendor/model", "provider_name": "Vendor",
+                "total_cost": 0.000001, "is_byok": False, "cancelled": False,
+                "native_tokens_prompt": 10, "native_tokens_completion": 20,
+            }})
+
+        TestKeyUsage.intercept(monkeypatch, answer)
+        if statuses[-1] == 200:
+            usage = await provider.get_generation_usage("gen-observed", wait_for_record=True)
+            assert usage.total_cost_usd == Decimal("0.000001")
+        else:
+            with pytest.raises(ProviderError) as refused:
+                await provider.get_generation_usage("gen-observed", wait_for_record=True)
+            assert refused.value.status_code == statuses[-1]
+        assert len(seen) == attempts
 
 
 # ---------------------------------------------------------------------------

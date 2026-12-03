@@ -39,6 +39,7 @@ import logging
 import os
 from collections.abc import AsyncGenerator
 from contextlib import nullcontext
+from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -94,6 +95,18 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_MODEL = "openai/gpt-5.4-mini"
 _KEY_USAGE_TIMEOUT = 8.0
 _KEY_USAGE_MAX_BYTES = 256 * 1024
+_GENERATION_RETRY_DELAYS = (0.25, 0.75, 1.5)
+_generation_in_lookup: ContextVar[str | None] = ContextVar("openrouter_generation_in_lookup", default=None)
+
+
+def _redact_generation_log(record: logging.LogRecord) -> bool:
+    # HTTPX's ordinary request logger includes the query string.
+    if generation := _generation_in_lookup.get():
+        message = record.getMessage()
+        if generation in message:
+            record.msg = message.replace(generation, "[redacted]")
+            record.args = ()
+    return True
 
 
 class OpenRouterProvider(OpenAIProvider):
@@ -286,9 +299,29 @@ class OpenRouterProvider(OpenAIProvider):
             raise ProviderError(self.get_name(), "Current key response contains no usage or limit data")
         return report
 
-    async def get_generation_usage(self, generation_id: str) -> OpenRouterGenerationUsage:
-        """Read accounting for one known generation from the configured API root."""
+    async def get_generation_usage(
+        self, generation_id: str, *, wait_for_record: bool = False,
+    ) -> OpenRouterGenerationUsage:
+        """Read accounting, optionally waiting briefly for a missing generation record."""
         selected = generation_identifier(generation_id)
+        logging.getLogger("httpx").addFilter(_redact_generation_log)
+        active = _generation_in_lookup.set(selected)
+        try:
+            if not wait_for_record:
+                return await self._generation_usage_once(selected)
+            async with asyncio.timeout(_KEY_USAGE_TIMEOUT):
+                for delay in _GENERATION_RETRY_DELAYS:
+                    try:
+                        return await self._generation_usage_once(selected)
+                    except ProviderError as exc:
+                        if exc.status_code != 404:
+                            raise
+                    await asyncio.sleep(delay)
+                return await self._generation_usage_once(selected)
+        finally:
+            _generation_in_lookup.reset(active)
+
+    async def _generation_usage_once(self, selected: str) -> OpenRouterGenerationUsage:
         try:
             payload = await self._read_account_json("generation", "Generation usage", params={"id": selected})
             return generation_usage(payload, selected)
@@ -564,7 +597,7 @@ class OpenRouterProvider(OpenAIProvider):
                 raise SpendUnconfirmed("The OpenRouter completion did not confirm the pinned text route")
             generation_id = generation_identifier(raw.get("id"))
             generation = await guard.bind_openrouter_generation(reservation, generation_id)
-            charge = await self.get_generation_usage(generation_id)
+            charge = await self.get_generation_usage(generation_id, wait_for_record=True)
             record, _ = managed_charge_receipt(quote.record(), generation, charge)
             await guard.finish(reservation, usage=None, model=None, charge=charge)
         except asyncio.CancelledError:
