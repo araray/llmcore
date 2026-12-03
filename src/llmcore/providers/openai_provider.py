@@ -766,7 +766,7 @@ class OpenAIProvider(BaseProvider):
             except httpx.HTTPError as e:
                 raise ProviderError(self.get_name(), f"Connection error: {e}") from e
             if resp.status_code >= 400:
-                self._raise_direct_status(resp.status_code, resp.text, model_name)
+                self._raise_http_error(resp, model_name)
             response_dict = resp.json()
             if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
@@ -786,7 +786,7 @@ class OpenAIProvider(BaseProvider):
             async with client.stream("POST", "/chat/completions", json=body) as resp:
                 if resp.status_code >= 400:
                     await resp.aread()
-                    self._raise_direct_status(resp.status_code, resp.text, model_name)
+                    self._raise_http_error(resp, model_name)
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -1140,6 +1140,7 @@ class OpenAIProvider(BaseProvider):
         native_search: bool = False,
         verify_stream_terminal: bool = False,
         http_capture: HttpCapture | None = None,
+        disable_sdk_retries: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request over Chat Completions or the Responses API.
@@ -1186,6 +1187,8 @@ class OpenAIProvider(BaseProvider):
             # parameter this provider does not know.
             raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
         stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
+        if disable_sdk_retries:
+            stream_options["disable_sdk_retries"] = True
         reasoning = kwargs.get("reasoning")
         exact_effort = verify_stream_terminal and (
             kwargs.get("effort") is not None or kwargs.get("reasoning_effort") is not None
@@ -1471,6 +1474,10 @@ class OpenAIProvider(BaseProvider):
         """Hook: raise the error for a failed direct-transport response."""
         self._raise_direct_status(response.status_code, response.text, model_name)
 
+    def _sdk_rate_limit_error(self, error: OpenAIAPIStatusError, model_name: str) -> ProviderError | None:
+        """Hook: interpret vendor-specific metadata on an SDK HTTP 429."""
+        return None
+
     def _responses_failed(self, exc: rsp.ResponsesFailed, model_name: str) -> ProviderError:
         """Hook: the error for a response whose ``status`` is ``failed``."""
         code = str(exc.error.get("code") or "")
@@ -1502,6 +1509,7 @@ class OpenAIProvider(BaseProvider):
         native_search: bool,
         *,
         verify_stream_terminal: bool = False,
+        disable_sdk_retries: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One call to ``POST /responses``, normalized to the Chat shape."""
@@ -1534,7 +1542,10 @@ class OpenAIProvider(BaseProvider):
             if stream:
                 return self._responses_stream_httpx(body, model_name, verify_stream_terminal=verify_stream_terminal)
             return await self._responses_httpx(body, model_name)
-        return await self._responses_sdk(body, model_name, stream, verify_stream_terminal=verify_stream_terminal)
+        return await self._responses_sdk(
+            body, model_name, stream, verify_stream_terminal=verify_stream_terminal,
+            disable_sdk_retries=disable_sdk_retries,
+        )
 
     async def _responses_httpx(self, body: dict[str, Any], model_name: str) -> dict[str, Any]:
         try:
@@ -1599,14 +1610,18 @@ class OpenAIProvider(BaseProvider):
 
     async def _responses_sdk(
         self, body: dict[str, Any], model_name: str, stream: bool, *, verify_stream_terminal: bool = False,
+        disable_sdk_retries: bool = False,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         sdk_kwargs = {k: v for k, v in body.items() if k in self._SDK_RESPONSES_KWARGS}
         extra = {k: v for k, v in body.items() if k not in self._SDK_RESPONSES_KWARGS}
         if extra:
             sdk_kwargs["extra_body"] = extra
         try:
-            result = await self._client.responses.create(**sdk_kwargs)  # type: ignore[union-attr]
+            client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+            result = await client.responses.create(**sdk_kwargs)  # type: ignore[union-attr]
         except OpenAIAPIStatusError as e:
+            if e.status_code == 429 and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None:
+                raise throttle from None
             if self._is_context_overflow(e.status_code, str(e), getattr(e, "code", None)):
                 raise ContextLengthError(
                     model_name=model_name,
@@ -1660,6 +1675,7 @@ class OpenAIProvider(BaseProvider):
         tool_choice: str | None = None,
         native_search: bool = False,
         verify_stream_terminal: bool = False,
+        disable_sdk_retries: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One Chat Completions call (no routing, no adaptation)."""
@@ -1747,7 +1763,8 @@ class OpenAIProvider(BaseProvider):
             if native_recovery is not None:
                 resp = await native_recovery.send(self._client, messages_payload, api_kwargs, stream=stream)
             else:
-                resp = await self._client.chat.completions.create(
+                client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+                resp = await client.chat.completions.create(
                     model=model_name, messages=messages_payload, stream=stream, **api_kwargs
                 )  # type: ignore
             if stream:
@@ -1766,6 +1783,9 @@ class OpenAIProvider(BaseProvider):
                     except OpenAIError as e:
                         # The SDK raises from inside iteration; without this a
                         # raw openai exception reached the caller mid-stream.
+                        if (isinstance(e, OpenAIAPIStatusError) and e.status_code == 429
+                                and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None):
+                            raise throttle from None
                         raise ProviderError(
                             self.get_name(),
                             f"Stream error: {e}",
@@ -1789,6 +1809,8 @@ class OpenAIProvider(BaseProvider):
             raise
         except OpenAIAPIStatusError as e:
             status = e.status_code
+            if status == 429 and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None:
+                raise throttle from None
             msg = str(e)
             code = getattr(e, "code", None)
             # Debug, not error: the caller gets the exception, and a rejected

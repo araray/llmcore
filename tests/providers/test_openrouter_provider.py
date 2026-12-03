@@ -15,6 +15,9 @@ Validates:
 All tests use mocking — no live API calls.
 """
 
+import importlib.util
+import json
+import time
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -89,6 +92,61 @@ class TestProviderIdentity:
 
     def test_base_url(self):
         assert OPENROUTER_BASE_URL == "https://openrouter.ai/api/v1"
+
+
+@pytest.mark.parametrize(("backend", "transport"), [("openai", "sdk"), ("openai", "httpx"), ("sdk", "sdk")])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("account", [False, True])
+async def test_scheduled_throttle_returns_one_sanitized_failure(monkeypatch, backend, transport, stream, account):
+    if backend == "sdk":
+        pytest.importorskip("openrouter")
+    sent = []
+    source = "openrouter_free_tier_daily" if account else "upstream_provider_shared_pool"
+    headers = (
+        {"Retry-After": "private invalid delay", "X-RateLimit-Reset": str(round((time.time() + 90) * 1000))}
+        if account else {"Retry-After": "0.1"}
+    )
+
+    def respond(request, response_type):
+        sent.append(json.loads(request.content))
+        return response_type(429, headers=headers, json={"error": {
+            "code": 429, "message": "private rejection", "metadata": {"limit_source": source, "raw": "private upstream"},
+        }})
+
+    def isolate(http):
+        initialize = http.AsyncClient.__init__
+
+        def offline(client, *args, **kwargs):
+            fixture = http.MockTransport(lambda req: respond(req, http.Response))
+            initialize(client, *args, **{**kwargs, "transport": fixture})
+
+        monkeypatch.setattr(http.AsyncClient, "__init__", offline)
+
+    isolate(httpx)
+    if importlib.util.find_spec("httpx2") is not None:
+        import httpx2
+
+        isolate(httpx2)
+    adapter = OpenRouterProvider({
+        "api_key": "fixture", "backend": backend, "transport": transport, "responses_api": "never",
+    })
+    try:
+        assert adapter._backend == backend
+        with pytest.raises(ProviderError) as caught:
+            await adapter.chat_completion(
+                [Message(role=LLMCoreRole.USER, content="Test the scheduler.")],
+                stream=stream, disable_sdk_retries=True,
+            )
+        [body] = sent
+        assert body["stream"] is stream and "disable_sdk_retries" not in body and "retries" not in body
+        assert caught.value.status_code == 429
+        assert caught.value.rate_limit_scope == ("account" if account else "route")
+        assert caught.value.retry_after_seconds == pytest.approx(90 if account else 0.1, abs=1 if account else 0.001)
+        assert caught.value.headers is None and caught.value.original_exception is None
+        assert "private" not in str(caught.value)
+        assert adapter._client.max_retries == 2
+    finally:
+        await adapter.close()
 
 
 class TestKeyUsage:

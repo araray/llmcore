@@ -38,7 +38,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import nullcontext
 from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
@@ -111,25 +111,26 @@ def _redact_generation_log(record: logging.LogRecord) -> bool:
     return True
 
 
-def _managed_throttle(provider: str, error) -> ProviderError:
-    # OpenAI SDK versions can hand us either the error object or its envelope.
-    body = error.body if isinstance(error.body, dict) else {}
+def _openrouter_throttle(provider: str, model: str, body: Any, headers: Mapping | None = None) -> ProviderError:
+    # SDK versions can hand us either the error object or its envelope.
+    body = body if isinstance(body, Mapping) else {}
     detail = body.get("error", body)
-    metadata = detail.get("metadata") if isinstance(detail, dict) else None
-    source = metadata.get("limit_source") if isinstance(metadata, dict) else None
+    detail = detail if isinstance(detail, Mapping) else {}
+    metadata = detail.get("metadata")
+    source = metadata.get("limit_source") if isinstance(metadata, Mapping) else None
     scope = None
     if source == "upstream_provider_shared_pool":
         scope = "route"
     elif source in ("openrouter_free_tier_per_minute", "openrouter_free_tier_daily"):
         scope = "account"
-    retry_after = error.response.headers.get("retry-after")
-    reset = error.response.headers.get("x-ratelimit-reset", "")
-    reset_delay = None
+    retry_after = ProviderError._parse_retry_after(headers)
+    reset = headers.get("x-ratelimit-reset", "") if headers is not None else ""
     if retry_after is None and scope == "account" and len(reset) == 13 and reset.isascii() and reset.isdecimal():
-        reset_delay = max(0.0, int(reset) / 1000 - time.time())
+        retry_after = max(0.0, int(reset) / 1000 - time.time())
     return ProviderError(
-        provider, "OpenRouter throttled the generation request", status_code=429, rate_limit_scope=scope,
-        retry_after_seconds=reset_delay, headers={"retry-after": retry_after} if retry_after is not None else None,
+        provider, "OpenRouter throttled the generation request", model_name=model, status_code=429,
+        rate_limit_scope=scope, retry_after_seconds=retry_after,
+        retryable=False if detail.get("code") in ("insufficient_quota", "billing_hard_limit_reached") else None,
     )
 
 
@@ -644,7 +645,7 @@ class OpenRouterProvider(OpenAIProvider):
             await attempt._finish(reservation, usage=None, model=None)
             throttle = None
             if isinstance(exc, APIStatusError) and exc.status_code == 429:
-                throttle = _managed_throttle(self.get_name(), exc)
+                throttle = self._sdk_rate_limit_error(exc, model)
             raise SpendUnconfirmed(
                 "The dispatched OpenRouter generation has no verified managed settlement", provider_error=throttle,
             ) from None
@@ -667,6 +668,7 @@ class OpenRouterProvider(OpenAIProvider):
         verify_stream_terminal: bool = False,
         http_capture: HttpCapture | None = None,
         guarded_attempt: GuardedAttempt | None = None,
+        disable_sdk_retries: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Sends a chat completion request via OpenRouter.
@@ -708,11 +710,32 @@ class OpenRouterProvider(OpenAIProvider):
             kwargs["_context_recovery"] = context_recovery
         if self._backend == "sdk" and self._openrouter_client:
             return await self._chat_completion_sdk(
-                context, model, stream, tools, tool_choice, **kwargs
+                context, model, stream, tools, tool_choice, disable_sdk_retries=disable_sdk_retries, **kwargs,
             )
         return await super().chat_completion(
-            context, model, stream, tools, tool_choice, **kwargs
+            context, model, stream, tools, tool_choice,
+            **({"disable_sdk_retries": True} if disable_sdk_retries else {}), **kwargs,
         )
+
+    def _sdk_rate_limit_error(self, error, model_name: str) -> ProviderError:
+        return _openrouter_throttle(self.get_name(), model_name, error.body, error.response.headers)
+
+    def _http_rate_limit_error(self, response, model_name: str) -> ProviderError:
+        try:
+            body = response.json()
+        except (ValueError, RecursionError):
+            body = None
+        return _openrouter_throttle(self.get_name(), model_name, body, response.headers)
+
+    def _raise_http_error(self, response, model_name: str) -> None:
+        if response.status_code == 429:
+            raise self._http_rate_limit_error(response, model_name) from None
+        super()._raise_http_error(response, model_name)
+
+    def _in_band_error(self, error: Any, model_name: str) -> ProviderError:
+        if isinstance(error, Mapping) and error.get("code") == 429:
+            return _openrouter_throttle(self.get_name(), model_name, error)
+        return super()._in_band_error(error, model_name)
 
     @staticmethod
     def _recovery_request(
@@ -773,6 +796,7 @@ class OpenRouterProvider(OpenAIProvider):
         tool_choice: str | None = None,
         verify_stream_terminal: bool = False,
         http_capture: HttpCapture | None = None,
+        disable_sdk_retries: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Chat completion through the ``openrouter`` SDK.
@@ -800,6 +824,8 @@ class OpenRouterProvider(OpenAIProvider):
         if params.pop("native_search", False):
             self._apply_native_search(params, model_name)
         body.update(params)
+        if disable_sdk_retries:
+            body["retries"] = None  # Override the SDK's default backoff.
 
         allowed = set(inspect.signature(self._openrouter_client.chat.send_async).parameters)
         unknown = sorted(k for k in body if k not in allowed)
@@ -809,6 +835,8 @@ class OpenRouterProvider(OpenAIProvider):
             with http_scope(http_capture) if http_capture is not None else nullcontext():
                 result = await self._openrouter_client.chat.send_async(**body)
         except Exception as e:
+            if getattr(e, "status_code", None) == 429 and (response := getattr(e, "raw_response", None)) is not None:
+                raise self._http_rate_limit_error(response, model_name) from None
             raise ProviderError(
                 self.get_name(),
                 f"OpenRouter SDK error: {e}",
