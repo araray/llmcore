@@ -79,6 +79,7 @@ from .openrouter_generation import (
 from .openrouter_key_usage import key_usage
 from .openrouter_spending import (
     OPENROUTER_CHARGE_METADATA,
+    OpenRouterAccountingPending,
     OpenRouterTextQuote,
     managed_charge_receipt,
 )
@@ -596,11 +597,24 @@ class OpenRouterProvider(OpenAIProvider):
                     or choice["message"].get("tool_calls") or choice["message"].get("function_call")):
                 raise SpendUnconfirmed("The OpenRouter completion did not confirm the pinned text route")
             generation_id = generation_identifier(raw.get("id"))
-            generation = await guard.bind_openrouter_generation(reservation, generation_id)
-            charge = await self.get_generation_usage(generation_id, wait_for_record=True)
+            stage = getattr(guard, "stage_openrouter_completion", None)
+            if callable(stage):
+                generation, staged = await stage(
+                    reservation, generation_id, self.extract_response_content(raw),
+                    raw["model"], attempt.expected_destination_revision,
+                )
+            else:
+                generation = await guard.bind_openrouter_generation(reservation, generation_id)
+                staged = False
+            try:
+                charge = await self.get_generation_usage(generation_id, wait_for_record=True)
+            except (ProviderError, TimeoutError):
+                if staged:
+                    raise OpenRouterAccountingPending("OpenRouter accounting is pending for the saved completion") from None
+                raise
             record, _ = managed_charge_receipt(quote.record(), generation, charge)
             await guard.finish(reservation, usage=None, model=None, charge=charge)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, OpenRouterAccountingPending):
             raise
         except Exception:
             await attempt._finish(reservation, usage=None, model=None)

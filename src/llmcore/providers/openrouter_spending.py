@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 
-from ..routing.reservations import SpendError, SpendQuote
+from ..routing.reservations import SpendError, SpendQuote, SpendUnconfirmed
 from .openrouter_endpoint_prices import (
     OpenRouterEndpointPrice,
     canonical_model_slug,
@@ -22,6 +22,10 @@ OPENROUTER_CHARGE_METADATA = "_llmcore_openrouter_charge"
 _MAX_NUSD = 2**63 - 1
 _INPUT_RATES = frozenset({"prompt", "input_cache_read", "input_cache_write", "input_cache_write_1h"})
 _OTHER_FIELDS = frozenset({"request", "discount", "web_search", "internal_reasoning"})
+
+
+class OpenRouterAccountingPending(SpendUnconfirmed):
+    """A verified completion was retained while its accounting record was unavailable."""
 
 
 def _valid_amount(amount: Decimal) -> bool:
