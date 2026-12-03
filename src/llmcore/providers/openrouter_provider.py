@@ -83,6 +83,7 @@ from .openrouter_guarded_stream import guarded_chat_frames
 from .openrouter_key_usage import key_usage
 from .openrouter_spending import (
     OPENROUTER_CHARGE_METADATA,
+    OPENROUTER_FINISH_REASON_METADATA,
     OpenRouterAccountingPending,
     OpenRouterTextQuote,
     managed_charge_receipt,
@@ -699,7 +700,9 @@ class OpenRouterProvider(OpenAIProvider):
             ) from None
         raw[OPENROUTER_CHARGE_METADATA] = await self._settle_managed_text(
             attempt, reservation, generation_id, self.extract_response_content(raw), raw["model"],
+            finish_reason=choice["finish_reason"],
         )
+        raw[OPENROUTER_FINISH_REASON_METADATA] = choice["finish_reason"]
         return raw
 
     async def _managed_text_stream(
@@ -784,13 +787,18 @@ class OpenRouterProvider(OpenAIProvider):
             yield terminal
         managed = await self._settle_managed_text(
             attempt, reservation, generation_id, "".join(pieces), evidence.reported_model, native_staged=terminal.staged,
+            finish_reason=evidence.finish_reason,
         )
         if attempt.observation is not None:
             attempt.observation.received({"model": evidence.reported_model, "usage": managed["usage"]}, sdk=True)
-        yield {"model": evidence.reported_model, "usage": managed["usage"], OPENROUTER_CHARGE_METADATA: managed}
+        yield {
+            "model": evidence.reported_model, "usage": managed["usage"], OPENROUTER_CHARGE_METADATA: managed,
+            OPENROUTER_FINISH_REASON_METADATA: evidence.finish_reason,
+        }
 
     async def _settle_managed_text(
         self, attempt: GuardedAttempt, reservation, generation_id, response, reported_model, *, native_staged=False,
+        finish_reason: str | None = None,
     ) -> dict:
         quote, guard = attempt.quote, attempt.guard
         try:
@@ -798,6 +806,7 @@ class OpenRouterProvider(OpenAIProvider):
             if callable(stage) and attempt.completion_key is None:
                 generation, staged = await stage(
                     reservation, generation_id, response, reported_model, attempt.expected_destination_revision,
+                    **({"finish_reason": finish_reason} if "finish_reason" in inspect.signature(stage).parameters else {}),
                 )
             else:
                 generation = await guard.bind_openrouter_generation(reservation, generation_id)

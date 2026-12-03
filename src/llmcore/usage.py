@@ -171,6 +171,7 @@ class ChatUsage:
         destination_revision: Opaque revision verified at the native guarded send boundary.
         provider_usage: Call-local normalized wire usage, independent of local context counts.
         openrouter_spend: Verified OpenRouter generation fingerprint and ledger charge.
+        finish_reason: Verified terminal reason for a managed OpenRouter text reply, when available.
     """
 
     prompt_tokens: int | None = None
@@ -188,6 +189,7 @@ class ChatUsage:
     destination_revision: str | None = None
     provider_usage: dict[str, int | bool | float] | None = None
     openrouter_spend: dict[str, str] | None = None
+    finish_reason: str | None = None
 
     @property
     def tokens_in(self) -> int | None:

@@ -82,7 +82,7 @@ from .models import (
 from .providers.base import BaseProvider, adapter_name
 from .providers.manager import ProviderAPIKeyResolver, ProviderManager
 from .providers.openrouter_spending import (
-    OPENROUTER_CHARGE_METADATA, OpenRouterAccountingPending, OpenRouterTextQuote,
+    OPENROUTER_CHARGE_METADATA, OPENROUTER_FINISH_REASON_METADATA, OpenRouterAccountingPending, OpenRouterTextQuote,
     generation_fingerprint, managed_charge_receipt, managed_spend_proof, openrouter_lookup_options,
 )
 from .search.base import BaseSearchProvider
@@ -3251,6 +3251,8 @@ class LLMCore:
                     pool=receipt.pool,
                     spend_attempt_id=managed["attempt"] if managed is not None else receipt.spend_attempt_id,
                     openrouter_spend=managed_spend_proof(managed) if managed is not None else None,
+                    finish_reason=(raw.get(OPENROUTER_FINISH_REASON_METADATA)
+                                   if managed is not None and not openrouter_quote.local_tools else None),
                     destination_revision=receipt.destination_revision,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),

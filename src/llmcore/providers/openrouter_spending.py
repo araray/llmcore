@@ -23,6 +23,7 @@ from .openrouter_generation import OpenRouterGenerationUsage, generation_identif
 
 OPENROUTER_MANAGED_BILLING = "openrouter_managed_v1"
 OPENROUTER_CHARGE_METADATA = "_llmcore_openrouter_charge"
+OPENROUTER_FINISH_REASON_METADATA = "_llmcore_openrouter_finish_reason"
 _SPEND_PROOF_FIELDS = ("attempt", "openrouter_generation_sha256", "reported_fee_usd", "charge_basis", "billed_model")
 _MAX_NUSD = 2**63 - 1
 _INPUT_RATES = frozenset({"prompt", "input_cache_read", "input_cache_write", "input_cache_write_1h"})
