@@ -1,9 +1,16 @@
 """Typed observations of the public OpenRouter endpoint catalog."""
 
+import asyncio
+import json
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import re
 
+from ..exceptions import ProviderError
+
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+_TIMEOUT_SECONDS = 8
+_MAX_BYTES = 512 * 1024
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 _ENDPOINT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(/[A-Za-z0-9][A-Za-z0-9_.-]*)*")
 _FIELD = re.compile(r"[a-z][a-z0-9_]*")
@@ -72,3 +79,28 @@ def parse_endpoint_prices(payload: object, model: str) -> tuple[OpenRouterEndpoi
             tuple(sorted((key, _parse_price(value)) for key, value in pricing.items())),
         ))
     return tuple(observed)
+
+
+async def read_endpoint_prices(model: str) -> tuple[OpenRouterEndpointPrice, ...]:
+    """Read public model endpoints without constructing a provider or loading credentials."""
+    selected = exact_model_slug(model)
+    url = f"{OPENROUTER_MODELS_URL}/{selected}/endpoints"
+    message = "Could not verify the public OpenRouter endpoint catalog"
+    try:
+        import httpx
+    except ImportError:
+        raise ProviderError("openrouter", "OpenRouter endpoint lookup requires httpx") from None
+    try:
+        async with asyncio.timeout(_TIMEOUT_SECONDS):
+            async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False) as client:
+                async with client.stream("GET", url) as response:
+                    if response.status_code != 200:
+                        raise ProviderError("openrouter", message, status_code=response.status_code)
+                    wire = bytearray()
+                    async for chunk in response.aiter_bytes(16_384):
+                        if len(wire) + len(chunk) > _MAX_BYTES:
+                            raise ValueError("OpenRouter endpoint catalog exceeded its byte limit")
+                        wire.extend(chunk)
+        return parse_endpoint_prices(json.loads(wire, parse_float=Decimal), selected)
+    except (TimeoutError, ValueError, httpx.HTTPError, RecursionError):
+        raise ProviderError("openrouter", message) from None

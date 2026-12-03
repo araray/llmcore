@@ -1,5 +1,6 @@
 """Qualify the exact anonymous endpoint catalog request and price observations."""
 
+import asyncio
 from decimal import Decimal
 
 import httpx
@@ -8,6 +9,7 @@ import pytest
 pytest.importorskip("openai")
 
 from llmcore.exceptions import ProviderError
+from llmcore.providers import openrouter_endpoint_prices
 from llmcore.providers.openrouter_provider import OpenRouterProvider
 
 
@@ -71,7 +73,7 @@ async def test_endpoint_catalog_has_exact_anonymous_routes_and_prices(routed_cat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["redirect", "oversize", "wrong_model", "bad_price", "bad_limit"])
+@pytest.mark.parametrize("fault", ["redirect", "not_found", "oversize", "wrong_model", "bad_price", "bad_limit"])
 async def test_endpoint_catalog_refuses_unconfirmed_observations(routed_catalog, fault):
     provider, install = routed_catalog
     requests = []
@@ -80,6 +82,8 @@ async def test_endpoint_catalog_refuses_unconfirmed_observations(routed_catalog,
         requests.append(request.url.host)
         if fault == "redirect":
             return httpx.Response(302, headers={"location": "https://outside.invalid/"})
+        if fault == "not_found":
+            return httpx.Response(404, text="private response diagnostic")
         if fault == "oversize":
             return httpx.Response(200, content=b" " * (512 * 1024 + 1))
         payload = catalog()
@@ -93,10 +97,33 @@ async def test_endpoint_catalog_refuses_unconfirmed_observations(routed_catalog,
         return httpx.Response(200, json=payload)
 
     install(answer)
-    with pytest.raises(ProviderError, match="Could not verify the public OpenRouter endpoint catalog"):
+    with pytest.raises(ProviderError, match="Could not verify the public OpenRouter endpoint catalog") as error:
         await provider.get_model_endpoint_prices(MODEL)
     assert requests == ["openrouter.ai"]
+    if fault == "not_found":
+        assert error.value.status_code == 404 and "private response diagnostic" not in str(error.value)
     with pytest.raises(ValueError, match="exact OpenRouter author/model slug"):
         await provider.get_model_endpoint_prices("vendor/..")
     assert requests == ["openrouter.ai"]
+    await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_public_endpoint_reader_cancels_a_stalled_response(routed_catalog, monkeypatch):
+    provider, install = routed_catalog
+    streamed = []
+
+    class StalledCatalog(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"data":'
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            streamed.append("closed")
+
+    monkeypatch.setattr(openrouter_endpoint_prices, "_TIMEOUT_SECONDS", 0.05)
+    install(lambda _: httpx.Response(200, stream=StalledCatalog()))
+    with pytest.raises(ProviderError, match="Could not verify the public OpenRouter endpoint catalog"):
+        await openrouter_endpoint_prices.read_endpoint_prices(MODEL)
+    assert streamed == ["closed"]
     await provider.close()

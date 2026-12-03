@@ -63,7 +63,7 @@ from ..exceptions import ConfigError, ProviderError
 from ..models import ModelDetails, Tool
 from ..routing.http_observation import HttpCapture, chat_http_hooks, http_scope
 from .base import ContextPayload
-from .openrouter_endpoint_prices import OpenRouterEndpointPrice, exact_model_slug, parse_endpoint_prices
+from .openrouter_endpoint_prices import OPENROUTER_MODELS_URL, OpenRouterEndpointPrice, read_endpoint_prices
 from .openrouter_generation import OpenRouterGenerationUsage, generation_identifier, generation_usage
 from .openrouter_key_usage import key_usage
 
@@ -76,7 +76,6 @@ except ImportError:
     openai_available = False
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 DEFAULT_OPENROUTER_MODEL = "openai/gpt-5.4-mini"
 _KEY_USAGE_TIMEOUT = 8.0
 _KEY_USAGE_MAX_BYTES = 256 * 1024
@@ -408,21 +407,7 @@ class OpenRouterProvider(OpenAIProvider):
 
     async def get_model_endpoint_prices(self, model: str) -> tuple[OpenRouterEndpointPrice, ...]:
         """Read public endpoint rates without using the configured credential."""
-        selected = exact_model_slug(model)
-        url = f"{OPENROUTER_MODELS_URL}/{selected}/endpoints"
-        try:
-            async with httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False) as client:
-                async with client.stream("GET", url) as response:
-                    if response.status_code != 200:
-                        raise ValueError(f"OpenRouter endpoint catalog returned HTTP {response.status_code}")
-                    wire = bytearray()
-                    async for chunk in response.aiter_bytes(16_384):
-                        if len(wire) + len(chunk) > 512 * 1024:
-                            raise ValueError("OpenRouter endpoint catalog exceeded its byte limit")
-                        wire.extend(chunk)
-            return parse_endpoint_prices(json.loads(wire, parse_float=Decimal), selected)
-        except (ValueError, httpx.HTTPError, RecursionError) as exc:
-            raise ProviderError(self.get_name(), "Could not verify the public OpenRouter endpoint catalog") from exc
+        return await read_endpoint_prices(model)
 
     async def _fetch_models(self) -> list[dict[str, Any]]:
         """The whole OpenRouter catalogue (no auth needed).
