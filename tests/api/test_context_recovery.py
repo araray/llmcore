@@ -6,6 +6,8 @@ import importlib.util
 import json
 import socket
 from contextlib import asynccontextmanager
+from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -106,6 +108,8 @@ async def native(tmp_path, monkeypatch, request):
             scenario = payload["messages"][-1]["content"]
             terminal = {"index": 0, "delta": {}, "finish_reason": "length" if scenario == "cap" else "stop"}
             body = {"object": "chat.completion.chunk", "id": "stream-id", "created": 1, "model": payload["model"]}
+            if payload.get("provider", {}).get("only") == ["managed/fixture"]:
+                body.update(id="gen-managed-fixture", provider="Managed Fixture")
             text = {"index": 0, "delta": {"content": "Saved stream."}, "finish_reason": None}
             if scenario == "finish-with-text":
                 text["finish_reason"] = "stop"
@@ -1154,6 +1158,77 @@ async def test_scheduled_stream_saves_only_tool_results_on_its_one_native_reques
         )
         assert result.content not in json.dumps(saved.assistant.metadata["llmcore_saved_completion"])
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("fail_charge", [False, True])
+async def test_managed_native_tool_stream_saves_only_a_settled_proposal(native, monkeypatch, fail_charge):
+    from llmcore.providers.openrouter_endpoint_prices import OpenRouterEndpointPrice
+    from llmcore.providers.openrouter_generation import generation_usage
+    from llmcore.providers.openrouter_spending import OpenRouterTextQuote, generation_fingerprint
+
+    llm, sent, _ = native
+    provider = llm.get_provider("openrouter")
+    endpoint = OpenRouterEndpointPrice(
+        model=OPENROUTER_MODEL, tag="managed/fixture", provider_name="Managed Fixture", context_length=4096,
+        max_completion_tokens=256, supported_parameters=("max_tokens", "tools"),
+        pricing=(("prompt", Decimal("0.00000001")), ("completion", Decimal("0.00000001"))),
+    )
+    quote = OpenRouterTextQuote.from_catalog([endpoint], OPENROUTER_MODEL, endpoint.tag, 128,
+                                             configured_instance="openrouter", local_tools=True)
+    generation = "gen-managed-fixture"
+    charge = generation_usage({"data": {
+        "id": generation, "model": OPENROUTER_MODEL, "provider_name": endpoint.provider_name,
+        "is_byok": False, "cancelled": False, "native_tokens_prompt": 25, "native_tokens_completion": 9,
+        "total_cost": Decimal("0.00000034"),
+    }}, generation)
+    monkeypatch.setattr(provider, "prepare_managed_text_quote", AsyncMock(return_value=quote))
+    monkeypatch.setattr(provider, "get_generation_usage", AsyncMock(return_value=charge))
+
+    async def finish(attempt, *, usage, model, charge=None):
+        assert attempt == key and usage is None and model is None and charge is not None
+
+    guard = SimpleNamespace(
+        output_limit=quote.output_limit, admit=AsyncMock(), finish=finish,
+        bind_openrouter_generation=AsyncMock(return_value=generation_fingerprint(generation)),
+        require_settled=AsyncMock(side_effect=ValueError if fail_charge else None),
+    )
+    pin, [_, (request, feedback)] = await feedback_session(llm, "managed-tools")
+    key = "9" * 32
+    target = f"{OPENROUTER_TARGET}#openrouter"
+    destination = llm.preview_chat_destination(target)
+    tools = [Tool(name="read", description="Read a fixture value.", parameters={"type": "object"})]
+    options = {
+        "session_id": pin.session_id, "target": target, "stream": True,
+        "spend_guard": guard, "openrouter_quote": quote, "expected_destinations": {target: destination.revision},
+        "completion_key": key, "session_input_pin": pin, "retain_tool_requests": True,
+        "tools": tools, "extra_messages": [feedback], "required_tool_result_ids": (feedback.id,),
+        "observe_tool_results": (feedback.id,),
+    }
+    stream = await llm.chat("complete", **options)
+    assert not sent and await llm.get_saved_chat_completion(pin, key) is None
+    if fail_charge:
+        with pytest.raises(SpendUnconfirmed):
+            _ = [delta async for delta in stream]
+        assert await llm.get_saved_chat_completion(pin, key) is None
+    else:
+        assert "".join([delta async for delta in stream]) == "Two reads."
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.spend_attempt_id == key and saved.stream_finish_reason == "tool_calls"
+        assert [entry["id"] for entry in saved.assistant.tool_calls] == ["first", "second"]
+        assert saved.usage.openrouter_spend["openrouter_generation_sha256"] == generation_fingerprint(generation)
+        assert saved.usage.openrouter_spend["reported_fee_usd"] == "0.00000034"
+        assert (saved.usage.prompt_tokens, saved.usage.completion_tokens) == (25, 9)
+        assert saved.usage.tool_results == (
+            ObservedToolResult(feedback.id, request.id, "reused", hashlib.sha256(feedback.content.encode()).hexdigest()),
+        )
+        assert saved.assistant.metadata["llmcore_saved_completion"]["version"] == 7
+        assert generation not in json.dumps(saved.assistant.metadata)
+    [native_request] = sent
+    assert native_request["provider"]["only"] == [endpoint.tag]
+    assert native_request["tools"][0]["function"]["name"] == "read"
+    assert any(row.get("tool_call_id") == "reused" and row["content"] == feedback.content
+               for row in native_request["messages"])
+    guard.require_settled.assert_awaited_once()
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

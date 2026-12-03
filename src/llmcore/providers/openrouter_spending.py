@@ -9,6 +9,8 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 
+from ..context.tool_feedback import response_tool_calls
+from ..models import Tool
 from ..routing.reservations import SpendError, SpendQuote, SpendUnconfirmed
 from .openrouter_endpoint_prices import (
     OpenRouterEndpointPrice,
@@ -19,6 +21,7 @@ from .openrouter_generation import OpenRouterGenerationUsage, generation_identif
 
 OPENROUTER_MANAGED_BILLING = "openrouter_managed_v1"
 OPENROUTER_CHARGE_METADATA = "_llmcore_openrouter_charge"
+_SPEND_PROOF_FIELDS = ("attempt", "openrouter_generation_sha256", "reported_fee_usd", "charge_basis", "billed_model")
 _MAX_NUSD = 2**63 - 1
 _INPUT_RATES = frozenset({"prompt", "input_cache_read", "input_cache_write", "input_cache_write_1h"})
 _OTHER_FIELDS = frozenset({"request", "discount", "web_search", "internal_reasoning"})
@@ -45,12 +48,15 @@ class OpenRouterTextQuote(SpendQuote):
     endpoint: str
     serving_provider: str
     canonical_model: str | None = None
+    local_tools: bool = False
     charge_basis: str = field(default=OPENROUTER_MANAGED_BILLING, init=False)
 
     def record(self) -> dict:
         record = asdict(self)
         if self.canonical_model is None:
             record.pop("canonical_model")
+        if not self.local_tools:
+            record.pop("local_tools")
         return record
 
     @classmethod
@@ -64,6 +70,7 @@ class OpenRouterTextQuote(SpendQuote):
         if (quote.provider != "openrouter" or not isinstance(quote.configured_instance, str)
                 or not quote.configured_instance or not isinstance(quote.endpoint, str) or not quote.endpoint
                 or not isinstance(quote.serving_provider, str) or not quote.serving_provider
+                or ("local_tools" in record and quote.local_tools is not True)
                 or not isinstance(quote.price_revision, str) or not re.fullmatch(r"[0-9a-f]{64}", quote.price_revision)
                 or any(type(value) is not int or not 0 <= value <= _MAX_NUSD for value in (
                     quote.input_limit, quote.output_limit, quote.input_nusd, quote.output_nusd,
@@ -74,10 +81,10 @@ class OpenRouterTextQuote(SpendQuote):
             canonical_model_slug(quote.model, quote.canonical_model)
         return quote
 
-    def body(self, messages: list[dict], *, stream: bool = False) -> dict:
-        if not messages or any(set(row) != {"role", "content"}
-                               or row["role"] not in {"system", "user", "assistant"}
-                               or not isinstance(row["content"], str) for row in messages):
+    def body(self, messages: list[dict], *, stream: bool = False, tools: list[Tool] | None = None) -> dict:
+        if tools and not (self.local_tools and stream and all(isinstance(tool, Tool) for tool in tools)):
+            raise SpendError("Managed OpenRouter requires a tool-enabled stream quote for local functions")
+        if not messages or not all(self._valid_message(row) for row in messages):
             raise SpendError("Managed OpenRouter requests require plain text messages")
 
         def per_million(nusd: int) -> str:
@@ -87,16 +94,36 @@ class OpenRouterTextQuote(SpendQuote):
         return {
             "model": self.model, "messages": messages, "stream": stream, "max_tokens": self.output_limit,
             **({"stream_options": {"include_usage": True}} if stream else {}),
+            **({"tools": [{"type": "function", "function": tool.model_dump()} for tool in tools]} if tools else {}),
             "provider": {"only": [self.endpoint], "allow_fallbacks": False, "require_parameters": True,
                          "max_price": {"prompt": per_million(self.input_nusd), "completion": per_million(self.output_nusd),
                                        "request": "0"}},
             "transforms": [], "plugins": [],
         }
 
+    def _valid_message(self, row: dict) -> bool:
+        role, content = row.get("role"), row.get("content")
+        if row.keys() == {"role", "content"}:
+            return role in {"system", "user", "assistant"} and isinstance(content, str)
+        if not self.local_tools:
+            return False
+        if role == "tool":
+            return (row.keys() == {"role", "content", "tool_call_id"}
+                    and isinstance(content, str) and isinstance(row["tool_call_id"], str) and bool(row["tool_call_id"]))
+        if role != "assistant" or row.keys() - {"role", "content", "tool_calls", "reasoning", "reasoning_details"}:
+            return False
+        if ("reasoning" in row and not isinstance(row["reasoning"], str)) or (
+            "reasoning_details" in row and not isinstance(row["reasoning_details"], list)
+        ):
+            return False
+        if "tool_calls" in row:
+            return (content is None or isinstance(content, str)) and bool(response_tool_calls({"message": row}))
+        return isinstance(content, str)
+
     @classmethod
     def from_catalog(
         cls, catalog: Iterable[OpenRouterEndpointPrice], model: str, endpoint: str, output_limit: int,
-        *, configured_instance: str | None = None, canonical_model: str | None = None,
+        *, configured_instance: str | None = None, canonical_model: str | None = None, local_tools: bool = False,
     ) -> OpenRouterTextQuote:
         model = exact_model_slug(model)
         if canonical_model is not None:
@@ -120,6 +147,8 @@ class OpenRouterTextQuote(SpendQuote):
             raise SpendError("The OpenRouter endpoint has no verified context and output limits")
         if type(output_limit) is not int or not 0 < output_limit <= row.max_completion_tokens:
             raise SpendError("The output-token limit must fit the selected OpenRouter endpoint")
+        if type(local_tools) is not bool or (local_tools and "tools" not in row.supported_parameters):
+            raise SpendError("The OpenRouter endpoint does not advertise local function tools")
         prices = dict(row.pricing)
         if (len(prices) != len(row.pricing) or not {"prompt", "completion"} <= prices.keys()
                 or any(not _valid_amount(value) for value in prices.values())
@@ -131,6 +160,7 @@ class OpenRouterTextQuote(SpendQuote):
         revision = json.dumps(
             {"basis": OPENROUTER_MANAGED_BILLING, "model": model, "endpoint": row.tag, "serving_provider": row.provider_name,
              **({"canonical_model": canonical_model} if canonical_model is not None else {}),
+             **({"local_tools": True} if local_tools else {}),
              "context": row.context_length, "output": row.max_completion_tokens, "parameters": sorted(row.supported_parameters),
              "pricing": {name: rate.as_integer_ratio() for name, rate in prices.items()}},
             sort_keys=True, separators=(",", ":"),
@@ -139,7 +169,7 @@ class OpenRouterTextQuote(SpendQuote):
             provider="openrouter", model=model, price_revision=hashlib.sha256(revision.encode()).hexdigest(),
             input_limit=row.context_length, output_limit=output_limit, input_nusd=_ceil_nusd(input_rate),
             output_nusd=_ceil_nusd(prices["completion"]), configured_instance=configured_instance,
-            endpoint=row.tag, serving_provider=row.provider_name, canonical_model=canonical_model,
+            endpoint=row.tag, serving_provider=row.provider_name, canonical_model=canonical_model, local_tools=local_tools,
         )
         if quote.ceiling_nusd > _MAX_NUSD:
             raise SpendError("The OpenRouter reservation exceeds the ledger's range")
@@ -148,6 +178,10 @@ class OpenRouterTextQuote(SpendQuote):
 
 def generation_fingerprint(identifier: str) -> str:
     return hashlib.sha256(generation_identifier(identifier).encode()).hexdigest()
+
+
+def managed_spend_proof(record: dict) -> dict[str, str]:
+    return {key: record[key] for key in _SPEND_PROOF_FIELDS if key in record}
 
 
 def managed_charge_receipt(quote: dict, generation: str, charge: OpenRouterGenerationUsage) -> tuple[dict, int]:

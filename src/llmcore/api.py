@@ -81,7 +81,7 @@ from .models import (
 )
 from .providers.base import BaseProvider, adapter_name
 from .providers.manager import ProviderAPIKeyResolver, ProviderManager
-from .providers.openrouter_spending import OPENROUTER_CHARGE_METADATA, OpenRouterTextQuote
+from .providers.openrouter_spending import OPENROUTER_CHARGE_METADATA, OpenRouterTextQuote, managed_spend_proof
 from .search.base import BaseSearchProvider
 from .search.manager import SearchProviderManager
 from .search.models import (
@@ -296,6 +296,7 @@ class LLMCore:
     supports_saved_text_streams = True
     supports_scheduled_guarded_streams = True
     supports_managed_openrouter_streams = True
+    supports_saved_managed_openrouter_streams = True
     supports_scheduled_recorded_streams = True
     supports_saved_guarded_streams = True
     supports_guarded_context_recovery = True
@@ -1734,13 +1735,19 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
-        if openrouter_quote is not None and (
-            not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
-            or not expected_destinations or save_session or enable_rag or native_search
-            or tools or tool_choice is not None or completion_key is not None or context_recovery is not None
-            or any(value is not None for value in (pool, lane, profile, complexity, effort, routing)) or provider_kwargs
-        ):
-            raise SpendError("Managed OpenRouter spending requires a pinned text request with its quoted cap")
+        if openrouter_quote is not None:
+            if (
+                not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
+                or not expected_destinations or enable_rag or native_search or context_recovery is not None
+                or any(value is not None for value in (pool, lane, profile, complexity, effort, routing)) or provider_kwargs
+            ):
+                raise SpendError("Managed OpenRouter spending requires a pinned request with its quoted cap")
+            if openrouter_quote.local_tools:
+                if not (stream and save_session and completion_key and session_input_pin and retain_tool_requests
+                        and tool_choice in (None, "auto")):
+                    raise SpendError("Managed OpenRouter function tools require a pinned saved stream")
+            elif save_session or tools or tool_choice is not None or completion_key is not None:
+                raise SpendError("An OpenRouter text quote only admits a transient text request")
         image_ids = ()
         if require_inline_images:
             from .providers.inline_media import inline_image_data_url
@@ -3231,9 +3238,7 @@ class LLMCore:
                     adapter_provider=receipt.adapter_provider,
                     pool=receipt.pool,
                     spend_attempt_id=managed["attempt"] if managed is not None else receipt.spend_attempt_id,
-                    openrouter_spend=({key: managed[key] for key in (
-                        "attempt", "openrouter_generation_sha256", "reported_fee_usd", "charge_basis", "billed_model",
-                    ) if key in managed} if managed is not None else None),
+                    openrouter_spend=managed_spend_proof(managed) if managed is not None else None,
                     destination_revision=receipt.destination_revision,
                     total_tokens=sum(counts.values()) if counts is not None else None,
                     **(counts or {}),
@@ -3463,6 +3468,8 @@ class LLMCore:
                             session, pin, key, adapter_name(provider),
                             stream_finish_reason=finish_reason, guarded=guarded,
                             tool_results=tool_results, pool=pool_member.pool if pool_member else None,
+                            openrouter_spend=(managed_spend_proof(managed_receipt[OPENROUTER_CHARGE_METADATA])
+                                              if managed_receipt is not None else None),
                         )
                     await self._session_manager.save_session(session)
                 if guarded:

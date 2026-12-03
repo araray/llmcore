@@ -177,6 +177,7 @@ class OpenRouterProvider(OpenAIProvider):
     _models_cache: list[dict[str, Any]] | None = None
     _app_categories: str | None = None
     _provider_preferences: dict[str, Any] = {}  # replaced per instance
+    model_card_provider = "openrouter"
     requires_explicit_managed_quote = True
 
     @property
@@ -571,7 +572,7 @@ class OpenRouterProvider(OpenAIProvider):
         return native_chat_revision(self._client)
 
     async def prepare_managed_text_quote(
-        self, model: str, output_limit: int, *, bind_canonical: bool = True,
+        self, model: str, output_limit: int, *, bind_canonical: bool = True, local_tools: bool = False,
     ) -> OpenRouterTextQuote:
         """Pin this configured instance and verify its public catalog before a guarded send."""
         endpoint = self._guarded_endpoint
@@ -588,9 +589,10 @@ class OpenRouterProvider(OpenAIProvider):
             raise SpendError(exc.message) from None
         return OpenRouterTextQuote.from_catalog(
             catalog, model, endpoint, output_limit, configured_instance=self.get_name(), canonical_model=canonical,
+            local_tools=local_tools,
         )
 
-    async def _prepare_managed_text(self, context, model, attempt: GuardedAttempt, *, stream: bool = False):
+    async def _prepare_managed_text(self, context, model, attempt: GuardedAttempt, *, stream: bool = False, tools=None):
         quote = attempt.quote
         guard = attempt.guard
         if (not isinstance(quote, OpenRouterTextQuote) or quote.model != model or not attempt.expected_destination_revision
@@ -599,11 +601,15 @@ class OpenRouterProvider(OpenAIProvider):
             raise SpendError("Managed OpenRouter requires a pinned text quote, destination and charge-aware guard")
         current = await self.prepare_managed_text_quote(
             model, quote.output_limit, bind_canonical=quote.canonical_model is not None,
+            local_tools=quote.local_tools,
         )
         if quote != current:
             raise SpendError("The OpenRouter model revision or endpoint tariff changed after preview")
         messages = [self._build_message_payload(message, model) for message in context]
-        return quote.body(messages, stream=stream), attempt._sdk_sender(self._client)
+        body = quote.body(messages, stream=stream, tools=tools)
+        if attempt.tool_result_capture is not None:
+            attempt.tool_result_capture.observe(body["messages"])
+        return body, attempt._sdk_sender(self._client)
 
     async def _managed_text_completion(self, context, model, attempt: GuardedAttempt, http_capture) -> dict:
         from openai import APIStatusError
@@ -640,12 +646,12 @@ class OpenRouterProvider(OpenAIProvider):
         )
         return raw
 
-    async def _managed_text_stream(self, context, model, attempt: GuardedAttempt, http_capture) -> AsyncGenerator[dict, None]:
+    async def _managed_text_stream(self, context, model, attempt: GuardedAttempt, http_capture, tools=None) -> AsyncGenerator[dict, None]:
         from openai import APIStatusError, AsyncAPIResponse
 
         quote = attempt.quote
-        body, send = await self._prepare_managed_text(context, model, attempt, stream=True)
-        evidence = NativeStreamEvidence(allow_tools=False, allow_usage_trailer=True)
+        body, send = await self._prepare_managed_text(context, model, attempt, stream=True, tools=tools)
+        evidence = NativeStreamEvidence(allow_tools=bool(tools), allow_usage_trailer=True)
         pieces = []
         trailer_seen = False
         reservation = await attempt._admit()
@@ -655,14 +661,16 @@ class OpenRouterProvider(OpenAIProvider):
                     "/chat/completions", cast_to=AsyncAPIResponse[Any], body=body, stream=True,
                     options={"follow_redirects": False, "headers": {"X-Stainless-Raw-Response": "stream"}},
                 )
+            frames = None
             try:
                 media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
                 if media_type != "text/event-stream":
                     raise SpendUnconfirmed("OpenRouter did not return a server-sent event stream")
                 header_generation = response.headers.get("x-generation-id")
-                async for frame in guarded_chat_frames(response.iter_lines()):
-                    if error := frame.get("error"):
-                        raise self._in_band_error(error, model)
+                frames = guarded_chat_frames(response.iter_lines())
+                if quote.local_tools:
+                    frames = self._compat_stream(frames, model, verify_stream_terminal=True)
+                async for frame in frames:
                     if (trailer_seen or not isinstance(frame.get("id"), str) or not frame["id"]
                             or (header_generation is not None and frame["id"] != header_generation)
                             or frame.get("model") not in (quote.model, quote.canonical_model or quote.model)
@@ -672,16 +680,24 @@ class OpenRouterProvider(OpenAIProvider):
                     if not isinstance(delta, str):
                         raise SpendUnconfirmed("OpenRouter stream did not contain plain text")
                     counts = reported_token_counts(frame)
+                    was_finished = evidence.finish_reason is not None
                     evidence.observe(frame, delta, reported_usage=counts is not None)
                     if evidence.invalid or (frame.get("usage") is not None and (counts is None or not evidence.finish_reason)):
                         raise SpendUnconfirmed("OpenRouter stream did not supply a valid terminal text receipt")
                     trailer_seen = counts is not None
-                    if delta:
+                    if attempt.completion_key:
+                        if not (was_finished and trailer_seen):
+                            yield {key: frame[key] for key in ("id", "model", "choices") if key in frame}
+                    elif delta:
                         pieces.append(delta)
                         yield {"model": frame["model"], "choices": [{"delta": {"content": delta}}]}
             finally:
-                await response.close()
-            evidence.require_terminal()
+                try:
+                    if frames is not None:
+                        await frames.aclose()
+                finally:
+                    await response.close()
+            evidence.require_terminal(allow_rejection=attempt.allow_tool_proposal_rejection)
             if not trailer_seen:
                 raise SpendUnconfirmed("OpenRouter stream ended without its usage trailer")
             generation_id = generation_identifier(evidence.response_id)
@@ -709,7 +725,7 @@ class OpenRouterProvider(OpenAIProvider):
         quote, guard = attempt.quote, attempt.guard
         try:
             stage = getattr(guard, "stage_openrouter_completion", None)
-            if callable(stage):
+            if callable(stage) and attempt.completion_key is None:
                 generation, staged = await stage(
                     reservation, generation_id, response, reported_model, attempt.expected_destination_revision,
                 )
@@ -731,7 +747,7 @@ class OpenRouterProvider(OpenAIProvider):
             raise SpendUnconfirmed("The dispatched OpenRouter generation has no verified managed settlement") from None
         try:
             await guard.require_settled(attempt=reservation, model=quote.model, quote=quote.record(), generation_sha256=generation,
-                                        **record["usage"])
+                                        **record["usage"], **({"reported_fee_usd": record["reported_fee_usd"]} if quote.local_tools else {}))
         except Exception:
             raise SpendUnconfirmed("The OpenRouter charge exceeded or could not confirm its reservation") from None
         return {**record, "attempt": reservation}
@@ -774,11 +790,16 @@ class OpenRouterProvider(OpenAIProvider):
             Dict or async generator with OpenAI-normalized response.
         """
         if guarded_attempt is not None:
-            if tools or tool_choice is not None or context_recovery is not None or verify_stream_terminal or kwargs:
-                raise SpendError("Managed OpenRouter spending requires a text request with its quoted output cap")
+            local_tools = getattr(guarded_attempt.quote, "local_tools", False)
+            if (
+                (local_tools and not (stream and guarded_attempt.completion_key))
+                or (tools and not local_tools) or tool_choice not in (None, "auto")
+                or (verify_stream_terminal and not local_tools) or context_recovery is not None or kwargs
+            ):
+                raise SpendError("Managed OpenRouter requires a pinned text or local-function request")
             model_name = model or self.default_model
             if stream:
-                return self._managed_text_stream(context, model_name, guarded_attempt, http_capture)
+                return self._managed_text_stream(context, model_name, guarded_attempt, http_capture, tools)
             return await self._managed_text_completion(context, model_name, guarded_attempt, http_capture)
         kwargs = self._shape_request(model or self.default_model, kwargs, exact_effort=verify_stream_terminal)
         if verify_stream_terminal:

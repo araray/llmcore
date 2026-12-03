@@ -215,6 +215,7 @@ def seal_completion(
     *, stream_finish_reason: str | None = None, guarded: bool = False,
     tool_results: tuple[ObservedToolResult, ...] | None = None,
     pool: str | None = None,
+    openrouter_spend: dict[str, str] | None = None,
 ) -> None:
     """Bind the loaded input and final assistant to the same save operation."""
     marker = {"version": 1, "key": key, "input_digest": pin.digest, "adapter_provider": adapter}
@@ -234,6 +235,9 @@ def seal_completion(
             spend_attempt_id=pooled_spend_attempt(key, pool, context["configured_instance"], context["model"]),
             tool_results=[asdict(result) for result in tool_results or ()],
         )
+    if openrouter_spend is not None:
+        marker.update(version=7, openrouter_spend=dict(openrouter_spend),
+                      tool_results=[asdict(result) for result in tool_results or ()])
     context[_METADATA_KEY] = marker
     marker["output_digest"] = _output_digest(session)
 
@@ -285,6 +289,8 @@ def read_completion(
                 provider_usage=dict(observed_usage) if isinstance(observed_usage, dict) else None,
                 **({"pool": marker["pool"], "spend_attempt_id": marker["spend_attempt_id"]}
                    if marker.get("version") == 4 else {}),
+                **({"openrouter_spend": dict(marker["openrouter_spend"]), "spend_attempt_id": marker["spend_attempt_id"]}
+                   if marker.get("version") == 7 else {}),
                 **{key: metadata.get(key) for key in (
                     "provider", "model", "configured_instance", "reported_model",
                     "prompt_tokens", "completion_tokens", "total_tokens",
@@ -298,6 +304,9 @@ def read_completion(
 
 
 def _valid_spending_marker(marker: dict, metadata: dict, key: str) -> bool:
+    version = marker.get("version")
+    if "openrouter_spend" in marker and version != 7:
+        return False
     if marker.get("version") == 1:
         return "spend_attempt_id" not in marker and "pool" not in marker
     if marker.get("version") == 5:
@@ -312,14 +321,18 @@ def _valid_spending_marker(marker: dict, metadata: dict, key: str) -> bool:
     model = metadata.get("model")
     instance = metadata.get("configured_instance")
     if not (
-        marker.get("version") in (2, 3, 4)
+        version in (2, 3, 4, 7)
         and marker.get("stream_finish_reason") in ("stop", "length", "tool_calls")
         and metadata.get("token_usage_source") == "provider"
-        and isinstance(model, str) and bool(model) and metadata.get("reported_model") == model
+        and isinstance(model, str) and bool(model)
         and isinstance(instance, str) and bool(instance)
         and all(type(value) is int and value >= 0 for value in (prompt, completion, total))
         and prompt + completion == total
     ):
+        return False
+    if version == 7:
+        return _valid_managed_marker(marker, metadata, key)
+    if metadata.get("reported_model") != model:
         return False
     if marker["version"] == 4:
         pool = marker.get("pool")
@@ -329,8 +342,27 @@ def _valid_spending_marker(marker: dict, metadata: dict, key: str) -> bool:
     return "pool" not in marker and marker.get("spend_attempt_id") == key
 
 
+def _valid_managed_marker(marker: dict, metadata: dict, key: str) -> bool:
+    from ..providers.openrouter_spending import OPENROUTER_MANAGED_BILLING
+
+    proof = marker.get("openrouter_spend")
+    fields = {"attempt", "openrouter_generation_sha256", "reported_fee_usd", "charge_basis"}
+    if (
+        not isinstance(proof, dict) or proof.keys() not in (fields, fields | {"billed_model"})
+        or any(not isinstance(value, str) or not value for value in proof.values())
+        or marker.get("adapter_provider") != "openrouter" or "pool" in marker
+        or marker.get("spend_attempt_id") != key or proof["attempt"] != key
+        or proof["charge_basis"] != OPENROUTER_MANAGED_BILLING
+        or not re.fullmatch(r"[0-9a-f]{64}", proof["openrouter_generation_sha256"])
+        or not re.fullmatch(r"(0|[1-9][0-9]{0,23})(\.[0-9]{0,23}[1-9])?", proof["reported_fee_usd"])
+        or not isinstance(metadata.get("destination_revision"), str)
+    ):
+        return False
+    return metadata.get("reported_model") in (metadata["model"], proof.get("billed_model", metadata["model"]))
+
+
 def _read_tool_results(marker: dict) -> tuple[ObservedToolResult, ...] | None:
-    if marker.get("version") not in (3, 4, 5, 6):
+    if marker.get("version") not in (3, 4, 5, 6, 7):
         return () if "tool_results" not in marker else None
     entries = marker.get("tool_results")
     if not isinstance(entries, list):
