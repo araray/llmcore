@@ -799,6 +799,26 @@ class TestGetSupportedParameters:
         assert params["reasoning_effort"]["enum"] == [
             "none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
+    @pytest.mark.parametrize("model", ["gpt-6.2-sol", "gpt-6.2-astra"])
+    def test_native_gpt_6_2_effort_choices(self, model):
+        provider = self._make_provider_stub()
+        provider._native_openai = True
+        parameters = provider.get_supported_parameters(model)
+        levels = ["low", "medium", "high", "xhigh", "max"]
+        assert parameters["effort"]["enum"] == levels
+        assert parameters["reasoning_effort"]["enum"] == levels
+
+    def test_gpt_6_2_sol_card_admits_reasoning_and_tools(self):
+        from importlib.resources import files
+
+        from llmcore.model_cards.schema import ModelCard
+
+        resource = files("llmcore.model_cards") / "default_cards" / "openai" / "gpt-6.2-sol.json"
+        card = ModelCard.model_validate_json(resource.read_bytes())
+        assert card.model_id == "gpt-6.2-sol" and card.provider == "openai"
+        assert card.capabilities.reasoning and card.capabilities.function_calling
+        assert card.context.max_input_tokens == 922000 and card.context.max_output_tokens == 128000
+
     def test_has_new_parameters(self):
         provider = self._make_provider_stub()
         params = provider.get_supported_parameters()

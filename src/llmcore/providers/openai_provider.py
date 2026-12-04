@@ -925,6 +925,9 @@ class OpenAIProvider(BaseProvider):
     def get_supported_parameters(self, model: str | None = None) -> dict[str, Any]:
         model_name = model or self.default_model
         is_reasoning = _is_reasoning_model(model_name)
+        effort_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        if self._native_openai and model_name in {"gpt-6.2-astra", "gpt-6.2-sol"}:
+            effort_levels = ["low", "medium", "high", "xhigh", "max"]
         params: dict[str, Any] = {
             "temperature": {"type": "number", "minimum": 0.0, "maximum": 2.0},
             "top_p": {"type": "number", "minimum": 0.0, "maximum": 1.0},
@@ -944,12 +947,12 @@ class OpenAIProvider(BaseProvider):
             "audio": {"type": "object"},
             "reasoning_effort": {
                 "type": "string",
-                "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+                "enum": effort_levels.copy(),
                 "description": "Accepted levels vary by model; see param_policy.",
             },
             "effort": {
                 "type": "string",
-                "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+                "enum": effort_levels,
                 "description": "llmcore's canonical reasoning effort.",
             },
             "responses": {
