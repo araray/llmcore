@@ -1429,6 +1429,7 @@ class LLMCore:
         retain_tool_requests: bool = False,
         validate_tool_proposal: ToolProposalValidator | None = None,
         accept_truncated_tool_stream: bool = False,
+        accept_tools_disabled_stream_rejection: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
         require_inline_images: bool = False,
         history_handoff: HistoryHandoff | None = None,
@@ -1680,6 +1681,10 @@ class LLMCore:
                 A guarded pool records the serving member's separate reservation ID.
             accept_truncated_tool_stream: In a pinned unguarded tool stream, save text and
                 discard tool fragments after a verified output-limit ending and clean drain.
+            accept_tools_disabled_stream_rejection: Seal an unsolicited function proposal
+                from a recorded, direct, unguarded native stream sent without a tool
+                catalog as an unadvertised-tool rejection instead of leaving the
+                completion unconfirmed. Nothing callable is persisted or published.
             observe_tool_results: Fingerprint requested tool-result message IDs actually sent
                 in a pinned guarded stream. Read the evidence from the saved completion.
             context_recovery: Opt in to a native context rejection receipt.
@@ -1793,6 +1798,15 @@ class LLMCore:
             stream and tools and completion_key and session_input_pin is not None and spend_guard is None
         )):
             raise ValueError("Truncated tool recovery requires an unguarded, pinned native tool stream")
+        if type(accept_tools_disabled_stream_rejection) is not bool or (
+            accept_tools_disabled_stream_rejection and not (
+                stream and not tools and tool_choice is None and completion_key
+                and session_input_pin is not None and spend_guard is None
+            )
+        ):
+            raise ValueError(
+                "Tools-disabled stream rejection requires an unguarded, pinned recorded native stream without a tool catalog"
+            )
         if spend_guard is not None and pool is not None:
             if not isinstance(pool, str) or not pool or any(value is not None for value in (
                 target, provider_name, model_name, lane, profile, complexity, effort, routing,
@@ -1968,6 +1982,11 @@ class LLMCore:
             raise ValueError("The original pinned effort route cannot save a stream receipt")
         if keyed_tool_stream and not stream_receipt:
             raise ValueError("A recorded tool stream requires an adapter with terminal stream receipts")
+        if accept_tools_disabled_stream_rejection and (
+            any(value is not None for value in (pool, lane, profile, complexity, routing))
+            or not stream_receipt
+        ):
+            raise ValueError("A recorded tools-disabled stream rejection requires a direct native stream")
         if guarded_stream:
             if openrouter_quote is None:
                 self._require_guarded_stream_provider(active_provider)
@@ -2317,6 +2336,7 @@ class LLMCore:
                     "validate_tool_proposal": validate_tool_proposal,
                     "proposal_tools": tools,
                     "accept_truncated_tool_stream": accept_truncated_tool_stream,
+                    "accept_tools_disabled_stream_rejection": accept_tools_disabled_stream_rejection,
                 } if stream_completion else {}),
             )
         else:
@@ -3340,6 +3360,7 @@ class LLMCore:
         managed_openrouter: bool = False,
         native_openrouter_attempt: GuardedAttempt | None = None,
         accept_truncated_tool_stream: bool = False,
+        accept_tools_disabled_stream_rejection: bool = False,
         destination_revision: str | None = None,
         tool_result_capture: NativeToolResultCapture | None = None,
         pool_member: _GuardedPoolMember | None = None,
@@ -3364,6 +3385,7 @@ class LLMCore:
         evidence = NativeStreamEvidence(
             allow_tools=allow_stream_tools,
             allow_usage_trailer=getattr(provider, "supports_usage_trailer_replay", False) is True,
+            accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
         ) if completion else None
         finish_reason = None
         tool_calls = None

@@ -842,6 +842,94 @@ async def test_saved_capped_tool_stream_keeps_text_but_discards_the_proposal(fak
     assert secret_fragment not in (await llm.get_session("cap")).model_dump_json()
 
 
+@pytest.mark.asyncio
+async def test_tools_disabled_stream_seals_the_unsolicited_proposal_as_rejected(fake_llm, monkeypatch):
+    from uuid import uuid4
+
+    from llmcore.context.tool_feedback import TOOL_PROPOSAL_ISSUE, TOOL_PROPOSAL_REJECTION
+    from llmcore.sessions.usage_observation import PROVIDER_USAGE_METADATA
+
+    llm, fake = fake_llm
+    monkeypatch.setattr(fake, "supports_stream_completion_receipts", True, raising=False)
+    monkeypatch.setattr(fake, "assistant_replay_metadata", lambda _: {"reasoning_details": "opaque fixture"})
+    secret_fragment = '{"path":"private-fixture'
+
+    async def reply(**kwargs):
+        async def frames():
+            yield {"content": "Summarizing", "choices": [{"delta": {"content": "Summarizing"}}]}
+            pieces = ['{"path": "notes', '/draft', '.md", ', '"mode": "r', 'ead"}']
+            for position, piece in enumerate(pieces):
+                fragment: dict[str, Any] = {"index": 0, "function": {"arguments": piece}}
+                if position == 0:
+                    fragment["id"] = "call_unsolicited"
+                    fragment["function"]["name"] = "read_file"
+                yield {"choices": [{"delta": {"tool_calls": [fragment]}}]}
+            yield {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+            yield {"usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}}
+
+        return frames()
+
+    monkeypatch.setattr(fake, "chat_completion", reply)
+    pin = await llm.get_session_input_pin("nocatalog")
+    key = uuid4().hex
+    stream = await llm.chat(
+        "summarize", session_id="nocatalog", stream=True, provider_name="fake",
+        completion_key=key, session_input_pin=pin,
+        accept_tools_disabled_stream_rejection=True,
+    )
+    assert [part async for part in stream] == ["Summarizing"]
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.stream_finish_reason == "tool_calls" and saved.assistant.tool_calls is None
+    metadata = saved.assistant.metadata
+    assert metadata[TOOL_PROPOSAL_REJECTION] == "rejected"
+    assert metadata[TOOL_PROPOSAL_ISSUE] == {"code": "unadvertised_tool", "call": 1}
+    assert set(metadata[TOOL_PROPOSAL_ISSUE]) == {"code", "call"}
+    assert saved.usage.provider_usage == metadata[PROVIDER_USAGE_METADATA]
+    assert saved.usage.completion_tokens == 5 and saved.usage.total_tokens == 25
+    stored = (await llm.get_session("nocatalog")).model_dump_json()
+    assert secret_fragment not in stored and "read_file" not in stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["opt-out", "incomplete", "damaged"])
+async def test_tools_disabled_stream_controls_stay_unconfirmed(fake_llm, monkeypatch, control):
+    from uuid import uuid4
+
+    from llmcore.exceptions import StreamCompletionUnconfirmed
+
+    llm, fake = fake_llm
+    monkeypatch.setattr(fake, "supports_stream_completion_receipts", True, raising=False)
+
+    async def reply(**kwargs):
+        async def frames():
+            yield {"content": "Summarizing", "choices": [{"delta": {"content": "Summarizing"}}]}
+            fragment = {"index": 0, "id": "one", "function": {"name": "read_file", "arguments": "{}"}}
+            if control == "damaged":
+                yield {"choices": [{"delta": {"tool_calls": [
+                    fragment, {"index": 0, "id": "two", "function": {"arguments": "{}"}},
+                ]}}]}
+            else:
+                yield {"choices": [{"delta": {"tool_calls": [fragment]}}]}
+            if control != "incomplete":
+                yield {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+                yield {"usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}}
+
+        return frames()
+
+    monkeypatch.setattr(fake, "chat_completion", reply)
+    pin = await llm.get_session_input_pin(f"nocatalog-{control}")
+    key = uuid4().hex
+    stream = await llm.chat(
+        "summarize", session_id=f"nocatalog-{control}", stream=True, provider_name="fake",
+        completion_key=key, session_input_pin=pin,
+        accept_tools_disabled_stream_rejection=control != "opt-out",
+    )
+    with pytest.raises(StreamCompletionUnconfirmed):
+        _ = [part async for part in stream]
+    assert await llm.get_session_input_pin(f"nocatalog-{control}") == pin
+    assert await llm.get_saved_chat_completion(pin, key) is None
+
+
 def test_observation_composes_anthropic_events_and_omits_unknown_cost_currency():
     from llmcore.sessions.usage_observation import StreamUsageObservation
 

@@ -8,6 +8,8 @@ from uuid import NAMESPACE_URL, uuid5
 from ..context.tool_feedback import (
     TOOL_PROPOSAL_ISSUE,
     TOOL_PROPOSAL_REJECTION,
+    ToolProposalIssue,
+    ToolProposalIssueCode,
     ToolProposalRejection,
     ToolProposalValidator,
     response_tool_calls,
@@ -70,8 +72,12 @@ class _StreamCall:
 class NativeStreamEvidence:
     """Verify the terminal choice and assemble native function calls by index."""
 
-    def __init__(self, *, allow_tools: bool, allow_usage_trailer: bool = False) -> None:
+    def __init__(
+        self, *, allow_tools: bool, allow_usage_trailer: bool = False,
+        accept_tools_disabled_stream_rejection: bool = False,
+    ) -> None:
         self._allow_tools = allow_tools
+        self._accept_tools_disabled_rejection = accept_tools_disabled_stream_rejection
         self._allow_usage_trailer = allow_usage_trailer
         self._terminal: tuple | None = None
         self._usage_trailer_seen = False
@@ -152,7 +158,11 @@ class NativeStreamEvidence:
         )
 
     def _append_calls(self, fragments: object) -> bool:
-        if not self._allow_tools or not isinstance(fragments, list):
+        if not self._allow_tools and not (
+            self._accept_tools_disabled_rejection and self.finish_reason is None
+        ):
+            return False
+        if not isinstance(fragments, list):
             return False
         seen = set()
         for fragment in fragments:
@@ -184,6 +194,16 @@ class NativeStreamEvidence:
                     for _, call in sorted(self._calls.items())
                 ]
                 verified = response_tool_calls({"message": {"tool_calls": calls}})
+                if self._accept_tools_disabled_rejection and validate is None and not proposal_tools:
+                    # A recorded stream sent without a catalog may still propose a
+                    # function call. A canonical envelope seals the reply as an
+                    # unadvertised-tool rejection; anything malformed stays
+                    # unconfirmed below.
+                    if verified:
+                        self.tool_rejection = ToolProposalRejection(
+                            "rejected", ToolProposalIssue(ToolProposalIssueCode.UNADVERTISED_TOOL, 1),
+                        )
+                        return reason, None
                 self.tool_rejection = tool_proposal_rejection(calls, verified, validate, tools=proposal_tools)
                 if calls and verified is None and allow_rejection:
                     self.tool_rejection = ToolProposalRejection("malformed")
