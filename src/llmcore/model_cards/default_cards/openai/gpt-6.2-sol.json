@@ -53,5 +53,16 @@
     "supports_reasoning": true
   },
   "description": "OpenAI reasoning model with text output and image input. Standard rates and capabilities from https://developers.openai.com/api/docs/models/gpt-6.2-sol.",
-  "source": "builtin"
+  "source": "builtin",
+  "x_pricewatch": {
+    "feed": "scrape:openai",
+    "method": "scrape",
+    "url": "https://platform.openai.com/docs/pricing",
+    "matched_key": "gpt-6.2-sol",
+    "match": "display-name slug match",
+    "fetched_at": "2026-12-04T23:17:35+00:00",
+    "preserved_from_packaged_card": [
+      "context_tiers"
+    ]
+  }
 }
