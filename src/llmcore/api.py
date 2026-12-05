@@ -2630,7 +2630,8 @@ class LLMCore:
         name = provider.get_name()
         if getattr(provider, "requires_explicit_managed_quote", False) is True:
             raise SpendError(f"Provider {name} lacks guarded transport without an explicit managed OpenRouter quote")
-        if "guarded_attempt" not in inspect.signature(provider.chat_completion).parameters:
+        if ("guarded_attempt" not in inspect.signature(provider.chat_completion).parameters
+                or getattr(provider, "supports_guarded_buffered_chat", True) is not True):
             raise SpendError(f"Provider {name} lacks guarded transport")
         card = self.get_chat_model_card(provider, model)
         return SpendQuote.from_card(card.provider if card else name, model, card, limit)

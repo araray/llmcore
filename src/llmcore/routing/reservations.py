@@ -187,7 +187,8 @@ class GuardedAttempt:
                 self.observation.destination_revision = expected
         return sdk.post
 
-    def _body(self, messages: list[dict], params: dict, output_key: str, *, stream: bool) -> dict:
+    def _body(self, messages: list[dict], params: dict, output_key: str, *, stream: bool,
+              text_extensions: frozenset[str] = frozenset()) -> dict:
         # Qualify the actual serialized shape at the SDK call site. Gate built-in
         # paid tools, media, extra completions and wire overrides before admission.
         if any(
@@ -196,10 +197,8 @@ class GuardedAttempt:
             raise SpendError("Shared spending requires text-only messages")
         if any(t.get("type") != "function" for t in params.get("tools", [])):
             raise SpendError("Shared spending supports local function tools")
-        if params.get("n", 1) != 1 or set(params.get("extra_body", {})) - {
-            "thinking",
-            "reasoning_effort",
-        }:
+        allowed_extensions = {"thinking", "reasoning_effort"} | text_extensions
+        if params.get("n", 1) != 1 or set(params.get("extra_body", {})) - allowed_extensions:
             raise SpendError("Unpriced provider options in guarded request")
         allowed = {
             output_key,
@@ -299,6 +298,42 @@ class GuardedAttempt:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
         self._confirm_pool_usage(usage)
         return response
+
+    async def create_httpx(
+        self, client: Any, messages: list[dict], params: dict, *, output_key: str,
+        check_response: Callable[[Any, str], None], text_extensions: frozenset[str] = frozenset(),
+    ) -> dict:
+        """Admit and settle one exact buffered Chat Completions HTTP request."""
+        from llmcore.routing.destination import native_chat_request_revision
+
+        body = self._body(messages, params, output_key, stream=False, text_extensions=text_extensions)
+        request = client.build_request("POST", "chat/completions", json=body)
+        actual = native_chat_request_revision(str(request.url))
+        expected = self.expected_destination_revision
+        if actual is None or (expected is not None and actual != expected):
+            raise DestinationChanged()
+        if expected is not None and self.observation is not None:
+            self.observation.destination_revision = actual
+        attempt = await self._admit()
+        try:
+            response = await client.send(request, follow_redirects=False)
+            if not response.is_success:
+                check_response(response, self.quote.model)
+            raw = response.json()
+            if not isinstance(raw, dict):
+                raise SpendUnconfirmed("The completion response was not a JSON object")
+            if self.observation is not None:
+                self.observation.received(raw)
+            model = raw.get("model")
+            usage = reported_token_counts(raw) if model == self.quote.model else None
+        except BaseException:
+            await self._finish(attempt, usage=None, model=None)
+            raise
+        await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
+        if model != self.quote.model:
+            raise SpendUnconfirmed("Provider response did not confirm the selected model")
+        self._confirm_pool_usage(usage)
+        return raw
 
     def stream(
         self,

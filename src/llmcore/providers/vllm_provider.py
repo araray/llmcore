@@ -84,6 +84,8 @@ except ImportError:
 
 from ..exceptions import ConfigError, ProviderError
 from ..models import Message, ModelDetails, Tool
+from ..routing.destination import native_chat_revision
+from ..routing.reservations import GuardedAttempt, SpendError
 from .base import ContextPayload
 
 # Deferred import mirrors the OpenRouter pattern and guards against
@@ -667,6 +669,22 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     # Chat completion override
     # ------------------------------------------------------------------
 
+    @property
+    def supports_guarded_buffered_chat(self) -> bool:
+        return self._transport == "httpx" and self._responses_policy == "never"
+
+    def chat_destination_revision(self) -> str | None:
+        if self.supports_guarded_buffered_chat:
+            return native_chat_revision(self._get_http())
+        return None
+
+    async def _guarded_buffered_completion(self, attempt: GuardedAttempt, messages: list[dict], params: dict) -> dict:
+        output_key = "max_completion_tokens" if "max_completion_tokens" in params else "max_tokens"
+        return await attempt.create_httpx(
+            self._get_http(), messages, params, output_key=output_key,
+            check_response=self._raise_http_error, text_extensions=frozenset({"thinking_token_budget"}),
+        )
+
     async def chat_completion(
         self,
         context: ContextPayload,
@@ -674,6 +692,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        guarded_attempt: GuardedAttempt | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Dispatch a chat completion to vLLM's OpenAI-compatible endpoint.
@@ -705,6 +724,13 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             ContextLengthError: When vLLM reports the request exceeds
                 ``max_model_len`` (mapping inherited from parent).
         """
+        if guarded_attempt is not None:
+            from functools import partial
+
+            if stream or not self.supports_guarded_buffered_chat:
+                raise SpendError("A guarded vLLM request requires buffered Chat Completions over HTTP")
+            kwargs["_buffered_dispatch"] = partial(self._guarded_buffered_completion, guarded_attempt)
+
         # Pop vLLM-specific keys from kwargs and merge into extra_body.
         # The parent's whitelist check will then see only
         # OpenAI-standard keys plus ``extra_body`` itself.

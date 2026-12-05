@@ -27,7 +27,7 @@ try:
 except ImportError:  # pragma: no cover
     httpx_available = False
     httpx = None  # type: ignore
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -1144,6 +1144,7 @@ class OpenAIProvider(BaseProvider):
         verify_stream_terminal: bool = False,
         http_capture: HttpCapture | None = None,
         disable_sdk_retries: bool = False,
+        _buffered_dispatch: Callable[[list[dict], dict], Awaitable[dict]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request over Chat Completions or the Responses API.
@@ -1198,6 +1199,10 @@ class OpenAIProvider(BaseProvider):
             or (isinstance(reasoning, Mapping) and reasoning.get("effort") is not None)
         )
         attempts = 3 if self._adaptive_params and not exact_effort else 1
+        if _buffered_dispatch is not None:
+            if stream or native_recovery is not None or self._transport != "httpx":
+                raise ValueError("This dispatch requires buffered Chat Completions over HTTP")
+            attempts = 1
         if native_recovery is not None:
             if self._transport != "sdk" or self._use_responses(
                 model_name, self._apply_model_rules(model_name, kwargs.copy()), context, prefer,
@@ -1209,6 +1214,8 @@ class OpenAIProvider(BaseProvider):
         for _attempt in range(attempts):
             call_kwargs = dict(kwargs) if exact_effort else self._apply_model_rules(model_name, dict(kwargs))
             use_responses = self._use_responses(model_name, call_kwargs, context, prefer)
+            if _buffered_dispatch is not None and use_responses:
+                raise ValueError("This dispatch requires Chat Completions")
             try:
                 scope = http_scope(http_capture) if http_capture is not None else nullcontext()
                 with scope:
@@ -1218,7 +1225,9 @@ class OpenAIProvider(BaseProvider):
                         )
                     else:
                         result = await self._chat_completions_once(
-                            context, model_name, stream, tools, tool_choice, native_search, **stream_options, **call_kwargs
+                            context, model_name, stream, tools, tool_choice, native_search,
+                            **({"_buffered_dispatch": _buffered_dispatch} if _buffered_dispatch is not None else {}),
+                            **stream_options, **call_kwargs,
                         )
                     if not use_responses and not self._is_openai_itself():
                         if stream:
@@ -1236,7 +1245,7 @@ class OpenAIProvider(BaseProvider):
                 raise
             except ProviderError as exc:
                 last_error = exc
-                if native_recovery is not None or exact_effort or not self._learn_from_error(
+                if _buffered_dispatch is not None or native_recovery is not None or exact_effort or not self._learn_from_error(
                     model_name, exc, call_kwargs, use_responses,
                 ):
                     raise
@@ -1681,6 +1690,7 @@ class OpenAIProvider(BaseProvider):
         native_search: bool = False,
         verify_stream_terminal: bool = False,
         disable_sdk_retries: bool = False,
+        _buffered_dispatch: Callable[[list[dict], dict], Awaitable[dict]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One Chat Completions call (no routing, no adaptation)."""
@@ -1754,6 +1764,8 @@ class OpenAIProvider(BaseProvider):
             # Every request-shaping decision above is transport-independent, so
             # the direct path picks up native search, reasoning-model parameter
             # renaming and tool payloads unchanged.
+            if _buffered_dispatch is not None:
+                return await _buffered_dispatch(messages_payload, api_kwargs)
             return await self._chat_via_httpx(
                 model_name, messages_payload, stream, api_kwargs, verify_stream_terminal=verify_stream_terminal,
             )

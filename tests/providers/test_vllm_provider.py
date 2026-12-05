@@ -20,6 +20,7 @@ All tests use mocking — no live API calls.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -50,6 +51,7 @@ from llmcore.providers.vllm_provider import (
     DEFAULT_VLLM_MODEL,
     VLLMProvider,
 )
+from llmcore.routing.reservations import DestinationChanged, GuardedAttempt, SpendError, SpendQuote, SpendUnconfirmed
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -100,6 +102,70 @@ def provider_no_init(minimal_config):
     p._vllm_model_cache = {}
     p._fallback_context_length = None
     return p
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["reply", "denied", "destination", "redirect", "wrong_model", "extra"])
+async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
+    import httpx
+
+    provider = VLLMProvider({"base_url": VLLM_BASE_URL, "transport": "httpx", "default_model": "reviewer"})
+    usage = {"prompt_tokens": 4, "completion_tokens": 7}
+    traffic = []
+    guard = AsyncMock()
+    if outcome == "denied":
+        guard.admit.side_effect = ValueError("ceiling reached")
+
+    def receive(request):
+        traffic.append(request)
+        guard.admit.assert_awaited_once()
+        if outcome == "redirect":
+            return httpx.Response(307, headers={"location": "http://unapproved.invalid/v1/chat/completions"})
+        return httpx.Response(200, json={"model": "other" if outcome == "wrong_model" else "reviewer",
+                                         "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                                         "usage": usage})
+
+    try:
+        async with httpx.AsyncClient(base_url=VLLM_BASE_URL, transport=httpx.MockTransport(receive),
+                                     follow_redirects=True) as http:
+            provider._http = http
+            pin = provider.chat_destination_revision()
+            assert pin
+            if outcome == "destination":
+                http.base_url = "http://localhost:8001/other/v1"
+            quote = SpendQuote("vllm", "reviewer", "cost", 2048, 30, 1, 1)
+            attempt = GuardedAttempt(guard, quote, expected_destination_revision=pin, completion_key="test-attempt")
+            params = {"thinking_token_budget": 12, "response_format": {"type": "json_object"}}
+            if outcome == "extra":
+                params["chat_template"] = "unpriced"
+
+            async def request():
+                return await provider.chat_completion([Message(role=LLMCoreRole.USER, content="hi")],
+                                                       guarded_attempt=attempt, max_tokens=100, **params)
+
+            errors = {"denied": SpendError, "destination": DestinationChanged, "redirect": ProviderError,
+                      "wrong_model": SpendUnconfirmed, "extra": SpendError}
+            if outcome in errors:
+                with pytest.raises(errors[outcome]):
+                    await request()
+            else:
+                assert (await request())["usage"] == usage
+            if outcome in {"denied", "destination", "extra"}:
+                assert not traffic
+                guard.finish.assert_not_called()
+                if outcome != "denied":
+                    guard.admit.assert_not_called()
+                return
+            [sent] = traffic
+            assert str(sent.url) == VLLM_BASE_URL + "/chat/completions"
+            body = json.loads(sent.content)
+            assert body["model"] == "reviewer" and body["stream"] is False
+            assert body["max_tokens"] == 30 and body["thinking_token_budget"] == 12
+            assert body["response_format"] == {"type": "json_object"}
+            model = None if outcome == "redirect" else "other" if outcome == "wrong_model" else "reviewer"
+            guard.finish.assert_awaited_once_with("test-attempt", usage=usage if outcome == "reply" else None, model=model)
+    finally:
+        await provider.close()
 
 
 # ---------------------------------------------------------------------------
