@@ -404,8 +404,12 @@ class OpenRouterProvider(OpenAIProvider):
                 async with httpx.AsyncClient(base_url=self._direct_base_url(), follow_redirects=False) as client:
                     async with client.stream("GET", path, headers=headers, params=params) as response:
                         if response.status_code != 200:
+                            retry_after = (
+                                ProviderError._parse_retry_after(response.headers)
+                                if path == "generation" and response.status_code == 429 else None
+                            )
                             raise ProviderError(self.get_name(), f"{operation} lookup refused",
-                                                status_code=response.status_code)
+                                                status_code=response.status_code, retry_after_seconds=retry_after)
                         if response.headers.get("content-encoding", "identity").casefold() != "identity":
                             raise ProviderError(self.get_name(), f"Unexpected encoding in {operation.lower()} response")
                         async for chunk in response.aiter_bytes():
@@ -824,10 +828,10 @@ class OpenRouterProvider(OpenAIProvider):
                     generation_id, wait_for_record=not host_recovery, **openrouter_lookup_options(guard, reservation),
                 )
             except (ProviderError, TimeoutError) as exc:
-                if staged or (native_staged and (isinstance(exc, TimeoutError) or exc.status_code == 404)):
+                if staged or (native_staged and (isinstance(exc, TimeoutError) or exc.status_code in {404, 429})):
                     raise OpenRouterAccountingPending(
                         "OpenRouter accounting is pending for the saved completion",
-                        provider_error=exc if staged and host_recovery and isinstance(exc, ProviderError) else None,
+                        provider_error=exc if host_recovery and isinstance(exc, ProviderError) else None,
                     ) from None
                 raise
             record, _ = managed_charge_receipt(quote.record(), generation, charge)

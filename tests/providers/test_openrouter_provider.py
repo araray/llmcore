@@ -258,6 +258,21 @@ class TestGenerationUsage:
         assert len(calls) == 2 and all(url.host == "openrouter.ai" for url in calls)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("header", "seconds"), [("3", 3.0), ("NaN", None), ("unusable", None)])
+    async def test_generation_throttle_preserves_only_the_normalized_retry_delay(self, provider, monkeypatch,
+                                                                                header, seconds):
+        def answer(request):
+            assert request.method == "GET" and request.url.params["id"] == "gen-observed"
+            return httpx.Response(429, headers={"Retry-After": header, "X-Private": "private"})
+
+        TestKeyUsage.intercept(monkeypatch, answer)
+        with pytest.raises(ProviderError) as throttled:
+            await provider.get_generation_usage("gen-observed")
+        assert throttled.value.status_code == 429
+        assert throttled.value.retry_after_seconds == seconds
+        assert not throttled.value.headers and throttled.value.original_exception is None
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(("statuses", "attempts"), [([404, 404, 200], 3), ([404] * 4, 4), ([401], 1)])
     async def test_generation_wait_retries_only_missing_account_records(self, provider, monkeypatch, statuses, attempts):
         module = "llmcore.providers.openrouter_provider"

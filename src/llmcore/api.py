@@ -4317,9 +4317,12 @@ class LLMCore:
                     **openrouter_lookup_options(spend_guard, completion_key),
                 )
             except (ProviderError, TimeoutError) as exc:
-                if isinstance(exc, ProviderError) and exc.status_code != 404:
+                if isinstance(exc, ProviderError) and exc.status_code not in {404, 429}:
                     raise
-                raise OpenRouterAccountingPending("OpenRouter accounting is pending for the saved native reply") from None
+                raise OpenRouterAccountingPending(
+                    "OpenRouter accounting is pending for the saved native reply",
+                    provider_error=exc if isinstance(exc, ProviderError) else None,
+                ) from None
             receipt, _ = managed_charge_receipt(quote.record(), generation, charge)
             await spend_guard.finish(completion_key, usage=None, model=None, charge=charge)
         await spend_guard.require_settled(
