@@ -59,6 +59,7 @@ async def build_context_payload(
     history_handoff: ResolvedHistoryHandoff | None = None,
     active_history_handoff: ResolvedHistoryHandoff | None = None,
     request_guidance: str | None = None,
+    response_token_reserve: int | None = None,
 ) -> ContextPreparationDetails:
     """
     Assembles and truncates the context payload, returning detailed information.
@@ -80,12 +81,14 @@ async def build_context_payload(
         history_handoff: A verified interval replacement in the prepared history.
         active_history_handoff: A later verified interval following the saved task.
         request_guidance: Literal guidance for the prepared query only.
+        response_token_reserve: Output space to reserve for this request.
 
     Returns:
         A `ContextPreparationDetails` object containing the final messages,
         token counts, and truncation details.
     """
-    reserved_response_tokens = config.get("reserved_response_tokens", 500)
+    reserved_response_tokens = (config.get("reserved_response_tokens", 500)
+                                if response_token_reserve is None else response_token_reserve)
     tool_schema_tokens = config.get("tool_schema_tokens", 0)
     safety_margin_tokens = config.get("safety_margin_tokens", 0)
     inclusion_priority = config.get("inclusion_priority_order", [])
@@ -107,7 +110,7 @@ async def build_context_payload(
     task = session.messages[active_history_handoff.start - 1] if active_history_handoff else None
     history, required_history, note_sources = _project_history(session, required, intervals, task)
     protected = frozenset(map(id, required_history))
-    preserve_query = bool(protected or request_guidance)
+    preserve_query = bool(protected or request_guidance or response_token_reserve is not None)
     if preserve_query:
         required_categories = {"final_user_query"}
         if protected:
@@ -252,12 +255,15 @@ async def build_context_payload(
         essential = [message for category in inclusion_priority for message in essential_by_category.get(category, ())]
         essential_count = await provider.count_message_tokens(essential, target_model)
         if essential_count > available_tokens_for_prompt:
-            reserved = reserved_response_tokens + tool_schema_tokens + safety_margin_tokens
+            reserved = budget.reserved_non_prompt_tokens
             if feedback:
                 raise RequiredFeedbackOverflow(
                     target_model, max_model_tokens, essential_count, available_tokens_for_prompt, reserved,
                 )
-            source_name = "inline_images" if images else "history_handoff" if intervals else "request_guidance"
+            source_name = (
+                "inline_images" if images else "history_handoff" if intervals else
+                "request_guidance" if request_guidance else "chat_request"
+            )
             raise RequiredContextOverflow(
                 target_model, max_model_tokens, essential_count, available_tokens_for_prompt, reserved,
                 source=source_name,

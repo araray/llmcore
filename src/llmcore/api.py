@@ -30,7 +30,7 @@ from typing import (
     runtime_checkable,
 )
 
-from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
+from .context.budgeting import build_context_budget, estimate_tool_schema_tokens, validate_response_token_reserve
 from .context.guidance import prepend_request_guidance, validate_request_guidance
 from .context.history_handoff import HistoryHandoff, resolve_history_handoffs
 from .context.recovery import (
@@ -236,6 +236,7 @@ class LLMCoreProtocol(Protocol):
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
         extra_messages: list[Message] | None = None,
+        response_token_reserve: int | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1439,6 +1440,7 @@ class LLMCore:
         history_handoff: HistoryHandoff | None = None,
         active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
+        response_token_reserve: int | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
@@ -1617,6 +1619,9 @@ class LLMCore:
                 function calls. Rejected groups leave a typed assistant observation with no tool calls.
                 Return True to accept, False to reject, or a ToolProposalIssue to save a bounded diagnosis.
                 A ToolProposalSchemaIssue can include declared constraints from the advertised tool.
+            response_token_reserve: Output space to retain in an unguarded model context window.
+                This overrides the default reserve for one request and makes the current query
+                mandatory. Use the adapter's own generation limit to constrain output.
 
             extra_messages: Optional list of fully-formed Message objects appended to the
                 session history *before* this turn's user message. This is the additive
@@ -1751,6 +1756,9 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
+        validate_response_token_reserve(response_token_reserve)
+        if response_token_reserve is not None and spend_guard is not None:
+            raise ValueError("A per-request response reserve requires an unguarded model context window")
         if openrouter_quote is not None:
             if (
                 not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
@@ -2153,6 +2161,8 @@ class LLMCore:
             preparation_options["active_history_handoff"] = active_handoff
         if request_guidance is not None:
             preparation_options["request_guidance"] = request_guidance
+        if response_token_reserve is not None:
+            preparation_options["response_token_reserve"] = response_token_reserve
         observations = None
         if _guarded_pool_member is not None:
             observations = _guarded_pool_member.observations
@@ -3086,6 +3096,7 @@ class LLMCore:
         history_handoff: HistoryHandoff | None = None,
         active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
+        response_token_reserve: int | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
@@ -3156,6 +3167,8 @@ class LLMCore:
                 to :meth:`chat`.
             active_history_handoff: Pass a verified replacement for settled active-turn history to :meth:`chat`.
             request_guidance: Pass required guidance for the current query to :meth:`chat`.
+            response_token_reserve: Reserve this many tokens for generation during
+                context preparation. Forwarded to :meth:`chat` without changing provider options.
             context_recovery: Forward native input rejection and retry policy to :meth:`chat`.
             session_input_pin: Require the saved session to match before routing.
             completion_key: With a pin, record this buffered response for local recovery.
@@ -3248,6 +3261,7 @@ class LLMCore:
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
+                **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
                 **({"completion_key": completion_key} if completion_key is not None else {}),
@@ -4107,6 +4121,11 @@ class LLMCore:
             cached_tokens=stats.total_cached_tokens,
         )
 
+    @property
+    def default_response_token_reserve(self) -> int:
+        """Configured output space used when a request supplies no override."""
+        return self._memory_manager.default_response_token_reserve
+
     async def preview_context_for_chat(
         self,
         current_user_query: str,
@@ -4129,6 +4148,7 @@ class LLMCore:
         history_handoff: HistoryHandoff | None = None,
         active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
+        response_token_reserve: int | None = None,
     ) -> dict[str, Any]:
         """
         Previews the context that would be sent to the LLM without making an API call.
@@ -4163,6 +4183,8 @@ class LLMCore:
             history_handoff: Optional replacement of a verified stored history prefix
             active_history_handoff: Optional verified active-turn interval after the saved task.
             request_guidance: Guidance prepended to this request's user query
+            response_token_reserve: Generation capacity to reserve as in :meth:`chat`.
+                Requires an ordinary model context window.
 
         Returns:
             Dictionary containing:
@@ -4175,6 +4197,9 @@ class LLMCore:
         """
         if local_only and enable_rag:
             raise ValueError("Local context preview cannot run RAG retrieval")
+        validate_response_token_reserve(response_token_reserve)
+        if response_token_reserve is not None and guarded_input_limit is not None:
+            raise ValueError("A per-request response reserve requires an unguarded model context window")
         if guarded_input_limit is not None and (
             not local_only or type(guarded_input_limit) is not int or guarded_input_limit <= 0
         ):
@@ -4210,6 +4235,8 @@ class LLMCore:
             preparation_options["active_history_handoff"] = active_handoff
         if request_guidance is not None:
             preparation_options["request_guidance"] = request_guidance
+        if response_token_reserve is not None:
+            preparation_options["response_token_reserve"] = response_token_reserve
         chat_session = self._with_initial_system_message(chat_session, system_message)
         for extra in extra_messages or ():
             extra = extra.model_copy(deep=True)

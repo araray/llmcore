@@ -63,7 +63,7 @@ class AttemptObservation:
     context_manifest: ContextManifest | None = None
     required_input_tokens: int | None = None
     available_input_tokens: int | None = None
-    required_context_source: Literal["history_handoff", "request_guidance"] | None = None
+    required_context_source: Literal["history_handoff", "request_guidance", "chat_request"] | None = None
     destination_revision: str | None = None
     http_observation: Literal["enabled", "unsupported"] | None = None
     context_packing: ContextPacking | None = None
@@ -133,7 +133,8 @@ class ObservationRequest:
         attempt.emit(
             "finished", outcome="failed",
             required_input_tokens=_count(error.required_input), available_input_tokens=_count(error.available_input),
-            required_context_source=error.source if error.source in {"history_handoff", "request_guidance"} else None,
+            required_context_source=(error.source
+                                     if error.source in {"history_handoff", "request_guidance", "chat_request"} else None),
         )
 
     def publish(self, phase, attempt, **fields):

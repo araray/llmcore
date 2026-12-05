@@ -85,6 +85,12 @@ def build_context_budget(
     )
 
 
+def validate_response_token_reserve(value: int | None) -> None:
+    """Reject malformed explicit reserves before preparing a request."""
+    if value is not None and (type(value) is not int or value <= 0):
+        raise ValueError("response_token_reserve must be a positive integer")
+
+
 def estimate_tool_schema_tokens(
     tools: Sequence[Any] | None,
     *,

@@ -82,19 +82,26 @@ class RecordingProvider(BaseProvider):
 
 
 @pytest.fixture
-async def fake_llm(tmp_path):
+async def fake_llm(tmp_path, monkeypatch):
     """An :class:`LLMCore` wired to an injected :class:`RecordingProvider`."""
+    from llmcore.providers.manager import ProviderManager
+
+    fake = RecordingProvider()
+
+    def configure(manager):
+        manager._providers["fake"] = fake
+        manager._default_provider_name = "fake"
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", configure)
     llm = await LLMCore.create(
         config_overrides={
             "storage": {
                 "vector": {"type": ""},
                 "session": {"type": "json", "path": str(tmp_path / "sessions")},
-            }
+            },
+            "embedding": {"enabled": False},
         }
     )
-    fake = RecordingProvider()
-    llm._provider_manager._providers["fake"] = fake
-    llm._provider_manager._default_provider_name = "fake"
     try:
         yield llm, fake
     finally:
@@ -185,6 +192,55 @@ async def test_request_guidance_overflow_observes_no_send(fake_llm, monkeypatch)
     assert caught.value.source == observations[-1].required_context_source == "request_guidance"
     assert caught.value.request_not_sent
     assert observations[-1].phase == "finished" and not fake.received_contexts
+
+
+async def test_response_reserve_prepares_and_previews_the_same_budget(fake_llm, monkeypatch):
+    llm, fake = fake_llm
+
+    async def window(*args):
+        return 100
+
+    monkeypatch.setattr(llm._memory_manager, "_get_precise_context_length", window)
+    monkeypatch.setitem(llm._memory_manager._cm_config, "reserved_response_tokens", 10)
+    query = "current request"
+    session = "response-reserve"
+    await llm.chat("optional context " * 20, session_id=session, system_message="authority")
+    preview = await llm.preview_context_for_chat(query, session_id=session, response_token_reserve=70)
+    assert preview["reserved_response_tokens"] == 70
+    assert preview["available_context_tokens"] == 30
+    assert [message["content"] for message in preview["prepared_messages"]] == ["authority", _FAKE_REPLY, query]
+    await llm.chat_with_usage(query, session_id=session, response_token_reserve=70)
+    assert [message.content for message in fake.received_contexts[-1]] == ["authority", _FAKE_REPLY, query]
+    status = llm.get_last_interaction_context_info(session)
+    assert (status.reserved_response_tokens, status.available_context_tokens) == (70, 30)
+
+    assert llm.default_response_token_reserve == 10
+    baseline = await llm.preview_context_for_chat(query, session_id=session)
+    assert baseline["reserved_response_tokens"] == 10
+    assert baseline["available_context_tokens"] == 90
+    override = await llm.preview_context_for_chat(query, session_id=session, response_token_reserve=1)
+    assert override["reserved_response_tokens"] == 1
+
+
+async def test_response_reserve_refuses_an_oversized_request_before_dispatch(fake_llm, monkeypatch):
+    llm, fake = fake_llm
+
+    async def window(*args):
+        return 1000
+
+    monkeypatch.setattr(llm._memory_manager, "_get_precise_context_length", window)
+    for reserve in (0, -1, True, 2.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            await llm.chat("query", response_token_reserve=reserve)
+    with pytest.raises(ValueError, match="unguarded"):
+        await llm.preview_context_for_chat("query", local_only=True, guarded_input_limit=1000, response_token_reserve=999)
+
+    observed = []
+    with pytest.raises(RequiredContextOverflow) as caught:
+        await llm.chat("retain this entire request", response_token_reserve=999, attempt_observer=observed.append)
+    assert (caught.value.required_input, caught.value.available_input) == (4, 1)
+    assert caught.value.source == observed[-1].required_context_source == "chat_request"
+    assert caught.value.request_not_sent and not fake.received_contexts
 
 
 class TestExtraMessagesPlumbing:

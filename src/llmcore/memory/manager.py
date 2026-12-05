@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..context.budgeting import build_context_budget
 from ..context.history_handoff import ResolvedHistoryHandoff
 from ..embedding.manager import EmbeddingManager
 from ..exceptions import ConfigError, ContextError
@@ -224,6 +225,12 @@ class MemoryManager:
         logger.info(f"Retrieved {len(context_items)} total context items for goal")
         return context_items
 
+    @property
+    def default_response_token_reserve(self) -> int:
+        return build_context_budget(
+            context_window_tokens=0, reserved_output_tokens=self._cm_config["reserved_response_tokens"],
+        ).reserved_output_tokens
+
     async def prepare_context(
         self,
         session: ChatSession,
@@ -245,6 +252,7 @@ class MemoryManager:
         history_handoff: ResolvedHistoryHandoff | None = None,
         active_history_handoff: ResolvedHistoryHandoff | None = None,
         request_guidance: str | None = None,
+        response_token_reserve: int | None = None,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -325,6 +333,7 @@ class MemoryManager:
             **({"history_handoff": history_handoff} if history_handoff is not None else {}),
             **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
             **({"request_guidance": request_guidance} if request_guidance is not None else {}),
+            **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
         )
 
         # Augment details with RAG info
