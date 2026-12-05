@@ -11,7 +11,8 @@ from datetime import datetime
 from pathlib import Path
 
 from .errors import ResearchIntegrityError
-from .types import Snapshot
+from .evidence import ExtractedPage, verify_extraction
+from .types import Extraction, Snapshot
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS research_body (
@@ -22,6 +23,17 @@ CREATE TABLE IF NOT EXISTS research_snapshot (
     id TEXT PRIMARY KEY,
     body_sha256 TEXT NOT NULL REFERENCES research_body(sha256),
     metadata TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS research_fetch_effect (
+    id TEXT PRIMARY KEY,
+    snapshot_id TEXT NOT NULL REFERENCES research_snapshot(id)
+);
+CREATE TABLE IF NOT EXISTS research_extraction (
+    id TEXT PRIMARY KEY,
+    snapshot_id TEXT NOT NULL REFERENCES research_snapshot(id),
+    metadata TEXT NOT NULL,
+    text TEXT NOT NULL,
+    limitations TEXT NOT NULL
 );
 """
 
@@ -76,14 +88,19 @@ class SnapshotStore:
             raise
         return connection
 
-    async def put(self, record: StoredSnapshot) -> None:
-        await asyncio.to_thread(self._put, record)
+    async def put(self, record: StoredSnapshot, *, effect_id: str | None = None) -> StoredSnapshot:
+        return await asyncio.to_thread(self._put, record, effect_id)
 
-    def _put(self, record: StoredSnapshot) -> None:
+    def _put(self, record: StoredSnapshot, effect_id: str | None) -> StoredSnapshot:
         _verify(record)
         snapshot = record.snapshot
         metadata = _metadata(snapshot)
         with closing(self._connect()) as connection, connection:
+            if effect_id is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                retained = self._read_effect(connection, effect_id)
+                if retained is not None:
+                    return retained
             connection.execute(
                 "INSERT INTO research_body VALUES (?, ?) ON CONFLICT DO NOTHING",
                 (snapshot.body_sha256, record.body),
@@ -104,18 +121,98 @@ class SnapshotStore:
             ).fetchone()
             if saved != (snapshot.body_sha256, metadata):
                 raise ResearchIntegrityError("Stored metadata differs from its content address")
+            if effect_id is not None:
+                connection.execute(
+                    "INSERT INTO research_fetch_effect VALUES (?, ?)",
+                    (effect_id, snapshot.snapshot_id),
+                )
+        return record
 
     async def get(self, snapshot_id: str) -> StoredSnapshot | None:
         return await asyncio.to_thread(self._get, snapshot_id)
 
-    def _get(self, snapshot_id: str) -> StoredSnapshot | None:
+    async def get_fetch_effect(self, effect_id: str) -> StoredSnapshot | None:
+        return await asyncio.to_thread(self._get_fetch_effect, effect_id)
+
+    def _get_fetch_effect(self, effect_id: str) -> StoredSnapshot | None:
+        with closing(self._connect()) as connection:
+            return self._read_effect(connection, effect_id)
+
+    def _read_effect(self, connection: sqlite3.Connection, effect_id: str) -> StoredSnapshot | None:
+        row = connection.execute(
+            "SELECT snapshot_id FROM research_fetch_effect WHERE id=?",
+            (effect_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        record = self._read_snapshot(connection, row[0])
+        if record is None:
+            raise ResearchIntegrityError("Fetch effect is missing its snapshot")
+        return record
+
+    async def put_extraction(self, page: ExtractedPage) -> None:
+        await asyncio.to_thread(self._put_extraction, page)
+
+    def _put_extraction(self, page: ExtractedPage) -> None:
+        verify_extraction(page)
+        extraction = page.extraction
+        metadata = json.dumps(asdict(extraction), sort_keys=True, separators=(",", ":"))
+        limitations = json.dumps(page.limitations, separators=(",", ":"))
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "INSERT INTO research_extraction VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                (
+                    extraction.extraction_id,
+                    extraction.snapshot_id,
+                    metadata,
+                    page.text,
+                    limitations,
+                ),
+            )
+            existing = connection.execute(
+                "SELECT snapshot_id, metadata, text, limitations FROM research_extraction WHERE id=?",
+                (extraction.extraction_id,),
+            ).fetchone()
+            if existing != (extraction.snapshot_id, metadata, page.text, limitations):
+                raise ResearchIntegrityError("Stored extraction differs from its verified artifact")
+
+    async def get_extraction(self, snapshot_id: str, extraction_id: str) -> ExtractedPage | None:
+        return await asyncio.to_thread(self._get_extraction, snapshot_id, extraction_id)
+
+    def _get_extraction(self, snapshot_id: str, extraction_id: str) -> ExtractedPage | None:
         with closing(self._connect()) as connection:
             row = connection.execute(
-                "SELECT metadata, body FROM research_snapshot "
-                "LEFT JOIN research_body ON research_snapshot.body_sha256 = research_body.sha256 "
-                "WHERE id = ?",
-                (snapshot_id,),
+                "SELECT metadata, text, limitations FROM research_extraction WHERE id=? AND snapshot_id=?",
+                (extraction_id, snapshot_id),
             ).fetchone()
+        if row is None:
+            return None
+        metadata, text, limitations = row
+        try:
+            extraction = Extraction(**json.loads(metadata))
+            limits = json.loads(limitations)
+            if not isinstance(limits, list) or not all(isinstance(value, str) for value in limits):
+                raise TypeError("Invalid extraction limitations")
+        except (TypeError, ValueError):
+            raise ResearchIntegrityError("Stored extraction metadata is invalid") from None
+        if (extraction.snapshot_id, extraction.extraction_id) != (snapshot_id, extraction_id):
+            raise ResearchIntegrityError("Stored extraction has a different identity")
+        page = ExtractedPage(extraction, text, tuple(limits))
+        verify_extraction(page)
+        return page
+
+    def _get(self, snapshot_id: str) -> StoredSnapshot | None:
+        with closing(self._connect()) as connection:
+            return self._read_snapshot(connection, snapshot_id)
+
+    @staticmethod
+    def _read_snapshot(connection: sqlite3.Connection, snapshot_id: str) -> StoredSnapshot | None:
+        row = connection.execute(
+            "SELECT metadata, body FROM research_snapshot "
+            "LEFT JOIN research_body ON research_snapshot.body_sha256 = research_body.sha256 "
+            "WHERE id = ?",
+            (snapshot_id,),
+        ).fetchone()
         if row is None:
             return None
         serialized, body = row

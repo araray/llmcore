@@ -12,7 +12,14 @@ from typing import Literal
 
 from yarl import URL
 
-from .errors import AccessGated, DeadlineExceeded, RetrievalError, RobotsDisallowed, URLNotPermitted
+from .errors import (
+    AccessGated,
+    DeadlineExceeded,
+    ResearchIntegrityError,
+    RetrievalError,
+    RobotsDisallowed,
+    URLNotPermitted,
+)
 from .policy import FetchPolicy, public_addresses, public_url, validate_url_text
 from .robots import RobotsRules
 from .store import SnapshotStore, StoredSnapshot, identify_snapshot
@@ -48,7 +55,7 @@ class FetchBroker:
         self._slots = asyncio.Semaphore(self._policy.global_concurrency)
         self._origins: dict[str, _Origin] = {}
 
-    async def fetch(self, request: FetchRequest) -> StoredSnapshot:
+    async def fetch(self, request: FetchRequest, *, effect_id: str | None = None) -> StoredSnapshot:
         policy = self._policy
         url = public_url(request.url, policy)
         max_bytes = policy.max_bytes if request.max_bytes is None else request.max_bytes
@@ -57,13 +64,30 @@ class FetchBroker:
             raise ValueError("Request size must be positive and within the fetch policy limit")
         if not math.isfinite(deadline) or not 0 < deadline <= policy.deadline_s:
             raise ValueError("Request deadline must be positive and within the fetch policy limit")
+        if effect_id is not None:
+            if self._store is None:
+                raise ValueError("A durable fetch effect requires a snapshot store")
+            previous = await self._store.get_fetch_effect(effect_id)
+            if previous is not None:
+                return self._check_effect(previous, url, max_bytes)
         try:
             async with asyncio.timeout(deadline):
                 record = await self._fetch(url, max_bytes)
         except TimeoutError:
             raise DeadlineExceeded("Public fetch reached its deadline") from None
         if self._store is not None:
-            await self._store.put(record)
+            record = await self._store.put(record, effect_id=effect_id)
+            if effect_id is not None:
+                self._check_effect(record, url, max_bytes)
+        return record
+
+    def _check_effect(self, record: StoredSnapshot, url: URL, max_bytes: int) -> StoredSnapshot:
+        if record.snapshot.requested_url != str(url):
+            raise ResearchIntegrityError("Fetch effect belongs to a different requested URL")
+        if record.snapshot.body_len > max_bytes:
+            raise RetrievalError("Stored fetch effect exceeds the current size limit")
+        for hop in record.snapshot.redirect_chain:
+            public_url(hop, self._policy)
         return record
 
     async def _fetch(self, url: URL, max_bytes: int) -> StoredSnapshot:

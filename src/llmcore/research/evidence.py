@@ -389,7 +389,7 @@ def extract_document(snapshot: Snapshot, body: bytes) -> ExtractedPage:
     return ExtractedPage(extraction=extraction, text=text, limitations=tuple(limits))
 
 
-def _check_page(page: ExtractedPage) -> None:
+def verify_extraction(page: ExtractedPage) -> None:
     """Raise unless the page text and extraction record agree with each other."""
     if not isinstance(page, ExtractedPage) or not isinstance(page.extraction, Extraction):
         raise TypeError("page must be an ExtractedPage")
@@ -458,7 +458,7 @@ def make_anchor(
     Raises ``ValueError`` for bad offsets and :class:`ResearchIntegrityError`
     if the page text does not match its extraction record.
     """
-    _check_page(page)
+    verify_extraction(page)
     _check_context(context_chars)
     if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(page.text):
         raise ValueError("anchor offsets must satisfy 0 <= start < end <= len(text)")
@@ -479,7 +479,7 @@ def find_in_page(
     included in text order, up to ``limit`` results. An empty quote raises
     ``ValueError``; no match returns an empty list.
     """
-    _check_page(page)
+    verify_extraction(page)
     _check_context(context_chars)
     if not isinstance(quote, str):
         raise TypeError("quote must be a string")
@@ -518,7 +518,7 @@ def verify_anchor(
     are never relocated.
     """
     body = _check_body(snapshot, body)
-    _check_page(page)
+    verify_extraction(page)
     ex = page.extraction
     if (ex.extractor, ex.extractor_version) not in _EXTRACTORS:
         raise UnsupportedContentError(
