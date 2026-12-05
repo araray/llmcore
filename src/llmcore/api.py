@@ -2327,6 +2327,7 @@ class LLMCore:
                 if session_input_pin is not None and completion_key is not None
                 and stream_receipt else None
             )
+            named_tool_stop = getattr(active_provider, "named_tool_stream_stop", None) if stream_completion else None
             return self._stream_response_wrapper_with_introspection(
                 response_data,
                 active_provider,
@@ -2349,6 +2350,7 @@ class LLMCore:
                     "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
                     "validate_tool_proposal": validate_tool_proposal,
                     "proposal_tools": tools,
+                    "named_tool_stop": named_tool_stop(tool_choice, tools) if callable(named_tool_stop) else None,
                     "accept_truncated_tool_stream": accept_truncated_tool_stream,
                     "accept_tools_disabled_stream_rejection": accept_tools_disabled_stream_rejection,
                 } if stream_completion else {}),
@@ -3391,6 +3393,7 @@ class LLMCore:
         allow_stream_tools: bool = False,
         validate_tool_proposal: ToolProposalValidator | None = None,
         proposal_tools: list[Tool] | None = None,
+        named_tool_stop: str | None = None,
         guarded: bool = False,
         managed_openrouter: bool = False,
         native_openrouter_attempt: GuardedAttempt | None = None,
@@ -3421,6 +3424,7 @@ class LLMCore:
             allow_tools=allow_stream_tools,
             allow_usage_trailer=getattr(provider, "supports_usage_trailer_replay", False) is True,
             accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
+            named_tool_stop=named_tool_stop,
         ) if completion else None
         finish_reason = None
         tool_calls = None

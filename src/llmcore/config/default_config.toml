@@ -1203,6 +1203,10 @@ max_retries = 2
   # per-request stream_options value takes precedence.
   stream_include_usage = true
 
+  # Recognize complete named function calls that end with a stop marker
+  # on direct vLLM HTTPX streams.
+  allow_named_tool_stop = true
+
   # Optional instance defaults for chat template variables. For example,
   # set chat_template_kwargs = { enable_thinking = false } on a compatible
   # Qwen instance. Request variables override matching keys. Guarded text

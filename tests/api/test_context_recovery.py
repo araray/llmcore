@@ -49,6 +49,22 @@ def _tool_stream_choices(scenario):
     def fragment(index, arguments, **fields):
         return {"index": index, "function": {"arguments": arguments}, **fields}
 
+    if scenario.startswith("tool-named-stop"):
+        name = "different" if scenario == "tool-named-stop-wrong" else "read"
+        call = fragment(0, '{"key":', id="named")
+        call["function"]["name"] = name
+        chunks = [
+            choice(tool_calls=[call]),
+            choice(tool_calls=[fragment(0, '"value"' if scenario == "tool-named-stop-malformed" else '"value"}')]),
+        ]
+        if scenario == "tool-named-stop-multiple":
+            extra = fragment(1, "{}", id="extra")
+            extra["function"]["name"] = name
+            chunks.append(choice(tool_calls=[extra]))
+        if scenario == "tool-named-stop-text":
+            chunks.append(choice(content="Unexpected accompanying text"))
+        return [*chunks, {**choice(), "finish_reason": "stop"}]
+
     index_one = fragment(1, '{"co', type="function")
     if scenario == "tool-conflict":
         index_one["function"]["name"] = "different"
@@ -1486,6 +1502,41 @@ async def test_native_tool_stream_retains_order_bytes_and_reasoning_for_dependen
     kept = next(msg for msg in sent[-1]["messages"] if msg.get("tool_calls"))
     assert kept["tool_calls"] == calls and kept["reasoning_content"] == "Fixture replay state."
     assert [msg["tool_call_id"] for msg in sent[-1]["messages"] if msg["role"] == "tool"] == ["first", "second"]
+
+
+@pytest.mark.parametrize("case", ["valid", "auto", "disabled", "wrong", "malformed", "multiple", "text", "other-adapter"])
+async def test_vllm_named_tool_stream_can_verify_a_stop_terminal(native, case):
+    from llmcore.providers.vllm_provider import VLLMProvider
+
+    llm, sent, _ = native
+    llm._provider_manager._providers["vllm"] = VLLMProvider({
+        "base_url": "https://offline.invalid/v1", "transport": "httpx", "default_model": "vllm-fixture",
+        "allow_named_tool_stop": case != "disabled",
+    })
+    pin = await llm.get_session_input_pin("named-stop")
+    key = "d" * 32
+    choice = "auto" if case == "auto" else {"type": "function", "function": {"name": "read"}}
+    scenario = f"tool-named-stop-{case}" if case in {"wrong", "malformed", "multiple", "text"} else "tool-named-stop"
+    target = "deepseek:deepseek-fixture" if case == "other-adapter" else "vllm:vllm-fixture"
+    tool = Tool(name="read", description="Read a value.", parameters={"type": "object"})
+    stream = await llm.chat(
+        scenario, stream=True, tools=[tool], tool_choice=choice, session_id=pin.session_id,
+        target=target, completion_key=key, session_input_pin=pin, retain_tool_requests=True,
+    )
+    if case != "valid":
+        with pytest.raises(StreamCompletionUnconfirmed):
+            _ = [part async for part in stream]
+        assert await llm.get_saved_chat_completion(pin, key) is None
+        assert await llm.get_session_input_pin(pin.session_id) == pin
+        return
+    assert [part async for part in stream] == []
+    assert len(sent) == 1 and sent[0]["tool_choice"] == choice
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.stream_finish_reason == "tool_calls"
+    assert saved.assistant.tool_calls == [{
+        "id": "named", "type": "function", "function": {"name": "read", "arguments": '{"key":"value"}'},
+    }]
+    assert saved.usage.completion_tokens == 2
 
 
 @pytest.mark.parametrize("scenario", [

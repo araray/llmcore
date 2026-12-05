@@ -247,6 +247,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     #: stale if the vLLM server is restarted with a different model.
     _vllm_model_cache: dict[str, int]
     _stream_include_usage = True
+    _allow_named_tool_stop = True
     _rendered_chat_tokenizer = False
     _chat_template_defaults: Mapping[str, Any] | None = None
 
@@ -275,6 +276,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                         discovered.
                     ``stream_include_usage``: Request the final token
                         usage chunk on streaming calls (default true).
+                    ``allow_named_tool_stop``: Recognize a complete,
+                        explicitly named tool call with a stop marker on direct HTTPX streams.
                     ``chat_template_kwargs``: Default template variables
                         for this provider instance. Request variables take
                         precedence for matching keys.
@@ -303,6 +306,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         self._stream_include_usage = config.get("stream_include_usage", True)
         if type(self._stream_include_usage) is not bool:
             raise ConfigError("vLLM stream_include_usage must be a boolean")
+        self._allow_named_tool_stop = config.get("allow_named_tool_stop", True)
+        if type(self._allow_named_tool_stop) is not bool:
+            raise ConfigError("vLLM allow_named_tool_stop must be a boolean")
         self._rendered_chat_tokenizer = config.get("rendered_chat_tokenizer", False)
         if type(self._rendered_chat_tokenizer) is not bool:
             raise ConfigError("vLLM rendered_chat_tokenizer must be a boolean")
@@ -751,6 +757,19 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     def supports_stream_completion_receipts(self) -> bool:
         """Verify the terminal Chat Completions stream on the pinned HTTP route."""
         return self.supports_chat_http_observation
+
+    def named_tool_stream_stop(self, choice: object, tools: list[Tool] | None) -> str | None:
+        """Identify the exact advertised function requested by the explicit wire choice."""
+        if not self._allow_named_tool_stop or not self.supports_stream_completion_receipts:
+            return None
+        if not isinstance(choice, dict) or choice.keys() != {"type", "function"} or choice["type"] != "function":
+            return None
+        function = choice["function"]
+        if isinstance(function, dict) and function.keys() == {"name"}:
+            name = function["name"]
+            if isinstance(name, str) and name and any(tool.name == name for tool in tools or ()):
+                return name
+        return None
 
     @property
     def supports_guarded_buffered_chat(self) -> bool:

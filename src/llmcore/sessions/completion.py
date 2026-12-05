@@ -75,11 +75,13 @@ class NativeStreamEvidence:
 
     def __init__(
         self, *, allow_tools: bool, allow_usage_trailer: bool = False,
-        accept_tools_disabled_stream_rejection: bool = False,
+        accept_tools_disabled_stream_rejection: bool = False, named_tool_stop: str | None = None,
     ) -> None:
         self._allow_tools = allow_tools
         self._accept_tools_disabled_rejection = accept_tools_disabled_stream_rejection
         self._allow_usage_trailer = allow_usage_trailer
+        self._named_tool_stop = named_tool_stop
+        self._saw_text = False
         self._terminal: tuple | None = None
         self._usage_trailer_seen = False
         self._calls: dict[int, _StreamCall] = {}
@@ -92,6 +94,7 @@ class NativeStreamEvidence:
 
     def observe(self, chunk: dict, text: str, *, reported_usage: bool = False) -> bool:
         """Return true at a recognized terminal frame."""
+        self._saw_text = self._saw_text or bool(text)
         ident = chunk.get("id")
         if isinstance(ident, str) and ident:
             if self.response_id is not None and self.response_id != ident:
@@ -192,6 +195,11 @@ class NativeStreamEvidence:
     ) -> tuple[str, list[dict] | None]:
         reason = self.finish_reason
         if not self.invalid and reason is not None:
+            if (
+                reason == "stop" and self._named_tool_stop and not self._saw_text
+                and list(self._calls) == [0] and self._calls[0].name == self._named_tool_stop
+            ):
+                reason = "tool_calls"
             if reason in ("stop", "length") and not self._calls:
                 return reason, None
             if reason == "length" and accept_truncated_tools and sorted(self._calls) == list(range(len(self._calls))):
