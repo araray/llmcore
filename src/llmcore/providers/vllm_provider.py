@@ -208,26 +208,11 @@ _VISION_CAPABLE_SUBSTRINGS: tuple[str, ...] = (
 class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     """LLMCore provider for self-hosted vLLM inference servers.
 
-    Extends :class:`OpenAIProvider` because vLLM's chat, completion,
-    embedding, and model-listing endpoints are byte-compatible with
-    OpenAI's. The parent handles all hot-path logic (message
-    serialisation, streaming, tool-call extraction, error mapping,
-    observability). This subclass overrides only:
-
-    - :meth:`__init__` — validates ``base_url``, resolves API key,
-      initialises the vLLM-specific model cache.
-    - :meth:`get_name` — returns ``"vllm"`` or the configured instance
-      name.
-    - :meth:`get_models_details` — queries ``/v1/models`` via httpx
-      to capture ``max_model_len``.
-    - :meth:`get_max_context_length` — uses the discovered cache
-      instead of OpenAI model heuristics.
-    - :meth:`get_supported_parameters` — adds vLLM kwargs, removes
-      OpenAI-only kwargs, declares ``extra_body``.
-    - :meth:`chat_completion` — repackages vLLM-specific kwargs into
-      ``extra_body`` before delegating to the parent.
-    - :meth:`count_tokens` / :meth:`count_message_tokens` — character
-      approximation (tiktoken is wrong for arbitrary vLLM models).
+    Reuses the OpenAI-compatible client, message serialization, and tool
+    handling. This subclass discovers vLLM context limits, adapts generation
+    parameters, and supplies token-count estimates for hosted models. Direct
+    HTTPX Chat Completions supports exchange observation and, for eligible
+    requests, buffered stream guards.
 
     Configuration example (``[providers.vllm]``)::
 
