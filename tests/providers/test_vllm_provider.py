@@ -405,6 +405,9 @@ class TestGetModelsDetails:
 
     @pytest.mark.asyncio
     async def test_missing_max_model_len_falls_back(self, provider_no_init):
+        from llmcore.memory.manager import MemoryManager
+
+        provider_no_init._fallback_context_length = 16384
         payload = {
             "object": "list",
             "data": [
@@ -422,8 +425,12 @@ class TestGetModelsDetails:
 
         with _patch_httpx_client(mock_client):
             result = await provider_no_init.get_models_details()
+            prepared_window = await MemoryManager._get_precise_context_length(
+                None, provider_no_init, "some/ancient-vllm-model"
+            )
 
-        assert result[0].context_length == 4096
+        assert result[0].context_length is None
+        assert prepared_window == 16384
         assert "some/ancient-vllm-model" not in provider_no_init._vllm_model_cache
 
     @pytest.mark.asyncio

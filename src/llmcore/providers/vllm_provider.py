@@ -463,7 +463,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                 ModelDetails(
                     id=mid,
                     provider_name=self.get_name(),
-                    context_length=ctx if ctx is not None else 4096,
+                    context_length=ctx,
                     supports_streaming=True,
                     supports_tools=self._heuristic_supports_tools(mid),
                     supports_vision=self._heuristic_supports_vision(mid),
