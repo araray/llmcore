@@ -92,6 +92,7 @@ async def test_job_routes_search_and_reopens_verified_citation(tmp_path):
     (citation,) = await reopened.find_in_snapshot(*ids, "The default concurrency is four.")
     assert citation.exact == "The default concurrency is four."
     assert await reopened.verify_citation(citation)
+    assert await reopened.find_verified_citations(*ids, citation.exact) == [citation]
     assert citation == await reopened.read_passage(*ids, citation.text_start, citation.text_end)
     with closing(sqlite3.connect(client.store.path)) as db, db:
         db.execute(

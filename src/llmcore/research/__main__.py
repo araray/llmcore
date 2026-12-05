@@ -74,8 +74,8 @@ def _config(path: Path | None) -> Config:
 async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object, int]:
     command = args.command
     if command == "quote":
-        anchors = await client.find_in_snapshot(args.snapshot, args.extraction, args.text)
-        return [asdict(anchor) for anchor in anchors if await client.verify_citation(anchor)], 0
+        anchors = await client.find_verified_citations(args.snapshot, args.extraction, args.text)
+        return [asdict(anchor) for anchor in anchors], 0
     ledger = client.ledger
     if command == "start":
         job_id = client.create_job(

@@ -26,6 +26,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
@@ -517,6 +518,17 @@ def verify_anchor(
     must decode to the quote). Any other anchor returns ``False``. Quotes
     are never relocated.
     """
+    (verified,) = verify_anchors(snapshot, body, page, (anchor,))
+    return verified
+
+
+def verify_anchors(
+    snapshot: Snapshot,
+    body: bytes,
+    page: ExtractedPage,
+    anchors: Sequence[PassageAnchor],
+) -> tuple[bool, ...]:
+    """Check several anchors against one verified snapshot and extraction."""
     body = _check_body(snapshot, body)
     verify_extraction(page)
     ex = page.extraction
@@ -527,7 +539,7 @@ def verify_anchor(
     fresh = extract_document(snapshot, body)
     if fresh.extraction != ex or fresh.text != page.text:
         raise ResearchIntegrityError("stored extraction does not match its snapshot body")
-    return _anchor_matches(page, body, anchor)
+    return tuple(_anchor_matches(page, body, anchor) for anchor in anchors)
 
 
 def _anchor_matches(page: ExtractedPage, body: bytes, anchor: PassageAnchor) -> bool:

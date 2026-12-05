@@ -25,7 +25,15 @@ from .errors import (
     UnsupportedContentError,
     URLNotPermitted,
 )
-from .evidence import ExtractedPage, extract_document, find_in_page, make_anchor, verify_anchor
+from .evidence import (
+    MAX_FIND_RESULTS,
+    ExtractedPage,
+    extract_document,
+    find_in_page,
+    make_anchor,
+    verify_anchor,
+    verify_anchors,
+)
 from .fetch import FetchBroker
 from .ledger import (
     JobStateError,
@@ -317,6 +325,27 @@ class ResearchClient:
         if page is None:
             return False
         return await asyncio.to_thread(verify_anchor, record.snapshot, record.body, page, anchor)
+
+    async def find_verified_citations(
+        self,
+        snapshot_id: str,
+        extraction_id: str,
+        quote: str,
+        *,
+        limit: int = MAX_FIND_RESULTS,
+    ) -> list[PassageAnchor]:
+        """Load and verify a source once when looking for multiple occurrences."""
+        if len(quote) > self._passage_limit:
+            raise ValueError("Quote exceeds the configured character limit")
+        record = await self.store.get(snapshot_id)
+        if record is None:
+            raise JobStateError("The requested snapshot was not found")
+        page = await self._page(snapshot_id, extraction_id)
+        matches = await asyncio.to_thread(find_in_page, page, quote, limit=limit)
+        checks = await asyncio.to_thread(
+            verify_anchors, record.snapshot, record.body, page, matches
+        )
+        return [anchor for anchor, valid in zip(matches, checks, strict=True) if valid]
 
     async def propose_claim(
         self,
