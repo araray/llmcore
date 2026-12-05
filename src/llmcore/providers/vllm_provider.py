@@ -292,7 +292,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                 :class:`OpenAIProvider`).
 
         Raises:
-            ConfigError: If ``base_url`` is missing from config.
+            ConfigError: If ``base_url`` is missing or ``chat_tokenizer`` is invalid.
             ImportError: If the ``openai`` Python SDK is not installed.
         """
         # --- 1. base_url is required; no sensible default exists. ---
@@ -305,6 +305,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                 "'http://localhost:8000/v1'). There is no default because "
                 "vLLM is self-hosted."
             )
+        tokenizer = config.get("chat_tokenizer", "vllm")
+        if tokenizer not in ("vllm", "llama_cpp"):
+            raise ConfigError("vLLM chat_tokenizer must be 'vllm' or 'llama_cpp'.")
 
         if OpenAIProvider is None or not openai_available:
             raise ImportError(
@@ -366,9 +369,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     raw_fallback,
                 )
         self._vllm_model_cache = {}
-        self._chat_tokenizer = config.get("chat_tokenizer", "vllm")
-        if self._chat_tokenizer not in ("vllm", "llama_cpp"):
-            raise ConfigError("vLLM chat_tokenizer must be 'vllm' or 'llama_cpp'.")
+        self._chat_tokenizer = tokenizer
         #: Whether default_model came from config; if not, discovery picks
         #: the server's own model.
         self._default_model_configured = bool(config.get("default_model"))
@@ -408,7 +409,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         Returns:
             A list of :class:`ModelDetails`, one per model served. The
             ``context_length`` field reflects the server's
-            ``max_model_len`` when available, falling back to 4096.
+            ``max_model_len`` when available and is unknown otherwise.
 
         Raises:
             ProviderError: If the server is unreachable, returns a
