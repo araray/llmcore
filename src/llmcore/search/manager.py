@@ -46,6 +46,7 @@ except ImportError:  # pragma: no cover
 from ..exceptions import ConfigError
 from .base import BaseSearchProvider
 from .providers.brightdata_provider import BrightDataSearchProvider
+from .providers.searxng_provider import SearxngSearchProvider
 from .providers.semanticscholar_provider import SemanticScholarSearchProvider
 from .providers.serpapi_provider import SerpApiSearchProvider
 from .providers.serper_provider import SerperSearchProvider
@@ -58,6 +59,7 @@ SEARCH_PROVIDER_MAP: dict[str, type[BaseSearchProvider]] = {
     # Alias: hyphen/underscore spellings resolve to the same class.
     "bright_data": BrightDataSearchProvider,
     "bright-data": BrightDataSearchProvider,
+    "searxng": SearxngSearchProvider,
     "serper": SerperSearchProvider,
     "serper_dev": SerperSearchProvider,
     "serperdev": SerperSearchProvider,

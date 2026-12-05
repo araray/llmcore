@@ -2293,6 +2293,14 @@ affinity = "session"
 # with type = "brightdata").
 [search_providers]
 
+  # Uncomment a named instance and set llmcore.default_search_provider to use it.
+  # [search_providers.local_search]
+  # type = "searxng"
+  # endpoint = "http://127.0.0.1:8080/search"
+  # timeout = 20
+  # max_response_bytes = 1048576
+  # retain_raw = false
+
   # --- Bright Data Provider ---
   # Web infrastructure for AI: SERP (search), Web Unlocker (scrape), Discover
   # (AI-ranked search), and the Dataset Marketplace (structured records).
