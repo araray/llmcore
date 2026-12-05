@@ -11,6 +11,7 @@ the query, the endpoint, or the response body.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -90,6 +91,15 @@ class SearxngSearchProvider(BaseSearchProvider):
 
     def get_name(self) -> str:
         return "searxng"
+
+    @property
+    def endpoint_fingerprint(self) -> str:
+        return hashlib.sha256(self._endpoint.encode()).hexdigest()
+
+    @property
+    def disclosure_origin(self) -> str:
+        endpoint = urlsplit(self._endpoint)
+        return f"{endpoint.scheme}://{endpoint.netloc}"
 
     def get_capabilities(self) -> set[str]:
         return {SearchCapability.WEB_SEARCH.value}
