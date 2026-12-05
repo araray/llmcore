@@ -14,6 +14,7 @@ from llmcore import LLMCore
 from llmcore.exceptions import ConfigError
 
 from .api import ResearchClient
+from .claims import ClaimDraft, EntityBinding
 from .errors import ResearchError
 from .ledger import TaskSpec
 
@@ -40,6 +41,7 @@ def _parser() -> argparse.ArgumentParser:
         ("resume", "Resume a paused job and run available work"),
         ("cancel", "Cancel an active job"),
         ("events", "Print verified attempt history"),
+        ("report", "Print the draft report with evidence and usage"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("job")
@@ -49,6 +51,9 @@ def _parser() -> argparse.ArgumentParser:
     quote.add_argument("snapshot")
     quote.add_argument("extraction")
     quote.add_argument("text")
+    claim = commands.add_parser("claim", help="Check a JSON claim draft against collected sources")
+    claim.add_argument("job")
+    claim.add_argument("draft", type=Path)
     return parser
 
 
@@ -84,6 +89,19 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
         status = await client.run(job_id)
     else:
         job_id = args.job
+        if command == "report":
+            return await client.report(job_id), 0
+        if command == "claim":
+            try:
+                data = json.loads(args.draft.read_text(encoding="utf-8"))
+                draft = ClaimDraft.from_dict(data["draft"])
+                entity = EntityBinding.from_dict(data["entity"]) if data.get("entity") else None
+            except (OSError, ValueError, TypeError, KeyError):
+                raise ValueError(
+                    "Read a JSON document containing a claim draft and optional entity binding"
+                ) from None
+            claim_id, check = await client.propose_claim(job_id, draft, entity)
+            return {"claim_id": claim_id, **asdict(check)}, int(bool(check.issues))
         if command == "events":
             return [asdict(event) for event in ledger.events(job_id, after=args.after)], 0
         if command == "cancel":
@@ -96,12 +114,19 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
     return {"job_id": job_id, "status": status}, int(status == "failed")
 
 
+async def _dispatch(client: ResearchClient, args: argparse.Namespace) -> tuple[object, int]:
+    try:
+        return await _run(client, args)
+    finally:
+        await client.aclose()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
         client = ResearchClient.from_config(args.store, _config(args.config))
-        payload, result_code = asyncio.run(_run(client, args))
+        payload, result_code = asyncio.run(_dispatch(client, args))
     except (ResearchError, ConfigError, ValueError) as error:
         parser.exit(1, f"Research error: {error}\n")
     except KeyboardInterrupt:

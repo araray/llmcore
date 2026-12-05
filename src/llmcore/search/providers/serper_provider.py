@@ -36,6 +36,7 @@ the key via ``[search_providers.serper].api_key`` or, preferably, the
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json as _json
 import logging
 from datetime import datetime, timezone
@@ -199,6 +200,12 @@ class SerperSearchProvider(BaseSearchProvider):
         self._timeout = int(config.get("timeout", DEFAULT_TIMEOUT))
         self._max_retries = int(config.get("max_retries", DEFAULT_MAX_RETRIES))
         self._ssl_verify = bool(config.get("ssl_verify", True))
+        self._trust_env = bool(config.get("trust_env", True))
+        self._max_response_bytes = config.get("max_response_bytes")
+        if self._max_response_bytes is not None and (
+            type(self._max_response_bytes) is not int or self._max_response_bytes < 1
+        ):
+            raise ConfigError("Serper max_response_bytes must be a positive integer")
 
         self._client: Any | None = None  # httpx.AsyncClient, created lazily
         logger.debug(
@@ -214,6 +221,26 @@ class SerperSearchProvider(BaseSearchProvider):
     def get_name(self) -> str:
         """Return the provider type name (``"serper"``)."""
         return "serper"
+
+    @property
+    def research_admissible(self) -> bool:
+        """Whether one standard query can be placed under exact attempt accounting."""
+        return (
+            self._base_url == DEFAULT_BASE_URL
+            and self._ssl_verify
+            and not self._trust_env
+            and self._max_retries == 1
+            and not self.log_raw_payloads_enabled
+            and self._max_response_bytes is not None
+        )
+
+    @property
+    def endpoint_fingerprint(self) -> str:
+        return hashlib.sha256(self._base_url.encode()).hexdigest()
+
+    @property
+    def disclosure_origin(self) -> str:
+        return self._base_url
 
     def get_capabilities(self) -> set[str]:
         """Return the set of supported capability strings."""
@@ -242,6 +269,7 @@ class SerperSearchProvider(BaseSearchProvider):
                 },
                 timeout=self._timeout,
                 verify=self._ssl_verify,
+                trust_env=self._trust_env,
             )
         return self._client
 
@@ -274,7 +302,7 @@ class SerperSearchProvider(BaseSearchProvider):
         attempts = max(1, self._max_retries)
         for attempt in range(attempts):
             try:
-                response = await client.post(url, json=body)
+                response = await self._post_once(client, url, body)
             except Exception as exc:  # httpx.TransportError, TimeoutException, …
                 last_exc = exc
                 if attempt < attempts - 1:
@@ -305,6 +333,35 @@ class SerperSearchProvider(BaseSearchProvider):
         if isinstance(last_exc, SearchProviderError):
             raise last_exc
         raise SearchProviderError(self.get_name(), f"Request to {url} failed after retries.")
+
+    async def _post_once(self, client: Any, url: str, body: Any) -> Any:
+        limit = self._max_response_bytes
+        if limit is None:
+            return await client.post(url, json=body)
+        async with client.stream(
+            "POST",
+            url,
+            json=body,
+            headers={"Accept-Encoding": "identity"},
+        ) as response:
+            encoding = response.headers.get("content-encoding", "identity").strip().lower()
+            if encoding != "identity":
+                raise SearchProviderError(
+                    self.get_name(), "Origin returned unsupported content encoding"
+                )
+            data = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=16_384):
+                if len(data) + len(chunk) > limit:
+                    raise SearchProviderError(
+                        self.get_name(), "Response exceeds max_response_bytes"
+                    )
+                data.extend(chunk)
+            return httpx.Response(
+                response.status_code,
+                headers=response.headers,
+                content=bytes(data),
+                request=response.request,
+            )
 
     @staticmethod
     def _decode(response: Any) -> Any:

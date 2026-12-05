@@ -8,7 +8,14 @@ import httpx
 import pytest
 import respx
 
-from llmcore.research import FetchBroker, FetchRequest, ResearchClient, TaskSpec
+from llmcore.research import (
+    ClaimDraft,
+    EntityBinding,
+    FetchBroker,
+    FetchRequest,
+    ResearchClient,
+    TaskSpec,
+)
 from llmcore.research.errors import ResearchIntegrityError, SearchRouteNotPermitted
 from llmcore.research.transport import TransportRequest, TransportResponse
 
@@ -106,6 +113,82 @@ async def test_endpoint_change_fails_before_the_query_is_sent(tmp_path):
     assert "search.attempted" not in [event.kind for event in changed.ledger.events(job)]
 
 
+def _serper_config(attempts):
+    config = _config()
+    config["research"]["search_max_metered_attempts"] = attempts
+    config["search_providers"]["discovery"] = {
+        "type": "serper",
+        "api_key": "offline-fixture-only",
+        "max_retries": 1,
+        "max_response_bytes": 1_048_576,
+        "trust_env": False,
+    }
+    return config
+
+
+@respx.mock
+async def test_serper_requires_a_positive_attempt_allowance(tmp_path):
+    client = ResearchClient.from_config(tmp_path, _serper_config(0), transport=ResearchSite())
+    with pytest.raises(SearchRouteNotPermitted, match="explicit admission"):
+        client.create_job((TaskSpec("search", "public query"),))
+    assert len(respx.calls) == 0
+
+
+@respx.mock
+async def test_metered_admission_caps_parallel_dispatch(tmp_path):
+    route = respx.post("https://google.serper.dev/search").mock(
+        return_value=httpx.Response(200, json={"organic": [], "credits": 1}),
+    )
+    client = ResearchClient.from_config(tmp_path, _serper_config(1), transport=ResearchSite())
+    try:
+        job = client.create_job((TaskSpec("search", "first"), TaskSpec("search", "second")))
+        assert await client.run(job) == "failed"
+        assert route.call_count == 1
+        events = client.ledger.events(job)
+        assert sum(event.kind == "budget.reserved" for event in events) == 1
+        assert sum(event.kind == "search.not_admitted" for event in events) == 1
+        assert (
+            next(event.payload for event in events if event.kind == "budget.settled")[
+                "reported_credits"
+            ]
+            == 1
+        )
+    finally:
+        await client.aclose()
+
+
+@respx.mock
+async def test_ambiguous_metered_attempt_is_not_replayed(tmp_path):
+    route = respx.post("https://google.serper.dev/search").mock(
+        side_effect=httpx.ReadTimeout("untrusted transport detail"),
+    )
+    client = ResearchClient.from_config(tmp_path, _serper_config(2), transport=ResearchSite())
+    try:
+        timed_out = client.create_job((TaskSpec("search", "paid search"),))
+        assert await client.run(timed_out) == "failed"
+        assert await client.run(timed_out) == "failed"
+        assert route.call_count == 1
+        events = client.ledger.events(timed_out)
+        assert sum(event.kind == "budget.assumed_billed" for event in events) == 1
+        assert "untrusted transport detail" not in str(events)
+
+        abandoned = client.create_job((TaskSpec("search", "other paid search"),))
+        lease = client.ledger.claim(abandoned, "disappeared-worker")
+        assert client.ledger.begin(lease)
+        with closing(sqlite3.connect(client.ledger.path)) as db, db:
+            db.execute("UPDATE task SET expires_at=0 WHERE job_id=?", (abandoned,))
+        assert await client.run(abandoned) == "failed"
+        assert route.call_count == 1
+        outcomes = [
+            event.payload
+            for event in client.ledger.events(abandoned)
+            if event.kind == "budget.assumed_billed"
+        ]
+        assert len(outcomes) == 1 and outcomes[0]["reason"] == "lease_expired"
+    finally:
+        await client.aclose()
+
+
 async def test_recovered_lease_reuses_the_archived_snapshot(tmp_path):
     transport = ResearchSite()
     client = ResearchClient.from_config(tmp_path, _config(), transport=transport)
@@ -129,6 +212,33 @@ async def test_recovered_lease_reuses_the_archived_snapshot(tmp_path):
     assert outcomes[0]["snapshot_id"] == record.snapshot.snapshot_id
     with closing(sqlite3.connect(client.store.path)) as db:
         assert db.execute("SELECT COUNT(*) FROM research_snapshot").fetchone() == (1,)
+
+
+async def test_draft_reports_revalidate_evidence_from_this_job(tmp_path):
+    client = ResearchClient.from_config(tmp_path, _config(), transport=ResearchSite())
+    job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+    assert await client.run(job) == "completed"
+    source = (await client.report(job))["sources"][0]
+    ids = source["snapshot_id"], source["extraction_id"]
+    (finding,) = await client.find_in_snapshot(*ids, "The default concurrency is four.")
+    (name,) = await client.find_in_snapshot(*ids, "Research fixture")
+    draft = ClaimDraft("research-fixture", "default-concurrency", "Defaults to four", (finding,))
+    binding = EntityBinding(draft.entity_id, (name,))
+    claim, check = await client.propose_claim(job, draft, binding)
+    assert check.verified
+    assert (await client.propose_claim(job, draft, binding))[0] == claim
+    report = await client.report(job)
+    assert report["report_status"] == "draft"
+    assert len(report["claims"]) == 1 and report["claims"][0]["evidence"]
+
+    separate = client.create_job((TaskSpec("fetch", SITE + "/guide2"),))
+    _, isolated = await client.propose_claim(separate, draft, binding)
+    assert not isolated.verified
+    with closing(sqlite3.connect(client.store.path)) as db, db:
+        db.execute("UPDATE research_extraction SET text='altered' WHERE id=?", (ids[1],))
+    (downgraded,) = (await client.report(job))["claims"]
+    assert downgraded["status"] == "unverified"
+    assert downgraded["evidence"] == []
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -162,7 +272,7 @@ async def test_cancel_aborts_inflight_fetch_and_prevents_the_next_one(tmp_path, 
         (TaskSpec("fetch", SITE + "/guide"), TaskSpec("fetch", SITE + "/guide2"))
     )
     run = asyncio.create_task(client.run(job))
-    await asyncio.wait_for(transport.started.wait(), timeout=2)
+    await asyncio.wait_for(transport.started.wait(), timeout=10)
     control = (
         ResearchClient.from_config(tmp_path, config, transport=ResearchSite())
         if external

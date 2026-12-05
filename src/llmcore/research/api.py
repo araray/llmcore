@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import math
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from llmcore.exceptions import ConfigError, SearchProviderError
 from llmcore.search.manager import SearchProviderManager
 from llmcore.search.providers.searxng_provider import SearxngSearchProvider
+from llmcore.search.providers.serper_provider import SerperSearchProvider
 
+from .claims import DEFAULT_MAX_QUOTE_CHARS, ClaimCheck, ClaimDraft, EntityBinding, check_claim
 from .errors import (
     DeadlineExceeded,
     ResearchError,
+    ResearchIntegrityError,
     SearchRouteNotPermitted,
     UnsupportedContentError,
     URLNotPermitted,
@@ -25,6 +29,7 @@ from .ledger import (
     JobStateError,
     JobStatus,
     LeaseLostError,
+    LedgerEvent,
     ResearchLedger,
     SearchBinding,
     TaskLease,
@@ -86,12 +91,16 @@ class ResearchClient:
         passage_limit: int = 8_000,
         lease_s: float = 120.0,
         cancel_poll_s: float = 0.5,
+        max_quote_chars: int = DEFAULT_MAX_QUOTE_CHARS,
+        max_source_age_s: float = 0.0,
     ):
-        limits = task_limit, parallelism, passage_limit
+        limits = task_limit, parallelism, passage_limit, max_quote_chars
         if any(type(value) is not int or value < 1 for value in limits):
             raise ValueError("Research task, passage and concurrency limits must be positive")
         if not math.isfinite(cancel_poll_s) or cancel_poll_s <= 0:
             raise ValueError("Research cancellation poll interval must be positive and finite")
+        if not math.isfinite(max_source_age_s) or max_source_age_s < 0:
+            raise ValueError("Research maximum source age must be nonnegative and finite")
         self.fetch_policy = fetch_policy if fetch_policy is not None else FetchPolicy()
         self.store = SnapshotStore(directory)
         self.ledger = ResearchLedger(directory, lease_s=lease_s)
@@ -101,6 +110,8 @@ class ResearchClient:
         self._parallelism = parallelism
         self._passage_limit = passage_limit
         self._cancel_poll_s = cancel_poll_s
+        self._max_quote_chars = max_quote_chars
+        self._max_source_age = timedelta(seconds=max_source_age_s) if max_source_age_s else None
         self._transport = transport
         self._broker = self._make_broker(self.fetch_policy)
         self._active: dict[str, set[asyncio.Task[bool]]] = {}
@@ -119,7 +130,8 @@ class ResearchClient:
         fetch_policy = FetchPolicy(**settings.pop("fetch", {}))
         provider = settings.pop("search_provider", "")
         count = settings.pop("search_result_limit", 10)
-        search = SearchBinding(provider, count) if provider else None
+        attempts = settings.pop("search_max_metered_attempts", 0)
+        search = SearchBinding(provider, count, max_metered_attempts=attempts) if provider else None
         manager = SearchProviderManager(config) if search is not None else None
         return cls(
             directory,
@@ -133,7 +145,10 @@ class ResearchClient:
     def _make_broker(self, policy: FetchPolicy) -> FetchBroker:
         return FetchBroker(policy, transport=self._transport, store=self.store)
 
-    def _search_provider(self, binding: SearchBinding | None) -> SearxngSearchProvider:
+    def _search_provider(
+        self,
+        binding: SearchBinding | None,
+    ) -> SearxngSearchProvider | SerperSearchProvider:
         if (
             binding is None
             or self._search is None
@@ -142,9 +157,17 @@ class ResearchClient:
         ):
             raise SearchRouteNotPermitted("Configure and admit a named research search provider")
         provider = self._search_manager.get_search_provider(binding.provider)
-        if not isinstance(provider, SearxngSearchProvider):
+        if isinstance(provider, SerperSearchProvider):
+            if not (binding.max_metered_attempts and self._search.max_metered_attempts):
+                raise SearchRouteNotPermitted("Serper needs explicit admission of metered attempts")
+            if not provider.research_admissible:
+                raise SearchRouteNotPermitted(
+                    "Research Serper requires the standard HTTPS route, trusted TLS, one attempt, "
+                    "a response byte limit, disabled environment proxies and disabled raw payload logging"
+                )
+        elif not isinstance(provider, SearxngSearchProvider):
             raise SearchRouteNotPermitted(
-                "The native research route currently admits configured SearXNG only"
+                "The native research route currently admits configured SearXNG and explicitly metered Serper"
             )
         if binding.fingerprint and provider.endpoint_fingerprint != binding.fingerprint:
             raise SearchRouteNotPermitted(
@@ -152,16 +175,32 @@ class ResearchClient:
             )
         return provider
 
-    def create_job(self, tasks: tuple[TaskSpec, ...]) -> str:
+    def create_job(
+        self,
+        tasks: tuple[TaskSpec, ...],
+        *,
+        task_limit: int | None = None,
+        search_result_limit: int | None = None,
+    ) -> str:
         """Create a durable job. Search tasks can admit validated source URLs."""
+        limit = self._task_limit if task_limit is None else task_limit
+        if type(limit) is not int or not 0 < limit <= self._task_limit:
+            raise ValueError("Task limit must be within the configured limit")
         search = None
         if any(task.kind == "search" for task in tasks):
             provider = self._search_provider(self._search)
             assert self._search is not None
+            hit_limit = (
+                self._search.result_limit if search_result_limit is None else search_result_limit
+            )
+            if type(hit_limit) is not int or not 0 < hit_limit <= self._search.result_limit:
+                raise ValueError("Search result limit must be within the configured limit")
             search = replace(
                 self._search,
+                result_limit=hit_limit,
                 fingerprint=provider.endpoint_fingerprint,
                 disclosure_origin=provider.disclosure_origin,
+                metered=isinstance(provider, SerperSearchProvider),
             )
         admitted = tuple(
             dict.fromkeys(
@@ -175,8 +214,21 @@ class ResearchClient:
             admitted,
             policy=self.fetch_policy,
             search=search,
-            task_limit=self._task_limit,
+            task_limit=limit,
         )
+
+    async def search(self, query: str, *, result_limit: int | None = None) -> dict:
+        """Run one search and retain its disclosure, usage and unverified leads."""
+        job_id = await asyncio.to_thread(
+            self.create_job,
+            (TaskSpec("search", query),),
+            task_limit=1,
+            search_result_limit=result_limit,
+        )
+        status = await self.run(job_id)
+        events = await asyncio.to_thread(self.ledger.events, job_id)
+        outcome = next((e.payload["outcome"] for e in events if e.kind == "search.result"), {})
+        return {"job_id": job_id, "job_status": status, **outcome}
 
     async def fetch(self, request: FetchRequest) -> SourceEvidence:
         async with self._running_requests:
@@ -223,6 +275,126 @@ class ResearchClient:
         if page is None:
             return False
         return await asyncio.to_thread(verify_anchor, record.snapshot, record.body, page, anchor)
+
+    async def propose_claim(
+        self,
+        job_id: str,
+        draft: ClaimDraft,
+        entity: EntityBinding | None,
+    ) -> tuple[str, ClaimCheck]:
+        """Check a proposed claim against sources that this job actually collected."""
+        events = await asyncio.to_thread(self.ledger.events, job_id)
+        check = await self._check_claim(self._admitted_sources(events), draft, entity)
+        claim_id = await asyncio.to_thread(
+            self.ledger.record_claim,
+            job_id,
+            {
+                "draft": asdict(draft),
+                "entity": asdict(entity) if entity else None,
+                "check": asdict(check),
+            },
+        )
+        return claim_id, check
+
+    @staticmethod
+    def _admitted_sources(events: tuple[LedgerEvent, ...]) -> frozenset[str]:
+        return frozenset(
+            event.payload["outcome"]["snapshot_id"]
+            for event in events
+            if event.kind == "fetch.result" and event.payload["status"] == "succeeded"
+        )
+
+    async def _check_claim(
+        self,
+        snapshot_ids: frozenset[str],
+        draft: ClaimDraft,
+        entity: EntityBinding | None,
+    ) -> ClaimCheck:
+        return await check_claim(
+            self.store,
+            draft,
+            entity,
+            admitted_snapshot_ids=snapshot_ids,
+            now=datetime.now(UTC),
+            max_age=self._max_source_age,
+            max_quote_chars=self._max_quote_chars,
+        )
+
+    async def report(self, job_id: str) -> dict:
+        """Project the verified ledger into a local draft with provenance and usage."""
+        state = await asyncio.to_thread(self.ledger.status, job_id)
+        events = await asyncio.to_thread(self.ledger.events, job_id)
+        snapshot_ids = self._admitted_sources(events)
+        sources: list[dict] = []
+        claims: list[dict] = []
+        failures: list[dict] = []
+        disclosures: list[dict] = []
+        reported_credits: list[int | float] = []
+        reserved, assumed = 0, 0
+        for event in events:
+            payload = event.payload
+            if event.kind == "fetch.result" and payload["status"] == "succeeded":
+                outcome = payload["outcome"]
+                record = await self.store.get(outcome["snapshot_id"])
+                if record is None:
+                    raise ResearchIntegrityError("Report source is missing its snapshot")
+                snapshot = record.snapshot
+                sources.append(
+                    {
+                        **outcome,
+                        "fetched_at": snapshot.fetched_at.isoformat(),
+                        "body_sha256": snapshot.body_sha256,
+                        "tier": snapshot.tier,
+                    }
+                )
+            elif event.kind == "claim.checked":
+                draft = ClaimDraft.from_dict(payload["draft"])
+                entity = EntityBinding.from_dict(payload["entity"]) if payload["entity"] else None
+                checked = payload["check"]
+                check = (
+                    asdict(await self._check_claim(snapshot_ids, draft, entity))
+                    if checked["status"] != "unverified"
+                    else checked
+                )
+                claims.append(
+                    {
+                        "claim_id": payload["claim_id"],
+                        "entity_id": draft.entity_id,
+                        "feature_key": draft.feature_key,
+                        "statement": draft.statement,
+                        "evidence": [asdict(anchor) for anchor in draft.evidence]
+                        if check["status"] == "supported"
+                        else [],
+                        **check,
+                    }
+                )
+            elif event.kind == "disclosure.recorded":
+                disclosures.append(payload)
+            elif event.kind == "budget.reserved":
+                reserved += 1
+            elif event.kind == "budget.assumed_billed":
+                assumed += 1
+                failures.append({"operation": event.kind, **payload})
+            elif event.kind == "budget.settled":
+                if (cost := payload["reported_credits"]) is not None:
+                    reported_credits.append(cost)
+            elif event.kind in {"search.result", "fetch.result", "search.not_admitted"}:
+                if payload.get("status") == "failed" or event.kind == "search.not_admitted":
+                    failures.append({"operation": event.kind, **payload})
+        return {
+            "job_id": job_id,
+            "job_status": state,
+            "report_status": "draft",
+            "sources": sources,
+            "claims": claims,
+            "failures": failures,
+            "disclosures": disclosures,
+            "usage": {
+                "metered_attempts": reserved,
+                "reported_credits": reported_credits,
+                "assumed_billed": assumed,
+            },
+        }
 
     async def _page(self, snapshot_id: str, extraction_id: str) -> ExtractedPage:
         page = await self.store.get_extraction(snapshot_id, extraction_id)
@@ -284,10 +456,17 @@ class ResearchClient:
                     "provider": binding.provider,
                     "origin": binding.disclosure_origin,
                     "operation": "query",
-                    "route": "operator_configured_searxng",
+                    "route": "metered_serper" if binding.metered else "operator_configured_searxng",
                 }
             try:
-                await asyncio.to_thread(self.ledger.begin, lease, disclosure=disclosure)
+                admitted = await asyncio.to_thread(
+                    self.ledger.begin,
+                    lease,
+                    disclosure=disclosure,
+                    metered_ceiling=self._search.max_metered_attempts if self._search else None,
+                )
+                if not admitted:
+                    return True
                 try:
                     result, followups = await self._execute_owned(lease, broker, policy, binding)
                 except JobStateError:
@@ -296,7 +475,12 @@ class ResearchClient:
                     await asyncio.to_thread(
                         self.ledger.finish,
                         lease,
-                        {"error": type(error).__name__, "message": str(error)},
+                        {
+                            "error": type(error).__name__,
+                            "message": "Search provider request failed"
+                            if isinstance(error, SearchProviderError)
+                            else str(error),
+                        },
                         success=False,
                     )
                 else:
@@ -366,9 +550,14 @@ class ResearchClient:
         count = min(binding.result_limit, self._search.result_limit)
         try:
             async with asyncio.timeout(policy.deadline_s):
-                result = await provider.web_search(lease.task.input, count=count)
+                options = {"search_type": "search"} if binding.metered else {}
+                result = await provider.web_search(lease.task.input, count=count, **options)
         except TimeoutError:
             raise DeadlineExceeded("Search reached the research deadline") from None
+        if not result.success:
+            raise SearchProviderError(
+                binding.provider, "Search provider did not return a successful result"
+            )
         sources: list[TaskSpec] = []
         hits: list[dict[str, str]] = []
         for item in result.items[:count]:
@@ -378,6 +567,18 @@ class ResearchClient:
                 continue
             sources.append(TaskSpec("fetch", url))
             hits.append({"url": url, "title": item.title, "snippet": item.description})
-        return {"provider": result.provider, "hits": hits, "provenance": "search_leads"}, tuple(
-            sources
-        )
+        receipt = {"provider": result.provider, "hits": hits, "provenance": "search_leads"}
+        if binding.metered:
+            # Preserve a provider-reported credit count. Missing cost stays unknown.
+            receipt["reported_credits"] = (
+                result.cost
+                if type(result.cost) in {int, float}
+                and math.isfinite(result.cost)
+                and result.cost >= 0
+                else None
+            )
+        return receipt, tuple(sources)
+
+    async def aclose(self) -> None:
+        if self._search_manager is not None:
+            await self._search_manager.close_all()

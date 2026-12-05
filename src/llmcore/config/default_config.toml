@@ -4355,15 +4355,20 @@ affinity = "session"
         capable = ["gpt-4-turbo", "claude-3-opus-20240229", "o1-preview"]
 
 # Host-native research. Select a named SearXNG instance explicitly to enable
-# discovery. Fetch-only jobs work without a search provider or model.
+# discovery, or a Serper instance with max_retries=1, max_response_bytes and trust_env=false
+# alongside a positive search_max_metered_attempts. Fetch-only jobs work
+# without a search provider or model.
 [research]
 search_provider = ""
 search_result_limit = 10
+search_max_metered_attempts = 0
 task_limit = 40
 parallelism = 4
 passage_limit = 8000
 lease_s = 120.0
 cancel_poll_s = 0.5
+max_quote_chars = 300
+max_source_age_s = 0.0
 
 [research.fetch]
 allow_http = false
