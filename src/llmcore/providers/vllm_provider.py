@@ -405,7 +405,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         Returns:
             A list of :class:`ModelDetails`, one per model served. The
             ``context_length`` field reflects the server's
-            ``max_model_len`` when available, falling back to 4096.
+            ``max_model_len`` when available. Context preparation uses
+            the configured/provider fallback when the listing omits it.
 
         Raises:
             ProviderError: If the server is unreachable, returns a

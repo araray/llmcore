@@ -3959,9 +3959,7 @@ class LLMCore:
             >>> print(f"  Input: ${cost.input_cost:.4f}")
             >>> print(f"  Output: ${cost.output_cost:.4f}")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         card = registry.get(provider_name, model_name)
 
         # Initialize result with token counts
@@ -5253,6 +5251,24 @@ class LLMCore:
     # Model Card Library Methods
     # ==========================================================================
 
+    def _bound_model_cards(self):
+        from pathlib import Path
+
+        from .model_cards import ModelCardRegistry, get_model_card_registry
+
+        config = getattr(self, "config", None)
+        path = config.get("model_cards.user_cards_path") if config is not None else None
+        if not path:
+            return get_model_card_registry()
+        path = Path(path).expanduser().resolve()
+        if path == ModelCardRegistry.get_default_user_path().resolve():
+            return get_model_card_registry()
+        saved = getattr(self, "_scoped_card_catalog", None)
+        if saved is None or saved[0] != path:
+            saved = (path, ModelCardRegistry.for_user_path(path))
+            self._scoped_card_catalog = saved
+        return saved[1]
+
     def get_chat_model_card(self, provider: BaseProvider, model: str) -> Optional["ModelCard"]:
         """Find an instance-local card first, then the native adapter's card."""
         name = provider.get_name()
@@ -5282,7 +5298,7 @@ class LLMCore:
         Get model card for a specific model.
 
         Lookup order:
-        1. User override (~/.config/llmcore/model_cards/)
+        1. User override (the client's ``model_cards.user_cards_path``)
         2. Built-in cards (llmcore/model_cards/default_cards/)
         3. None if not found
 
@@ -5299,9 +5315,7 @@ class LLMCore:
             ...     print(f"Context: {card.get_context_length()}")
             ...     print(f"Supports vision: {card.capabilities.vision}")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.get(provider_name, model_id)
 
     def list_model_cards(
@@ -5333,9 +5347,9 @@ class LLMCore:
             >>> # List models with specific tags
             >>> cards = llm.list_model_cards(tags=["reasoning", "vision"])
         """
-        from .model_cards import ModelType, get_model_card_registry
+        from .model_cards import ModelType
 
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
 
         mt = None
         if model_type:
@@ -5414,9 +5428,7 @@ class LLMCore:
             ...     print(f"Input: ${pricing['input']}/1M tokens")
             ...     print(f"Output: ${pricing['output']}/1M tokens")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.get_pricing(provider_name, model_id)
 
     def estimate_model_cost(
@@ -5481,9 +5493,7 @@ class LLMCore:
             >>> path = llm.save_model_card(card)
             >>> print(f"Saved to: {path}")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.save_card(card, user_override=user_override)
 
     def get_model_card_providers(self) -> list[str]:
@@ -5497,9 +5507,7 @@ class LLMCore:
             >>> providers = llm.get_model_card_providers()
             >>> print("Available providers:", providers)
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.get_providers()
 
     def get_models_for_provider(self, provider_name: str) -> list[str]:
@@ -5520,9 +5528,7 @@ class LLMCore:
             >>> print("OpenAI models:", models)
             ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', ...]
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.get_models_for_provider(provider_name)
 
     def get_model_card_registry_stats(self) -> dict[str, Any]:
@@ -5540,9 +5546,7 @@ class LLMCore:
             >>> stats = llm.get_model_card_registry_stats()
             >>> print(f"Loaded {stats['total_cards']} model cards")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.stats()
 
     # ==========================================================================
@@ -5590,13 +5594,11 @@ class LLMCore:
             ConfigError: If provider_name is invalid
             ProviderError: If provider API call fails
         """
-        from .model_cards import get_model_card_registry
-
         if provider_name and provider_name not in self.get_available_providers():
             raise ConfigError(f"Provider '{provider_name}' is not loaded")
 
         providers_to_query = [provider_name] if provider_name else self.get_available_providers()
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         result: dict[str, list[ModelDetails]] = {}
 
         for prov_name in providers_to_query:
@@ -5874,15 +5876,13 @@ class LLMCore:
             >>> else:
             ...     print(f"Using model: {result.canonical_name}")
         """
-        from .model_cards import get_model_card_registry
-
         if provider_name not in self.get_available_providers():
             return ModelValidationResult(
                 is_valid=False,
                 error_message=f"Provider '{provider_name}' is not loaded",
             )
 
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
 
         # Get available models for this provider
         try:

@@ -17,6 +17,8 @@ And the supporting data models:
 Ref: LLMCHAT_LLMCORE_MASTER_PLAN_v2.md Section 5
 """
 
+import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -41,6 +43,30 @@ except ImportError:
 # =============================================================================
 # MODEL DATA CLASSES TESTS
 # =============================================================================
+
+
+def test_explicit_profile_card_paths_isolate_exact_route_tariffs(tmp_path):
+    provider = SimpleNamespace(get_name=lambda: "local-fixture")
+    clients = []
+    for name, rate in (("first", 0), ("second", 7)):
+        path = tmp_path / name
+        path.mkdir()
+        (path / "model.json").write_text(json.dumps({
+            "provider": "local-fixture", "model_id": "card-test-model", "model_type": "chat",
+            "context": {"max_input_tokens": 16384},
+            "pricing": {"per_million_tokens": {"input": rate, "output": rate}},
+        }))
+        client = LLMCore()
+        client.config = {"model_cards.user_cards_path": str(path)}
+        clients.append(client)
+
+    first, second = clients
+    for client, rate in ((first, 0), (second, 7), (first, 0)):
+        card = client.get_chat_model_card(provider, "card-test-model")
+        assert card.pricing.per_million_tokens.input == rate
+        assert client.get_model_pricing("local-fixture", "card-test-model")["input"] == rate
+        assert client.get_models_for_provider("local-fixture") == ["card-test-model"]
+    assert LLMCore().get_model_card("local-fixture", "card-test-model") is None
 
 
 class TestModelDetails:

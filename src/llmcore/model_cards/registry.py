@@ -105,6 +105,15 @@ class ModelCardRegistry:
         return cls()
 
     @classmethod
+    def for_user_path(cls, path: Path) -> ModelCardRegistry:
+        """Load a client-specific card library without changing the process default."""
+        registry = object.__new__(cls)
+        registry._initialized = False
+        registry.__init__()
+        registry.load(user_path=path)
+        return registry
+
+    @classmethod
     def reset_instance(cls) -> None:
         """
         Reset the singleton instance (primarily for testing).
