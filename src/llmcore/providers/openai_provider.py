@@ -475,6 +475,7 @@ class OpenAIProvider(BaseProvider):
     _client: AsyncOpenAI | None = None
     _encoding: Any | None = None
     _api_key_env_var: str | None = None
+    _whisper_timestamps_by_default = True
 
     #: Transport for chat and model listing: ``"sdk"`` (default) or ``"httpx"``.
     #: Declared at class level so instances built without ``__init__`` — which
@@ -523,6 +524,11 @@ class OpenAIProvider(BaseProvider):
         # Kept for the direct transport's organization/project headers, which
         # read it; without it those headers were silently never sent.
         self.config = dict(config)
+        self._whisper_timestamps_by_default = config.get(
+            "whisper_timestamps_by_default", self._whisper_timestamps_by_default,
+        )
+        if type(self._whisper_timestamps_by_default) is not bool:
+            raise ConfigError("whisper_timestamps_by_default must be a boolean")
         self._api_key_env_var = config.get("api_key_env_var")
         api_key = config.get("api_key")
         if not api_key and self._api_key_env_var:
@@ -2233,8 +2239,8 @@ class OpenAIProvider(BaseProvider):
             response_format: json, text, srt, verbose_json, vtt.
             temperature: Sampling temperature.
             timestamp_granularities: ``["word"]`` and/or ``["segment"]``.
-                Whisper models default to both (with ``verbose_json``) when
-                neither is given, so segments carry word timings.
+                When the provider enables Whisper timings by default, both
+                granularities are requested with ``verbose_json``.
             **kwargs: Extra API parameters (e.g. ``chunking_strategy``).
 
         Returns:
@@ -2282,11 +2288,10 @@ class OpenAIProvider(BaseProvider):
             api_kwargs["language"] = language
         if prompt is not None:
             api_kwargs["prompt"] = prompt
-        # Whisper models return word and segment timings at no extra cost when
-        # asked for verbose_json, so a plain request gets them by default; the
-        # gpt-4o-*-transcribe models accept only json (diarize: diarized_json).
+        # Some compatible servers implement only the plain JSON contract.
         if (
-            response_format == "json"
+            self._whisper_timestamps_by_default
+            and response_format == "json"
             and timestamp_granularities is None
             and "whisper" in stt_model.lower()
         ):

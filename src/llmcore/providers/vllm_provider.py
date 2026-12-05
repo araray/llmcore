@@ -239,7 +239,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     #: OpenAI's declaration would make the router call endpoints that 404.
     #: (Embeddings/rerank are a tracked gap; see the provider modernization plan §8.)
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
-
+    _whisper_timestamps_by_default = False
 
     #: Per-model cache of ``max_model_len`` discovered from
     #: ``/v1/models``. Populated on :meth:`get_models_details` call;
@@ -283,6 +283,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                         precedence for matching keys.
                     ``rendered_chat_tokenizer``: Enable chat token counting
                         through this provider's /tokenize endpoint (default false).
+                    ``whisper_timestamps_by_default``: Request verbose word and
+                        segment timings on compatible Whisper deployments (default false).
 
             log_raw_payloads: If True, request/response payloads are
                 logged at DEBUG level (inherited from
