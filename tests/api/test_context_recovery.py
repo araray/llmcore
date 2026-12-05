@@ -179,7 +179,7 @@ async def native(tmp_path, monkeypatch, request):
                 "choices": [
                     {
                         "index": 0,
-                        "finish_reason": "stop",
+                        "finish_reason": "length" if payload["messages"][-1]["content"] == "Buffered cutoff." else "stop",
                         "message": {"role": "assistant", "content": "Done."},
                     }
                 ],
@@ -574,7 +574,8 @@ async def test_session_input_pin_preserves_system_seed_and_blocks_resend_after_s
 
 
 @pytest.mark.parametrize("native", ["json", "sqlite"], indirect=True)
-async def test_saved_completion_binds_the_attempt_and_complete_session_head(native):
+@pytest.mark.parametrize(("prompt", "finish"), [("Original user.", "stop"), ("Buffered cutoff.", "length")])
+async def test_saved_completion_binds_the_attempt_and_complete_session_head(native, prompt, finish):
     llm, sent, _ = native
     pin = await llm.get_session_input_pin("saved")
     key = "1" * 32
@@ -583,12 +584,13 @@ async def test_saved_completion_binds_the_attempt_and_complete_session_head(nati
         await llm.chat("Invalid call", session_id="saved", completion_key=key)
     assert not sent
     text, usage = await llm.chat_with_usage(
-        "Original user.", session_id="saved", target="kimi:kimi-fixture", session_input_pin=pin, completion_key=key,
+        prompt, session_id="saved", target="kimi:kimi-fixture", session_input_pin=pin, completion_key=key,
     )
     recovered = await llm.get_saved_chat_completion(pin, key)
     assert recovered.assistant.content == text
     assert recovered.output_pin == await llm.get_session_input_pin("saved")
     assert recovered.usage == usage
+    assert recovered.usage.finish_reason == finish and recovered.stream_finish_reason is None
     with pytest.raises(SessionInputChanged):
         await llm.get_saved_chat_completion(pin, "2" * 32)
 

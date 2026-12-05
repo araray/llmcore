@@ -230,9 +230,19 @@ def _output_digest(session: ChatSession) -> str:
     return session_digest(payload)
 
 
+def buffered_finish_reason(response: object) -> str | None:
+    """Read a text terminal from one unambiguous buffered choice."""
+    choices = response.get("choices") if isinstance(response, dict) else None
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return None
+    reason = choices[0].get("finish_reason")
+    return reason if reason in ("stop", "length") else None
+
+
 def seal_completion(
     session: ChatSession, pin: SessionInputPin, key: str, adapter: str,
     *, stream_finish_reason: str | None = None, guarded: bool = False,
+    buffered_reason: str | None = None,
     tool_results: tuple[ObservedToolResult, ...] | None = None,
     pool: str | None = None,
     openrouter_spend: dict[str, str] | None = None,
@@ -241,6 +251,8 @@ def seal_completion(
     marker = {"version": 1, "key": key, "input_digest": pin.digest, "adapter_provider": adapter}
     if stream_finish_reason is not None:
         marker["stream_finish_reason"] = stream_finish_reason
+    if buffered_reason is not None:
+        marker["buffered_finish_reason"] = buffered_reason
     if guarded:
         marker.update(version=2, spend_attempt_id=key)
         if tool_results is not None:
@@ -284,6 +296,9 @@ def read_completion(
             and marker.get("key") == key and "input_digest" in marker and marker["input_digest"] == pin.digest
             and isinstance(marker.get("adapter_provider"), str)
             and marker.get("stream_finish_reason") in (None, "stop", "length", "tool_calls")
+            and ("buffered_finish_reason" not in marker or (
+                marker["buffered_finish_reason"] in ("stop", "length") and "stream_finish_reason" not in marker
+            ))
             and (
                 rejection is None
                 or (
@@ -306,6 +321,7 @@ def read_completion(
             usage = ChatUsage(
                 assistant_message_id=assistant.id, adapter_provider=marker["adapter_provider"],
                 tool_results=tool_results, destination_revision=destination,
+                finish_reason=marker.get("buffered_finish_reason"),
                 provider_usage=dict(observed_usage) if isinstance(observed_usage, dict) else None,
                 **({"pool": marker["pool"], "spend_attempt_id": marker["spend_attempt_id"]}
                    if marker.get("version") == 4 else {}),
