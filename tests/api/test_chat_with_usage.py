@@ -930,6 +930,63 @@ async def test_tools_disabled_stream_controls_stay_unconfirmed(fake_llm, monkeyp
     assert await llm.get_saved_chat_completion(pin, key) is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish,pinned", [("length", True), ("length", False), ("content_filter", True)])
+async def test_buffered_native_cutoff_is_a_saved_rejection_only_with_pinned_validation(
+    fake_llm, monkeypatch, finish, pinned,
+):
+    from uuid import uuid4
+
+    from llmcore.context.tool_feedback import TOOL_PROPOSAL_ISSUE, TOOL_PROPOSAL_REJECTION
+    from llmcore.exceptions import ProviderError
+
+    llm, fake = fake_llm
+    fragment = '{"path":"incomplete-fixture'
+    tool = Tool(name="read_file", description="Read a file", parameters={"type": "object"})
+    monkeypatch.setattr(fake, "assistant_replay_metadata", lambda _: {"reasoning_details": fragment})
+
+    async def reply(**kwargs):
+        return {
+            "content": "A shorter patch is needed.",
+            "choices": [{
+                "message": {
+                    "role": "assistant", "content": "A shorter patch is needed.",
+                    "tool_calls": [{"id": "partial", "function": {"name": "read_file", "arguments": fragment}}],
+                },
+                "finish_reason": finish,
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 100, "total_tokens": 120},
+        }
+
+    monkeypatch.setattr(fake, "chat_completion", reply)
+    pin = await llm.get_session_input_pin("buffered-cap")
+    key = uuid4().hex
+    request = dict(
+        message="Inspect the draft.", session_id=pin.session_id, tools=[tool], retain_tool_requests=True,
+    )
+    if pinned:
+        request.update(
+            completion_key=key, session_input_pin=pin,
+            validate_tool_proposal=lambda _: pytest.fail("An interrupted tool group must never reach preflight"),
+        )
+    if not pinned or finish == "content_filter":
+        with pytest.raises(ProviderError, match=finish) as error:
+            await llm.chat(**request)
+        assert not error.value.retryable
+        assert await llm.get_session_input_pin(pin.session_id) == pin
+        assert await llm.get_saved_chat_completion(pin, key) is None
+        return
+
+    assert await llm.chat(**request) == "A shorter patch is needed."
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.assistant.tool_calls is None
+    assert saved.assistant.metadata[TOOL_PROPOSAL_REJECTION] == "rejected"
+    assert saved.assistant.metadata[TOOL_PROPOSAL_ISSUE] == {"code": "output_limit", "call": 1}
+    assert saved.usage.completion_tokens == 100
+    assert fragment not in (await llm.get_session(pin.session_id)).model_dump_json()
+    assert "tool_calls" not in llm.get_last_raw_response(pin.session_id)["choices"][0]["message"]
+
+
 def test_observation_composes_anthropic_events_and_omits_unknown_cost_currency():
     from llmcore.sessions.usage_observation import StreamUsageObservation
 

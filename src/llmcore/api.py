@@ -43,6 +43,9 @@ from .context.recovery import (
 from .context.tool_feedback import (
     TOOL_PROPOSAL_ISSUE,
     TOOL_PROPOSAL_REJECTION,
+    ToolProposalIssue,
+    ToolProposalIssueCode,
+    ToolProposalRejection,
     ToolProposalValidator,
     reconcile_feedback,
     response_message,
@@ -2341,21 +2344,30 @@ class LLMCore:
             )
         else:
             proposed = response_message(response_data).get("tool_calls") if retain_tool_requests and tools else None
-            if proposed:
-                choices = response_data.get("choices")
-                if (
-                    isinstance(choices, list) and choices and isinstance(choices[0], dict)
-                    and choices[0].get("finish_reason") in ("length", "content_filter")
-                ):
-                    raise ProviderError(active_provider.get_name(), "Provider returned an incomplete native tool proposal")
+            cutoff = None
+            choices = response_data.get("choices")
+            if proposed and isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                finish = choices[0].get("finish_reason")
+                if finish in ("length", "content_filter"):
+                    if not (finish == "length" and len(choices) == 1 and isinstance(proposed, list)
+                            and validate_tool_proposal is not None and completion_key and session_input_pin is not None
+                            and save_session and spend_guard is None):
+                        raise ProviderError(active_provider.get_name(), f"Native tool proposal ended with {finish}",
+                                            retryable=False)
+                    cutoff = ToolProposalRejection("rejected", ToolProposalIssue(ToolProposalIssueCode.OUTPUT_LIMIT, 1))
 
             full_content = self._extract_full_content(response_data, active_provider)
 
             # Cache raw response for tool-call inspection by callers
-            self._transient_last_raw_response_cache[chat_session.id] = response_data
+            caller_response = response_data
+            if cutoff:
+                caller_response = {"choices": [{
+                    "message": {"role": "assistant", "content": full_content}, "finish_reason": "length",
+                }]}
+            self._transient_last_raw_response_cache[chat_session.id] = caller_response
 
             # Post-completion: Update token counts from actual response
-            if guarded_attempt:
+            if guarded_attempt or cutoff:
                 # The SDK receipt is the settlement authority. When usage is
                 # missing keep local introspection estimates, never a remote count.
                 usage = (response_data[OPENROUTER_CHARGE_METADATA]["usage"] if openrouter_quote is not None
@@ -2376,7 +2388,7 @@ class LLMCore:
 
             # Build assistant message metadata (Issue 3 fix: track provider/model)
             assistant_metadata: dict[str, Any] = {
-                **(active_provider.assistant_replay_metadata(response_data) if retain_tool_requests else {}),
+                **(active_provider.assistant_replay_metadata(response_data) if retain_tool_requests and not cutoff else {}),
                 "provider": active_provider.get_name(),
                 "model": actual_model,
                 "prompt_tokens": context_details.prompt_tokens,
@@ -2390,7 +2402,7 @@ class LLMCore:
             reported = response_data.get("model") if isinstance(response_data, dict) else None
             if isinstance(reported, str) and reported.strip():
                 assistant_metadata["reported_model"] = reported
-            if guarded_attempt:
+            if guarded_attempt or cutoff:
                 assistant_metadata["token_usage_source"] = "provider" if usage is not None else "local_estimate"
             if context_details.rag_used:
                 assistant_metadata["rag_used"] = True
@@ -2408,8 +2420,8 @@ class LLMCore:
             assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
             rejection = None
             if retain_tool_requests and tools:
-                calls = response_tool_calls(response_data)
-                rejection = tool_proposal_rejection(proposed, calls, validate_tool_proposal, tools=tools)
+                calls = response_tool_calls(caller_response)
+                rejection = cutoff or tool_proposal_rejection(proposed, calls, validate_tool_proposal, tools=tools)
                 if rejection:
                     # Native Anthropic replay can contain the rejected tool_use blocks.
                     assistant.metadata.pop("anthropic_content", None)
@@ -2435,7 +2447,7 @@ class LLMCore:
             if receipt is not None:
                 receipt.details = context_details
                 receipt.tool_results = observed or ()
-                receipt.raw = response_data
+                receipt.raw = caller_response
                 receipt.provider_usage = observed_usage
                 receipt.configured_instance = active_instance
                 receipt.destination_revision = destination_revision

@@ -22,6 +22,7 @@ class ToolProposalIssueCode(StrEnum):
     EXCLUSIVE_TOOL = "exclusive_tool"
     UNADVERTISED_TOOL = "unadvertised_tool"
     ARGUMENT_SCHEMA = "argument_schema"
+    OUTPUT_LIMIT = "output_limit"
 
 
 _ISSUE_CODES = frozenset(code.value for code in ToolProposalIssueCode)
@@ -90,7 +91,7 @@ def _valid_schema_path(path: Any) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class ToolProposalIssue:
-    """A host validation failure at a one-based position in a native group."""
+    """A rejection diagnostic at a one-based position in a native group."""
 
     code: ToolProposalIssueCode
     call: int
