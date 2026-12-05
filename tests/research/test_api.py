@@ -158,6 +158,27 @@ async def test_metered_admission_caps_parallel_dispatch(tmp_path):
 
 
 @respx.mock
+async def test_metered_store_cap_survives_reopening_and_new_jobs(tmp_path):
+    route = respx.post("https://google.serper.dev/search").mock(
+        return_value=httpx.Response(200, json={"organic": [], "credits": 1}),
+    )
+    config = _serper_config(2)
+    config["research"]["store_metered_limit"] = 1
+    first = ResearchClient.from_config(tmp_path, config, transport=ResearchSite())
+    try:
+        assert (await first.search("one"))["job_status"] == "completed"
+    finally:
+        await first.aclose()
+    reopened = ResearchClient.from_config(tmp_path, config, transport=ResearchSite())
+    try:
+        denied = await reopened.search("two")
+        assert denied["error"] == "budget_exhausted"
+        assert route.call_count == 1
+    finally:
+        await reopened.aclose()
+
+
+@respx.mock
 async def test_ambiguous_metered_attempt_is_not_replayed(tmp_path):
     route = respx.post("https://google.serper.dev/search").mock(
         side_effect=httpx.ReadTimeout("untrusted transport detail"),

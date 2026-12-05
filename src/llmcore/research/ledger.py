@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS event (
     PRIMARY KEY (job_id, sequence)
 );
 CREATE INDEX IF NOT EXISTS task_pending ON task(job_id, status, ordinal);
+CREATE INDEX IF NOT EXISTS event_kind ON event(kind);
 """
 _GENESIS = "0" * 64
 _ACTIVE_STATES = {"running", "paused"}
@@ -135,6 +137,7 @@ class ResearchLedger:
         self.lease_s = lease_s
         self._clock = clock
         self._timeout = sqlite_timeout_s
+        self._write_lock = threading.Lock()
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "research-jobs.sqlite3"
@@ -156,7 +159,7 @@ class ResearchLedger:
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
-        with closing(self._connect()) as db, db:
+        with self._write_lock, closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
@@ -204,6 +207,15 @@ class ResearchLedger:
             search = json.loads(self._job(db, job_id)["spec"]).get("search")
             return SearchBinding(**search) if search is not None else None
 
+    def runnable_count(self, job_id: str) -> int:
+        with closing(self._connect()) as db:
+            (count,) = db.execute(
+                "SELECT COUNT(*) FROM task WHERE job_id=? AND "
+                "(status='pending' OR (status IN ('leased','running') AND expires_at <= ?))",
+                (job_id, self._clock()),
+            ).fetchone()
+            return count
+
     def claim(self, job_id: str, worker: str) -> TaskLease | None:
         if not worker.strip():
             raise ValueError("Supply a nonempty worker identity")
@@ -248,6 +260,7 @@ class ResearchLedger:
         *,
         disclosure: dict | None = None,
         metered_ceiling: int | None = None,
+        store_metered_ceiling: int | None = None,
     ) -> bool:
         """Reserve and record an operation before dispatch, fencing stale lease holders."""
         with self._write() as db:
@@ -258,7 +271,7 @@ class ResearchLedger:
             if row["status"] != "leased":
                 raise JobStateError("Lease already started an attempt")
             if row["kind"] == "search" and (metered := self._metered(job)):
-                if not self._reserve(db, lease, metered, metered_ceiling):
+                if not self._reserve(db, lease, metered, metered_ceiling, store_metered_ceiling):
                     return False
             db.execute(
                 "UPDATE task SET status='running' WHERE job_id=? AND ordinal=?",
@@ -427,6 +440,7 @@ class ResearchLedger:
         lease: TaskLease,
         metered: dict,
         ceiling: int | None,
+        store_ceiling: int | None,
     ) -> bool:
         bound = metered["max_metered_attempts"]
         limit = bound if ceiling is None else min(bound, ceiling)
@@ -434,17 +448,22 @@ class ResearchLedger:
             "SELECT COUNT(*) FROM event WHERE job_id=? AND kind='budget.reserved'",
             (lease.job_id,),
         ).fetchone()
-        if used >= limit:
-            self._finish_task(
-                db, lease.job_id, lease.ordinal, "failed", {"error": "budget_exhausted"}
-            )
+        store_exhausted = False
+        if store_ceiling is not None:
+            (store_used,) = db.execute(
+                "SELECT COUNT(*) FROM event WHERE kind='budget.reserved'"
+            ).fetchone()
+            store_exhausted = store_used >= store_ceiling
+        if used >= limit or store_exhausted:
+            reason = "store_budget_exhausted" if store_exhausted else "budget_exhausted"
+            self._finish_task(db, lease.job_id, lease.ordinal, "failed", {"error": reason})
             self._append(
                 db,
                 lease.job_id,
                 "search.not_admitted",
                 {
                     "ordinal": lease.ordinal,
-                    "reason": "budget_exhausted",
+                    "reason": reason,
                 },
             )
             self._settle(db, lease.job_id)

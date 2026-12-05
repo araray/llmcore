@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -66,9 +67,12 @@ def _verify(record: StoredSnapshot) -> None:
 class SnapshotStore:
     """Store a single copy of each body and one receipt for every distinct fetch."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, sqlite_timeout_s: float = 5.0):
         self._directory = Path(directory)
         self.path = self._directory / "snapshots.sqlite3"
+        self._sqlite_timeout = sqlite_timeout_s
+        self._schema_ready = False
+        self._schema_lock = threading.Lock()
 
     def _connect(self) -> sqlite3.Connection:
         self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -79,10 +83,14 @@ class SnapshotStore:
             pass
         else:
             os.close(fd)
-        connection = sqlite3.connect(self.path)
+        connection = sqlite3.connect(self.path, timeout=self._sqlite_timeout)
         try:
             connection.execute("PRAGMA foreign_keys = ON")
-            connection.executescript(_SCHEMA)
+            if not self._schema_ready:
+                with self._schema_lock:
+                    if not self._schema_ready:
+                        connection.executescript(_SCHEMA)
+                        self._schema_ready = True
         except BaseException:
             connection.close()
             raise

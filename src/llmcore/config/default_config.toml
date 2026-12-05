@@ -4362,11 +4362,14 @@ affinity = "session"
 search_provider = ""
 search_result_limit = 10
 search_max_metered_attempts = 0
+# Optional total across jobs sharing the same research store.
+# store_metered_limit = 25
 task_limit = 40
 parallelism = 4
 passage_limit = 8000
 lease_s = 120.0
 cancel_poll_s = 0.5
+sqlite_timeout_s = 10.0
 max_quote_chars = 300
 max_source_age_s = 0.0
 

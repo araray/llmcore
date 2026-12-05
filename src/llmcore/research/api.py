@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -93,6 +95,8 @@ class ResearchClient:
         cancel_poll_s: float = 0.5,
         max_quote_chars: int = DEFAULT_MAX_QUOTE_CHARS,
         max_source_age_s: float = 0.0,
+        store_metered_limit: int | None = None,
+        sqlite_timeout_s: float = 10.0,
     ):
         limits = task_limit, parallelism, passage_limit, max_quote_chars
         if any(type(value) is not int or value < 1 for value in limits):
@@ -101,9 +105,13 @@ class ResearchClient:
             raise ValueError("Research cancellation poll interval must be positive and finite")
         if not math.isfinite(max_source_age_s) or max_source_age_s < 0:
             raise ValueError("Research maximum source age must be nonnegative and finite")
+        if store_metered_limit is not None and (
+            type(store_metered_limit) is not int or store_metered_limit < 0
+        ):
+            raise ValueError("Research store metered attempt limit must be a nonnegative integer")
         self.fetch_policy = fetch_policy if fetch_policy is not None else FetchPolicy()
-        self.store = SnapshotStore(directory)
-        self.ledger = ResearchLedger(directory, lease_s=lease_s)
+        self.ledger = ResearchLedger(directory, lease_s=lease_s, sqlite_timeout_s=sqlite_timeout_s)
+        self.store = SnapshotStore(directory, sqlite_timeout_s=sqlite_timeout_s)
         self._search_manager = search_manager
         self._search = search
         self._task_limit = task_limit
@@ -112,6 +120,7 @@ class ResearchClient:
         self._cancel_poll_s = cancel_poll_s
         self._max_quote_chars = max_quote_chars
         self._max_source_age = timedelta(seconds=max_source_age_s) if max_source_age_s else None
+        self._store_metered_limit = store_metered_limit
         self._transport = transport
         self._broker = self._make_broker(self.fetch_policy)
         self._active: dict[str, set[asyncio.Task[bool]]] = {}
@@ -144,6 +153,32 @@ class ResearchClient:
 
     def _make_broker(self, policy: FetchPolicy) -> FetchBroker:
         return FetchBroker(policy, transport=self._transport, store=self.store)
+
+    def admission_fingerprint(self) -> str:
+        """Bind a consumer's tool grant to this store, policy and disclosure route."""
+        search = None
+        if self._search is not None:
+            provider = self._search_provider(self._search)
+            search = {
+                **asdict(self._search),
+                "provider_type": provider.get_name(),
+                "endpoint_fingerprint": provider.endpoint_fingerprint,
+            }
+        data = {
+            "store": str(self.store.path.resolve()),
+            "fetch": asdict(self.fetch_policy),
+            "search": search,
+            "task_limit": self._task_limit,
+            "parallelism": self._parallelism,
+            "passage_limit": self._passage_limit,
+            "max_quote_chars": self._max_quote_chars,
+            "max_source_age_s": self._max_source_age.total_seconds()
+            if self._max_source_age
+            else None,
+            "store_metered_limit": self._store_metered_limit,
+        }
+        canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
     def _search_provider(
         self,
@@ -228,6 +263,11 @@ class ResearchClient:
         status = await self.run(job_id)
         events = await asyncio.to_thread(self.ledger.events, job_id)
         outcome = next((e.payload["outcome"] for e in events if e.kind == "search.result"), {})
+        if not outcome and any(e.kind == "search.not_admitted" for e in events):
+            outcome = {
+                "error": "budget_exhausted",
+                "message": "The configured search attempt limit was reached",
+            }
         return {"job_id": job_id, "job_status": status, **outcome}
 
     async def fetch(self, request: FetchRequest) -> SourceEvidence:
@@ -420,8 +460,11 @@ class ResearchClient:
             broker = self._broker if policy == self.fetch_policy else self._make_broker(policy)
             while await asyncio.to_thread(self.ledger.status, job_id) == "running":
                 workers.clear()
+                runnable = await asyncio.to_thread(self.ledger.runnable_count, job_id)
+                if not runnable:
+                    break
                 async with asyncio.TaskGroup() as group:
-                    for slot in range(min(self._parallelism, policy.global_concurrency)):
+                    for slot in range(min(runnable, self._parallelism, policy.global_concurrency)):
                         workers.add(
                             group.create_task(self._worker(job_id, slot, broker, policy, binding))
                         )
@@ -464,6 +507,7 @@ class ResearchClient:
                     lease,
                     disclosure=disclosure,
                     metered_ceiling=self._search.max_metered_attempts if self._search else None,
+                    store_metered_ceiling=self._store_metered_limit,
                 )
                 if not admitted:
                     return True
