@@ -99,10 +99,14 @@ class SearchBinding:
     result_limit: int
     fingerprint: str | None = None
     disclosure_origin: str | None = None
+    max_metered_attempts: int = 0
+    metered: bool = False
 
     def __post_init__(self) -> None:
         if not self.provider.strip() or type(self.result_limit) is not int or self.result_limit < 1:
             raise ValueError("Search binding needs a named provider and a positive result limit")
+        if type(self.max_metered_attempts) is not int or self.max_metered_attempts < 0:
+            raise ValueError("Metered attempt limit must be a nonnegative integer")
 
 
 def _json(value: object) -> str:
@@ -204,9 +208,12 @@ class ResearchLedger:
         if not worker.strip():
             raise ValueError("Supply a nonempty worker identity")
         with self._write() as db:
-            if self._job(db, job_id)["status"] != "running":
+            job = self._job(db, job_id)
+            if job["status"] != "running":
                 return None
             now = float(self._clock())
+            if self._metered(job):
+                self._expire_metered(db, job_id, now)
             row = db.execute(
                 "SELECT * FROM task WHERE job_id = ? AND "
                 "(status = 'pending' OR (status IN ('leased', 'running') AND expires_at <= ?)) "
@@ -214,6 +221,7 @@ class ResearchLedger:
                 (job_id, now),
             ).fetchone()
             if row is None:
+                self._settle(db, job_id)
                 return None
             ordinal, expires_at, token = row["ordinal"], now + self.lease_s, uuid4().hex
             if row["status"] != "pending":
@@ -234,14 +242,24 @@ class ResearchLedger:
                 job_id, ordinal, TaskSpec(row["kind"], row["input"]), worker, token, expires_at
             )
 
-    def begin(self, lease: TaskLease, *, disclosure: dict | None = None) -> None:
-        """Record the free operation before dispatch, fencing stale lease holders."""
+    def begin(
+        self,
+        lease: TaskLease,
+        *,
+        disclosure: dict | None = None,
+        metered_ceiling: int | None = None,
+    ) -> bool:
+        """Reserve and record an operation before dispatch, fencing stale lease holders."""
         with self._write() as db:
-            if self._job(db, lease.job_id)["status"] != "running":
+            job = self._job(db, lease.job_id)
+            if job["status"] != "running":
                 raise JobStateError("Job does not admit new attempts")
             row = self._check_lease(db, lease)
             if row["status"] != "leased":
                 raise JobStateError("Lease already started an attempt")
+            if row["kind"] == "search" and (metered := self._metered(job)):
+                if not self._reserve(db, lease, metered, metered_ceiling):
+                    return False
             db.execute(
                 "UPDATE task SET status='running' WHERE job_id=? AND ordinal=?",
                 (lease.job_id, lease.ordinal),
@@ -267,6 +285,8 @@ class ResearchLedger:
                     "attempt_id": lease.token,
                 },
             )
+
+            return True
 
     def heartbeat(self, lease: TaskLease) -> float:
         with self._write() as db:
@@ -295,10 +315,19 @@ class ResearchLedger:
             if row["status"] != "running":
                 raise JobStateError("Lease has no active attempt")
             status = "succeeded" if success else "failed"
-            db.execute(
-                "UPDATE task SET status=?, outcome=?, expires_at=NULL WHERE job_id=? AND ordinal=?",
-                (status, _json(result), lease.job_id, lease.ordinal),
-            )
+            self._finish_task(db, lease.job_id, lease.ordinal, status, result)
+            if row["kind"] == "search" and self._metered(self._job(db, lease.job_id)):
+                outcome = "settled" if success else "assumed_billed"
+                self._append(
+                    db,
+                    lease.job_id,
+                    f"budget.{outcome}",
+                    {
+                        "ordinal": lease.ordinal,
+                        "attempt_id": lease.token,
+                        "reported_credits": result.get("reported_credits"),
+                    },
+                )
             self._append(
                 db,
                 lease.job_id,
@@ -360,8 +389,11 @@ class ResearchLedger:
 
     def cancel(self, job_id: str) -> None:
         with self._write() as db:
-            status = self._job(db, job_id)["status"]
+            job = self._job(db, job_id)
+            status = job["status"]
             if status in _ACTIVE_STATES:
+                if self._metered(job):
+                    self._expire_metered(db, job_id, None)
                 db.execute(
                     "UPDATE task SET status='cancelled', expires_at=NULL "
                     "WHERE job_id=? AND status IN ('pending', 'leased', 'running')",
@@ -370,6 +402,96 @@ class ResearchLedger:
                 self._set_status(db, job_id, "cancelled")
             elif status != "cancelled":
                 raise JobStateError("Only an active job can be cancelled")
+
+    @staticmethod
+    def _metered(job: sqlite3.Row) -> dict | None:
+        binding = json.loads(job["spec"]).get("search")
+        return binding if binding and binding.get("metered") else None
+
+    @staticmethod
+    def _finish_task(
+        db: sqlite3.Connection,
+        job_id: str,
+        ordinal: int,
+        status: str,
+        result: dict,
+    ) -> None:
+        db.execute(
+            "UPDATE task SET status=?, outcome=?, expires_at=NULL WHERE job_id=? AND ordinal=?",
+            (status, _json(result), job_id, ordinal),
+        )
+
+    def _reserve(
+        self,
+        db: sqlite3.Connection,
+        lease: TaskLease,
+        metered: dict,
+        ceiling: int | None,
+    ) -> bool:
+        bound = metered["max_metered_attempts"]
+        limit = bound if ceiling is None else min(bound, ceiling)
+        (used,) = db.execute(
+            "SELECT COUNT(*) FROM event WHERE job_id=? AND kind='budget.reserved'",
+            (lease.job_id,),
+        ).fetchone()
+        if used >= limit:
+            self._finish_task(
+                db, lease.job_id, lease.ordinal, "failed", {"error": "budget_exhausted"}
+            )
+            self._append(
+                db,
+                lease.job_id,
+                "search.not_admitted",
+                {
+                    "ordinal": lease.ordinal,
+                    "reason": "budget_exhausted",
+                },
+            )
+            self._settle(db, lease.job_id)
+            return False
+        self._append(
+            db,
+            lease.job_id,
+            "budget.reserved",
+            {
+                "ordinal": lease.ordinal,
+                "attempt_id": lease.token,
+                "provider": metered["provider"],
+                "requests": 1,
+            },
+        )
+        return True
+
+    def _expire_metered(
+        self,
+        db: sqlite3.Connection,
+        job_id: str,
+        before: float | None,
+    ) -> None:
+        rows = db.execute(
+            "SELECT ordinal, token FROM task WHERE job_id=? AND kind='search' AND status='running' "
+            "AND (? IS NULL OR expires_at <= ?)",
+            (job_id, before, before),
+        ).fetchall()
+        for row in rows:
+            self._append(
+                db,
+                job_id,
+                "budget.assumed_billed",
+                {
+                    "ordinal": row["ordinal"],
+                    "attempt_id": row["token"],
+                    "reason": "job_cancelled" if before is None else "lease_expired",
+                },
+            )
+            if before is not None:
+                self._finish_task(
+                    db,
+                    job_id,
+                    row["ordinal"],
+                    "failed",
+                    {"error": "unsettled_metered_attempt"},
+                )
 
     def events(self, job_id: str, *, after: int = 0) -> tuple[LedgerEvent, ...]:
         with closing(self._connect()) as db:
@@ -392,6 +514,19 @@ class ResearchLedger:
                 )
             previous = digest
         return tuple(chain)
+
+    def record_claim(self, job_id: str, claim: dict) -> str:
+        claim_id = hashlib.sha256(_json(claim).encode()).hexdigest()
+        payload = {"claim_id": claim_id, **claim}
+        with self._write() as db:
+            self._job(db, job_id)
+            exists = db.execute(
+                "SELECT 1 FROM event WHERE job_id=? AND kind='claim.checked' AND payload=?",
+                (job_id, _json(payload)),
+            ).fetchone()
+            if exists is None:
+                self._append(db, job_id, "claim.checked", payload)
+        return claim_id
 
     @staticmethod
     def _job(db: sqlite3.Connection, job_id: str) -> sqlite3.Row:
