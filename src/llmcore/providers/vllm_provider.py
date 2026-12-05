@@ -671,6 +671,11 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     # ------------------------------------------------------------------
 
     @property
+    def supports_chat_http_observation(self) -> bool:
+        """Use the shared Chat Completions tap on the direct vLLM client."""
+        return self._transport == "httpx" and self._responses_policy == "never"
+
+    @property
     def supports_guarded_buffered_chat(self) -> bool:
         return self._transport == "httpx" and self._responses_policy == "never"
 

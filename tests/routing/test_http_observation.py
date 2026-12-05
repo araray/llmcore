@@ -16,6 +16,7 @@ from llmcore.routing.scheduling import call_provider
 
 KEY = b"x" * 32
 MODELS = {"deepseek": "deepseek-v4-flash", "kimi": "moonshot-v1-8k"}
+VLLM_MODEL = "qwen4"
 
 
 def _digest(direction, body):
@@ -39,12 +40,15 @@ def _provider(server, monkeypatch, name="deepseek", **options):
     pytest.importorskip("httpx2")
     from llmcore.providers.deepseek_provider import DeepSeekProvider
     from llmcore.providers.kimi_provider import KimiProvider
+    from llmcore.providers.vllm_provider import VLLMProvider
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     port = server.sockets[0].getsockname()[1]
-    provider_type = {"deepseek": DeepSeekProvider, "kimi": KimiProvider}[name]
+    provider_type = {"deepseek": DeepSeekProvider, "kimi": KimiProvider, "vllm": VLLMProvider}[name]
+    if name == "vllm":
+        options = {"transport": "httpx", **options}
     return provider_type({"api_key": "test-token", "base_url": f"http://127.0.0.1:{port}/v1",
-                          "default_model": MODELS[name], **options})
+                          "default_model": MODELS.get(name, VLLM_MODEL), **options})
 
 
 def _call(provider, *, stream=False, observations=None, **params):
@@ -54,9 +58,9 @@ def _call(provider, *, stream=False, observations=None, **params):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", MODELS)
+@pytest.mark.parametrize("name", [*MODELS, "vllm"])
 async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(monkeypatch, name):
-    model = MODELS[name]
+    model = MODELS.get(name, VLLM_MODEL)
     both = asyncio.Event()
     delivered = {}
 
