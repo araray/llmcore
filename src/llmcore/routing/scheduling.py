@@ -127,6 +127,8 @@ async def call_provider(
         else:
             async with _resolved_slot(schedule, instance or provider.get_name(), model):
                 result = await invoke()
+                if observation is not None:
+                    observation.emit("schedule_releasing")
     except asyncio.CancelledError:
         if observation is not None:
             observation.finish("cancelled")

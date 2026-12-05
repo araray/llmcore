@@ -26,7 +26,7 @@ from llmcore.routing.reservations import SpendUnconfirmed
 
 Phase = Literal[
     "resolved", "adapter_entered", "budget_denied", "sdk_entered", "sdk_returned",
-    "stream_opened", "stream_consumed", "finished", "native_input_prepared",
+    "stream_opened", "stream_consumed", "schedule_releasing", "finished", "native_input_prepared",
 ]
 Outcome = Literal[
     "returned", "failed", "cancelled", "closed", "schedule_denied", "schedule_release_failed",
