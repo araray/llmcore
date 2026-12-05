@@ -108,7 +108,9 @@ class TranscriptionSegment(BaseModel):
         start: Start time in seconds.
         end: End time in seconds.
         speaker: Speaker label (if diarization is available).
-        words: Word timings inside this segment (if the provider returned them).
+        words: Timed words or fragments as labeled by the provider.
+        average_log_probability: Provider-reported mean log probability, when supplied.
+        no_speech_probability: Provider-reported probability of no speech, when supplied.
     """
 
     text: str = Field(description="Segment text.")
@@ -122,6 +124,8 @@ class TranscriptionSegment(BaseModel):
         default_factory=list,
         description="Word timings within the segment (if available).",
     )
+    average_log_probability: float | None = Field(default=None, le=0, allow_inf_nan=False)
+    no_speech_probability: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
 
 
 def attach_words_to_segments(

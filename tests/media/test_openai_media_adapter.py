@@ -64,6 +64,34 @@ def _transcript(duration: float | None = 60.0) -> TranscriptionResult:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_whisper_preserves_segment_scores_and_timed_word_confidence(provider, nested):
+    from openai.types.audio import TranscriptionVerbose
+
+    timed = {"word": "62", "start": 0.1, "end": 0.3, "probability": 0.47}
+    segment = {"id": 0, "seek": 0, "start": 0.0, "end": 0.5, "text": "62",
+               "tokens": [1], "temperature": 0.0, "avg_logprob": -0.21,
+               "compression_ratio": 1.0, "no_speech_prob": 0.01}
+    payload = {"text": "62", "duration": 0.5, "language": "english", "segments": [segment]}
+    # Some OpenAI-compatible peers put their timed words in each segment.
+    if nested:
+        segment["words"] = [timed]
+    else:
+        payload["words"] = [timed]
+    create = AsyncMock(return_value=TranscriptionVerbose.model_validate(payload))
+    provider._client.audio.transcriptions.create = create
+
+    result = await provider.transcribe_audio(b"RIFF", model="whisper-large-v3-turbo")
+
+    assert create.call_args.kwargs["response_format"] == "verbose_json"
+    [observed] = result.segments
+    assert observed.average_log_probability == -0.21
+    assert observed.no_speech_probability == 0.01
+    [word] = observed.words
+    assert (word.word, word.start, word.end, word.probability) == ("62", 0.1, 0.3, 0.47)
+
+
 # ---------------------------------------------------------------------------
 # Conformance
 # ---------------------------------------------------------------------------

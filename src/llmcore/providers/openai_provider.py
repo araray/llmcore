@@ -18,6 +18,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from math import isfinite
 from types import MappingProxyType
 
 try:
@@ -2328,7 +2329,30 @@ class OpenAIProvider(BaseProvider):
                     return obj.get(key, default)
                 return getattr(obj, key, default)
 
+            def _score(obj: Any, key: str, *, lower: float, upper: float) -> float | None:
+                value = _field(obj, key)
+                if type(value) not in (int, float):
+                    return None
+                try:
+                    number = float(value)
+                except OverflowError:
+                    return None
+                return number if isfinite(number) and lower <= number <= upper else None
+
+            def _word(value: Any) -> TranscriptionWord:
+                speaker = _field(value, "speaker")
+                return TranscriptionWord(
+                    word=_field(value, "word", "") or "",
+                    start=float(_field(value, "start", 0.0) or 0.0),
+                    end=float(_field(value, "end", 0.0) or 0.0),
+                    probability=_score(value, "probability", lower=0.0, upper=1.0),
+                    speaker=str(speaker) if speaker is not None else None,
+                )
+
             # Extract segments if available (verbose_json / diarized_json).
+            # OpenAI returns flat words; some compatible peers put their timings
+            # on each segment instead. Use one representation to avoid duplicates.
+            flat_words = getattr(response, "words", None) or []
             segments: list[TranscriptionSegment] = []
             for seg in getattr(response, "segments", None) or []:
                 speaker = _field(seg, "speaker")
@@ -2338,19 +2362,15 @@ class OpenAIProvider(BaseProvider):
                         start=float(_field(seg, "start", 0.0) or 0.0),
                         end=float(_field(seg, "end", 0.0) or 0.0),
                         speaker=str(speaker) if speaker is not None else None,
+                        words=[] if flat_words else [_word(value) for value in _field(seg, "words", []) or []],
+                        average_log_probability=_score(seg, "avg_logprob", lower=float("-inf"), upper=0.0),
+                        no_speech_probability=_score(seg, "no_speech_prob", lower=0.0, upper=1.0),
                     )
                 )
 
             # Word timings (verbose_json with the "word" granularity) come as a
             # separate flat list; place each word in its segment.
-            words = [
-                TranscriptionWord(
-                    word=_field(w, "word", "") or "",
-                    start=float(_field(w, "start", 0.0) or 0.0),
-                    end=float(_field(w, "end", 0.0) or 0.0),
-                )
-                for w in getattr(response, "words", None) or []
-            ]
+            words = [_word(value) for value in flat_words]
             segments = attach_words_to_segments(segments, words, text=text)
 
             duration = None
