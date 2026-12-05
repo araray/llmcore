@@ -61,6 +61,14 @@ class ContextBudget:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class RenderedChatTokenCount:
+    """The serving backend's prompt token count and total context window."""
+
+    input_tokens: int
+    context_window: int
+
+
 def build_context_budget(
     *,
     context_window_tokens: int,
@@ -133,6 +141,7 @@ def _nonnegative_int(value: Any) -> int:
 
 __all__ = [
     "ContextBudget",
+    "RenderedChatTokenCount",
     "build_context_budget",
     "estimate_tool_schema_tokens",
     "should_compress_prompt",

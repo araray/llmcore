@@ -76,12 +76,14 @@ import logging
 import os
 from collections.abc import AsyncGenerator, Mapping
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 try:
     import httpx
 except ImportError:
     httpx = None  # type: ignore[assignment]
 
+from ..context.budgeting import RenderedChatTokenCount
 from ..exceptions import ConfigError, ProviderError
 from ..models import Message, ModelDetails, Tool
 from ..routing.destination import native_chat_revision
@@ -245,6 +247,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     #: stale if the vLLM server is restarted with a different model.
     _vllm_model_cache: dict[str, int]
     _stream_include_usage = True
+    _rendered_chat_tokenizer = False
     _chat_template_defaults: Mapping[str, Any] | None = None
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
@@ -275,6 +278,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     ``chat_template_kwargs``: Default template variables
                         for this provider instance. Request variables take
                         precedence for matching keys.
+                    ``rendered_chat_tokenizer``: Enable chat token counting
+                        through this provider's /tokenize endpoint (default false).
 
             log_raw_payloads: If True, request/response payloads are
                 logged at DEBUG level (inherited from
@@ -298,6 +303,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         self._stream_include_usage = config.get("stream_include_usage", True)
         if type(self._stream_include_usage) is not bool:
             raise ConfigError("vLLM stream_include_usage must be a boolean")
+        self._rendered_chat_tokenizer = config.get("rendered_chat_tokenizer", False)
+        if type(self._rendered_chat_tokenizer) is not bool:
+            raise ConfigError("vLLM rendered_chat_tokenizer must be a boolean")
         template_defaults = config.get("chat_template_kwargs")
         if template_defaults is not None and not isinstance(template_defaults, Mapping):
             raise ConfigError("vLLM chat_template_kwargs must be a mapping")
@@ -570,6 +578,59 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             model_name,
         )
         return 4096
+
+    async def count_rendered_chat_tokens(
+        self,
+        messages: list[Message],
+        model: str | None = None,
+        *,
+        tools: list[Tool] | None = None,
+        response_format: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+    ) -> RenderedChatTokenCount | None:
+        """Count a chat prompt with the serving template and current model window.
+
+        A request with an effort override uses local estimates. The server's
+        generation endpoint may transform the effort before rendering, and
+        /tokenize does not accept that control.
+        """
+        if not self._rendered_chat_tokenizer or reasoning_effort is not None:
+            return None
+
+        model_name = model or self.default_model
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": [self._build_message_payload(message, model_name) for message in messages],
+            "return_token_strs": False,
+        }
+        if self._chat_template_defaults:
+            payload["chat_template_kwargs"] = dict(self._chat_template_defaults)
+        if tools:
+            payload["tools"] = [{"type": "function", "function": tool.model_dump()} for tool in tools]
+        if response_format is not None:
+            payload["response_format"] = response_format
+
+        base = urlsplit(self._direct_base_url())
+        path = base.path.rstrip("/").removesuffix("/v1") + "/tokenize"
+        endpoint = urlunsplit(base._replace(path=path, fragment=""))
+        try:
+            response = await self._get_http().post(endpoint, json=payload, follow_redirects=False)
+        except httpx.RequestError:
+            raise ProviderError(self.get_name(), "Could not reach the vLLM chat tokenizer", model_name=model_name) from None
+        if response.status_code in (404, 405, 501):
+            return None
+        if not response.is_success:
+            raise ProviderError(self.get_name(), f"vLLM chat tokenizer returned HTTP {response.status_code}",
+                                model_name=model_name)
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            count, window = body.get("count"), body.get("max_model_len")
+            if type(count) is int and count >= 0 and type(window) is int and window > 0:
+                return RenderedChatTokenCount(input_tokens=count, context_window=window)
+        raise ProviderError(self.get_name(), "Invalid vLLM chat tokenizer counts", model_name=model_name)
 
     # ------------------------------------------------------------------
     # Supported parameters

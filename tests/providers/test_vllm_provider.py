@@ -60,6 +60,68 @@ from llmcore.routing.reservations import DestinationChanged, GuardedAttempt, Spe
 VLLM_BASE_URL = "http://localhost:8000/v1"
 
 
+@pytest.mark.asyncio
+async def test_rendered_tokenizer_uses_chat_template_and_proxy_prefix():
+    import httpx
+
+    sent = []
+    provider = VLLMProvider({
+        "base_url": "https://fixture.test/deployment/v1",
+        "api_key": "fixture-token",
+        "default_model": "qwen",
+        "rendered_chat_tokenizer": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    })
+
+    def respond(request):
+        sent.append((request.url.path, request.headers.get("authorization"), json.loads(request.content)))
+        return httpx.Response(200, json={"count": 36, "max_model_len": 32768, "tokens": [1, 2]})
+
+    messages = [Message(role=LLMCoreRole.USER, content="Inspect the fixture")]
+    tool = Tool(name="read_file", description="Read the fixture", parameters={})
+    output = {"type": "json_object"}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond),
+                                 headers={"Authorization": "Bearer fixture-token"}) as client:
+        provider._http = client
+        assert await provider.count_rendered_chat_tokens(messages, reasoning_effort="high") is None
+        assert sent == []
+        measured = await provider.count_rendered_chat_tokens(messages, tools=[tool], response_format=output)
+    assert (measured.input_tokens, measured.context_window) == (36, 32768)
+    assert sent == [("/deployment/tokenize", "Bearer fixture-token", {
+        "model": "qwen", "messages": [{"role": "user", "content": "Inspect the fixture"}],
+        "return_token_strs": False, "chat_template_kwargs": {"enable_thinking": False},
+        "tools": [{"type": "function", "function": tool.model_dump()}], "response_format": output,
+    })]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("enabled", "status", "body", "error"), [
+    (False, 200, {}, None),
+    (True, 404, {}, None),
+    (True, 307, {}, "HTTP 307"),
+    (True, 200, {"count": True, "max_model_len": 100}, "Invalid vLLM chat tokenizer counts"),
+])
+async def test_rendered_tokenizer_fallback_and_bad_results(enabled, status, body, error):
+    import httpx
+
+    sent = []
+    provider = VLLMProvider({"base_url": VLLM_BASE_URL, "rendered_chat_tokenizer": enabled})
+
+    def respond(request):
+        sent.append(str(request.url))
+        return httpx.Response(status, headers={"Location": "https://unrelated.test"}, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True) as client:
+        provider._http = client
+        messages = [Message(role=LLMCoreRole.USER, content="fixture")]
+        if error:
+            with pytest.raises(ProviderError, match=error):
+                await provider.count_rendered_chat_tokens(messages)
+        else:
+            assert await provider.count_rendered_chat_tokens(messages) is None
+    assert sent == (["http://localhost:8000/tokenize"] if enabled else [])
+
+
 @pytest.fixture
 def minimal_config() -> dict[str, Any]:
     """The smallest config that should construct a VLLMProvider."""

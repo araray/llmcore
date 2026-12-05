@@ -35,6 +35,7 @@ References:
 
 from .budgeting import (
     ContextBudget,
+    RenderedChatTokenCount,
     build_context_budget,
     estimate_tool_schema_tokens,
     should_compress_prompt,
@@ -88,6 +89,7 @@ __all__ = [
     "ContextRetryRefused",
     "ContextSource",
     "ContextSynthesizer",
+    "RenderedChatTokenCount",
     "EstimateCounter",
     "HistoryHandoff",
     "ImageLimitRejection",
