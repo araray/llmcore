@@ -366,6 +366,7 @@ class ResearchClient:
         events = await asyncio.to_thread(self.ledger.events, job_id)
         snapshot_ids = self._admitted_sources(events)
         sources: list[dict] = []
+        leads: dict[str, dict] = {}
         claims: list[dict] = []
         failures: list[dict] = []
         disclosures: list[dict] = []
@@ -387,6 +388,13 @@ class ResearchClient:
                         "tier": snapshot.tier,
                     }
                 )
+            elif event.kind == "search.result" and payload["status"] == "succeeded":
+                outcome = payload["outcome"]
+                for hit in outcome["hits"]:
+                    leads.setdefault(
+                        hit["url"],
+                        {**hit, "provider": outcome["provider"], "provenance": "search_lead"},
+                    )
             elif event.kind == "claim.checked":
                 draft = ClaimDraft.from_dict(payload["draft"])
                 entity = EntityBinding.from_dict(payload["entity"]) if payload["entity"] else None
@@ -426,6 +434,7 @@ class ResearchClient:
             "job_status": state,
             "report_status": "draft",
             "sources": sources,
+            "leads": list(leads.values()),
             "claims": claims,
             "failures": failures,
             "disclosures": disclosures,

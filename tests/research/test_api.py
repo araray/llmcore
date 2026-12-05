@@ -81,6 +81,9 @@ async def test_job_routes_search_and_reopens_verified_citation(tmp_path):
     disclosure = next(event.payload for event in events if event.kind == "disclosure.recorded")
     assert disclosure["origin"] == "http://discovery.example"
     result = next(event.payload["outcome"] for event in events if event.kind == "fetch.result")
+    leads = (await client.report(job))["leads"]
+    assert [lead["url"] for lead in leads] == [SITE + "/guide", SITE + "/guide2"]
+    assert {lead["provenance"] for lead in leads} == {"search_lead"}
 
     reopened = ResearchClient.from_config(tmp_path, _config(), transport=ResearchSite())
     assert await reopened.run(job) == "completed"
