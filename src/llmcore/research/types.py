@@ -55,3 +55,7 @@ class PassageAnchor:
     prefix: str
     suffix: str
     quote_sha256: str
+
+    @classmethod
+    def from_dict(cls, value: dict) -> "PassageAnchor":
+        return cls(**{**value, "byte_spans": tuple(tuple(span) for span in value["byte_spans"])})
