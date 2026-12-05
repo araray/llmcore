@@ -101,6 +101,60 @@ async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("advertised", "modality", "sends_media"), [
+    (["text"], "image", False), (["text", "image"], "image", True), (None, "image", True),
+    (["text", "image"], "audio", False),
+])
+async def test_vllm_honors_advertised_input_modalities(monkeypatch, advertised, modality, sends_media):
+    paths = []
+    image = "data:image/png;base64,YQ=="
+
+    async def peer(reader, writer):
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            method, path, _ = head.splitlines()[0].split(b" ")
+            paths.append((method, path))
+            if method == b"GET":
+                entry = {"id": VLLM_MODEL}
+                if advertised is not None:
+                    entry["architecture"] = {"input_modalities": advertised}
+                payload = {"data": [entry]}
+            else:
+                headers = dict(line.lower().split(b":", 1) for line in head.splitlines()[1:] if b":" in line)
+                request = json.loads(await reader.readexactly(int(headers[b"content-length"])))
+                assert request["messages"][-1]["content"][-1]["image_url"]["url"] == image
+                payload = {"id": "vision-fixture", "model": VLLM_MODEL, "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "seen"}, "finish_reason": "stop"},
+                ]}
+            writer.write(_response(b"200 OK", json.dumps(payload).encode()))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    async with server:
+        provider = _provider(server, monkeypatch, "vllm")
+        try:
+            metadata = {"inline_images": [image]} if modality == "image" else {
+                "content_parts": [{"type": "input_audio", "input_audio": {"format": "wav", "data": "YQ=="}}],
+            }
+            context = [Message(role="user", content="Inspect", metadata=metadata)]
+            if sends_media:
+                result = await provider.chat_completion(context)
+                assert result["id"] == "vision-fixture"
+                assert paths == [(b"GET", b"/v1/models"), (b"POST", b"/v1/chat/completions")]
+            else:
+                for _ in range(2):
+                    with pytest.raises(ProviderError, match=f"does not accept {modality} input") as caught:
+                        await provider.chat_completion(context)
+                    assert caught.value.retryable is False
+                assert paths == [(b"GET", b"/v1/models")]
+        finally:
+            await provider.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", MODELS)
 async def test_passive_capture_retains_exact_bytes_and_separates_an_sdk_retry(monkeypatch, name):
     requests = []

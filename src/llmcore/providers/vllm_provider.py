@@ -351,6 +351,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     raw_fallback,
                 )
         self._vllm_model_cache = {}
+        self._input_modalities: dict[str, frozenset[str] | None] = {}
         #: Whether default_model came from config; if not, discovery picks
         #: the server's own model.
         self._default_model_configured = bool(config.get("default_model"))
@@ -424,6 +425,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             ) from e
 
         results: list[ModelDetails] = []
+        input_modalities = {}
         model_entries = data.get("data", []) if isinstance(data, dict) else []
         for entry in model_entries:
             if not isinstance(entry, dict):
@@ -447,6 +449,14 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
 
             if ctx is not None:
                 self._vllm_model_cache[mid] = ctx
+            architecture = entry.get("architecture")
+            advertised = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+            modalities = (
+                frozenset(advertised)
+                if isinstance(advertised, list) and advertised and all(isinstance(item, str) for item in advertised)
+                else None
+            )
+            input_modalities[mid] = modalities
 
             results.append(
                 ModelDetails(
@@ -455,7 +465,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     context_length=ctx,
                     supports_streaming=True,
                     supports_tools=self._heuristic_supports_tools(mid),
-                    supports_vision=self._heuristic_supports_vision(mid),
+                    supports_vision=self._heuristic_supports_vision(mid) if modalities is None else "image" in modalities,
                     model_type="chat",
                     metadata={
                         "owned_by": entry.get("owned_by"),
@@ -466,6 +476,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     },
                 )
             )
+        self._input_modalities = input_modalities
         if results and not getattr(self, "_default_model_configured", True):
             self.default_model = results[0].id
         return results
@@ -715,6 +726,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             ContextLengthError: When vLLM reports the request exceeds
                 ``max_model_len`` (mapping inherited from parent).
         """
+        await self._check_input_modalities(context, model or self.default_model)
         if guarded_attempt is not None:
             from functools import partial
 
@@ -746,6 +758,35 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             tool_choice=tool_choice,
             **kwargs,
         )
+
+    async def _check_input_modalities(self, context: ContextPayload, model: str) -> None:
+        required = set()
+        for message in context:
+            metadata = message.metadata or {}
+            if "content_parts" in metadata:
+                parts = metadata["content_parts"]
+                if isinstance(parts, list):
+                    kinds = {part["type"] for part in parts
+                             if isinstance(part, dict) and isinstance(part.get("type"), str)}
+                    required.update(modality for kind, modality in (("image_url", "image"), ("input_audio", "audio"))
+                                    if kind in kinds)
+            else:
+                if metadata.get("inline_images"):
+                    required.add("image")
+                if metadata.get("inline_audio"):
+                    required.add("audio")
+        if not required:
+            return
+        if model not in self._input_modalities:
+            try:
+                await self.get_models_details()
+            except ProviderError:
+                return  # Older compatible peers may omit capability discovery.
+        if (modalities := self._input_modalities.get(model)) is not None and (missing := required - modalities):
+            raise ProviderError(
+                self.get_name(), f"The selected model does not accept {', '.join(sorted(missing))} input",
+                model_name=model, retryable=False,
+            )
 
     @staticmethod
     def _translate_guided(kwargs: dict[str, Any], extra_body: dict[str, Any]) -> None:
