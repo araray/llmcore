@@ -474,7 +474,8 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
     assert len({event.attempt_id for event in observations}) == 2
     assert [(e.ordinal, e.phase, e.configured_instance) for e in observations] == [
         (1, "resolved", "fake"), (1, "adapter_entered", "fake"), (1, "finished", "fake"),
-        (2, "resolved", "backup"), (2, "adapter_entered", "backup"), (2, "finished", "backup"),
+        (2, "resolved", "backup"), (2, "adapter_entered", "backup"),
+        (2, "schedule_releasing", "backup"), (2, "finished", "backup"),
     ]
     prepared = [event.messages for event in observations if event.phase == "adapter_entered"]
     assert prepared[0] - prepared[1] == 2
@@ -757,6 +758,26 @@ async def test_buffered_provider_usage_is_saved_without_overwriting_context_esti
     assert usage.completion_tokens == metadata["completion_tokens"] == len(_FAKE_REPLY.split())
     assert usage.provider_usage == metadata[PROVIDER_USAGE_METADATA]
     assert usage.provider_usage is not metadata[PROVIDER_USAGE_METADATA]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reasons", "expected"), [
+    (("length",), "length"), (("stop",), "stop"), ((None,), None),
+    (("provider-specific",), None), (("stop", "length"), None),
+])
+async def test_buffered_usage_reports_unambiguous_terminal_reason(fake_llm, monkeypatch, reasons, expected):
+    llm, fake = fake_llm
+
+    async def reply(**kwargs):
+        return {"content": "", "choices": [
+            {"message": {"role": "assistant", "content": ""}, "finish_reason": reason}
+            for reason in reasons
+        ]}
+
+    monkeypatch.setattr(fake, "chat_completion", reply)
+    text, usage = await llm.chat_with_usage(message="inspect", save_session=False)
+    assert text == ""
+    assert usage.finish_reason == expected
 
 
 @pytest.mark.asyncio

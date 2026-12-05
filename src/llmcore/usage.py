@@ -171,7 +171,8 @@ class ChatUsage:
         destination_revision: Opaque revision verified at the native guarded send boundary.
         provider_usage: Call-local normalized wire usage, independent of local context counts.
         openrouter_spend: Verified OpenRouter generation fingerprint and ledger charge.
-        finish_reason: Verified terminal reason for a managed OpenRouter text reply, when available.
+        finish_reason: Terminal stop or length reason from a single buffered choice or a verified
+            managed OpenRouter text reply, when available.
     """
 
     prompt_tokens: int | None = None

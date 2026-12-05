@@ -3296,6 +3296,12 @@ class LLMCore:
                     details, reported_model=reported, configured_instance=receipt.configured_instance,
                     assistant_message_id=receipt.assistant_message_id, adapter_provider=receipt.adapter_provider,
                 )
+            if not stream and openrouter_quote is None and isinstance(raw, dict):
+                choices = raw.get("choices")
+                if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+                    finish = choices[0].get("finish_reason")
+                    if finish in ("stop", "length"):
+                        usage = replace(usage, finish_reason=finish)
             if receipt.provider_usage is not None:
                 usage = replace(usage, provider_usage=dict(receipt.provider_usage))
             if requested_results:
