@@ -607,6 +607,30 @@ class TestGetSupportedParameters:
 
 class TestChatCompletionRepackaging:
     @pytest.mark.asyncio
+    async def test_tokenizer_counts_the_rendered_chat_and_tools(self, provider_no_init, monkeypatch):
+        import httpx
+
+        response = httpx.Response(200, json={"count": 174, "max_model_len": 16384, "tokens": []})
+        client = MagicMock(post=AsyncMock(return_value=response))
+        monkeypatch.setattr(provider_no_init, "_get_http", lambda: client)
+        messages = [Message(role=LLMCoreRole.USER, content="Decide the release gate.")]
+        tool = Tool(name="read", description="Read evidence", parameters={"type": "object"})
+
+        count = await provider_no_init.count_rendered_chat_tokens(
+            messages, "qwen", tools=[tool], chat_template_kwargs={"enable_thinking": False},
+        )
+
+        assert (count.input_tokens, count.context_window) == (174, 16384)
+        client.post.assert_awaited_once_with(
+            "http://localhost:8000/tokenize", json={"model": "qwen", "messages": [
+                {"role": "user", "content": "Decide the release gate."},
+            ], "tools": [{"type": "function", "function": tool.model_dump()}],
+                "chat_template_kwargs": {"enable_thinking": False}},
+        )
+        client.post.return_value = httpx.Response(404)
+        assert await provider_no_init.count_rendered_chat_tokens(messages, "qwen") is None
+
+    @pytest.mark.asyncio
     async def test_vllm_keys_moved_to_extra_body(self, provider_no_init):
         """vLLM-specific kwargs should land inside extra_body, not at top level."""
         parent_mock = AsyncMock(return_value={"choices": []})

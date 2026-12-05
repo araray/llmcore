@@ -31,13 +31,9 @@ and overrides only what differs:
   Removes OpenAI-only params (``service_tier``, ``prompt_cache_key``,
   ``web_search_options``, ``verbosity``, ``prediction``) that vLLM
   ignores or rejects.
-- **Tokenisation**: vLLM serves arbitrary models whose tokenisers are
-  not ``tiktoken``-compatible. :meth:`count_tokens` and
-  :meth:`count_message_tokens` fall back to character-based
-  approximation, consistent with how :class:`OllamaProvider` behaves
-  when no tokenizer is available. This is advisory (used for context
-  budgeting, not billing); exact counts via vLLM's ``/tokenize``
-  endpoint are deferred to a later PR.
+- **Tokenisation**: local counters are advisory. Call
+  :meth:`count_rendered_chat_tokens` to request the configured server's
+  tokenizer count for a specific chat payload, including its tool schemas.
 - **chat_completion**: inherited from :class:`OpenAIProvider`, with a
   lightweight override that repackages vLLM-specific kwargs into
   ``extra_body`` so they bypass the parent's kwarg whitelist and reach
@@ -75,6 +71,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -97,6 +94,14 @@ logger = logging.getLogger(__name__)
 #: config. Chosen as a small, broadly-available instruct model; users
 #: almost always override.
 DEFAULT_VLLM_MODEL = "meta-llama/Llama-3.1-8B-Instruct"
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedChatTokens:
+    """Token count and window reported by the chat template's server."""
+
+    input_tokens: int
+    context_window: int
 
 #: Set of kwargs that, when passed to :meth:`chat_completion`, should
 #: be moved from top-level ``**kwargs`` into ``extra_body`` so the
@@ -550,6 +555,46 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             model_name,
         )
         return 4096
+
+    async def count_rendered_chat_tokens(
+        self, context: ContextPayload, model: str | None = None, *, tools: list[Tool] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None, reasoning_effort: str | None = None,
+    ) -> RenderedChatTokens | None:
+        """Measure chat input on the same endpoint without invoking inference.
+
+        A server without the tokenizer endpoint returns ``None``. Callers
+        choose whether to use it because it sends the supplied context to
+        the configured server. Existing local counters remain offline.
+        """
+        model_name = model or self.default_model
+        body = {
+            "model": model_name,
+            "messages": [self._build_message_payload(message, model_name) for message in context],
+        }
+        if tools:
+            body["tools"] = [{"type": "function", "function": tool.model_dump()} for tool in tools]
+        if chat_template_kwargs is not None:
+            body["chat_template_kwargs"] = chat_template_kwargs
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = reasoning_effort
+        # vLLM exposes this endpoint at the serving root, outside /v1.
+        url = self.base_url.rstrip("/").removesuffix("/v1") + "/tokenize"
+        try:
+            response = await self._get_http().post(url, json=body)
+        except httpx.HTTPError as exc:
+            raise ProviderError(self.get_name(), "vLLM chat tokenizer request failed", model_name=model_name) from exc
+        if response.status_code in {404, 405, 501}:
+            return None
+        if response.is_error:
+            self._raise_http_error(response, model_name)
+        try:
+            result = response.json()
+            count, window = result["count"], result["max_model_len"]
+            if type(count) is not int or count < 0 or type(window) is not int or window < 1:
+                raise ValueError("Invalid tokenizer count or context window")
+        except (KeyError, TypeError, ValueError):
+            raise ProviderError(self.get_name(), "Invalid vLLM chat tokenizer response", model_name=model_name) from None
+        return RenderedChatTokens(count, window)
 
     # ------------------------------------------------------------------
     # Supported parameters
