@@ -1198,6 +1198,11 @@ max_retries = 2
   # cache_salt, priority, media_io_kwargs, documents, vllm_xargs,
   # repetition_detection, return_token_ids.
 
+  # Request the provider's terminal usage chunk on streaming requests.
+  # Set false for compatible servers without this feature. An explicit
+  # per-request stream_options value takes precedence.
+  stream_include_usage = true
+
   # Request timeout in seconds.  Local cold-starts and large models can
   # be slow; 240s covers most practical cases.
   timeout = 240

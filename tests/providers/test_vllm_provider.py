@@ -680,6 +680,30 @@ class TestGetSupportedParameters:
 
 class TestChatCompletionRepackaging:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stream", "configured", "options", "expected"),
+        [
+            (True, None, None, {"include_usage": True}),
+            (True, False, None, None),
+            (True, True, {"include_usage": False}, {"include_usage": False}),
+            (True, False, {"include_usage": True}, {"include_usage": True}),
+            (False, True, None, None),
+        ],
+    )
+    async def test_stream_usage_request_overrides(self, stream, configured, options, expected):
+        config = {"base_url": VLLM_BASE_URL}
+        if configured is not None:
+            config["stream_include_usage"] = configured
+        provider = VLLMProvider(config)
+        explicit = {"stream_options": options} if options is not None else {}
+        parent = AsyncMock()
+        with patch("llmcore.providers.vllm_provider.OpenAIProvider.chat_completion", parent):
+            await provider.chat_completion(
+                [Message(role=LLMCoreRole.USER, content="hi")], stream=stream, **explicit,
+            )
+        assert parent.await_args.kwargs.get("stream_options") == expected
+
+    @pytest.mark.asyncio
     async def test_vllm_keys_moved_to_extra_body(self, provider_no_init):
         """vLLM-specific kwargs should land inside extra_body, not at top level."""
         parent_mock = AsyncMock(return_value={"choices": []})

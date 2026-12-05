@@ -244,6 +244,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     #: consulted by :meth:`get_max_context_length`. Process-local;
     #: stale if the vLLM server is restarted with a different model.
     _vllm_model_cache: dict[str, int]
+    _stream_include_usage = True
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         """Initialise the vLLM provider.
@@ -268,6 +269,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     ``fallback_context_length``: Hard cap on context
                         length used when ``max_model_len`` is not yet
                         discovered.
+                    ``stream_include_usage``: Request the final token
+                        usage chunk on streaming calls (default true).
 
             log_raw_payloads: If True, request/response payloads are
                 logged at DEBUG level (inherited from
@@ -287,6 +290,10 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                 "'http://localhost:8000/v1'). There is no default because "
                 "vLLM is self-hosted."
             )
+
+        self._stream_include_usage = config.get("stream_include_usage", True)
+        if type(self._stream_include_usage) is not bool:
+            raise ConfigError("vLLM stream_include_usage must be a boolean")
 
         if httpx is None:
             raise ImportError("Install llmcore[vllm] to use the vllm HTTP transport.")
@@ -738,6 +745,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             if stream or not self.supports_guarded_buffered_chat:
                 raise SpendError("A guarded vLLM request requires buffered Chat Completions over HTTP")
             kwargs["_buffered_dispatch"] = partial(self._guarded_buffered_completion, guarded_attempt)
+
+        if stream and self._stream_include_usage:
+            kwargs.setdefault("stream_options", {"include_usage": True})
 
         # Pop vLLM-specific keys from kwargs and merge into extra_body.
         # The parent's whitelist check will then see only
