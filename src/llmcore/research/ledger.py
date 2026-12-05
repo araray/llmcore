@@ -1,0 +1,357 @@
+"""Durable leasing and event history for free research operations."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import time
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+from .errors import ResearchError, ResearchIntegrityError
+from .policy import FetchPolicy
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS job (
+    id TEXT PRIMARY KEY,
+    spec TEXT NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task (
+    job_id TEXT NOT NULL REFERENCES job(id),
+    ordinal INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    input TEXT NOT NULL,
+    status TEXT NOT NULL,
+    worker TEXT,
+    token TEXT,
+    expires_at REAL,
+    outcome TEXT,
+    PRIMARY KEY (job_id, ordinal)
+);
+CREATE TABLE IF NOT EXISTS event (
+    job_id TEXT NOT NULL REFERENCES job(id),
+    sequence INTEGER NOT NULL,
+    recorded_at REAL NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    previous_digest TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY (job_id, sequence)
+);
+CREATE INDEX IF NOT EXISTS task_pending ON task(job_id, status, ordinal);
+"""
+_GENESIS = "0" * 64
+_ACTIVE_STATES = {"running", "paused"}
+
+JobStatus = Literal["running", "paused", "completed", "failed", "cancelled"]
+
+
+class JobStateError(ResearchError):
+    """The job or lease cannot make the requested transition."""
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSpec:
+    kind: Literal["fetch", "search"]
+    input: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in {"fetch", "search"} or not self.input.strip():
+            raise ValueError("A research task needs an allowed kind and a nonempty input")
+
+
+@dataclass(frozen=True, slots=True)
+class TaskLease:
+    job_id: str
+    ordinal: int
+    task: TaskSpec
+    worker: str
+    token: str
+    expires_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerEvent:
+    job_id: str
+    sequence: int
+    recorded_at: float
+    kind: str
+    payload: dict
+    previous_digest: str
+    digest: str
+
+
+def _json(value: object) -> str:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+
+
+def _digest(job_id: str, seq: int, at: float, kind: str, payload: str, previous: str) -> str:
+    return hashlib.sha256(_json([job_id, seq, at, kind, payload, previous]).encode()).hexdigest()
+
+
+class ResearchLedger:
+    """Commit each state change and its receipt in the same SQLite transaction."""
+
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        lease_s: float = 120.0,
+        sqlite_timeout_s: float = 5.0,
+        clock: Callable[[], float] = time.time,
+    ):
+        if any(not math.isfinite(value) or value <= 0 for value in (lease_s, sqlite_timeout_s)):
+            raise ValueError("Lease and SQLite timeouts must be positive and finite")
+        self.lease_s = lease_s
+        self._clock = clock
+        self._timeout = sqlite_timeout_s
+        directory = Path(directory)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = directory / "research-jobs.sqlite3"
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        with closing(self._connect()) as db:
+            db.execute("PRAGMA journal_mode=WAL").fetchone()
+            db.executescript(_SCHEMA)
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=self._timeout)
+        db.execute("PRAGMA foreign_keys=ON")
+        db.row_factory = sqlite3.Row
+        return db
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def create(self, tasks: tuple[TaskSpec, ...], *, policy: FetchPolicy) -> str:
+        if not tasks:
+            raise ValueError("Supply at least one research task")
+        job_id = uuid4().hex
+        bound = asdict(policy)
+        with self._write() as db:
+            db.execute("INSERT INTO job VALUES (?, ?, 'running')", (job_id, _json(bound)))
+            self._append(db, job_id, "job.created", {"tasks": len(tasks)})
+            self._append(db, job_id, "policy.bound", {"policy": bound})
+            db.executemany(
+                "INSERT INTO task(job_id, ordinal, kind, input, status) VALUES (?, ?, ?, ?, 'pending')",
+                ((job_id, index, task.kind, task.input) for index, task in enumerate(tasks)),
+            )
+        return job_id
+
+    def status(self, job_id: str) -> JobStatus:
+        with closing(self._connect()) as db:
+            return self._job(db, job_id)["status"]
+
+    def policy(self, job_id: str) -> FetchPolicy:
+        with closing(self._connect()) as db:
+            return FetchPolicy(**json.loads(self._job(db, job_id)["spec"]))
+
+    def claim(self, job_id: str, worker: str) -> TaskLease | None:
+        if not worker.strip():
+            raise ValueError("Supply a nonempty worker identity")
+        with self._write() as db:
+            if self._job(db, job_id)["status"] != "running":
+                return None
+            now = float(self._clock())
+            row = db.execute(
+                "SELECT * FROM task WHERE job_id = ? AND "
+                "(status = 'pending' OR (status IN ('leased', 'running') AND expires_at <= ?)) "
+                "ORDER BY ordinal LIMIT 1",
+                (job_id, now),
+            ).fetchone()
+            if row is None:
+                return None
+            ordinal, expires_at, token = row["ordinal"], now + self.lease_s, uuid4().hex
+            if row["status"] != "pending":
+                self._append(
+                    db, job_id, "task.lease_expired", {"ordinal": ordinal, "worker": row["worker"]}
+                )
+            db.execute(
+                "UPDATE task SET status='leased', worker=?, token=?, expires_at=? WHERE job_id=? AND ordinal=?",
+                (worker, token, expires_at, job_id, ordinal),
+            )
+            self._append(
+                db,
+                job_id,
+                "task.leased",
+                {"ordinal": ordinal, "worker": worker, "expires_at": expires_at},
+            )
+            return TaskLease(
+                job_id, ordinal, TaskSpec(row["kind"], row["input"]), worker, token, expires_at
+            )
+
+    def begin(self, lease: TaskLease) -> None:
+        """Record the free operation before dispatch, fencing stale lease holders."""
+        with self._write() as db:
+            if self._job(db, lease.job_id)["status"] != "running":
+                raise JobStateError("Job does not admit new attempts")
+            row = self._check_lease(db, lease)
+            if row["status"] != "leased":
+                raise JobStateError("Lease already started an attempt")
+            db.execute(
+                "UPDATE task SET status='running' WHERE job_id=? AND ordinal=?",
+                (lease.job_id, lease.ordinal),
+            )
+            self._append(
+                db,
+                lease.job_id,
+                f"{row['kind']}.attempted",
+                {
+                    "ordinal": lease.ordinal,
+                    "worker": lease.worker,
+                    "attempt_id": lease.token,
+                },
+            )
+
+    def heartbeat(self, lease: TaskLease) -> float:
+        with self._write() as db:
+            row = self._check_lease(db, lease)
+            expires_at = max(row["expires_at"], self._clock() + self.lease_s)
+            db.execute(
+                "UPDATE task SET expires_at=? WHERE job_id=? AND ordinal=?",
+                (expires_at, lease.job_id, lease.ordinal),
+            )
+            return expires_at
+
+    def finish(self, lease: TaskLease, result: dict, *, success: bool = True) -> None:
+        with self._write() as db:
+            row = self._check_lease(db, lease)
+            if row["status"] != "running":
+                raise JobStateError("Lease has no active attempt")
+            status = "succeeded" if success else "failed"
+            db.execute(
+                "UPDATE task SET status=?, outcome=?, expires_at=NULL WHERE job_id=? AND ordinal=?",
+                (status, _json(result), lease.job_id, lease.ordinal),
+            )
+            self._append(
+                db,
+                lease.job_id,
+                f"{row['kind']}.result",
+                {
+                    "ordinal": lease.ordinal,
+                    "attempt_id": lease.token,
+                    "status": status,
+                    "outcome": result,
+                },
+            )
+            self._settle(db, lease.job_id)
+
+    def pause(self, job_id: str) -> None:
+        with self._write() as db:
+            status = self._job(db, job_id)["status"]
+            if status == "running":
+                self._set_status(db, job_id, "paused")
+            elif status != "paused":
+                raise JobStateError("Only an active job can be paused")
+
+    def resume(self, job_id: str) -> None:
+        with self._write() as db:
+            status = self._job(db, job_id)["status"]
+            if status == "paused":
+                self._set_status(db, job_id, "running")
+                self._settle(db, job_id)
+            elif status != "running":
+                raise JobStateError("Only an active job can be resumed")
+
+    def cancel(self, job_id: str) -> None:
+        with self._write() as db:
+            status = self._job(db, job_id)["status"]
+            if status in _ACTIVE_STATES:
+                db.execute(
+                    "UPDATE task SET status='cancelled', expires_at=NULL "
+                    "WHERE job_id=? AND status IN ('pending', 'leased', 'running')",
+                    (job_id,),
+                )
+                self._set_status(db, job_id, "cancelled")
+            elif status != "cancelled":
+                raise JobStateError("Only an active job can be cancelled")
+
+    def events(self, job_id: str, *, after: int = 0) -> tuple[LedgerEvent, ...]:
+        with closing(self._connect()) as db:
+            self._job(db, job_id)
+            rows = db.execute(
+                "SELECT * FROM event WHERE job_id=? ORDER BY sequence", (job_id,)
+            ).fetchall()
+        chain: list[LedgerEvent] = []
+        previous = _GENESIS
+        if not rows:
+            raise ResearchIntegrityError("Research ledger has no genesis event")
+        for seq, row in enumerate(rows, start=1):
+            at, kind, payload = row["recorded_at"], row["kind"], row["payload"]
+            digest = _digest(job_id, seq, at, kind, payload, previous)
+            if (row["sequence"], row["previous_digest"], row["digest"]) != (seq, previous, digest):
+                raise ResearchIntegrityError(f"Research event {seq} failed its chain check")
+            if seq > after:
+                chain.append(
+                    LedgerEvent(job_id, seq, at, kind, json.loads(payload), previous, digest)
+                )
+            previous = digest
+        return tuple(chain)
+
+    @staticmethod
+    def _job(db: sqlite3.Connection, job_id: str) -> sqlite3.Row:
+        row = db.execute("SELECT * FROM job WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            raise JobStateError("Research job does not exist")
+        return row
+
+    def _check_lease(self, db: sqlite3.Connection, lease: TaskLease) -> sqlite3.Row:
+        row = db.execute(
+            "SELECT * FROM task WHERE job_id=? AND ordinal=?",
+            (lease.job_id, lease.ordinal),
+        ).fetchone()
+        if (
+            row is None
+            or row["status"] not in {"leased", "running"}
+            or row["token"] != lease.token
+            or row["worker"] != lease.worker
+            or row["expires_at"] <= self._clock()
+        ):
+            raise JobStateError("Research lease is missing, expired, or no longer owned")
+        return row
+
+    def _settle(self, db: sqlite3.Connection, job_id: str) -> None:
+        if self._job(db, job_id)["status"] != "running":
+            return
+        states = {
+            row[0]
+            for row in db.execute("SELECT DISTINCT status FROM task WHERE job_id=?", (job_id,))
+        }
+        if states <= {"succeeded", "failed"}:
+            self._set_status(db, job_id, "failed" if "failed" in states else "completed")
+
+    def _set_status(self, db: sqlite3.Connection, job_id: str, status: JobStatus) -> None:
+        db.execute("UPDATE job SET status=? WHERE id=?", (status, job_id))
+        self._append(db, job_id, f"job.{status}", {})
+
+    def _append(self, db: sqlite3.Connection, job_id: str, kind: str, payload: dict) -> None:
+        tail = db.execute(
+            "SELECT sequence, digest FROM event WHERE job_id=? ORDER BY sequence DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        seq, previous = (
+            (tail["sequence"] + 1, tail["digest"]) if tail is not None else (1, _GENESIS)
+        )
+        at, serialized = float(self._clock()), _json(payload)
+        digest = _digest(job_id, seq, at, kind, serialized, previous)
+        db.execute(
+            "INSERT INTO event VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (job_id, seq, at, kind, serialized, previous, digest),
+        )
