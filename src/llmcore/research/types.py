@@ -1,0 +1,57 @@
+"""Provenance and request records shared by research components."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal
+
+
+@dataclass(frozen=True, slots=True)
+class FetchRequest:
+    url: str
+    max_bytes: int | None = None
+    deadline_s: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    snapshot_id: str
+    requested_url: str
+    final_url: str
+    redirect_chain: tuple[str, ...]
+    status: int
+    fetched_at: datetime
+    content_type: str
+    declared_charset: str | None
+    etag: str | None
+    last_modified: str | None
+    body_sha256: str
+    body_len: int
+    truncated: bool
+    tier: Literal["T1_host_bytes", "T2_provider_mediated", "T3_model_reported"]
+    fetcher_id: str
+    robots: Literal["allowed", "no_robots", "override"]
+    retention: Literal["durable", "ephemeral"]
+
+
+@dataclass(frozen=True, slots=True)
+class Extraction:
+    extraction_id: str
+    snapshot_id: str
+    extractor: str
+    extractor_version: str
+    text_sha256: str
+    text_len: int
+    byte_mapping: Literal["utf8_identity", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class PassageAnchor:
+    snapshot_id: str
+    extraction_id: str
+    text_start: int
+    text_end: int
+    byte_spans: tuple[tuple[int, int], ...]
+    exact: str
+    prefix: str
+    suffix: str
+    quote_sha256: str
