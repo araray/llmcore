@@ -74,7 +74,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
 try:
@@ -245,6 +245,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     #: stale if the vLLM server is restarted with a different model.
     _vllm_model_cache: dict[str, int]
     _stream_include_usage = True
+    _chat_template_defaults: Mapping[str, Any] | None = None
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         """Initialise the vLLM provider.
@@ -271,6 +272,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                         discovered.
                     ``stream_include_usage``: Request the final token
                         usage chunk on streaming calls (default true).
+                    ``chat_template_kwargs``: Default template variables
+                        for this provider instance. Request variables take
+                        precedence for matching keys.
 
             log_raw_payloads: If True, request/response payloads are
                 logged at DEBUG level (inherited from
@@ -294,6 +298,10 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         self._stream_include_usage = config.get("stream_include_usage", True)
         if type(self._stream_include_usage) is not bool:
             raise ConfigError("vLLM stream_include_usage must be a boolean")
+        template_defaults = config.get("chat_template_kwargs")
+        if template_defaults is not None and not isinstance(template_defaults, Mapping):
+            raise ConfigError("vLLM chat_template_kwargs must be a mapping")
+        self._chat_template_defaults = dict(template_defaults) if template_defaults else None
 
         if httpx is None:
             raise ImportError("Install llmcore[vllm] to use the vllm HTTP transport.")
@@ -761,6 +769,11 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         for key in list(kwargs.keys()):
             if key in _VLLM_EXTRA_BODY_KEYS:
                 extra_body[key] = kwargs.pop(key)
+
+        if self._chat_template_defaults:
+            overrides = extra_body.get("chat_template_kwargs", {})
+            if isinstance(overrides, Mapping):
+                extra_body["chat_template_kwargs"] = {**self._chat_template_defaults, **overrides}
 
         if extra_body:
             kwargs["extra_body"] = extra_body

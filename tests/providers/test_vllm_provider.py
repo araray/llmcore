@@ -680,6 +680,27 @@ class TestGetSupportedParameters:
 
 class TestChatCompletionRepackaging:
     @pytest.mark.asyncio
+    async def test_instance_template_defaults_are_overridden_per_request(self):
+        provider = VLLMProvider({
+            "base_url": VLLM_BASE_URL,
+            "chat_template_kwargs": {"enable_thinking": False, "clear_thinking": True},
+        })
+        messages = [Message(role=LLMCoreRole.USER, content="hi")]
+        parent = AsyncMock()
+        with patch("llmcore.providers.vllm_provider.OpenAIProvider.chat_completion", parent):
+            await provider.chat_completion(messages, chat_template_kwargs={"enable_thinking": True})
+            await provider.chat_completion(messages, extra_body={"chat_template_kwargs": {"clear_thinking": False}})
+            await provider.chat_completion(messages, chat_template_kwargs=None)
+            await provider.chat_completion(messages)
+        observed = [call.kwargs["extra_body"]["chat_template_kwargs"] for call in parent.await_args_list]
+        assert observed == [
+            {"enable_thinking": True, "clear_thinking": True},
+            {"enable_thinking": False, "clear_thinking": False},
+            None,
+            {"enable_thinking": False, "clear_thinking": True},
+        ]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("stream", "configured", "options", "expected"),
         [

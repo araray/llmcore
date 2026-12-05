@@ -1203,6 +1203,11 @@ max_retries = 2
   # per-request stream_options value takes precedence.
   stream_include_usage = true
 
+  # Optional instance defaults for chat template variables. For example,
+  # set chat_template_kwargs = { enable_thinking = false } on a compatible
+  # Qwen instance. Request variables override matching keys. Guarded text
+  # calls reject custom template variables outside their admission contract.
+
   # Request timeout in seconds.  Local cold-starts and large models can
   # be slow; 240s covers most practical cases.
   timeout = 240
