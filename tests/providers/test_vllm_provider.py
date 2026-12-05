@@ -122,6 +122,35 @@ async def test_rendered_tokenizer_fallback_and_bad_results(enabled, status, body
     assert sent == (["http://localhost:8000/tokenize"] if enabled else [])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "tight_context", "expected"), [
+    (None, False, False), (None, True, True), ("auto", True, True),
+    (True, False, True), (False, True, False),
+])
+async def test_rendered_tokenizer_policy_for_tight_context(mode, tight_context, expected):
+    import httpx
+
+    config = {"base_url": VLLM_BASE_URL}
+    if mode is not None:
+        config["rendered_chat_tokenizer"] = mode
+    provider = VLLMProvider(config)
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, json={"count": 42, "max_model_len": 8192})
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            provider._http = client
+            messages = [Message(role=LLMCoreRole.USER, content="Fixture")]
+            measurement = await provider.count_rendered_chat_tokens(messages, near_limit=tight_context)
+    finally:
+        await provider.close()
+    assert paths == (["/tokenize"] if expected else [])
+    assert (measurement.input_tokens if measurement else None) == (42 if expected else None)
+
+
 @pytest.fixture
 def minimal_config() -> dict[str, Any]:
     """The smallest config that should construct a VLLMProvider."""

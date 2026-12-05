@@ -1212,10 +1212,10 @@ max_retries = 2
   # Qwen instance. Request variables override matching keys. Guarded text
   # calls reject custom template variables outside their admission contract.
 
-  # Opt in to rendered input counts when a caller requests a context
-  # measurement. The prepared messages also go to this vLLM instance's
-  # /tokenize endpoint. Otherwise the caller can use local estimates.
-  rendered_chat_tokenizer = false
+  # Use the serving tokenizer when a caller marks a tight context ("auto"),
+  # whenever measurement is requested (true), or only estimate locally
+  # (false). Measurement sends the prepared messages to the same instance.
+  rendered_chat_tokenizer = "auto"
 
   # Request timeout in seconds.  Local cold-starts and large models can
   # be slow; 240s covers most practical cases.

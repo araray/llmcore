@@ -36,8 +36,8 @@ and overrides only what differs:
   :meth:`count_message_tokens` fall back to character-based
   approximation, consistent with how :class:`OllamaProvider` behaves
   when no tokenizer is available. This is advisory (used for context
-  budgeting, not billing); exact counts via vLLM's ``/tokenize``
-  endpoint are deferred to a later PR.
+  budgeting, not billing). Callers can request an exact count via vLLM's
+  ``/tokenize`` endpoint.
 - **chat_completion**: inherited from :class:`OpenAIProvider`, with a
   lightweight override that repackages vLLM-specific kwargs into
   ``extra_body`` so they bypass the parent's kwarg whitelist and reach
@@ -248,7 +248,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     _vllm_model_cache: dict[str, int]
     _stream_include_usage = True
     _allow_named_tool_stop = True
-    _rendered_chat_tokenizer = False
+    _rendered_chat_tokenizer: bool | str = "auto"
     _chat_template_defaults: Mapping[str, Any] | None = None
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
@@ -281,8 +281,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     ``chat_template_kwargs``: Default template variables
                         for this provider instance. Request variables take
                         precedence for matching keys.
-                    ``rendered_chat_tokenizer``: Enable chat token counting
-                        through this provider's /tokenize endpoint (default false).
+                    ``rendered_chat_tokenizer``: Use the serving tokenizer when
+                        a caller marks tight context ("auto"), always when
+                        requested (true), or only estimate locally (false).
                     ``whisper_timestamps_by_default``: Request verbose word and
                         segment timings on compatible Whisper deployments (default false).
 
@@ -311,9 +312,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         self._allow_named_tool_stop = config.get("allow_named_tool_stop", True)
         if type(self._allow_named_tool_stop) is not bool:
             raise ConfigError("vLLM allow_named_tool_stop must be a boolean")
-        self._rendered_chat_tokenizer = config.get("rendered_chat_tokenizer", False)
-        if type(self._rendered_chat_tokenizer) is not bool:
-            raise ConfigError("vLLM rendered_chat_tokenizer must be a boolean")
+        self._rendered_chat_tokenizer = config.get("rendered_chat_tokenizer", "auto")
+        if type(self._rendered_chat_tokenizer) is not bool and self._rendered_chat_tokenizer != "auto":
+            raise ConfigError('vLLM rendered_chat_tokenizer must be a boolean or "auto"')
         template_defaults = config.get("chat_template_kwargs")
         if template_defaults is not None and not isinstance(template_defaults, Mapping):
             raise ConfigError("vLLM chat_template_kwargs must be a mapping")
@@ -595,6 +596,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         tools: list[Tool] | None = None,
         response_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
+        near_limit: bool = False,
     ) -> RenderedChatTokenCount | None:
         """Count a chat prompt with the serving template and current model window.
 
@@ -602,7 +604,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         generation endpoint may transform the effort before rendering, and
         /tokenize does not accept that control.
         """
-        if not self._rendered_chat_tokenizer or reasoning_effort is not None:
+        mode = self._rendered_chat_tokenizer
+        if reasoning_effort is not None or mode is False or (mode == "auto" and not near_limit):
             return None
 
         model_name = model or self.default_model
