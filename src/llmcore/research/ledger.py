@@ -58,6 +58,10 @@ class JobStateError(ResearchError):
     """The job or lease cannot make the requested transition."""
 
 
+class LeaseLostError(JobStateError):
+    """A worker no longer owns the attempt it is serving."""
+
+
 @dataclass(frozen=True, slots=True)
 class TaskSpec:
     kind: Literal["fetch", "search"]
@@ -87,6 +91,18 @@ class LedgerEvent:
     payload: dict
     previous_digest: str
     digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class SearchBinding:
+    provider: str
+    result_limit: int
+    fingerprint: str | None = None
+    disclosure_origin: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.provider.strip() or type(self.result_limit) is not int or self.result_limit < 1:
+            raise ValueError("Search binding needs a named provider and a positive result limit")
 
 
 def _json(value: object) -> str:
@@ -140,11 +156,26 @@ class ResearchLedger:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def create(self, tasks: tuple[TaskSpec, ...], *, policy: FetchPolicy) -> str:
+    def create(
+        self,
+        tasks: tuple[TaskSpec, ...],
+        *,
+        policy: FetchPolicy,
+        search: SearchBinding | None = None,
+        task_limit: int | None = None,
+    ) -> str:
         if not tasks:
             raise ValueError("Supply at least one research task")
+        if task_limit is None:
+            task_limit = len(tasks)
+        if type(task_limit) is not int or task_limit < len(tasks):
+            raise ValueError("The task limit must cover the initial research tasks")
         job_id = uuid4().hex
-        bound = asdict(policy)
+        bound = {
+            "fetch": asdict(policy),
+            "search": asdict(search) if search else None,
+            "task_limit": task_limit,
+        }
         with self._write() as db:
             db.execute("INSERT INTO job VALUES (?, ?, 'running')", (job_id, _json(bound)))
             self._append(db, job_id, "job.created", {"tasks": len(tasks)})
@@ -161,7 +192,13 @@ class ResearchLedger:
 
     def policy(self, job_id: str) -> FetchPolicy:
         with closing(self._connect()) as db:
-            return FetchPolicy(**json.loads(self._job(db, job_id)["spec"]))
+            spec = json.loads(self._job(db, job_id)["spec"])
+            return FetchPolicy(**spec.get("fetch", spec))
+
+    def search_binding(self, job_id: str) -> SearchBinding | None:
+        with closing(self._connect()) as db:
+            search = json.loads(self._job(db, job_id)["spec"]).get("search")
+            return SearchBinding(**search) if search is not None else None
 
     def claim(self, job_id: str, worker: str) -> TaskLease | None:
         if not worker.strip():
@@ -197,7 +234,7 @@ class ResearchLedger:
                 job_id, ordinal, TaskSpec(row["kind"], row["input"]), worker, token, expires_at
             )
 
-    def begin(self, lease: TaskLease) -> None:
+    def begin(self, lease: TaskLease, *, disclosure: dict | None = None) -> None:
         """Record the free operation before dispatch, fencing stale lease holders."""
         with self._write() as db:
             if self._job(db, lease.job_id)["status"] != "running":
@@ -209,6 +246,17 @@ class ResearchLedger:
                 "UPDATE task SET status='running' WHERE job_id=? AND ordinal=?",
                 (lease.job_id, lease.ordinal),
             )
+            if disclosure is not None:
+                self._append(
+                    db,
+                    lease.job_id,
+                    "disclosure.recorded",
+                    {
+                        "ordinal": lease.ordinal,
+                        "attempt_id": lease.token,
+                        **disclosure,
+                    },
+                )
             self._append(
                 db,
                 lease.job_id,
@@ -230,7 +278,18 @@ class ResearchLedger:
             )
             return expires_at
 
-    def finish(self, lease: TaskLease, result: dict, *, success: bool = True) -> None:
+    def check_lease(self, lease: TaskLease) -> None:
+        with closing(self._connect()) as db:
+            self._check_lease(db, lease)
+
+    def finish(
+        self,
+        lease: TaskLease,
+        result: dict,
+        *,
+        success: bool = True,
+        followups: tuple[TaskSpec, ...] = (),
+    ) -> None:
         with self._write() as db:
             row = self._check_lease(db, lease)
             if row["status"] != "running":
@@ -251,7 +310,36 @@ class ResearchLedger:
                     "outcome": result,
                 },
             )
+            if success and followups:
+                self._schedule(db, lease.job_id, followups)
             self._settle(db, lease.job_id)
+
+    def _schedule(self, db: sqlite3.Connection, job_id: str, tasks: tuple[TaskSpec, ...]) -> None:
+        spec = json.loads(self._job(db, job_id)["spec"])
+        if "task_limit" not in spec:
+            return
+        present = db.execute(
+            "SELECT kind, input FROM task WHERE job_id=? ORDER BY ordinal",
+            (job_id,),
+        ).fetchall()
+        seen = {tuple(row) for row in present}
+        ordinal = len(present)
+        added: list[int] = []
+        for task in tasks:
+            if ordinal >= spec["task_limit"]:
+                break
+            key = task.kind, task.input
+            if key in seen:
+                continue
+            db.execute(
+                "INSERT INTO task(job_id, ordinal, kind, input, status) VALUES (?, ?, ?, ?, 'pending')",
+                (job_id, ordinal, *key),
+            )
+            seen.add(key)
+            added.append(ordinal)
+            ordinal += 1
+        if added:
+            self._append(db, job_id, "task.scheduled", {"ordinals": added})
 
     def pause(self, job_id: str) -> None:
         with self._write() as db:
@@ -324,7 +412,7 @@ class ResearchLedger:
             or row["worker"] != lease.worker
             or row["expires_at"] <= self._clock()
         ):
-            raise JobStateError("Research lease is missing, expired, or no longer owned")
+            raise LeaseLostError("Research lease is missing, expired, or no longer owned")
         return row
 
     def _settle(self, db: sqlite3.Connection, job_id: str) -> None:

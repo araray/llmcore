@@ -1,0 +1,383 @@
+"""Run source collection jobs through the native search and fetch paths."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from llmcore.exceptions import ConfigError, SearchProviderError
+from llmcore.search.manager import SearchProviderManager
+from llmcore.search.providers.searxng_provider import SearxngSearchProvider
+
+from .errors import (
+    DeadlineExceeded,
+    ResearchError,
+    SearchRouteNotPermitted,
+    UnsupportedContentError,
+    URLNotPermitted,
+)
+from .evidence import ExtractedPage, extract_document, find_in_page, make_anchor, verify_anchor
+from .fetch import FetchBroker
+from .ledger import (
+    JobStateError,
+    JobStatus,
+    LeaseLostError,
+    ResearchLedger,
+    SearchBinding,
+    TaskLease,
+    TaskSpec,
+)
+from .policy import FetchPolicy, public_url
+from .store import SnapshotStore
+from .transport import Transport
+from .types import FetchRequest, PassageAnchor, Snapshot
+
+
+@dataclass(frozen=True, slots=True)
+class SourceEvidence:
+    snapshot: Snapshot
+    extraction: ExtractedPage | None
+    extraction_issue: str | None = None
+
+
+def _intersection(bound: FetchPolicy, current: FetchPolicy) -> FetchPolicy:
+    hosts = current.allowed_hosts or bound.allowed_hosts
+    if current.allowed_hosts and bound.allowed_hosts:
+        hosts = tuple(host for host in bound.allowed_hosts if host in current.allowed_hosts)
+        if not hosts:
+            raise JobStateError("The frozen and current research host scopes do not overlap")
+    return replace(
+        current,
+        allow_http=bound.allow_http and current.allow_http,
+        allowed_hosts=hosts,
+        max_bytes=min(bound.max_bytes, current.max_bytes),
+        max_wire_bytes=min(bound.max_wire_bytes, current.max_wire_bytes),
+        max_header_bytes=min(bound.max_header_bytes, current.max_header_bytes),
+        max_redirects=min(bound.max_redirects, current.max_redirects),
+        deadline_s=min(bound.deadline_s, current.deadline_s),
+        connect_timeout_s=min(bound.connect_timeout_s, current.connect_timeout_s),
+        read_timeout_s=min(bound.read_timeout_s, current.read_timeout_s),
+        global_concurrency=min(bound.global_concurrency, current.global_concurrency),
+        min_origin_interval_s=max(bound.min_origin_interval_s, current.min_origin_interval_s),
+        robots_ttl_s=min(bound.robots_ttl_s, current.robots_ttl_s),
+        robots_max_bytes=min(bound.robots_max_bytes, current.robots_max_bytes),
+        robots_overrides=tuple(
+            host for host in bound.robots_overrides if host in current.robots_overrides
+        ),
+    )
+
+
+class ResearchClient:
+    """Select one explicit discovery route, verify sources, and resume collection jobs."""
+
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        fetch_policy: FetchPolicy | None = None,
+        search_manager: SearchProviderManager | None = None,
+        search: SearchBinding | None = None,
+        transport: Transport | None = None,
+        task_limit: int = 40,
+        parallelism: int = 4,
+        passage_limit: int = 8_000,
+        lease_s: float = 120.0,
+        cancel_poll_s: float = 0.5,
+    ):
+        limits = task_limit, parallelism, passage_limit
+        if any(type(value) is not int or value < 1 for value in limits):
+            raise ValueError("Research task, passage and concurrency limits must be positive")
+        if not math.isfinite(cancel_poll_s) or cancel_poll_s <= 0:
+            raise ValueError("Research cancellation poll interval must be positive and finite")
+        self.fetch_policy = fetch_policy if fetch_policy is not None else FetchPolicy()
+        self.store = SnapshotStore(directory)
+        self.ledger = ResearchLedger(directory, lease_s=lease_s)
+        self._search_manager = search_manager
+        self._search = search
+        self._task_limit = task_limit
+        self._parallelism = parallelism
+        self._passage_limit = passage_limit
+        self._cancel_poll_s = cancel_poll_s
+        self._transport = transport
+        self._broker = self._make_broker(self.fetch_policy)
+        self._active: dict[str, set[asyncio.Task[bool]]] = {}
+        self._running_requests = asyncio.Semaphore(self.fetch_policy.global_concurrency)
+
+    @classmethod
+    def from_config(
+        cls,
+        directory: Path,
+        config: Any,
+        *,
+        transport: Transport | None = None,
+    ) -> ResearchClient:
+        """Load typed research settings from Confy without changing legacy search defaults."""
+        settings = dict(config.get("research", {}))
+        fetch_policy = FetchPolicy(**settings.pop("fetch", {}))
+        provider = settings.pop("search_provider", "")
+        count = settings.pop("search_result_limit", 10)
+        search = SearchBinding(provider, count) if provider else None
+        manager = SearchProviderManager(config) if search is not None else None
+        return cls(
+            directory,
+            fetch_policy=fetch_policy,
+            search_manager=manager,
+            search=search,
+            transport=transport,
+            **settings,
+        )
+
+    def _make_broker(self, policy: FetchPolicy) -> FetchBroker:
+        return FetchBroker(policy, transport=self._transport, store=self.store)
+
+    def _search_provider(self, binding: SearchBinding | None) -> SearxngSearchProvider:
+        if (
+            binding is None
+            or self._search is None
+            or self._search_manager is None
+            or binding.provider != self._search.provider
+        ):
+            raise SearchRouteNotPermitted("Configure and admit a named research search provider")
+        provider = self._search_manager.get_search_provider(binding.provider)
+        if not isinstance(provider, SearxngSearchProvider):
+            raise SearchRouteNotPermitted(
+                "The native research route currently admits configured SearXNG only"
+            )
+        if binding.fingerprint and provider.endpoint_fingerprint != binding.fingerprint:
+            raise SearchRouteNotPermitted(
+                "The configured search endpoint differs from the job admission"
+            )
+        return provider
+
+    def create_job(self, tasks: tuple[TaskSpec, ...]) -> str:
+        """Create a durable job. Search tasks can admit validated source URLs."""
+        search = None
+        if any(task.kind == "search" for task in tasks):
+            provider = self._search_provider(self._search)
+            assert self._search is not None
+            search = replace(
+                self._search,
+                fingerprint=provider.endpoint_fingerprint,
+                disclosure_origin=provider.disclosure_origin,
+            )
+        admitted = tuple(
+            dict.fromkeys(
+                TaskSpec("fetch", str(public_url(task.input, self.fetch_policy)))
+                if task.kind == "fetch"
+                else task
+                for task in tasks
+            )
+        )
+        return self.ledger.create(
+            admitted,
+            policy=self.fetch_policy,
+            search=search,
+            task_limit=self._task_limit,
+        )
+
+    async def fetch(self, request: FetchRequest) -> SourceEvidence:
+        async with self._running_requests:
+            return await self._collect(self._broker, request)
+
+    async def _collect(
+        self,
+        broker: FetchBroker,
+        request: FetchRequest,
+        *,
+        effect_id: str | None = None,
+    ) -> SourceEvidence:
+        record = await broker.fetch(request, effect_id=effect_id)
+        try:
+            page = await asyncio.to_thread(extract_document, record.snapshot, record.body)
+        except UnsupportedContentError as error:
+            return SourceEvidence(record.snapshot, None, str(error))
+        await self.store.put_extraction(page)
+        return SourceEvidence(record.snapshot, page)
+
+    async def read_passage(
+        self,
+        snapshot_id: str,
+        extraction_id: str,
+        start: int,
+        end: int,
+    ) -> PassageAnchor:
+        if end - start > self._passage_limit:
+            raise ValueError("Passage exceeds the configured character limit")
+        return make_anchor(await self._page(snapshot_id, extraction_id), start, end)
+
+    async def find_in_snapshot(
+        self, snapshot_id: str, extraction_id: str, quote: str
+    ) -> list[PassageAnchor]:
+        if len(quote) > self._passage_limit:
+            raise ValueError("Quote exceeds the configured character limit")
+        return find_in_page(await self._page(snapshot_id, extraction_id), quote)
+
+    async def verify_citation(self, anchor: PassageAnchor) -> bool:
+        record = await self.store.get(anchor.snapshot_id)
+        if record is None:
+            return False
+        page = await self.store.get_extraction(anchor.snapshot_id, anchor.extraction_id)
+        if page is None:
+            return False
+        return await asyncio.to_thread(verify_anchor, record.snapshot, record.body, page, anchor)
+
+    async def _page(self, snapshot_id: str, extraction_id: str) -> ExtractedPage:
+        page = await self.store.get_extraction(snapshot_id, extraction_id)
+        if page is None:
+            raise JobStateError("The requested extraction was not found")
+        return page
+
+    async def run(self, job_id: str) -> JobStatus:
+        """Run available tasks, including deduplicated sources discovered by search."""
+        if job_id in self._active:
+            raise JobStateError("This research job already has active workers")
+        workers: set[asyncio.Task[bool]] = set()
+        self._active[job_id] = workers
+        try:
+            status = await asyncio.to_thread(self.ledger.status, job_id)
+            if status != "running":
+                return status
+            bound = await asyncio.to_thread(self.ledger.policy, job_id)
+            policy = _intersection(bound, self.fetch_policy)
+            binding = await asyncio.to_thread(self.ledger.search_binding, job_id)
+            if binding is not None:
+                self._search_provider(binding)
+            broker = self._broker if policy == self.fetch_policy else self._make_broker(policy)
+            while await asyncio.to_thread(self.ledger.status, job_id) == "running":
+                workers.clear()
+                async with asyncio.TaskGroup() as group:
+                    for slot in range(min(self._parallelism, policy.global_concurrency)):
+                        workers.add(
+                            group.create_task(self._worker(job_id, slot, broker, policy, binding))
+                        )
+                if not any(worker.result() for worker in workers if not worker.cancelled()):
+                    break
+            return await asyncio.to_thread(self.ledger.status, job_id)
+        finally:
+            del self._active[job_id]
+
+    async def cancel(self, job_id: str) -> None:
+        await asyncio.to_thread(self.ledger.cancel, job_id)
+        workers = tuple(self._active.get(job_id, ()))
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+    async def _worker(
+        self,
+        job_id: str,
+        slot: int,
+        broker: FetchBroker,
+        policy: FetchPolicy,
+        binding: SearchBinding | None,
+    ) -> bool:
+        async with self._running_requests:
+            lease = await asyncio.to_thread(self.ledger.claim, job_id, f"worker-{slot}")
+            if lease is None:
+                return False
+            disclosure = None
+            if lease.task.kind == "search" and binding:
+                disclosure = {
+                    "provider": binding.provider,
+                    "origin": binding.disclosure_origin,
+                    "operation": "query",
+                    "route": "operator_configured_searxng",
+                }
+            try:
+                await asyncio.to_thread(self.ledger.begin, lease, disclosure=disclosure)
+                try:
+                    result, followups = await self._execute_owned(lease, broker, policy, binding)
+                except JobStateError:
+                    raise
+                except (ConfigError, SearchProviderError, ResearchError) as error:
+                    await asyncio.to_thread(
+                        self.ledger.finish,
+                        lease,
+                        {"error": type(error).__name__, "message": str(error)},
+                        success=False,
+                    )
+                else:
+                    await asyncio.to_thread(self.ledger.finish, lease, result, followups=followups)
+            except LeaseLostError:
+                return False
+            except JobStateError:
+                if await asyncio.to_thread(self.ledger.status, job_id) != "running":
+                    return False
+                raise
+            return True
+
+    async def _execute_owned(
+        self,
+        lease: TaskLease,
+        broker: FetchBroker,
+        policy: FetchPolicy,
+        binding: SearchBinding | None,
+    ) -> tuple[dict, tuple[TaskSpec, ...]]:
+        async def watch_lease() -> None:
+            interval = self.ledger.lease_s / 3
+            loop = asyncio.get_running_loop()
+            renew_at = loop.time() + interval
+            while True:
+                await asyncio.sleep(max(0, min(renew_at - loop.time(), self._cancel_poll_s)))
+                if loop.time() >= renew_at:
+                    await asyncio.to_thread(self.ledger.heartbeat, lease)
+                    renew_at = loop.time() + interval
+                else:
+                    await asyncio.to_thread(self.ledger.check_lease, lease)
+
+        operation = asyncio.create_task(self._execute(lease, broker, policy, binding))
+        watcher = asyncio.create_task(watch_lease())
+        try:
+            done, _ = await asyncio.wait((operation, watcher), return_when=asyncio.FIRST_COMPLETED)
+            if watcher in done:
+                watcher.result()
+            return operation.result()
+        finally:
+            operation.cancel()
+            watcher.cancel()
+            await asyncio.gather(operation, watcher, return_exceptions=True)
+
+    async def _execute(
+        self,
+        lease: TaskLease,
+        broker: FetchBroker,
+        policy: FetchPolicy,
+        binding: SearchBinding | None,
+    ) -> tuple[dict, tuple[TaskSpec, ...]]:
+        if lease.task.kind == "fetch":
+            evidence = await self._collect(
+                broker,
+                FetchRequest(lease.task.input),
+                effect_id=f"{lease.job_id}:{lease.ordinal}",
+            )
+            snapshot, page = evidence.snapshot, evidence.extraction
+            return {
+                "url": snapshot.final_url,
+                "snapshot_id": snapshot.snapshot_id,
+                "extraction_id": page.extraction.extraction_id if page else None,
+                "extraction_issue": evidence.extraction_issue,
+                "truncated": snapshot.truncated,
+            }, ()
+        provider = self._search_provider(binding)
+        assert binding is not None and self._search is not None
+        count = min(binding.result_limit, self._search.result_limit)
+        try:
+            async with asyncio.timeout(policy.deadline_s):
+                result = await provider.web_search(lease.task.input, count=count)
+        except TimeoutError:
+            raise DeadlineExceeded("Search reached the research deadline") from None
+        sources: list[TaskSpec] = []
+        hits: list[dict[str, str]] = []
+        for item in result.items[:count]:
+            try:
+                url = str(public_url(item.url, policy))
+            except URLNotPermitted:
+                continue
+            sources.append(TaskSpec("fetch", url))
+            hits.append({"url": url, "title": item.title, "snippet": item.description})
+        return {"provider": result.provider, "hits": hits, "provenance": "search_leads"}, tuple(
+            sources
+        )

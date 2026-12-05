@@ -4353,3 +4353,31 @@ affinity = "session"
         fast = ["gpt-4o-mini", "claude-3-haiku-20240307", "gemma3:1b"]
         balanced = ["gpt-4o", "claude-3-5-sonnet-20241022", "llama3.3:70b"]
         capable = ["gpt-4-turbo", "claude-3-opus-20240229", "o1-preview"]
+
+# Host-native research. Select a named SearXNG instance explicitly to enable
+# discovery. Fetch-only jobs work without a search provider or model.
+[research]
+search_provider = ""
+search_result_limit = 10
+task_limit = 40
+parallelism = 4
+passage_limit = 8000
+lease_s = 120.0
+cancel_poll_s = 0.5
+
+[research.fetch]
+allow_http = false
+allowed_hosts = []
+max_bytes = 5242880
+max_wire_bytes = 26214400
+max_header_bytes = 65536
+max_redirects = 5
+deadline_s = 30.0
+connect_timeout_s = 5.0
+read_timeout_s = 10.0
+global_concurrency = 8
+min_origin_interval_s = 1.0
+robots_ttl_s = 86400.0
+robots_max_bytes = 524288
+robots_overrides = []
+user_agent = "llmcore-research/1.0"

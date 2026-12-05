@@ -31,3 +31,7 @@ class ResearchIntegrityError(ResearchError):
 
 class UnsupportedContentError(ResearchError):
     """The content could not be handled by the selected extraction path."""
+
+
+class SearchRouteNotPermitted(ResearchError):
+    """The proposed discovery route has no valid operator admission."""
