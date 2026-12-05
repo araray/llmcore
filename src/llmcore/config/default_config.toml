@@ -1166,6 +1166,8 @@ max_retries = 2
   # [providers.*] section (e.g. [providers.vllm_dev], [providers.vllm_prod]).
   [providers.vllm]
   # type = "vllm"  # auto-detected from section name
+  # Set to "llama_cpp" for native text and tool token counts from llama.cpp.
+  # chat_tokenizer = "vllm"
   #
   # REQUIRED: base URL of your vLLM server, including the /v1 suffix.
   # There is no default because vLLM is self-hosted.

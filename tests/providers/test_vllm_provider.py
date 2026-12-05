@@ -21,7 +21,7 @@ All tests use mocking — no live API calls.
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -99,6 +99,7 @@ def provider_no_init(minimal_config):
     # VLLMProvider-specific
     p._vllm_model_cache = {}
     p._fallback_context_length = None
+    p._chat_tokenizer = "vllm"
     return p
 
 
@@ -660,6 +661,35 @@ class TestChatCompletionRepackaging:
         )
         client.post.return_value = httpx.Response(404)
         assert await provider_no_init.count_rendered_chat_tokens(messages, "qwen") is None
+
+    @pytest.mark.asyncio
+    async def test_llama_cpp_counts_the_template_on_the_same_server(self, provider_no_init, monkeypatch):
+        import httpx
+
+        provider_no_init._chat_tokenizer = "llama_cpp"
+        provider_no_init._fallback_context_length = 32768
+        client = MagicMock(post=AsyncMock(side_effect=[
+            httpx.Response(200, json={"prompt": "<|start|> text and tool schema"}),
+            httpx.Response(200, json={"tokens": list(range(179))}),
+        ]))
+        monkeypatch.setattr(provider_no_init, "_get_http", lambda: client)
+        messages = [Message(role=LLMCoreRole.USER, content="Read evidence.")]
+        tool = Tool(name="read", description="Read evidence", parameters={"type": "object"})
+        kwargs = {"enable_thinking": False}
+        tokens = await provider_no_init.count_rendered_chat_tokens(
+            messages, "qwen", tools=[tool], chat_template_kwargs=kwargs,
+        )
+        assert (tokens.input_tokens, tokens.context_window) == (179, 32768)
+        assert client.post.await_args_list == [
+            call("http://localhost:8000/apply-template", json={
+                "model": "qwen", "messages": [{"role": "user", "content": "Read evidence."}],
+                "tools": [{"type": "function", "function": tool.model_dump()}],
+                "chat_template_kwargs": kwargs, "tool_choice": "auto", "add_generation_prompt": True,
+            }),
+            call("http://localhost:8000/tokenize", json={
+                "content": "<|start|> text and tool schema", "add_special": True, "parse_special": True,
+            }),
+        ]
 
     @pytest.mark.asyncio
     async def test_vllm_keys_moved_to_extra_body(self, provider_no_init):

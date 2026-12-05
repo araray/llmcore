@@ -283,6 +283,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     ``fallback_context_length``: Hard cap on context
                         length used when ``max_model_len`` is not yet
                         discovered.
+                    ``chat_tokenizer``: ``"vllm"`` (default) or
+                        ``"llama_cpp"`` for an explicitly configured
+                        llama.cpp-compatible server.
 
             log_raw_payloads: If True, request/response payloads are
                 logged at DEBUG level (inherited from
@@ -363,6 +366,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     raw_fallback,
                 )
         self._vllm_model_cache = {}
+        self._chat_tokenizer = config.get("chat_tokenizer", "vllm")
+        if self._chat_tokenizer not in ("vllm", "llama_cpp"):
+            raise ConfigError("vLLM chat_tokenizer must be 'vllm' or 'llama_cpp'.")
         #: Whether default_model came from config; if not, discovery picks
         #: the server's own model.
         self._default_model_configured = bool(config.get("default_model"))
@@ -577,24 +583,59 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             body["chat_template_kwargs"] = chat_template_kwargs
         if reasoning_effort is not None:
             body["reasoning_effort"] = reasoning_effort
-        # vLLM exposes this endpoint at the serving root, outside /v1.
-        url = self.base_url.rstrip("/").removesuffix("/v1") + "/tokenize"
-        try:
-            response = await self._get_http().post(url, json=body)
-        except httpx.HTTPError as exc:
-            raise ProviderError(self.get_name(), "vLLM chat tokenizer request failed", model_name=model_name) from exc
-        if response.status_code in {404, 405, 501}:
+        root = self.base_url.rstrip("/").removesuffix("/v1")
+        if self._chat_tokenizer == "llama_cpp":
+            return await self._count_llama_cpp_chat(root, body, model_name)
+        result = await self._tokenizer_response(f"{root}/tokenize", body, model_name)
+        if result is None:
             return None
-        if response.is_error:
-            self._raise_http_error(response, model_name)
         try:
-            result = response.json()
             count, window = result["count"], result["max_model_len"]
             if type(count) is not int or count < 0 or type(window) is not int or window < 1:
                 raise ValueError("Invalid tokenizer count or context window")
         except (KeyError, TypeError, ValueError):
             raise ProviderError(self.get_name(), "Invalid vLLM chat tokenizer response", model_name=model_name) from None
         return RenderedChatTokens(count, window)
+
+    async def _tokenizer_response(self, url: str, body: dict, model_name: str) -> dict | None:
+        try:
+            response = await self._get_http().post(url, json=body)
+        except httpx.HTTPError as exc:
+            raise ProviderError(self.get_name(), "Chat tokenizer request failed", model_name=model_name) from exc
+        if response.status_code in {404, 405, 501}:
+            return None
+        if response.is_error:
+            self._raise_http_error(response, model_name)
+        try:
+            result = response.json()
+            if isinstance(result, dict):
+                return result
+        except ValueError:
+            pass
+        raise ProviderError(self.get_name(), "Invalid chat tokenizer response", model_name=model_name)
+
+    async def _count_llama_cpp_chat(self, root: str, body: dict, model_name: str) -> RenderedChatTokens | None:
+        # Text templates alone cannot account for the server's image or audio embeddings.
+        if any(not isinstance(message.get("content"), (str, type(None))) for message in body["messages"]):
+            return None
+        rendering = {**body, "add_generation_prompt": True}
+        if body.get("tools"):
+            rendering["tool_choice"] = "auto"
+        result = await self._tokenizer_response(f"{root}/apply-template", rendering, model_name)
+        if result is None:
+            return None
+        prompt = result.get("prompt")
+        if not isinstance(prompt, str):
+            raise ProviderError(self.get_name(), "Invalid llama.cpp chat template response", model_name=model_name)
+        tokenized = await self._tokenizer_response(
+            f"{root}/tokenize", {"content": prompt, "add_special": True, "parse_special": True}, model_name,
+        )
+        if tokenized is None:
+            return None
+        tokens = tokenized.get("tokens")
+        if not isinstance(tokens, list) or any(type(token) is not int or token < 0 for token in tokens):
+            raise ProviderError(self.get_name(), "Invalid llama.cpp tokenizer response", model_name=model_name)
+        return RenderedChatTokens(len(tokens), self.get_max_context_length(model_name))
 
     def _raise_http_error(self, response: httpx.Response, model_name: str) -> None:
         """Preserve context-limit counts from a compatible llama.cpp server."""
