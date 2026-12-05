@@ -169,7 +169,7 @@ from llmcore.routing.reservations import (
     GuardedAttempt, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed, reported_token_counts,
 )
 from llmcore.routing.scheduling import RequestSchedule, call_provider
-from llmcore.tokens import EstimateCounter
+from llmcore.tokens import EstimateCounter, estimate_generated_tool_tokens
 
 try:
     import tomllib
@@ -2354,7 +2354,8 @@ class LLMCore:
                 } if stream_completion else {}),
             )
         else:
-            proposed = response_message(response_data).get("tool_calls") if retain_tool_requests and tools else None
+            received_calls = response_message(response_data).get("tool_calls")
+            proposed = received_calls if retain_tool_requests and tools else None
             cutoff = None
             choices = response_data.get("choices")
             if proposed and isinstance(choices, list) and choices and isinstance(choices[0], dict):
@@ -2387,10 +2388,13 @@ class LLMCore:
                 if usage is not None:
                     context_details.prompt_tokens = usage["prompt_tokens"]
                     completion_tokens = usage["completion_tokens"]
+                else:
+                    completion_tokens += estimate_generated_tool_tokens(received_calls)
             else:
                 completion_tokens = await self._count_completion_tokens(
                     full_content, active_provider, actual_model
                 )
+                completion_tokens += estimate_generated_tool_tokens(received_calls)
             context_details.completion_tokens = completion_tokens
             context_details.total_tokens = context_details.prompt_tokens + completion_tokens
 
@@ -3496,7 +3500,7 @@ class LLMCore:
                     completion_tokens = stream_usage["completion_tokens"]
                 elif evidence is not None:
                     # Commit the terminal reply without another provider request for a token estimate.
-                    completion_tokens = EstimateCounter().count(full_response)
+                    completion_tokens = EstimateCounter().count(full_response) + evidence.estimate_tool_tokens()
                 else:
                     completion_tokens = await self._count_completion_tokens(full_response, provider, model)
                 context_details.completion_tokens = completion_tokens
@@ -3652,6 +3656,8 @@ class LLMCore:
         Returns:
             The token count for the completion
         """
+        if not content:
+            return 0
         try:
             return await provider.count_tokens(content, model)
         except Exception as e:

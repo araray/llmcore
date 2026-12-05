@@ -46,6 +46,20 @@ class EstimateCounter:
         return (len(text) + self.chars_per_token - 1) // self.chars_per_token
 
 
+def estimate_generated_tool_tokens(calls: object) -> int:
+    """Estimate emitted function names and arguments without counting transport IDs."""
+    if not isinstance(calls, list):
+        return 0
+    counter = EstimateCounter()
+    total = 0
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        if isinstance(function, dict):
+            total += sum(counter.count(value) for key in ("name", "arguments")
+                         if isinstance(value := function.get(key), str))
+    return total
+
+
 class MessageTokenCounter(Protocol):
     async def count_message_tokens(self, messages: list[Message], model: str | None = None) -> int: ...
 

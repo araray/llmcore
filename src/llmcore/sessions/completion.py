@@ -18,6 +18,7 @@ from ..context.tool_feedback import (
 )
 from ..exceptions import SessionInputChanged, StreamCompletionUnconfirmed
 from ..models import ChatSession, Message, Role, Tool
+from ..tokens import estimate_generated_tool_tokens
 from ..usage import ChatUsage, ObservedToolResult
 from .input_pin import SessionInputPin, session_digest
 
@@ -174,6 +175,17 @@ class NativeStreamEvidence:
                 return False
         return True
 
+    def _received_calls(self) -> list[dict]:
+        return [
+            {"id": call.call_id, "type": "function",
+             "function": {"name": call.name, "arguments": "".join(call.arguments)}}
+            for _, call in sorted(self._calls.items())
+        ]
+
+    def estimate_tool_tokens(self) -> int:
+        """Account for the accumulated proposal, including rejected or incomplete arguments."""
+        return estimate_generated_tool_tokens(self._received_calls())
+
     def require_terminal(
         self, validate: ToolProposalValidator | None = None, *, allow_rejection: bool = False,
         accept_truncated_tools: bool = False, proposal_tools: list[Tool] | None = None,
@@ -188,11 +200,7 @@ class NativeStreamEvidence:
                     self.truncated_tools = True
                     return reason, None
             if reason == "tool_calls" and sorted(self._calls) == list(range(len(self._calls))):
-                calls = [
-                    {"id": call.call_id, "type": "function",
-                     "function": {"name": call.name, "arguments": "".join(call.arguments)}}
-                    for _, call in sorted(self._calls.items())
-                ]
+                calls = self._received_calls()
                 verified = response_tool_calls({"message": {"tool_calls": calls}})
                 if self._accept_tools_disabled_rejection and validate is None and not proposal_tools:
                     # A recorded stream sent without a catalog may still propose a

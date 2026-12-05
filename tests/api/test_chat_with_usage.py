@@ -761,6 +761,60 @@ async def test_buffered_provider_usage_is_saved_without_overwriting_context_esti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize("reported", [False, True], ids=["estimate", "provider-usage"])
+async def test_saved_tool_only_completion_has_output_usage(fake_llm, monkeypatch, stream, reported):
+    from uuid import uuid4
+
+    from llmcore.tokens import EstimateCounter
+
+    llm, provider = fake_llm
+    monkeypatch.setattr(provider, "supports_stream_completion_receipts", True, raising=False)
+    name, arguments = "inspect", '{"value":"a fixed string for estimate qualification"}'
+    tool = Tool(name=name, description="Inspect a value.", parameters={"type": "object"})
+    call = {"id": "fixture-call", "type": "function", "function": {"name": name, "arguments": arguments}}
+    wire_usage = {"prompt_tokens": 100, "completion_tokens": 8, "total_tokens": 108}
+
+    async def reply(**kwargs):
+        if not kwargs["stream"]:
+            choice = {"message": {"role": "assistant", "content": "", "tool_calls": [call]},
+                      "finish_reason": "tool_calls"}
+            return {"content": "", "choices": [choice], **({"usage": wire_usage} if reported else {})}
+
+        async def frames():
+            first = {**call, "index": 0, "function": {"name": name, "arguments": arguments[:12]}}
+            tail = {"index": 0, "function": {"arguments": arguments[12:]}}
+            yield {"choices": [{"delta": {"tool_calls": [first]}}]}
+            yield {"choices": [{"delta": {"tool_calls": [tail]}, "finish_reason": "tool_calls"}]}
+            if reported:
+                yield {"choices": [], "usage": wire_usage}
+
+        return frames()
+
+    monkeypatch.setattr(provider, "chat_completion", reply)
+    pin = await llm.get_session_input_pin("tool-output-usage")
+    key = uuid4().hex
+    answer = await llm.chat(
+        "Inspect the fixture.", session_id=pin.session_id, stream=stream, tools=[tool],
+        retain_tool_requests=True, session_input_pin=pin, completion_key=key,
+    )
+    if stream:
+        assert [part async for part in answer] == []
+    else:
+        assert answer == ""
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.assistant.tool_calls == [call]
+    counter = EstimateCounter()
+    expected = wire_usage["completion_tokens"] if stream and reported else counter.count(name) + counter.count(arguments)
+    assert saved.usage.completion_tokens == expected > 0
+    assert saved.usage.total_tokens == saved.usage.prompt_tokens + expected
+    if reported:
+        assert saved.usage.provider_usage["completion_tokens"] == wire_usage["completion_tokens"]
+    else:
+        assert saved.usage.provider_usage is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("reasons", "expected"), [
     (("length",), "length"), (("stop",), "stop"), ((None,), None),
     (("provider-specific",), None), (("stop", "length"), None),
