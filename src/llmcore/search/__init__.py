@@ -40,6 +40,7 @@ from .models import (
     WebSearchResult,
 )
 from .providers.brightdata_provider import BrightDataSearchProvider
+from .providers.searxng_provider import SearxngSearchProvider
 from .providers.semanticscholar_provider import SemanticScholarSearchProvider
 from .providers.serpapi_provider import SerpApiSearchProvider
 from .providers.serper_provider import SerperSearchProvider
@@ -53,6 +54,7 @@ __all__ = [
     "SEARCH_PROVIDER_MAP",
     # Providers
     "BrightDataSearchProvider",
+    "SearxngSearchProvider",
     "SerperSearchProvider",
     "SerpApiSearchProvider",
     "SemanticScholarSearchProvider",

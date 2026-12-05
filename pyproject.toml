@@ -151,6 +151,7 @@ commandcode = ["openai>=3.38,<4", "anthropic>=2.8,<3", "httpx>=0.27.0", "tiktoke
 # Bright Data search provider talks to the Bright Data REST API over httpx
 # directly (no vendor SDK). Install with: pip install llmcore[brightdata]
 brightdata = ["httpx>=0.27.0"]
+searxng = ["httpx>=0.27.0"]
 
 # Serper.dev search provider talks to the Serper REST API over httpx directly
 # (no vendor SDK). Install with: pip install llmcore[serper]
