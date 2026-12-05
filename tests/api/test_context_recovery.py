@@ -1108,10 +1108,17 @@ async def feedback_session(llm, session_id):
 @pytest.mark.parametrize("provider,target", [
     ("deepseek", "deepseek:deepseek-fixture#deepseek"),
     ("openrouter", f"{OPENROUTER_TARGET}#openrouter"),
+    ("vllm", "vllm:vllm-fixture#vllm"),
 ])
 @pytest.mark.parametrize("case", ["complete", "converted", "redirected", "transport-failure"])
 async def test_scheduled_stream_saves_only_tool_results_on_its_one_native_request(native, monkeypatch, provider, target, case):
     llm, sent, failures = native
+    if provider == "vllm":
+        from llmcore.providers.vllm_provider import VLLMProvider
+
+        llm._provider_manager._providers[provider] = VLLMProvider({
+            "base_url": "https://offline.invalid/v1", "transport": "httpx", "default_model": "vllm-fixture",
+        })
     pin, [(prior, older), (request, result)] = await feedback_session(llm, "worker")
     if case == "converted":
         adapter = llm.get_provider(provider)
