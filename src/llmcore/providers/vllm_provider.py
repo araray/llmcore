@@ -76,7 +76,7 @@ from typing import Any
 
 import httpx
 
-from ..exceptions import ConfigError, ProviderError
+from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..models import Message, ModelDetails, Tool
 from .base import ContextPayload
 
@@ -595,6 +595,21 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         except (KeyError, TypeError, ValueError):
             raise ProviderError(self.get_name(), "Invalid vLLM chat tokenizer response", model_name=model_name) from None
         return RenderedChatTokens(count, window)
+
+    def _raise_http_error(self, response: httpx.Response, model_name: str) -> None:
+        """Preserve context-limit counts from a compatible llama.cpp server."""
+        if response.status_code == 400:
+            try:
+                error = response.json()["error"]
+                actual, limit = error["n_prompt_tokens"], error["n_ctx"]
+                if error["type"] == "exceed_context_size_error" and type(actual) is int and type(limit) is int:
+                    if actual > limit > 0:
+                        raise ContextLengthError(
+                            model_name, limit, actual, "The server rejected the rendered prompt at its context limit."
+                        )
+            except (KeyError, TypeError, ValueError):
+                pass
+        super()._raise_http_error(response, model_name)
 
     # ------------------------------------------------------------------
     # Supported parameters

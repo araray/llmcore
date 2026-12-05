@@ -41,7 +41,7 @@ import pytest
 # entirely. ``tiktoken`` is likewise a hard dependency of
 # ``OpenAIProvider`` in this repo. If either becomes optional again, a
 # cleaner approach is a conftest fixture that runs before collection.
-from llmcore.exceptions import ConfigError, ProviderError
+from llmcore.exceptions import ConfigError, ContextLengthError, ProviderError
 from llmcore.models import Message, Tool
 from llmcore.models import Role as LLMCoreRole
 from llmcore.providers.vllm_provider import (
@@ -613,6 +613,30 @@ class TestGetSupportedParameters:
 
 
 class TestChatCompletionRepackaging:
+    def test_llama_cpp_context_rejection_preserves_serving_counts(self, provider_no_init):
+        import httpx
+
+        response = httpx.Response(400, json={"error": {
+            "code": 400, "type": "exceed_context_size_error",
+            "n_prompt_tokens": 17617, "n_ctx": 16384,
+        }})
+        with pytest.raises(ContextLengthError) as error:
+            provider_no_init._raise_http_error(response, "qwen")
+        assert (error.value.actual, error.value.limit) == (17617, 16384)
+
+    @pytest.mark.parametrize("change", [
+        {"type": "invalid_request_error"}, {"n_prompt_tokens": True}, {"n_prompt_tokens": 16384},
+    ])
+    def test_other_http_rejections_keep_the_provider_error(self, provider_no_init, change):
+        import httpx
+
+        response = httpx.Response(400, json={"error": {
+            "type": "exceed_context_size_error", "n_prompt_tokens": 17617, "n_ctx": 16384, **change,
+        }})
+        with pytest.raises(ProviderError) as error:
+            provider_no_init._raise_http_error(response, "qwen")
+        assert error.value.status_code == 400
+
     @pytest.mark.asyncio
     async def test_tokenizer_counts_the_rendered_chat_and_tools(self, provider_no_init, monkeypatch):
         import httpx
