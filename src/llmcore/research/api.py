@@ -141,7 +141,9 @@ class ResearchClient:
         count = settings.pop("search_result_limit", 10)
         attempts = settings.pop("search_max_metered_attempts", 0)
         search = SearchBinding(provider, count, max_metered_attempts=attempts) if provider else None
-        manager = SearchProviderManager(config) if search is not None else None
+        manager = (
+            SearchProviderManager(config, only=(search.provider,)) if search is not None else None
+        )
         return cls(
             directory,
             fetch_policy=fetch_policy,
