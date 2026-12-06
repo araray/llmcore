@@ -8,7 +8,7 @@
   },
   "context": {
     "max_input_tokens": 131072,
-    "max_output_tokens": 65536
+    "max_output_tokens": 117964
   },
   "capabilities": {
     "streaming": true,
@@ -38,9 +38,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.17,
-      "output": 0.36,
-      "cached_input": 0.09
+      "input": 0.03,
+      "output": 0.13,
+      "cached_input": 0.03
     }
   },
   "provider_extension": {
@@ -83,13 +83,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/openai/gpt-oss-20b",
     "match": "exact key match",
-    "fetched_at": "2026-12-01T23:17:00+00:00",
+    "fetched_at": "2026-12-06T14:59:01+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/openai/gpt-oss-20b",
-      "fetched_at": "2026-12-01T23:17:08+00:00"
+      "fetched_at": "2026-12-06T14:59:09+00:00"
     }
   }
 }
