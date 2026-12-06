@@ -13,11 +13,16 @@ UPDATED: Added tools and tool_choice parameters to chat_completion() for unified
 
 import abc
 import time
-from collections.abc import AsyncGenerator
-from typing import Any, ClassVar
+from collections.abc import AsyncGenerator, Callable
+from typing import TYPE_CHECKING, Any, ClassVar
 
 # Import models for type hinting
 from ..models import Message, ModelDetails, Role, Tool
+
+if TYPE_CHECKING:
+    from ..model_cards.schema import ModelCard
+
+ModelCardLookup = Callable[[str, str], "ModelCard | None"]
 
 # Define a type alias for the context payload that can be passed to providers.
 ContextPayload = list[Message]
@@ -58,8 +63,22 @@ def flatten_tool_messages_for_text_protocol(messages: list[Message]) -> list[Mes
 
 
 def adapter_name(provider: "BaseProvider") -> str:
-    """Return the native model namespace, preserving custom adapter identities."""
+    """Return the adapter identity used in routing and saved receipts."""
     return getattr(type(provider), "model_card_provider", None) or provider.get_name()
+
+
+def chat_model_card_namespaces(provider: "BaseProvider") -> tuple[str, ...]:
+    """Search the configured instance before its shared model-card namespace."""
+    name = provider.get_name()
+    shared = getattr(type(provider), "shared_chat_model_card_namespace", None) or adapter_name(provider)
+    return (name,) if name == shared else (name, shared)
+
+
+def find_chat_model_card(provider: "BaseProvider", model: str, lookup: ModelCardLookup) -> "ModelCard | None":
+    for namespace in chat_model_card_namespaces(provider):
+        if (card := lookup(namespace, model)) is not None:
+            return card
+    return None
 
 
 class BaseProvider(abc.ABC):
@@ -79,6 +98,9 @@ class BaseProvider(abc.ABC):
 
     # Fixed card namespace for a native adapter whose get_name() can be a deployment alias.
     model_card_provider: ClassVar[str | None] = None
+    # Technical card fallback for adapters that retain an instance-specific routing identity.
+    shared_chat_model_card_namespace: ClassVar[str | None] = None
+    _model_card_lookup: ModelCardLookup | None = None
     # Opt in when text streams expose a provider terminal choice, even on empty replies.
     supports_stream_completion_receipts: ClassVar[bool] = False
     # Default denomination of the adapter's documented usage.cost field.
@@ -101,6 +123,13 @@ class BaseProvider(abc.ABC):
         # Instance name injected by ProviderManager to distinguish
         # OpenAI-compatible providers (deepseek, xai, mistral, etc.)
         self._provider_instance_name: str | None = config.get("_instance_name")
+
+    def _chat_model_card(self, model: str) -> "ModelCard | None":
+        if self._model_card_lookup is not None:
+            return find_chat_model_card(self, model, self._model_card_lookup)
+        from ..model_cards.registry import get_model_card_registry
+
+        return find_chat_model_card(self, model, get_model_card_registry().get)
 
     @abc.abstractmethod
     def get_name(self) -> str:

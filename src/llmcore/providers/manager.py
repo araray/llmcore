@@ -26,7 +26,7 @@ except ImportError:
 from ..exceptions import ConfigError, ProviderError
 from .anthropic_provider import AnthropicProvider
 from .commandcode_provider import CommandCodeProvider
-from .base import BaseProvider, ContextPayload
+from .base import BaseProvider, ContextPayload, ModelCardLookup
 from .deepgram_provider import DeepgramProvider
 from .deepinfra_provider import DeepInfraProvider
 from .gpuai_provider import GpuAiProvider
@@ -196,6 +196,7 @@ class ProviderManager:
         event_logger: Any | None = None,
         *,
         api_key_resolver: ProviderAPIKeyResolver | None = None,
+        model_card_lookup: ModelCardLookup | None = None,
     ):
         """
         Initializes the ProviderManager and loads configured providers.
@@ -210,6 +211,7 @@ class ProviderManager:
                           lifecycle events are emitted.
             api_key_resolver: Optional missing-key resolver accepting the configured instance,
                               provider type, and effective provider settings.
+            model_card_lookup: Optional exact-namespace lookup in this client's card library.
 
         Raises:
             ConfigError: If the default provider is not configured or supported.
@@ -230,6 +232,7 @@ class ProviderManager:
         )
 
         self._api_key_resolver = api_key_resolver
+        self._model_card_lookup = model_card_lookup
         self._load_configured_providers()
 
         if self._default_provider_name not in self._providers:
@@ -777,9 +780,12 @@ class ProviderManager:
 
         try:
             provider_specific_config["_instance_name"] = current_section_name_lower
-            self._providers[current_section_name_lower] = provider_cls(
+            provider = provider_cls(
                 provider_specific_config, log_raw_payloads=log_raw_payloads
             )
+            if isinstance(provider, BaseProvider):
+                provider._model_card_lookup = self._model_card_lookup
+            self._providers[current_section_name_lower] = provider
             logger.debug(
                 f"Provider instance '{current_section_name_lower}' (type: '{provider_type_key}') initialized."
             )
@@ -861,6 +867,8 @@ class ProviderManager:
         )
         try:
             provider = provider_cls(instance_config, log_raw_payloads=log_raw)
+            if isinstance(provider, BaseProvider):
+                provider._model_card_lookup = self._model_card_lookup
         except Exception as e:
             raise ConfigError(f"Failed to register provider '{key}': {e}") from e
 

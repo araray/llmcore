@@ -248,6 +248,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     #: (Embeddings/rerank are a tracked gap; see the provider modernization plan §8.)
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
     _whisper_timestamps_by_default = False
+    shared_chat_model_card_namespace = "vllm"
 
     #: Per-model cache of ``max_model_len`` discovered from
     #: ``/v1/models``. Populated on :meth:`get_models_details` call;
@@ -552,7 +553,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         1. Cached ``max_model_len`` from a prior
            :meth:`get_models_details` call.
         2. User-supplied ``fallback_context_length`` from config.
-        3. Model card registry lookup (best-effort).
+        3. Model card in the client library, using the instance before the shared vLLM namespace.
         4. ``4096`` with a warning log (emitted at most once per model).
 
         Args:
@@ -574,15 +575,10 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
 
         # 3. Registry fallback.
         try:
-            from ..model_cards.registry import get_model_card_registry
-
-            registry = get_model_card_registry()
-            card = registry.get(self.get_name(), model_name)
-            if card is not None:
-                try:
-                    return card.get_context_length()
-                except Exception:  # pragma: no cover - defensive
-                    pass
+            if (card := self._chat_model_card(model_name)) is not None:
+                limit = card.get_context_length()
+                if type(limit) is int and limit > 0:
+                    return limit
         except Exception:  # pragma: no cover - registry may not be loaded
             pass
 

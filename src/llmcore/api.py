@@ -82,7 +82,7 @@ from .models import (
     SessionTokenStats,
     Tool,
 )
-from .providers.base import BaseProvider, adapter_name
+from .providers.base import BaseProvider, adapter_name, chat_model_card_namespaces, find_chat_model_card
 from .providers.manager import ProviderAPIKeyResolver, ProviderManager
 from .providers.openrouter_spending import (
     OPENROUTER_CHARGE_METADATA, OPENROUTER_FINISH_REASON_METADATA, OpenRouterAccountingPending, OpenRouterTextQuote,
@@ -776,6 +776,7 @@ class LLMCore:
                 self._log_raw_payloads_enabled,
                 event_logger=event_logger,
                 api_key_resolver=self._provider_api_key_resolver,
+                model_card_lookup=self.get_model_card,
             )
             await self._provider_manager.initialize()
 
@@ -2651,7 +2652,7 @@ class LLMCore:
         if ("guarded_attempt" not in inspect.signature(provider.chat_completion).parameters
                 or getattr(provider, "supports_guarded_buffered_chat", True) is not True):
             raise SpendError(f"Provider {name} lacks guarded transport")
-        card = self.get_chat_model_card(provider, model)
+        card = self.get_chat_tariff_card(provider, model)
         return SpendQuote.from_card(card.provider if card else name, model, card, limit)
 
     def _build_routing_request(
@@ -5311,23 +5312,23 @@ class LLMCore:
         return saved[1]
 
     def get_chat_model_card(self, provider: BaseProvider, model: str) -> Optional["ModelCard"]:
-        """Find an instance-local card first, then the native adapter's card."""
-        name = provider.get_name()
-        card = self.get_model_card(name, model)
-        namespace = adapter_name(provider)
-        if card is None and namespace != name:
-            card = self.get_model_card(namespace, model)
-        return card
+        """Find an instance-local card first, then shared model metadata."""
+        return find_chat_model_card(provider, model, self.get_model_card)
+
+    def get_chat_tariff_card(self, provider: BaseProvider, model: str) -> Optional["ModelCard"]:
+        """Resolve a card eligible to quote the selected endpoint's tariff."""
+        card = self.get_chat_model_card(provider, model)
+        if card is not None and card.provider in (provider.get_name(), adapter_name(provider)):
+            return card
+        return None
 
     def list_chat_model_cards(self, provider: BaseProvider) -> list["ModelCardSummary"]:
         """List locally known models for one instance, retaining its overrides."""
-        name = provider.get_name()
-        namespace = adapter_name(provider)
-        cards = self.list_model_cards(provider_name=namespace)
-        if name == namespace:
-            return cards
-        merged = {card.model_id: card for card in cards}
-        merged.update({card.model_id: card for card in self.list_model_cards(provider_name=name)})
+        merged = {
+            card.model_id: card
+            for namespace in reversed(chat_model_card_namespaces(provider))
+            for card in self.list_model_cards(provider_name=namespace)
+        }
         return list(merged.values())
 
     def get_model_card(
