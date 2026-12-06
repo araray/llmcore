@@ -1479,7 +1479,10 @@ class OpenAIProvider(BaseProvider):
                             delta["replay_reasoning_content"] = "".join(text)
                         if details:
                             delta["replay_reasoning_details"] = [dict(d) for d in details]
-                carry_replay_to_tail(chunk, _replay_tail)
+                # Recorded streams take replay metadata from the terminal choice.
+                # Keep a usage-only wire trailer choice-less for verification.
+                if not verify_stream_terminal:
+                    carry_replay_to_tail(chunk, _replay_tail)
                 yield chunk
 
     # ------------------------------------------------------------------

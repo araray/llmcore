@@ -73,8 +73,9 @@ def _tool_stream_choices(scenario):
     end = 'lor": 25}' if scenario == "tool-schema-bound" else 'lor": "green"}'
     end_index_one = fragment(1, end, id="second")
     end_index_one["function"]["name"] = "read"
+    reasoning_field = "reasoning" if scenario == "tool-native-vllm" else "reasoning_content"
     chunks = [
-        choice(content="Two reads.", reasoning_content="Fixture replay state."),
+        choice(content="Two reads.", **{reasoning_field: "Fixture replay state."}),
         choice(tool_calls=[index_one]),
     ]
     if scenario != "tool-sparse":
@@ -1537,6 +1538,43 @@ async def test_vllm_named_tool_stream_can_verify_a_stop_terminal(native, case):
         "id": "named", "type": "function", "function": {"name": "read", "arguments": '{"key":"value"}'},
     }]
     assert saved.usage.completion_tokens == 2
+
+
+@pytest.mark.parametrize("scenario", ["tool-native-vllm", "changed-replay-trailer"])
+async def test_vllm_verifies_the_wire_usage_trailer_without_inventing_replay_choices(native, scenario):
+    from llmcore.providers.vllm_provider import VLLMProvider
+
+    llm, sent, _ = native
+    provider = llm._provider_manager._providers["vllm"] = VLLMProvider({
+        "base_url": "https://offline.invalid/v1", "transport": "httpx", "default_model": "vllm-fixture",
+    })
+    pin = await llm.get_session_input_pin("vllm-replay-trailer")
+    key = "a" * 32
+    tool = Tool(name="read", description="Read a value.", parameters={"type": "object"})
+    parts = await llm.chat(
+        scenario, stream=True, session_id=pin.session_id, target="vllm:vllm-fixture",
+        completion_key=key, session_input_pin=pin, tools=[tool], retain_tool_requests=True,
+    )
+    if scenario == "changed-replay-trailer":
+        with pytest.raises(StreamCompletionUnconfirmed):
+            _ = [part async for part in parts]
+        assert await llm.get_saved_chat_completion(pin, key) is None
+        assert await llm.get_session_input_pin(pin.session_id) == pin
+        assert len(sent) == 1
+        return
+
+    assert [part async for part in parts] == ["Two reads."]
+    assert len(sent) == 1
+    assert sent[0]["stream_options"] == {"include_usage": True}
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.stream_finish_reason == "tool_calls"
+    assert [call["function"]["arguments"] for call in saved.assistant.tool_calls] == ['{ "key": "value" }', '{"color": "green"}']
+    assert saved.assistant.metadata["reasoning_content"] == "Fixture replay state."
+    assert (saved.usage.prompt_tokens, saved.usage.completion_tokens) == (11, 2)
+
+    legacy = await provider.chat_completion([Message(role=Role.USER, content=scenario)], stream=True, tools=[tool])
+    tail = [frame async for frame in legacy][-1]
+    assert tail["choices"][0]["delta"]["replay_reasoning_content"] == "Fixture replay state."
 
 
 @pytest.mark.parametrize("scenario", [
