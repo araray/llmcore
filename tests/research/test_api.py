@@ -4,12 +4,14 @@ import asyncio
 import sqlite3
 import sys
 from contextlib import closing
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import respx
 
 from llmcore.research import (
+    REPORT_SECTIONS,
     ClaimDraft,
     EntityBinding,
     FetchBroker,
@@ -18,6 +20,7 @@ from llmcore.research import (
     TaskSpec,
 )
 from llmcore.research.errors import ResearchIntegrityError, SearchRouteNotPermitted
+from llmcore.research.ledger import JobStateError
 from llmcore.research.transport import TransportRequest, TransportResponse
 
 HOST = "source.example"
@@ -326,17 +329,65 @@ async def test_source_change_downgrades_live_report_but_preserves_archived_quote
     draft = ClaimDraft("research-fixture", "concurrency", "Defaults to four", (finding,))
     _, verdict = await client.propose_claim(job, draft, EntityBinding(draft.entity_id, (name,)))
     assert verdict.verified
+    original_page = await client.read_report_page(job, "sources", limit=1)
 
     reopened = ResearchClient.from_config(tmp_path, _config(), transport=Changed())
     checked = await reopened.revalidate_source(ids[0])
     assert checked.receipt.outcome == "changed"
     assert checked.current is not None and "five." in checked.current.extraction.text
     assert await reopened.verify_citation(finding)
+    with pytest.raises(JobStateError, match="Research report changed"):
+        await client.read_report_page(job, "sources", limit=1, revision=original_page.revision)
     report = await client.report(job)
     [reported] = report["sources"]
     assert reported["snapshot_id"] == ids[0] and reported["revalidation"]["outcome"] == "changed"
     [claim] = report["claims"]
     assert claim["status"] == "unverified" and not claim["evidence"]
+
+
+async def test_report_pages_reopen_one_verified_source_at_a_time(tmp_path, monkeypatch):
+    config = _config()
+    client = ResearchClient.from_config(tmp_path, config, transport=ResearchSite())
+    job = client.create_job((TaskSpec("fetch", SITE + "/guide"), TaskSpec("fetch", SITE + "/guide2")))
+    assert await client.run(job) == "completed"
+    expected = await client.report(job)
+    first = await client.read_report_page(job, "sources", limit=1)
+    assert first.total == 2 and first.next_start == 1
+    await client.aclose()
+
+    transport = ResearchSite()
+    reopened = ResearchClient.from_config(tmp_path, config, transport=transport)
+    get_snapshot = AsyncMock(wraps=reopened.store.get)
+    monkeypatch.setattr(reopened.store, "get", get_snapshot)
+    try:
+        second = await reopened.read_report_page(job, "sources", limit=1, start=1, revision=first.revision)
+        assert second.job_status == "completed" and second.revision == first.revision
+        assert second.next_start is None and list(first.items + second.items) == expected["sources"]
+        get_snapshot.assert_awaited_once_with(expected["sources"][1]["snapshot_id"])
+        for section in REPORT_SECTIONS[1:]:
+            page = await reopened.read_report_page(job, section, limit=50, revision=first.revision)
+            assert list(page.items) == expected[section] and page.next_start is None
+        assert not transport.requests
+
+        with pytest.raises(ValueError, match="requires the previous page"):
+            await reopened.read_report_page(job, "sources", start=1, limit=1)
+        with pytest.raises(ValueError, match="outside the section"):
+            await reopened.read_report_page(job, "sources", start=2, limit=1, revision=first.revision)
+        with pytest.raises(ValueError, match="both integers"):
+            await reopened.read_report_page(job, "sources", start=True, limit=1)
+        await reopened.propose_claim(job, ClaimDraft("fixture", "new", "New finding", (), status="unverified"), None)
+        with pytest.raises(JobStateError, match="Research report changed"):
+            await reopened.read_report_page(job, "sources", start=1, limit=1, revision=first.revision)
+        fresh = await reopened.read_report_page(job, "claims", limit=1)
+        assert fresh.revision != first.revision and fresh.total == 1
+        assert fresh.items[0]["status"] == "unverified"
+
+        with closing(sqlite3.connect(reopened.ledger.path)) as db, db:
+            db.execute("UPDATE event SET payload='{}' WHERE job_id=? AND sequence=1", (job,))
+        with pytest.raises(ResearchIntegrityError):
+            await reopened.read_report_page(job, "leads", limit=1)
+    finally:
+        await reopened.aclose()
 
 
 @pytest.mark.parametrize("external", [False, True])

@@ -513,8 +513,13 @@ class ResearchLedger:
                 )
 
     def events(self, job_id: str, *, after: int = 0) -> tuple[LedgerEvent, ...]:
+        return self.snapshot(job_id, after=after)[1]
+
+    def snapshot(self, job_id: str, *, after: int = 0) -> tuple[JobStatus, tuple[LedgerEvent, ...]]:
+        """Read job status and its verified events from the same SQLite view."""
         with closing(self._connect()) as db:
-            self._job(db, job_id)
+            db.execute("BEGIN")
+            status = self._job(db, job_id)["status"]
             rows = db.execute(
                 "SELECT * FROM event WHERE job_id=? ORDER BY sequence", (job_id,)
             ).fetchall()
@@ -532,7 +537,7 @@ class ResearchLedger:
                     LedgerEvent(job_id, seq, at, kind, json.loads(payload), previous, digest)
                 )
             previous = digest
-        return tuple(chain)
+        return status, tuple(chain)
 
     def record_claim(self, job_id: str, claim: dict) -> str:
         claim_id = hashlib.sha256(_json(claim).encode()).hexdigest()

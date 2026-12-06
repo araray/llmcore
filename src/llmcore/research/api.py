@@ -9,7 +9,7 @@ import math
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from llmcore.exceptions import ConfigError, SearchProviderError
 from llmcore.search.manager import SearchProviderManager
@@ -76,6 +76,61 @@ class SourceEvidence:
 class RevalidatedSource:
     receipt: SourceRevalidation
     current: SourceEvidence | None
+
+
+ReportSection = Literal["sources", "leads", "claims", "failures", "disclosures"]
+REPORT_SECTIONS: tuple[ReportSection, ...] = ("sources", "leads", "claims", "failures", "disclosures")
+
+
+@dataclass(frozen=True, slots=True)
+class ReportPage:
+    """One section of a verified research job revision."""
+
+    job_id: str
+    job_status: JobStatus
+    revision: str
+    section: ReportSection
+    start: int
+    total: int
+    items: tuple[dict, ...]
+
+    @property
+    def next_start(self) -> int | None:
+        end = self.start + len(self.items)
+        return end if end < self.total else None
+
+
+def _report_projection(events: tuple[LedgerEvent, ...]) -> tuple[dict[ReportSection, list[dict]], dict]:
+    """Group the verified ledger before loading any stored bodies or claims."""
+    sections: dict[ReportSection, list[dict]] = {section: [] for section in REPORT_SECTIONS}
+    leads: dict[str, dict] = {}
+    reported_credits: list[int | float] = []
+    reserved, assumed = 0, 0
+    for event in events:
+        payload = event.payload
+        if event.kind == "fetch.result" and payload["status"] == "succeeded":
+            sections["sources"].append(payload["outcome"])
+        elif event.kind == "search.result" and payload["status"] == "succeeded":
+            outcome = payload["outcome"]
+            for hit in outcome["hits"]:
+                leads.setdefault(hit["url"], {**hit, "provider": outcome["provider"], "provenance": "search_lead"})
+        elif event.kind == "claim.checked":
+            sections["claims"].append(payload)
+        elif event.kind == "disclosure.recorded":
+            sections["disclosures"].append(payload)
+        elif event.kind == "budget.reserved":
+            reserved += 1
+        elif event.kind == "budget.assumed_billed":
+            assumed += 1
+            sections["failures"].append({"operation": event.kind, **payload})
+        elif event.kind == "budget.settled":
+            if (cost := payload["reported_credits"]) is not None:
+                reported_credits.append(cost)
+        elif event.kind in {"search.result", "fetch.result", "search.not_admitted"}:
+            if payload.get("status") == "failed" or event.kind == "search.not_admitted":
+                sections["failures"].append({"operation": event.kind, **payload})
+    sections["leads"] = list(leads.values())
+    return sections, {"metered_attempts": reserved, "reported_credits": reported_credits, "assumed_billed": assumed}
 
 
 def _intersection(bound: FetchPolicy, current: FetchPolicy) -> FetchPolicy:
@@ -456,90 +511,91 @@ class ResearchClient:
 
     async def report(self, job_id: str) -> dict:
         """Project the verified ledger into a local draft with provenance and usage."""
-        state = await asyncio.to_thread(self.ledger.status, job_id)
-        events = await asyncio.to_thread(self.ledger.events, job_id)
-        snapshot_ids = self._admitted_sources(events)
-        sources: list[dict] = []
-        leads: dict[str, dict] = {}
-        claims: list[dict] = []
-        failures: list[dict] = []
-        disclosures: list[dict] = []
-        reported_credits: list[int | float] = []
-        reserved, assumed = 0, 0
-        for event in events:
-            payload = event.payload
-            if event.kind == "fetch.result" and payload["status"] == "succeeded":
-                outcome = payload["outcome"]
-                record = await self.store.get(outcome["snapshot_id"])
-                if record is None:
-                    raise ResearchIntegrityError("Report source is missing its snapshot")
-                snapshot = record.snapshot
-                verified = await self.store.latest_revalidation(snapshot.snapshot_id)
-                sources.append(
-                    {
-                        **outcome,
-                        "fetched_at": snapshot.fetched_at.isoformat(),
-                        "body_sha256": snapshot.body_sha256,
-                        "tier": snapshot.tier,
-                        **({"revalidation": asdict(verified) | {"checked_at": verified.checked_at.isoformat()}}
-                           if verified is not None else {}),
-                    }
-                )
-            elif event.kind == "search.result" and payload["status"] == "succeeded":
-                outcome = payload["outcome"]
-                for hit in outcome["hits"]:
-                    leads.setdefault(
-                        hit["url"],
-                        {**hit, "provider": outcome["provider"], "provenance": "search_lead"},
-                    )
-            elif event.kind == "claim.checked":
-                draft = ClaimDraft.from_dict(payload["draft"])
-                entity = EntityBinding.from_dict(payload["entity"]) if payload["entity"] else None
-                checked = payload["check"]
-                check = (
-                    asdict(await self._check_claim(snapshot_ids, draft, entity))
-                    if checked["status"] != "unverified"
-                    else checked
-                )
-                claims.append(
-                    {
-                        "claim_id": payload["claim_id"],
-                        "entity_id": draft.entity_id,
-                        "feature_key": draft.feature_key,
-                        "statement": draft.statement,
-                        "evidence": [asdict(anchor) for anchor in draft.evidence]
-                        if check["status"] == "supported"
-                        else [],
-                        **check,
-                    }
-                )
-            elif event.kind == "disclosure.recorded":
-                disclosures.append(payload)
-            elif event.kind == "budget.reserved":
-                reserved += 1
-            elif event.kind == "budget.assumed_billed":
-                assumed += 1
-                failures.append({"operation": event.kind, **payload})
-            elif event.kind == "budget.settled":
-                if (cost := payload["reported_credits"]) is not None:
-                    reported_credits.append(cost)
-            elif event.kind in {"search.result", "fetch.result", "search.not_admitted"}:
-                if payload.get("status") == "failed" or event.kind == "search.not_admitted":
-                    failures.append({"operation": event.kind, **payload})
+        state, events = await asyncio.to_thread(self.ledger.snapshot, job_id)
+        sections, usage = _report_projection(events)
+        snapshot_ids = frozenset(row["snapshot_id"] for row in sections["sources"])
         return {
             "job_id": job_id,
             "job_status": state,
             "report_status": "draft",
-            "sources": sources,
-            "leads": list(leads.values()),
-            "claims": claims,
-            "failures": failures,
-            "disclosures": disclosures,
-            "usage": {
-                "metered_attempts": reserved,
-                "reported_credits": reported_credits,
-                "assumed_billed": assumed,
+            **{
+                section: await self._materialize_report_rows(section, rows, snapshot_ids)
+                for section, rows in sections.items()
             },
+            "usage": usage,
+        }
+
+    async def read_report_page(
+        self, job_id: str, section: ReportSection, *, limit: int, start: int = 0, revision: str | None = None,
+    ) -> ReportPage:
+        """Read a section from the pinned job ledger and source freshness records."""
+        if section not in REPORT_SECTIONS:
+            raise ValueError("Unknown research report section")
+        if type(start) is not int or start < 0 or type(limit) is not int or limit < 1:
+            raise ValueError("Report start must be nonnegative and limit must be positive, both integers")
+        if start and not revision:
+            raise ValueError("A report continuation requires the previous page's revision")
+        async with self._running_requests:
+            state, events = await asyncio.to_thread(self.ledger.snapshot, job_id)
+            sections, _ = _report_projection(events)
+            rows = sections[section]
+            if start and start >= len(rows):
+                raise ValueError("Report start is outside the section")
+            snapshot_ids = frozenset(row["snapshot_id"] for row in sections["sources"])
+            current = await self._report_revision(events[-1].digest, snapshot_ids)
+            if revision is not None and revision != current:
+                raise JobStateError("Research report changed. Start the section again at offset zero")
+            selected = await self._materialize_report_rows(section, rows[start:start + limit], snapshot_ids)
+            if current != await self._report_revision(events[-1].digest, snapshot_ids):
+                raise JobStateError("Research report changed. Start the section again at offset zero")
+            return ReportPage(job_id, state, current, section, start, len(rows), tuple(selected))
+
+    async def _report_revision(self, ledger_digest: str, snapshot_ids: frozenset[str]) -> str:
+        revalidated = []
+        for snapshot_id in sorted(snapshot_ids):
+            if checked := await self.store.latest_revalidation(snapshot_id):
+                revalidated.append(checked.revalidation_id)
+        if not revalidated:
+            return ledger_digest
+        return hashlib.sha256(":".join([ledger_digest, *revalidated]).encode()).hexdigest()
+
+    async def _materialize_report_rows(
+        self, section: ReportSection, rows: list[dict], snapshot_ids: frozenset[str],
+    ) -> list[dict]:
+        if section == "sources":
+            return [await self._report_source(row) for row in rows]
+        if section == "claims":
+            return [await self._report_claim(row, snapshot_ids) for row in rows]
+        return rows
+
+    async def _report_source(self, outcome: dict) -> dict:
+        record = await self.store.get(outcome["snapshot_id"])
+        if record is None:
+            raise ResearchIntegrityError("Report source is missing its snapshot")
+        snapshot = record.snapshot
+        checked = await self.store.latest_revalidation(snapshot.snapshot_id)
+        return {
+            **outcome,
+            "fetched_at": snapshot.fetched_at.isoformat(),
+            "body_sha256": snapshot.body_sha256,
+            "tier": snapshot.tier,
+            **({"revalidation": asdict(checked) | {"checked_at": checked.checked_at.isoformat()}}
+               if checked is not None else {}),
+        }
+
+    async def _report_claim(self, payload: dict, snapshot_ids: frozenset[str]) -> dict:
+        draft = ClaimDraft.from_dict(payload["draft"])
+        entity = EntityBinding.from_dict(payload["entity"]) if payload["entity"] else None
+        check = payload["check"]
+        if check["status"] != "unverified":
+            check = asdict(await self._check_claim(snapshot_ids, draft, entity))
+        return {
+            "claim_id": payload["claim_id"],
+            "entity_id": draft.entity_id,
+            "feature_key": draft.feature_key,
+            "statement": draft.statement,
+            "evidence": [asdict(anchor) for anchor in draft.evidence] if check["status"] == "supported" else [],
+            **check,
         }
 
     async def _page(self, snapshot_id: str, extraction_id: str) -> ExtractedPage:
