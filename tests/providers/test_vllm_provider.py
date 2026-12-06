@@ -259,6 +259,130 @@ async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
         await provider.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "text", "tools", "named-stop", "denied", "destination", "redirect", "wrong-model", "extra",
+    "no-usage", "no-done", "invalid-event", "late-frame", "disconnect", "close",
+])
+async def test_guarded_vllm_stream_admits_once_and_verifies_usage(outcome):
+    import httpx
+
+    provider = VLLMProvider({"base_url": VLLM_BASE_URL, "transport": "httpx", "default_model": "reviewer"})
+    sent = []
+    guard = AsyncMock()
+    if outcome == "denied":
+        guard.admit.side_effect = ValueError("consumer withdrew approval")
+    counts = {"prompt_tokens": 11, "completion_tokens": 7}
+    tool_stream = outcome in {"tools", "named-stop"}
+    tools = [Tool(name="read_file", description="Read a file", parameters={})] if tool_stream else None
+    first = {"role": "assistant", "reasoning_content": "Check the source."}
+    finish = "tool_calls" if outcome == "tools" else "stop"
+    if tool_stream:
+        first["tool_calls"] = [{
+            "index": 0, "id": "call-1", "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path":"item.txt"}'},
+        }]
+    else:
+        first["content"] = "Check complete."
+    frames = [
+        {"choices": [{"index": 0, "delta": first, "finish_reason": None}], "usage": None},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+    ]
+    if outcome != "no-usage":
+        frames.append({"choices": [], "usage": dict(counts, total_tokens=18)})
+    if outcome == "late-frame":
+        frames.append({"choices": [{"index": 0, "delta": {"content": "Unexpected text"}}]})
+    for frame in frames:
+        frame.update(id="chatcmpl-local", model="wrong" if outcome == "wrong-model" else "reviewer")
+
+    class WireStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            for index, frame in enumerate(frames):
+                if index == 1 and outcome == "disconnect":
+                    raise httpx.ReadError("fixture disconnected")
+                yield f"data: {json.dumps(frame)}\n\n".encode()
+            if outcome == "invalid-event":
+                yield b"data: broken JSON\n\n"
+            if outcome != "no-done":
+                yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            self.closed = True
+
+    wire = WireStream()
+
+    def receive(request):
+        sent.append(request)
+        guard.admit.assert_awaited_once()
+        if outcome == "redirect":
+            return httpx.Response(307, headers={"location": "http://unapproved.invalid/v1/chat/completions"})
+        return httpx.Response(200, stream=wire, headers={"content-type": "text/event-stream"})
+
+    try:
+        async with httpx.AsyncClient(base_url=VLLM_BASE_URL, transport=httpx.MockTransport(receive),
+                                     follow_redirects=True) as http:
+            provider._http = http
+            pin = provider.chat_destination_revision()
+            assert pin and provider.supports_guarded_chat_stream
+            quote = SpendQuote("vllm", "reviewer", "cost", 2048, 30, 1, 1)
+            attempt = GuardedAttempt(guard, quote, expected_destination_revision=pin, completion_key="native-turn")
+            options = {"thinking_token_budget": 12}
+            if outcome == "extra":
+                options["chat_template"] = "unpriced"
+            if outcome == "named-stop":
+                options["tool_choice"] = {"type": "function", "function": {"name": "read_file"}}
+
+            async def collect():
+                result = await provider.chat_completion(
+                    [Message(role=LLMCoreRole.USER, content="Review")], stream=True,
+                    guarded_attempt=attempt, tools=tools, max_tokens=100, **options,
+                )
+                assert not sent
+                if outcome == "destination":
+                    http.base_url = "http://localhost:8000/elsewhere/v1"
+                if outcome == "close":
+                    await anext(result)
+                    await result.aclose()
+                    return []
+                return [frame async for frame in result]
+
+            preflight = {"denied": SpendError, "destination": DestinationChanged, "extra": SpendError}
+            if outcome in preflight:
+                with pytest.raises(preflight[outcome]):
+                    await collect()
+                assert not sent
+                guard.finish.assert_not_awaited()
+                if outcome != "denied":
+                    guard.admit.assert_not_awaited()
+                return
+            success = outcome in {"text", "tools", "named-stop"}
+            if success or outcome == "close":
+                replies = await collect()
+                if success:
+                    assert replies[-1]["choices"] == [] and replies[-1]["usage"]["total_tokens"] == 18
+                    assert replies[-2]["choices"][0]["delta"]["replay_reasoning_content"] == "Check the source."
+            else:
+                with pytest.raises(SpendUnconfirmed):
+                    await collect()
+
+            [request] = sent
+            assert str(request.url) == VLLM_BASE_URL + "/chat/completions"
+            body = json.loads(request.content)
+            assert body["model"] == "reviewer" and body["stream"] is True
+            assert body["max_tokens"] == 30 and body["thinking_token_budget"] == 12
+            assert body["stream_options"] == {"include_usage": True}
+            assert bool(body.get("tools")) is tool_stream
+            guard.finish.assert_awaited_once_with(
+                "native-turn", usage=counts if success else None, model="reviewer" if success else None,
+            )
+            if outcome != "redirect":
+                assert wire.closed
+    finally:
+        await provider.close()
+
+
 # ---------------------------------------------------------------------------
 # Inheritance
 # ---------------------------------------------------------------------------

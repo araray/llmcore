@@ -780,13 +780,28 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     def supports_guarded_buffered_chat(self) -> bool:
         return self._transport == "httpx" and self._responses_policy == "never"
 
+    @property
+    def supports_guarded_chat_stream(self) -> bool:
+        return self.supports_guarded_buffered_chat
+
     def chat_destination_revision(self) -> str | None:
         if self.supports_guarded_buffered_chat:
             return native_chat_revision(self._get_http())
         return None
 
-    async def _guarded_buffered_completion(self, attempt: GuardedAttempt, messages: list[dict], params: dict) -> dict:
+    async def _guarded_completion(
+        self, attempt: GuardedAttempt, stream: bool, named_tool_stop: str | None, messages: list[dict], params: dict,
+    ) -> dict | AsyncGenerator[dict[str, Any], None]:
+        from functools import partial
+
         output_key = "max_completion_tokens" if "max_completion_tokens" in params else "max_tokens"
+        if stream:
+            return attempt.stream_httpx(
+                self._get_http(), messages, params, output_key=output_key,
+                chunks=partial(self._httpx_chat_chunks, verify_stream_terminal=True, require_done=True),
+                extract_text=self.extract_delta_content, check_response=self._raise_http_error,
+                text_extensions=frozenset({"thinking_token_budget"}), named_tool_stop=named_tool_stop,
+            )
         return await attempt.create_httpx(
             self._get_http(), messages, params, output_key=output_key,
             check_response=self._raise_http_error, text_extensions=frozenset({"thinking_token_budget"}),
@@ -835,9 +850,10 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         if guarded_attempt is not None:
             from functools import partial
 
-            if stream or not self.supports_guarded_buffered_chat:
-                raise SpendError("A guarded vLLM request requires buffered Chat Completions over HTTP")
-            kwargs["_buffered_dispatch"] = partial(self._guarded_buffered_completion, guarded_attempt)
+            if not self.supports_guarded_buffered_chat:
+                raise SpendError("A guarded vLLM request requires direct Chat Completions over HTTP")
+            named_stop = self.named_tool_stream_stop(tool_choice, tools) if stream else None
+            kwargs["_http_dispatch"] = partial(self._guarded_completion, guarded_attempt, stream, named_stop)
 
         if stream and self._stream_include_usage:
             kwargs.setdefault("stream_options", {"include_usage": True})

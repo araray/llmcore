@@ -794,32 +794,40 @@ class OpenAIProvider(BaseProvider):
                 if resp.status_code >= 400:
                     await resp.aread()
                     self._raise_http_error(resp, model_name)
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    payload = line[5:].strip()
-                    # The terminator is a sentinel string, not JSON; parsing it
-                    # would raise on the last chunk of every successful stream.
-                    if payload == "[DONE]":
-                        return
-                    try:
-                        chunk = json.loads(payload)
-                    except ValueError:
-                        if verify_stream_terminal:
-                            raise ProviderError(self.get_name(), "Invalid Chat Completions stream event") from None
-                        logger.warning("Skipping unparseable SSE chunk from %s.", self.get_name())
-                        continue
-                    if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
-                        logger.debug(
-                            "RAW STREAM CHUNK (%s, direct): %s", self.get_name(), payload
-                        )
-                    yield chunk
+                async with aclosing(self._httpx_chat_chunks(
+                    resp, verify_stream_terminal=verify_stream_terminal,
+                )) as chunks:
+                    async for chunk in chunks:
+                        yield chunk
         except ProviderError:
             raise
         except httpx.TimeoutException as e:
             raise ProviderError(self.get_name(), f"Timeout: {e}") from e
         except httpx.HTTPError as e:
             raise ProviderError(self.get_name(), f"Connection error: {e}") from e
+
+    async def _httpx_chat_chunks(
+        self, response: Any, *, verify_stream_terminal: bool = False, require_done: bool = False,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Decode the native chat stream without rewriting its usage trailer."""
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                return
+            try:
+                chunk = json.loads(payload)
+            except ValueError:
+                if verify_stream_terminal:
+                    raise ProviderError(self.get_name(), "Invalid Chat Completions stream event") from None
+                logger.warning("Skipping unparseable SSE chunk from %s.", self.get_name())
+                continue
+            if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
+                logger.debug("RAW STREAM CHUNK (%s, direct): %s", self.get_name(), payload)
+            yield chunk
+        if require_done:
+            raise ProviderError(self.get_name(), "Chat Completions stream ended without its terminator")
 
     def _load_tokenizer(self, model_name: str):
         if not tiktoken:
@@ -1151,7 +1159,7 @@ class OpenAIProvider(BaseProvider):
         verify_stream_terminal: bool = False,
         http_capture: HttpCapture | None = None,
         disable_sdk_retries: bool = False,
-        _buffered_dispatch: Callable[[list[dict], dict], Awaitable[dict]] | None = None,
+        _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request over Chat Completions or the Responses API.
@@ -1197,6 +1205,7 @@ class OpenAIProvider(BaseProvider):
             # Checked before routing, so neither route sends anything for a
             # parameter this provider does not know.
             raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
+        verify_stream_terminal = verify_stream_terminal or (stream and _http_dispatch is not None)
         stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
         if disable_sdk_retries:
             stream_options["disable_sdk_retries"] = True
@@ -1206,9 +1215,9 @@ class OpenAIProvider(BaseProvider):
             or (isinstance(reasoning, Mapping) and reasoning.get("effort") is not None)
         )
         attempts = 3 if self._adaptive_params and not exact_effort else 1
-        if _buffered_dispatch is not None:
-            if stream or native_recovery is not None or self._transport != "httpx":
-                raise ValueError("This dispatch requires buffered Chat Completions over HTTP")
+        if _http_dispatch is not None:
+            if native_recovery is not None or self._transport != "httpx":
+                raise ValueError("This dispatch requires direct Chat Completions over HTTP")
             attempts = 1
         if native_recovery is not None:
             if self._transport != "sdk" or self._use_responses(
@@ -1221,7 +1230,7 @@ class OpenAIProvider(BaseProvider):
         for _attempt in range(attempts):
             call_kwargs = dict(kwargs) if exact_effort else self._apply_model_rules(model_name, dict(kwargs))
             use_responses = self._use_responses(model_name, call_kwargs, context, prefer)
-            if _buffered_dispatch is not None and use_responses:
+            if _http_dispatch is not None and use_responses:
                 raise ValueError("This dispatch requires Chat Completions")
             try:
                 scope = http_scope(http_capture) if http_capture is not None else nullcontext()
@@ -1233,7 +1242,7 @@ class OpenAIProvider(BaseProvider):
                     else:
                         result = await self._chat_completions_once(
                             context, model_name, stream, tools, tool_choice, native_search,
-                            **({"_buffered_dispatch": _buffered_dispatch} if _buffered_dispatch is not None else {}),
+                            **({"_http_dispatch": _http_dispatch} if _http_dispatch is not None else {}),
                             **stream_options, **call_kwargs,
                         )
                     if not use_responses and not self._is_openai_itself():
@@ -1243,7 +1252,7 @@ class OpenAIProvider(BaseProvider):
                             )
                         else:
                             self._raise_in_band(result, model_name)  # type: ignore[arg-type]
-                    if stream and self._transport == "httpx":
+                    if stream and self._transport == "httpx" and _http_dispatch is None:
                         # The direct stream is lazy: pull its first chunk now so a
                         # rejected request fails here, where it can be adapted.
                         result = await self._primed(result)  # type: ignore[arg-type]
@@ -1252,7 +1261,7 @@ class OpenAIProvider(BaseProvider):
                 raise
             except ProviderError as exc:
                 last_error = exc
-                if _buffered_dispatch is not None or native_recovery is not None or exact_effort or not self._learn_from_error(
+                if _http_dispatch is not None or native_recovery is not None or exact_effort or not self._learn_from_error(
                     model_name, exc, call_kwargs, use_responses,
                 ):
                     raise
@@ -1700,7 +1709,7 @@ class OpenAIProvider(BaseProvider):
         native_search: bool = False,
         verify_stream_terminal: bool = False,
         disable_sdk_retries: bool = False,
-        _buffered_dispatch: Callable[[list[dict], dict], Awaitable[dict]] | None = None,
+        _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One Chat Completions call (no routing, no adaptation)."""
@@ -1774,8 +1783,8 @@ class OpenAIProvider(BaseProvider):
             # Every request-shaping decision above is transport-independent, so
             # the direct path picks up native search, reasoning-model parameter
             # renaming and tool payloads unchanged.
-            if _buffered_dispatch is not None:
-                return await _buffered_dispatch(messages_payload, api_kwargs)
+            if _http_dispatch is not None:
+                return await _http_dispatch(messages_payload, api_kwargs)
             return await self._chat_via_httpx(
                 model_name, messages_payload, stream, api_kwargs, verify_stream_terminal=verify_stream_terminal,
             )

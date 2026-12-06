@@ -7,7 +7,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from typing import TYPE_CHECKING, Any, Protocol
@@ -335,6 +335,22 @@ class GuardedAttempt:
         self._confirm_pool_usage(usage)
         return raw
 
+    def _stream_body(self, messages, params, output_key, *, text_extensions=frozenset()) -> dict:
+        stream_options = params.get("stream_options", {"include_usage": True})
+        if (
+            not isinstance(stream_options, dict) or set(stream_options) != {"include_usage"}
+            or stream_options["include_usage"] is not True
+        ):
+            raise SpendError("Guarded streams require a provider usage trailer")
+        if (params.get("tools") or "tool_choice" in params) and self.completion_key is None:
+            raise SpendError("Guarded tool streams require a pinned completion")
+        body = self._body(
+            messages, {key: value for key, value in params.items() if key != "stream_options"},
+            output_key, stream=True, text_extensions=text_extensions,
+        )
+        body["stream_options"] = {"include_usage": True}
+        return body
+
     def stream(
         self,
         client: Any,
@@ -348,58 +364,105 @@ class GuardedAttempt:
         context_recovery: ContextRecoveryDispatch | None = None,
         allow_usage_trailer: bool = False,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        """Open on first pull and settle only after the verified usage trailer drains."""
-        stream_options = params.get("stream_options", {"include_usage": True})
-        tools = bool(params.get("tools"))
-        if (
-            not isinstance(stream_options, dict) or set(stream_options) != {"include_usage"}
-            or stream_options["include_usage"] is not True
-        ):
-            raise SpendError("Guarded streams require a provider usage trailer")
-        if (tools or "tool_choice" in params) and self.completion_key is None:
-            raise SpendError("Guarded tool streams require a pinned completion")
-        body = self._body(
-            messages, {key: value for key, value in params.items() if key != "stream_options"},
-            output_key, stream=True,
-        )
-        body["stream_options"] = {"include_usage": True}
+        """Open one SDK request on first pull and settle verified terminal usage."""
+        body = self._stream_body(messages, params, output_key)
         context_evidence = context_recovery.check(body) if context_recovery is not None else None
+
+        @asynccontextmanager
+        async def open_stream(send):
+            from openai import AsyncStream
+            from openai.types.chat import ChatCompletionChunk
+
+            with http_scope(self.observation.http_capture if self.observation is not None else None):
+                response = await send(
+                    "/chat/completions",
+                    cast_to=ChatCompletionChunk,
+                    body=body,
+                    options={"follow_redirects": False},
+                    stream=True,
+                    stream_cls=AsyncStream[ChatCompletionChunk],
+                )
+            async with aclosing(chunks(response, self.quote.model)) as source:
+                yield source
+
+        return self._verified_stream(
+            body, lambda: open_stream(self._sdk_sender(client)), extract_text=extract_text,
+            map_error=map_error, context_evidence=context_evidence, allow_usage_trailer=allow_usage_trailer, sdk=True,
+        )
+
+    def stream_httpx(
+        self,
+        client: Any,
+        messages: list[dict],
+        params: dict,
+        *,
+        output_key: str,
+        chunks: Callable[[Any], AsyncGenerator[dict[str, Any], None]],
+        extract_text: Callable[[dict[str, Any]], str],
+        check_response: Callable[[Any, str], None],
+        text_extensions: frozenset[str] = frozenset(),
+        named_tool_stop: str | None = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Stream a pinned HTTPX Chat Completions request with one budget admission."""
+        from llmcore.routing.destination import native_chat_request_revision
+
+        body = self._stream_body(messages, params, output_key, text_extensions=text_extensions)
+
+        @asynccontextmanager
+        async def open_stream(request):
+            with http_scope(self.observation.http_capture if self.observation is not None else None):
+                response = await client.send(request, follow_redirects=False, stream=True)
+            async with aclosing(response):
+                if not response.is_success:
+                    await response.aread()
+                    check_response(response, self.quote.model)
+                async with aclosing(chunks(response)) as source:
+                    yield source
+
+        def prepare():
+            request = client.build_request("POST", "chat/completions", json=body)
+            actual = native_chat_request_revision(str(request.url))
+            expected = self.expected_destination_revision
+            if actual is None or (expected is not None and actual != expected):
+                raise DestinationChanged()
+            if expected is not None and self.observation is not None:
+                self.observation.destination_revision = actual
+            return open_stream(request)
+
+        return self._verified_stream(body, prepare, extract_text=extract_text, named_tool_stop=named_tool_stop)
+
+    def _verified_stream(
+        self, body, prepare, *, extract_text, map_error=None, context_evidence=None, allow_usage_trailer=False,
+        named_tool_stop=None, sdk=False,
+    ) -> AsyncGenerator[dict[str, Any], None]:
         if self.tool_result_capture is not None:
             self.tool_result_capture.observe(body["messages"])
 
         async def consume() -> AsyncGenerator[dict[str, Any], None]:
-            from openai import APIStatusError, AsyncStream
-            from openai.types.chat import ChatCompletionChunk
-
-            send = self._sdk_sender(client)
-            evidence = NativeStreamEvidence(allow_tools=tools, allow_usage_trailer=allow_usage_trailer)
+            opened = prepare()
+            evidence = NativeStreamEvidence(
+                allow_tools=bool(body.get("tools")), allow_usage_trailer=allow_usage_trailer,
+                named_tool_stop=named_tool_stop,
+            )
             usage = None
             attempt = await self._admit()
             responded = False
             try:
-                with http_scope(self.observation.http_capture if self.observation is not None else None):
-                    response = await send(
-                        "/chat/completions",
-                        cast_to=ChatCompletionChunk,
-                        body=body,
-                        options={"follow_redirects": False},
-                        stream=True,
-                        stream_cls=AsyncStream[ChatCompletionChunk],
-                    )
-                responded = True
-                async with aclosing(chunks(response, self.quote.model)) as source:
+                async with opened as source:
+                    responded = True
                     async for chunk in source:
-                        response_id = chunk.get("id")
+                        response_id = chunk.get("id") if isinstance(chunk, dict) else None
                         if (
                             usage is not None or not isinstance(response_id, str) or not response_id.strip()
                             or chunk.get("model") != self.quote.model
                         ):
                             raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
-                        counts = reported_token_counts(chunk) if "usage" in chunk else None
+                        has_usage = chunk.get("usage") is not None
+                        counts = reported_token_counts(chunk) if has_usage else None
                         evidence.observe(chunk, extract_text(chunk), reported_usage=counts is not None)
                         if evidence.invalid:
                             raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
-                        if "usage" in chunk:
+                        if has_usage:
                             usage = counts
                             if usage is None or not evidence.finish_reason:
                                 raise SpendUnconfirmed("Stream did not supply a valid terminal usage receipt")
@@ -415,14 +478,19 @@ class GuardedAttempt:
                     raise
                 if not isinstance(exc, Exception):
                     raise
-                mapped = map_error(exc, self.quote.model) if isinstance(exc, APIStatusError) else exc
+                sdk_rejection = False
+                if sdk:
+                    from openai import APIStatusError
+
+                    sdk_rejection = isinstance(exc, APIStatusError)
+                mapped = map_error(exc, self.quote.model) if sdk_rejection else exc
                 provider_error = mapped if isinstance(mapped, ProviderError) else None
                 raise SpendUnconfirmed(
                     "Dispatched stream could not confirm its outcome", provider_error=provider_error,
-                    rejected_before_response=not responded and isinstance(exc, APIStatusError),
+                    rejected_before_response=not responded and sdk_rejection,
                 ) from exc
             if self.observation is not None:
-                self.observation.received({"model": self.quote.model, "usage": usage}, sdk=True)
+                self.observation.received({"model": self.quote.model, "usage": usage}, sdk=sdk)
             await self._finish(attempt, usage=usage, model=self.quote.model)
             self._confirm_pool_usage(usage)
 
