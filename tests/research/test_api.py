@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import sys
 from contextlib import closing
 
 import httpx
@@ -51,6 +52,48 @@ def _config(endpoint=ENDPOINT):
         },
         "search_providers": {"discovery": {"type": "searxng", "endpoint": endpoint}},
     }
+
+
+async def test_verified_passages_page_unicode_after_client_reopen(tmp_path, monkeypatch):
+    text = "Título 😀\nSecond café line.\nTail."
+    monkeypatch.setattr(sys.modules[__name__], "BODY", text.encode())
+    config = _config()
+    config["research"]["passage_limit"] = 7
+    transport = ResearchSite()
+    client = ResearchClient.from_config(tmp_path, config, transport=transport)
+    retained = await client.fetch(FetchRequest(SITE + "/guide"))
+    assert retained.extraction is not None
+    ids = retained.snapshot.snapshot_id, retained.extraction.extraction.extraction_id
+    await client.aclose()
+
+    offline = ResearchSite()
+    reopened = ResearchClient.from_config(tmp_path, config, transport=offline)
+    try:
+        start = 0
+        chunks = []
+        while start is not None:
+            page = await reopened.read_verified_passage(*ids, start=start, limit=100)
+            assert page.anchor.text_start == start
+            assert len(page.anchor.exact) <= 7
+            assert page.text_chars == len(text)
+            assert page.text_sha256 == retained.extraction.extraction.text_sha256
+            assert page.body_sha256 == retained.snapshot.body_sha256
+            assert page.source_truncated is False
+            assert await reopened.verify_citation(page.anchor)
+            chunks.append(page.anchor.exact)
+            start = page.next_start
+        assert "".join(chunks) == text
+        assert offline.requests == []
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            await reopened.read_verified_passage(*ids, start=True)
+        with pytest.raises(ValueError, match="anchor offsets"):
+            await reopened.read_verified_passage(*ids, start=len(text))
+        with closing(sqlite3.connect(reopened.store.path)) as db, db:
+            db.execute("UPDATE research_extraction SET text='altered' WHERE id=?", (ids[1],))
+        with pytest.raises(ResearchIntegrityError):
+            await reopened.read_verified_passage(*ids)
+    finally:
+        await reopened.aclose()
 
 
 @respx.mock

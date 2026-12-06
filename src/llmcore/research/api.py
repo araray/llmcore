@@ -48,7 +48,21 @@ from .ledger import (
 from .policy import FetchPolicy, public_url
 from .store import SnapshotStore, StoredSnapshot
 from .transport import Transport
-from .types import FetchRequest, PassageAnchor, Snapshot, SourceRevalidation
+from .types import FetchRequest, PassageAnchor, PassagePage, Snapshot, SourceRevalidation
+
+
+def _verified_passage_page(record: StoredSnapshot, page: ExtractedPage, start: int, limit: int) -> PassagePage:
+    end = min(start + limit, len(page.text))
+    anchor = make_anchor(page, start, end, context_chars=0)
+    if not verify_anchor(record.snapshot, record.body, page, anchor):
+        raise ResearchIntegrityError("Passage does not match its retained source")
+    return PassagePage(
+        anchor=anchor,
+        text_chars=len(page.text),
+        text_sha256=page.extraction.text_sha256,
+        body_sha256=record.snapshot.body_sha256,
+        source_truncated=record.snapshot.truncated,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,6 +343,35 @@ class ResearchClient:
         if end - start > self._passage_limit:
             raise ValueError("Passage exceeds the configured character limit")
         return make_anchor(await self._page(snapshot_id, extraction_id), start, end)
+
+    async def read_verified_passage(
+        self,
+        snapshot_id: str,
+        extraction_id: str,
+        *,
+        start: int = 0,
+        limit: int | None = None,
+    ) -> PassagePage:
+        """Read through retained text with exact Unicode offsets and a verified citation.
+
+        The requested length is capped by this client's passage limit.
+        The final page ends at the last retained code point. This reads local
+        evidence only, including when the snapshot originally ended early.
+        """
+        if type(start) is not int or start < 0:
+            raise ValueError("Passage start must be a nonnegative integer")
+        if limit is None:
+            limit = self._passage_limit
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("Passage limit must be a positive integer")
+        async with self._running_requests:
+            record = await self.store.get(snapshot_id)
+            if record is None:
+                raise JobStateError("The requested snapshot was not found")
+            page = await self._page(snapshot_id, extraction_id)
+            return await asyncio.to_thread(
+                _verified_passage_page, record, page, start, min(limit, self._passage_limit)
+            )
 
     async def find_in_snapshot(
         self, snapshot_id: str, extraction_id: str, quote: str

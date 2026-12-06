@@ -72,3 +72,18 @@ class PassageAnchor:
     @classmethod
     def from_dict(cls, value: dict) -> "PassageAnchor":
         return cls(**{**value, "byte_spans": tuple(tuple(span) for span in value["byte_spans"])})
+
+
+@dataclass(frozen=True, slots=True)
+class PassagePage:
+    """A verified, bounded page within one immutable extraction."""
+
+    anchor: PassageAnchor
+    text_chars: int
+    text_sha256: str
+    body_sha256: str
+    source_truncated: bool
+
+    @property
+    def next_start(self) -> int | None:
+        return self.anchor.text_end if self.anchor.text_end < self.text_chars else None

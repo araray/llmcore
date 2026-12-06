@@ -6,7 +6,7 @@ from .fetch import FetchBroker
 from .ledger import SearchBinding, TaskSpec
 from .policy import FetchPolicy
 from .store import SnapshotStore, StoredSnapshot
-from .types import Extraction, FetchRequest, PassageAnchor, Snapshot, SourceRevalidation
+from .types import Extraction, FetchRequest, PassageAnchor, PassagePage, Snapshot, SourceRevalidation
 
 __all__ = [
     "ClaimCheck",
@@ -17,6 +17,7 @@ __all__ = [
     "FetchPolicy",
     "FetchRequest",
     "PassageAnchor",
+    "PassagePage",
     "ResearchClient",
     "RevalidatedSource",
     "SearchBinding",
