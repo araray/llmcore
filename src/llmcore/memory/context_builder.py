@@ -189,7 +189,6 @@ async def build_context_payload(
         covered = session.messages[handoff.start:handoff.end]
         name = "History handoff" if action == "history_handoff" else "Active history handoff"
         truncation_actions["details"].append(f"{name} replaced {len(covered)} message(s).")
-        truncation_applied = True
         if observe_preparation:
             changes.update((action, source("history_chat", message)) for message in covered)
     # System messages from session history

@@ -125,6 +125,7 @@ async def test_handoff_and_required_feedback_survive_budget_selection():
     details = await preparation(session, handoff, window=55, required=(new[1].id,))
     assert [m.content for m in details.prepared_messages] == ["authority", "Verified build.", "new", "new", "continue"]
     assert details.final_token_count == 50
+    assert details.context_truncation_applied
     assert session.model_dump(mode="json") == original
     assert handoff.message.tokens is None
     key = b"a" * 32
@@ -153,6 +154,25 @@ async def test_handoff_and_required_feedback_survive_budget_selection():
         await preparation(session, handoff, window=54, required=(new[1].id,))
     assert (caught.value.required_input, caught.value.available_input) == (50, 49)
     assert session.model_dump(mode="json") == original
+
+
+@pytest.mark.asyncio
+async def test_handoff_is_reported_separately_from_truncation():
+    from llmcore.context.history_handoff import resolve_history_handoffs
+
+    prior, active = exchange("previous result"), exchange("current task result")
+    task = Message(role="user", content="Original task")
+    session = ChatSession(messages=[*prior, task, *active, Message(role="user", content="continue")])
+    initial, recent = resolve_history_handoffs(session, handoff_for(prior), handoff_for(active, "Recent evidence."))
+
+    details = await preparation(session, initial, active=recent, window=500)
+    manifest = capture_context(AttemptContextPolicy(b"a" * 32), details.prepared_messages, [], details)
+
+    assert details.context_truncation_applied is False and manifest.truncation_observed is False
+    assert manifest.preparation.changes == (("active_history_handoff", "tool_exchange", 2),
+                                             ("history_handoff", "tool_exchange", 2))
+    assert "History handoff replaced 2 message(s)." in details.truncation_actions_taken["details"]
+    assert "Active history handoff replaced 2 message(s)." in details.truncation_actions_taken["details"]
 
 
 @pytest.mark.asyncio
