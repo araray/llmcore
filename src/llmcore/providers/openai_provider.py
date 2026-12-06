@@ -83,7 +83,13 @@ except ImportError:
     tiktoken_available = False
     tiktoken = None  # type: ignore
 
-from ..context.recovery import ContextRequestRejected, ContextRetryRefused, is_native_context_rejection
+from ..context.recovery import (
+    ChatInputRejection,
+    ContextRecoveryDispatch,
+    ContextRequestRejected,
+    ContextRetryRefused,
+    is_native_context_rejection,
+)
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
@@ -742,6 +748,7 @@ class OpenAIProvider(BaseProvider):
         api_kwargs: dict[str, Any],
         *,
         verify_stream_terminal: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Run a chat completion over the direct transport.
 
@@ -753,6 +760,8 @@ class OpenAIProvider(BaseProvider):
         api_kwargs = dict(api_kwargs)
         extra_body = api_kwargs.pop("extra_body", None) or {}
         api_kwargs.pop("extra_headers", None)
+        if context_recovery is not None and {"model", "messages", "stream", "tools", "tool_choice"} & extra_body.keys():
+            context_recovery.refuse_configuration("Native context recovery requires the prepared chat request fields")
         body: dict[str, Any] = {
             "model": model_name,
             "messages": messages_payload,
@@ -764,15 +773,19 @@ class OpenAIProvider(BaseProvider):
             **dict(extra_body),
         }
         client = self._get_http()
+        context_evidence = context_recovery.check(body) if context_recovery is not None else None
+        transport_options = {"follow_redirects": False} if context_evidence is not None else {}
 
         if not stream:
             try:
-                resp = await client.post("/chat/completions", json=body)
+                resp = await client.post("/chat/completions", json=body, **transport_options)
             except httpx.TimeoutException as e:
                 raise ProviderError(self.get_name(), f"Timeout: {e}") from e
             except httpx.HTTPError as e:
                 raise ProviderError(self.get_name(), f"Connection error: {e}") from e
-            if resp.status_code >= 400:
+            if resp.status_code >= 400 or (context_evidence is not None and not resp.is_success):
+                if context_evidence is not None and (rejection := self._httpx_context_rejection(resp, context_evidence)):
+                    raise rejection
                 self._raise_http_error(resp, model_name)
             response_dict = resp.json()
             if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
@@ -783,16 +796,23 @@ class OpenAIProvider(BaseProvider):
                 )
             return response_dict
 
-        return self._stream_via_httpx(client, body, model_name, verify_stream_terminal=verify_stream_terminal)
+        return self._stream_via_httpx(
+            client, body, model_name, verify_stream_terminal=verify_stream_terminal,
+            **({"context_evidence": context_evidence} if context_evidence is not None else {}),
+        )
 
     async def _stream_via_httpx(
         self, client: Any, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
+        context_evidence: ChatInputRejection | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield chunk dicts from a server-sent-event stream."""
         try:
-            async with client.stream("POST", "/chat/completions", json=body) as resp:
-                if resp.status_code >= 400:
+            transport_options = {"follow_redirects": False} if context_evidence is not None else {}
+            async with client.stream("POST", "/chat/completions", json=body, **transport_options) as resp:
+                if resp.status_code >= 400 or (context_evidence is not None and not resp.is_success):
                     await resp.aread()
+                    if context_evidence is not None and (rejection := self._httpx_context_rejection(resp, context_evidence)):
+                        raise rejection
                     self._raise_http_error(resp, model_name)
                 async with aclosing(self._httpx_chat_chunks(
                     resp, verify_stream_terminal=verify_stream_terminal,
@@ -805,6 +825,11 @@ class OpenAIProvider(BaseProvider):
             raise ProviderError(self.get_name(), f"Timeout: {e}") from e
         except httpx.HTTPError as e:
             raise ProviderError(self.get_name(), f"Connection error: {e}") from e
+
+    supports_httpx_context_recovery = False
+
+    def _httpx_context_rejection(self, response: Any, evidence: ChatInputRejection) -> ContextRequestRejected | None:
+        return None
 
     async def _httpx_chat_chunks(
         self, response: Any, *, verify_stream_terminal: bool = False, require_done: bool = False,
@@ -1220,10 +1245,10 @@ class OpenAIProvider(BaseProvider):
                 raise ValueError("This dispatch requires direct Chat Completions over HTTP")
             attempts = 1
         if native_recovery is not None:
-            if self._transport != "sdk" or self._use_responses(
+            if (self._transport != "sdk" and not self.supports_httpx_context_recovery) or self._use_responses(
                 model_name, self._apply_model_rules(model_name, kwargs.copy()), context, prefer,
             ):
-                native_recovery.refuse_configuration("Context recovery requires Chat Completions over the OpenAI SDK")
+                native_recovery.refuse_configuration("Context recovery requires a compatible native Chat Completions route")
             kwargs["_context_recovery"] = native_recovery
             attempts = 1
         last_error: ProviderError | None = None
@@ -1787,6 +1812,7 @@ class OpenAIProvider(BaseProvider):
                 return await _http_dispatch(messages_payload, api_kwargs)
             return await self._chat_via_httpx(
                 model_name, messages_payload, stream, api_kwargs, verify_stream_terminal=verify_stream_terminal,
+                **({"context_recovery": native_recovery} if native_recovery is not None else {}),
             )
 
         if self._vendor is not None and self._vendor.extra_params:

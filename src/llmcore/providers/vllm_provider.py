@@ -74,7 +74,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import AsyncGenerator, Mapping
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -84,6 +86,7 @@ except ImportError:
     httpx = None  # type: ignore[assignment]
 
 from ..context.budgeting import RenderedChatTokenCount
+from ..context.recovery import ChatInputRejection, ContextRecoveryDispatch, ContextRequestRejected
 from ..exceptions import ConfigError, ProviderError
 from ..models import Message, ModelDetails, Tool
 from ..routing.destination import native_chat_revision
@@ -99,6 +102,11 @@ except ImportError:
     openai_available = False
 
 logger = logging.getLogger(__name__)
+
+_VLLM_INPUT_LIMIT = re.compile(
+    r"^This model's maximum context length is ([0-9]{1,15}) tokens\. However, your prompt contains "
+    r"([0-9]{1,15}) input tokens, which exceeds this limit even without any output tokens\."
+)
 
 #: Default model served by vLLM when the user does not specify one in
 #: config. Chosen as a small, broadly-available instruct model; users
@@ -784,13 +792,47 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     def supports_guarded_chat_stream(self) -> bool:
         return self.supports_guarded_buffered_chat
 
+    @property
+    def supports_httpx_context_recovery(self) -> bool:
+        return self.supports_chat_http_observation
+
+    supports_native_context_recovery = supports_httpx_context_recovery
+    supports_native_stream_context_recovery = supports_httpx_context_recovery
+    supports_guarded_context_recovery = supports_httpx_context_recovery
+
+    @staticmethod
+    def _httpx_context_rejection(response, evidence: ChatInputRejection) -> ContextRequestRejected | None:
+        if response.status_code != 400:
+            return None
+        try:
+            payload = response.json()
+        except ValueError:
+            return None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if not isinstance(error, dict):
+            return None
+        if error.get("code") == "context_length_exceeded":
+            return ContextRequestRejected(evidence)
+        message = error.get("message")
+        if (error.get("type") != "BadRequestError" or error.get("param") != "input_tokens"
+                or error.get("code") != 400 or not isinstance(message, str)):
+            return None
+        match = _VLLM_INPUT_LIMIT.match(message)
+        if not match:
+            return None
+        window, prompt = map(int, match.groups())
+        if 0 < window < prompt:
+            return ContextRequestRejected(replace(evidence, context_window=min(window, evidence.context_window)))
+        return None
+
     def chat_destination_revision(self) -> str | None:
         if self.supports_guarded_buffered_chat:
             return native_chat_revision(self._get_http())
         return None
 
     async def _guarded_completion(
-        self, attempt: GuardedAttempt, stream: bool, named_tool_stop: str | None, messages: list[dict], params: dict,
+        self, attempt: GuardedAttempt, stream: bool, named_tool_stop: str | None,
+        context_recovery: ContextRecoveryDispatch | None, messages: list[dict], params: dict,
     ) -> dict | AsyncGenerator[dict[str, Any], None]:
         from functools import partial
 
@@ -801,6 +843,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                 chunks=partial(self._httpx_chat_chunks, verify_stream_terminal=True, require_done=True),
                 extract_text=self.extract_delta_content, check_response=self._raise_http_error,
                 text_extensions=frozenset({"thinking_token_budget"}), named_tool_stop=named_tool_stop,
+                context_recovery=context_recovery, classify_context_rejection=self._httpx_context_rejection,
             )
         return await attempt.create_httpx(
             self._get_http(), messages, params, output_key=output_key,
@@ -815,6 +858,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
         guarded_attempt: GuardedAttempt | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Dispatch a chat completion to vLLM's OpenAI-compatible endpoint.
@@ -847,13 +891,18 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                 ``max_model_len`` (mapping inherited from parent).
         """
         await self._check_input_modalities(context, model or self.default_model)
+        if context_recovery is not None:
+            if not self.supports_httpx_context_recovery or (guarded_attempt is not None and not stream):
+                context_recovery.refuse_configuration("vLLM context recovery requires a compatible direct HTTPX request")
+            if guarded_attempt is None:
+                kwargs["_context_recovery"] = context_recovery
         if guarded_attempt is not None:
             from functools import partial
 
             if not self.supports_guarded_buffered_chat:
                 raise SpendError("A guarded vLLM request requires direct Chat Completions over HTTP")
             named_stop = self.named_tool_stream_stop(tool_choice, tools) if stream else None
-            kwargs["_http_dispatch"] = partial(self._guarded_completion, guarded_attempt, stream, named_stop)
+            kwargs["_http_dispatch"] = partial(self._guarded_completion, guarded_attempt, stream, named_stop, context_recovery)
 
         if stream and self._stream_include_usage:
             kwargs.setdefault("stream_options", {"include_usage": True})
@@ -875,6 +924,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             overrides = extra_body.get("chat_template_kwargs", {})
             if isinstance(overrides, Mapping):
                 extra_body["chat_template_kwargs"] = {**self._chat_template_defaults, **overrides}
+
+        if context_recovery is not None and extra_body.get("truncate_prompt_tokens") is not None:
+            context_recovery.refuse_configuration("Native context recovery requires provider prompt truncation to be disabled")
 
         if extra_body:
             kwargs["extra_body"] = extra_body

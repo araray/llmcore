@@ -402,11 +402,14 @@ class GuardedAttempt:
         check_response: Callable[[Any, str], None],
         text_extensions: frozenset[str] = frozenset(),
         named_tool_stop: str | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
+        classify_context_rejection: Callable[[Any, Any], ContextRequestRejected | None] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Stream a pinned HTTPX Chat Completions request with one budget admission."""
         from llmcore.routing.destination import native_chat_request_revision
 
         body = self._stream_body(messages, params, output_key, text_extensions=text_extensions)
+        context_evidence = context_recovery.check(body) if context_recovery is not None else None
 
         @asynccontextmanager
         async def open_stream(request):
@@ -415,6 +418,9 @@ class GuardedAttempt:
             async with aclosing(response):
                 if not response.is_success:
                     await response.aread()
+                    if context_evidence is not None and classify_context_rejection is not None:
+                        if rejection := classify_context_rejection(response, context_evidence):
+                            raise rejection
                     check_response(response, self.quote.model)
                 async with aclosing(chunks(response)) as source:
                     yield source
@@ -472,6 +478,8 @@ class GuardedAttempt:
                     raise SpendUnconfirmed("Stream ended without a provider usage receipt")
             except BaseException as exc:
                 await self._finish(attempt, usage=None, model=None)
+                if not responded and isinstance(exc, ContextRequestRejected):
+                    raise
                 if context_evidence is not None and not responded and is_native_context_rejection(exc):
                     raise ContextRequestRejected(context_evidence) from None
                 if isinstance(exc, (GeneratorExit, asyncio.CancelledError, SpendUnconfirmed)):

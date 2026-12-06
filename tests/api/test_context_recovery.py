@@ -119,7 +119,7 @@ async def native(tmp_path, monkeypatch, request):
                 return response(307, headers={"Location": code or "/v1/chat/completions"})
             error = code if isinstance(code, dict) else {"code": code}
             return response(
-                status, json={"error": {**error, "message": "maximum context length"}},
+                status, json={"error": {"message": "maximum context length", **error}},
                 headers={"Retry-After": "17"} if status == 429 else None,
             )
         if payload.get("stream"):
@@ -1729,6 +1729,104 @@ async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(
         assert body["model"] == OPENROUTER_MODEL and body["stream"] is stream
         assert body["provider"] == {"order": ["z-ai"], "zdr": True, "allow_fallbacks": False}
         assert body["transforms"] == []
+
+
+_VLLM_INPUT_REJECTION = {
+    "type": "BadRequestError", "param": "input_tokens", "code": 400,
+    "message": "This model's maximum context length is 6144 tokens. However, your prompt contains "
+               "6145 input tokens, which exceeds this limit even without any output tokens.",
+}
+
+
+@pytest.mark.parametrize("mode", ["buffered", "recorded", "guarded"])
+async def test_vllm_recovery_requires_a_smaller_exact_input_and_preserves_feedback(native, priced_guard, mode):
+    from llmcore.context.native_input import measure_native_input
+    from llmcore.providers.vllm_provider import VLLMProvider
+
+    llm, sent, failures = native
+    provider = llm._provider_manager._providers["vllm"] = VLLMProvider({
+        "base_url": "https://offline.invalid/v1", "transport": "httpx", "default_model": "vllm-fixture",
+    })
+    route = "vllm:vllm-fixture#vllm"
+    old = [Message(role="user", content="Earlier task."), Message(role="assistant", content="Old detail. " * 400)]
+    call = Message(role="assistant", content="")
+    call.tool_calls = [{"id": "inspection", "type": "function",
+                        "function": {"name": "read", "arguments": '{ "key": "value" }'}}]
+    result = Message(role="tool", content="Result from the one completed tool.", tool_call_id="inspection")
+    await llm._session_manager.save_session(ChatSession(id="vllm-context", messages=[
+        Message(role="system", content="Keep the authority."), *old, Message(role="user", content="Read."), call,
+    ]))
+    pin = await llm.get_session_input_pin("vllm-context")
+    options = {"session_id": pin.session_id, "extra_messages": [result], "required_tool_result_ids": (result.id,),
+               "retain_tool_requests": True,
+               "tools": [Tool(name="read", description="Read a value.", parameters={"type": "object"})]}
+    if mode == "guarded":
+        options.update(spend_guard=priced_guard, expected_destinations={route: provider.chat_destination_revision()})
+
+    async def send(key, **kwargs):
+        if mode == "buffered":
+            text, _ = await llm.chat_with_usage("Continue.", target=route, **options, **kwargs)
+            return text
+        parts = await llm.chat("Continue.", target=route, stream=True, session_input_pin=pin, completion_key=key,
+                               **options, **kwargs)
+        return "".join([part async for part in parts])
+
+    failures.append((400, _VLLM_INPUT_REJECTION))
+    with pytest.raises(ContextRequestRejected) as rejected:
+        await send("1" * 32, context_recovery=ContextRecovery())
+    proof = rejected.value.receipt
+    assert (proof.provider, proof.instance, proof.model, proof.context_window) == ("vllm", "vllm", "vllm-fixture", 6144)
+    assert (proof.input_tokens, proof.input_bytes) == measure_native_input(sent[0])
+    assert await llm.get_session_input_pin(pin.session_id) == pin
+    assert await llm.get_saved_chat_completion(pin, "1" * 32) is None
+    if mode == "guarded":
+        priced_guard.finish.assert_awaited_once_with("1" * 32, usage=None, model=None)
+
+    retry = ContextRecovery(retry_after=proof)
+    with pytest.raises(ContextRetryRefused, match="did not shrink"):
+        await send("2" * 32, context_recovery=retry)
+    assert len(sent) == 1
+    assert priced_guard.admit.await_count == (1 if mode == "guarded" else 0)
+    handoff = HistoryHandoff(tuple(message.id for message in old), history_handoff_digest(old), "Previously settled.")
+    answer = await send("3" * 32, context_recovery=retry, history_handoff=handoff)
+    assert answer == ("Done." if mode == "buffered" else "Two reads.")
+    assert len(sent) == 2 and sent[0]["messages"][-3:] == sent[1]["messages"][-3:]
+    assert sent[1]["messages"][-3]["tool_calls"] == call.tool_calls
+    assert sent[1]["messages"][-2]["tool_call_id"] == "inspection"
+    assert all(after < before for before, after in zip(measure_native_input(sent[0]), measure_native_input(sent[1])))
+    if mode != "buffered":
+        saved = await llm.get_saved_chat_completion(pin, "3" * 32)
+        assert saved.stream_finish_reason == "tool_calls"
+    if mode == "guarded":
+        assert [item.args[0] for item in priced_guard.admit.await_args_list] == ["1" * 32, "3" * 32]
+        assert priced_guard.finish.await_args.kwargs == {
+            "usage": {"prompt_tokens": 11, "completion_tokens": 2}, "model": "vllm-fixture",
+        }
+
+
+@pytest.mark.parametrize(("status", "error"), [
+    (400, {"code": 400, "message": "maximum context length"}),
+    (400, {**_VLLM_INPUT_REJECTION, "param": "max_tokens"}),
+    (429, _VLLM_INPUT_REJECTION),
+    (200, _VLLM_INPUT_REJECTION),
+])
+async def test_vllm_requires_an_http_input_rejection(native, status, error):
+    from llmcore.providers.vllm_provider import VLLMProvider
+
+    llm, sent, failures = native
+    llm._provider_manager._providers["vllm"] = VLLMProvider({
+        "base_url": "https://offline.invalid/v1", "transport": "httpx", "default_model": "vllm-fixture",
+    })
+    failures.append((status, error))
+    pin = await llm.get_session_input_pin("vllm-not-rejected")
+    with pytest.raises((LLMCoreError, SpendError)) as caught:
+        parts = await llm.chat(
+            "Continue.", stream=True, target="vllm:vllm-fixture", context_recovery=ContextRecovery(),
+            session_id=pin.session_id, session_input_pin=pin, completion_key="5" * 32,
+        )
+        _ = [part async for part in parts]
+    assert not isinstance(caught.value, ContextRequestRejected)
+    assert len(sent) == 1 and await llm.get_session_input_pin(pin.session_id) == pin
 
 
 @pytest.mark.parametrize("scenario", ["context-error-after-text", "transport-failure"])
