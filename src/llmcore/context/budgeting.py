@@ -8,10 +8,13 @@ concerns. Configuration packages should only supply values.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from typing import Any, Literal, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 from llmcore.tokens import TokenCounter, get_counter
+
+if TYPE_CHECKING:
+    from llmcore.providers.base import BaseProvider
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,26 @@ class RenderedChatTokenCount:
 
     input_tokens: int
     context_window: int
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedChatWindow:
+    """Serving measurements bound to a particular in-process adapter and model."""
+
+    measurement: RenderedChatTokenCount
+    model: str
+    instance: str
+    _provider: BaseProvider = field(repr=False)
+    _destination_revision: str = field(repr=False)
+
+    def require(self, provider: BaseProvider, model: str, instance: str | None) -> int:
+        if (provider is not self._provider or model != self.model or instance != self.instance
+                or provider.chat_destination_revision() != self._destination_revision):
+            raise ValueError("The rendered context window belongs to a different deployment or model")
+        limit = self.measurement.context_window
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("The rendered context window must be a positive integer")
+        return limit
 
 
 def build_context_budget(
@@ -164,6 +187,7 @@ __all__ = [
     "ContextWindowEvidence",
     "ContextBudget",
     "RenderedChatTokenCount",
+    "RenderedChatWindow",
     "build_context_budget",
     "estimate_tool_schema_tokens",
     "should_compress_prompt",

@@ -254,6 +254,62 @@ async def test_window_evidence_reuses_the_resolution_for_that_preparation(fake_l
     assert len(checks) == 2 and not provider.received_contexts
 
 
+async def test_measured_window_is_used_by_one_direct_deployment(fake_llm, monkeypatch):
+    from llmcore.context import RenderedChatTokenCount
+    from llmcore.exceptions import RequiredContextOverflow
+
+    llm, provider = fake_llm
+    revision = "first"
+    lookups = []
+    tokenizations = []
+
+    async def discover():
+        lookups.append(True)
+        raise ConnectionError()
+
+    async def tokenize(messages, model, **_kwargs):
+        tokenizations.append((model, messages))
+        return RenderedChatTokenCount(input_tokens=61, context_window=128)
+
+    monkeypatch.setattr(provider, "get_models_details", discover)
+    monkeypatch.setattr(provider, "get_max_context_length", lambda _model: 32)
+    monkeypatch.setattr(provider, "chat_destination_revision", lambda: revision)
+    monkeypatch.setattr(provider, "count_rendered_chat_tokens", tokenize, raising=False)
+    input_text = "required " * 60
+    options = {"provider_name": "fake", "model_name": provider.default_model, "system_message": "role"}
+    generation = {"response_token_reserve": 20, "save_session": False}
+    with pytest.raises(RequiredContextOverflow):
+        await llm.chat_with_usage(input_text, **options, **generation)
+    proof = await llm.measure_rendered_chat_window(
+        [Message(role=Role.SYSTEM, content="role"), Message(role=Role.USER, content=input_text)],
+        provider_name="fake", model_name=provider.default_model, near_limit=True,
+    )
+    assert proof is not None and proof.measurement.input_tokens == 61
+    preview = await llm.preview_context_for_chat(
+        input_text, **options, response_token_reserve=20,
+        include_window_evidence=True, rendered_context_window=proof,
+    )
+    assert preview["context_window_evidence"]["source"] == "provider_tokenizer"
+    assert preview["max_tokens_for_model"] == 128 and preview["available_context_tokens"] == 108
+    await llm.chat_with_usage(input_text, **options, **generation, rendered_context_window=proof)
+    assert [row.content for row in provider.received_contexts[-1]] == ["role", input_text]
+    with pytest.raises(ValueError, match="different deployment or model"):
+        await llm.chat_with_usage(
+            input_text, **(options | {"model_name": "different"}), **generation, rendered_context_window=proof,
+        )
+    other = RecordingProvider()
+    monkeypatch.setitem(llm._provider_manager._providers, "other", other)
+    with pytest.raises(ValueError, match="different deployment or model"):
+        await llm.chat_with_usage(
+            input_text, **(options | {"provider_name": "other"}), **generation, rendered_context_window=proof,
+        )
+    revision = "different"
+    with pytest.raises(ValueError, match="different deployment or model"):
+        await llm.chat_with_usage(input_text, **options, **generation, rendered_context_window=proof)
+    assert len(lookups) == len(tokenizations) == len(provider.received_contexts) == 1
+    assert not other.received_contexts
+
+
 async def test_response_reserve_refuses_an_oversized_request_before_dispatch(fake_llm, monkeypatch):
     llm, fake = fake_llm
 

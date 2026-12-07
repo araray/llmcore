@@ -32,6 +32,8 @@ from typing import (
 
 from .context.budgeting import (
     ContextWindowEvidence,
+    RenderedChatTokenCount,
+    RenderedChatWindow,
     build_context_budget,
     estimate_tool_schema_tokens,
     validate_response_token_reserve,
@@ -1447,6 +1449,7 @@ class LLMCore:
         active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
+        rendered_context_window: RenderedChatWindow | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
@@ -1626,6 +1629,8 @@ class LLMCore:
                 Return True to accept, False to reject, or a ToolProposalIssue to save a bounded diagnosis.
                 A ToolProposalSchemaIssue can include declared constraints from the advertised tool.
             response_token_reserve: Output space to retain in an unguarded model context window.
+            rendered_context_window: A serving tokenizer measurement for the exact direct
+                buffered route, as returned by :meth:`measure_rendered_chat_window`.
                 This overrides the default reserve for one request and makes the current query
                 mandatory. Use the adapter's own generation limit to constrain output.
 
@@ -1765,6 +1770,12 @@ class LLMCore:
         validate_response_token_reserve(response_token_reserve)
         if response_token_reserve is not None and spend_guard is not None:
             raise ValueError("A per-request response reserve requires an unguarded model context window")
+        if rendered_context_window is not None and (
+            not isinstance(rendered_context_window, RenderedChatWindow)
+            or stream or spend_guard is not None or context_recovery is not None
+            or any(value is not None for value in (pool, lane, profile, complexity, routing))
+        ):
+            raise ValueError("A rendered context window requires a direct buffered request")
         if openrouter_quote is not None:
             if (
                 not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
@@ -2017,6 +2028,11 @@ class LLMCore:
         chosen = routing_plan.chosen if routing_plan else None
         preferred = (chosen.instance or chosen.provider) if chosen else provider_name
         active_instance = self._provider_manager.configured_name(active_provider, preferred)
+        rendered_context_limit = None
+        if rendered_context_window is not None:
+            if routing_plan is not None and routing_plan.pool:
+                raise ValueError("A rendered context window cannot size a pool")
+            rendered_context_limit = rendered_context_window.require(active_provider, actual_model, active_instance)
         if recorded_context_stream and (
             not stream_receipt or not active_instance
             or getattr(active_provider, "supports_native_stream_context_recovery", False) is not True
@@ -2169,6 +2185,8 @@ class LLMCore:
             preparation_options["request_guidance"] = request_guidance
         if response_token_reserve is not None:
             preparation_options["response_token_reserve"] = response_token_reserve
+        if rendered_context_limit is not None:
+            preparation_options["rendered_context_limit"] = rendered_context_limit
         observations = None
         if _guarded_pool_member is not None:
             observations = _guarded_pool_member.observations
@@ -2202,6 +2220,8 @@ class LLMCore:
             initial_rejection = error
             context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
         context_payload = context_details.prepared_messages
+        if rendered_context_window is not None:
+            rendered_context_window.require(active_provider, actual_model, active_instance)
         tool_result_capture = None
         if result_ids:
             tool_result_capture = NativeToolResultCapture(context_details, result_ids)
@@ -3109,6 +3129,7 @@ class LLMCore:
         active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
+        rendered_context_window: RenderedChatWindow | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
@@ -3181,6 +3202,7 @@ class LLMCore:
             request_guidance: Pass required guidance for the current query to :meth:`chat`.
             response_token_reserve: Reserve this many tokens for generation during
                 context preparation. Forwarded to :meth:`chat` without changing provider options.
+            rendered_context_window: Forward a bound serving window to :meth:`chat`.
             context_recovery: Forward native input rejection and retry policy to :meth:`chat`.
             session_input_pin: Require the saved session to match before routing.
             completion_key: With a pin, record this buffered response for local recovery.
@@ -3274,6 +3296,7 @@ class LLMCore:
                 **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
+                **({"rendered_context_window": rendered_context_window} if rendered_context_window is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
                 **({"completion_key": completion_key} if completion_key is not None else {}),
@@ -4142,6 +4165,36 @@ class LLMCore:
         """Configured output space used when a request supplies no override."""
         return self._memory_manager.default_response_token_reserve
 
+    async def measure_rendered_chat_window(
+        self,
+        messages: list[Message],
+        *,
+        provider_name: str,
+        model_name: str,
+        response_format: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        near_limit: bool = False,
+    ) -> RenderedChatWindow | None:
+        """Measure rendered chat on an exact configured route without invoking generation.
+
+        The input count describes these messages and settings. Only the deployment
+        window is reused for packing, whose usual input checks still run.
+        """
+        provider = self._provider_manager.get_provider(provider_name)
+        measure = getattr(provider, "count_rendered_chat_tokens", None)
+        instance = self._provider_manager.configured_name(provider, provider_name)
+        if not instance or not callable(measure) or not (revision := provider.chat_destination_revision()):
+            return None
+        measured = await measure(
+            messages, model_name, response_format=response_format,
+            reasoning_effort=reasoning_effort, near_limit=near_limit,
+        )
+        if not isinstance(measured, RenderedChatTokenCount):
+            return None
+        window = RenderedChatWindow(measured, model_name, instance, provider, revision)
+        window.require(provider, model_name, instance)
+        return window
+
     async def preview_context_for_chat(
         self,
         current_user_query: str,
@@ -4166,6 +4219,7 @@ class LLMCore:
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
         include_window_evidence: bool = False,
+        rendered_context_window: RenderedChatWindow | None = None,
     ) -> dict[str, Any]:
         """
         Previews the context that would be sent to the LLM without making an API call.
@@ -4205,6 +4259,8 @@ class LLMCore:
             include_window_evidence: Report the window and discovery outcome used by
                 this preview. Context refusals expose it as `context_window_evidence`.
                 This makes no additional provider requests.
+            rendered_context_window: Use an independently measured serving window for
+                the same configured route. Requires a regular, unguarded preview.
 
         Returns:
             Dictionary containing:
@@ -4236,7 +4292,14 @@ class LLMCore:
             nonlocal window_evidence
             window_evidence = evidence
 
-        if local_only:
+        if rendered_context_window is not None:
+            if not isinstance(rendered_context_window, RenderedChatWindow) or local_only or guarded_input_limit is not None:
+                raise ValueError("A rendered context window requires an unguarded non-local preview")
+            limit = rendered_context_window.require(active_provider, actual_model, instance)
+            preparation_options["rendered_context_limit"] = limit
+            if include_window_evidence:
+                window_evidence = ContextWindowEvidence(limit, "provider_tokenizer")
+        elif local_only:
             limit = guarded_input_limit
             if include_window_evidence:
                 window_evidence = (

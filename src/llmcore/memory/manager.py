@@ -262,6 +262,7 @@ class MemoryManager:
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
         observe_context_window: Callable[[ContextWindowEvidence], None] | None = None,
+        rendered_context_limit: int | None = None,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -287,9 +288,11 @@ class MemoryManager:
             if not target_model:
                 raise ConfigError(f"Target model not determined for provider '{provider.get_name()}'.")
 
-            max_model_tokens = await self._get_precise_context_length(
-                provider, target_model, **({"observe": observe_context_window} if observe_context_window else {}),
-            )
+            max_model_tokens = rendered_context_limit
+            if max_model_tokens is None:
+                max_model_tokens = await self._get_precise_context_length(
+                    provider, target_model, **({"observe": observe_context_window} if observe_context_window else {}),
+                )
 
         last_user_message = next(
             (msg for msg in reversed(session.messages) if msg.role == LLMCoreRole.USER), None
