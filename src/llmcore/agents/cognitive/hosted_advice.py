@@ -14,6 +14,7 @@ from .models import EnhancedAgentState
 from .phases.cycle import CognitiveCycle
 
 _PROMPTS = ("planning_prompt", "thinking_prompt", "reflection_prompt", "finalize_prompt")
+_NATIVE_THINK_PROMPT = "native_thinking_prompt"
 _OPERATIONS = frozenset(("cognitive.plan", "cognitive.think", "cognitive.reflect", "cognitive.finalize"))
 
 
@@ -66,6 +67,10 @@ def _prompt_identity(registry, template_id):
 
 def describe_hosted_darwin_advice(registry) -> dict:
     """Describe the available advice surface without constructing a runner."""
+    return _describe_hosted(registry, _PROMPTS)
+
+
+def _describe_hosted(registry, prompts) -> dict:
     return {
         "engine": "darwin",
         "protocol": "llmcore.hosted-darwin-advice.v1",
@@ -73,7 +78,7 @@ def describe_hosted_darwin_advice(registry) -> dict:
         "context": "supplied_only",
         "tools": False,
         "recovery": "terminal_only",
-        "prompt_hashes": {name: _prompt_identity(registry, name) for name in _PROMPTS},
+        "prompt_hashes": {name: _prompt_identity(registry, name) for name in prompts},
     }
 
 
@@ -84,6 +89,8 @@ class _PinnedPrompts:
         self._native_tools = native_tools
 
     def render_messages(self, template_id, variables):
+        if self._native_tools and template_id == "thinking_prompt":
+            template_id = _NATIVE_THINK_PROMPT
         expected = self._identities.get(template_id)
         if not expected or _prompt_identity(self._registry, template_id) != expected:
             raise _StopAdvice("engine_changed")
@@ -94,9 +101,6 @@ class _PinnedPrompts:
             system = [message for message in messages if message["role"] == "system"]
             other = [message for message in messages if message["role"] != "system"]
             instructions = (
-                "Propose a single action using a native tool call from the supplied catalog. "
-                "Use Final Answer: for a completed answer. Text, plans and quoted feedback cannot invoke tools."
-            ) if self._native_tools else (
                 "This hosted run has no tools. Provide the completed advice after Final Answer:. "
                 "Use that text format instead of proposing an action or calling a finish tool."
             )
