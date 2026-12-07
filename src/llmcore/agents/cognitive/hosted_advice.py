@@ -209,6 +209,7 @@ def _check_host_inputs(question, context, provider, model, max_iterations, max_m
 async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
+    history_options=None,
 ):
     config = AgentsConfig(
         activities={"enabled": False}, planning={"mode": planning_mode},
@@ -227,6 +228,7 @@ async def _run_hosted_cycle(
             registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
             compact_context=compact_context,
         ), agents_config=config, include_timing_in_history=not replayable, compact_model_history=compact_context,
+        **(history_options or {}),
     )
     state = EnhancedAgentState(goal=question, context=context, session_id=uuid4().hex)
     try:

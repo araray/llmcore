@@ -416,6 +416,8 @@ class CognitiveCycle:
         max_history_observation_chars: int = 3000,
         include_timing_in_history: bool = True,
         compact_model_history: bool = False,
+        finalize_history_iterations: int | None = None,
+        finalize_history_observation_chars: int | None = None,
     ):
         """
         Initialize the cognitive cycle orchestrator.
@@ -460,6 +462,8 @@ class CognitiveCycle:
         self.agents_config = agents_config
         self.max_history_iterations = max(1, int(max_history_iterations))
         self.max_history_observation_chars = max(1, int(max_history_observation_chars))
+        self.finalize_history_iterations = finalize_history_iterations
+        self.finalize_history_observation_chars = finalize_history_observation_chars
         self.include_timing_in_history = include_timing_in_history
         self.compact_model_history = compact_model_history
 
@@ -1670,8 +1674,10 @@ class CognitiveCycle:
             # use the run's observations, so give it more than THINK's default.
             history = self._build_history(
                 agent_state,
-                max_iterations=max(5, self.max_history_iterations),
-                max_observation_chars=max(4000, self.max_history_observation_chars),
+                max_iterations=self.finalize_history_iterations or max(5, self.max_history_iterations),
+                max_observation_chars=(
+                    self.finalize_history_observation_chars or max(4000, self.max_history_observation_chars)
+                ),
             )
             messages = messages_from_registry(
                 self.prompt_registry,

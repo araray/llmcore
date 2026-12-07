@@ -45,6 +45,60 @@ async def run(model, effect, **overrides):
 
 
 @pytest.mark.asyncio
+async def test_native_history_limits_are_projected_and_pin_replay():
+    rows, phases, effects = [], [], []
+    limits = {"iterations": 1, "excerpt_chars": 96, "finalize_iterations": 2, "finalize_excerpt_chars": 240}
+    feedback = "Observed assigned value " + ("x" * 120) + " explicit ending"
+
+    async def model(request):
+        phases.append(request.operation)
+        prompt = json.loads(request.messages[-1].content)
+        assert prompt["goal"] == "Check the assigned receipt and report the observed value."
+        if effects:
+            history = json.loads(prompt["history"])["recent_iterations"]
+            if request.operation == "cognitive.finalize":
+                assert len(history) == 2
+                assert all(row["tool_result"]["content"] == feedback for row in history)
+                return HostedToolModelReply("Final Answer: The evidence was reviewed.")
+            assert len(history) == 1
+            assert len(history[0]["tool_result"]["content"]) <= 96
+            assert history[0]["tool_result"]["truncated"] is True
+        return HostedToolModelReply("", tool_calls=(PROPOSAL,))
+
+    async def effect(request):
+        effects.append(request)
+        return ToolResult(tool_call_id=request.call.id, content=feedback)
+
+    async def save(receipt):
+        rows.append(receipt)
+
+    async def reconcile(request):
+        return ToolResult(tool_call_id=request.call.id, content=feedback)
+
+    policy = {"require_final_answer": True, "reflection_mode": "on_failure", "history_limits": limits}
+    descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, **policy)
+    options = {"descriptor": descriptor, "max_iterations": 3, "planning_mode": "on_failure", **policy}
+    result = await run(model, effect, replay=HostedReplay(save), **options)
+    assert result.status == "returned"
+    assert phases == ["cognitive.think", "cognitive.think", "cognitive.finalize"]
+    replay = HostedReplay(save, tuple(rows), reconcile)
+    reopened = await run(model, effect, replay=replay, **options)
+    assert reopened == result
+    assert len(phases) == len(rows) == 3 and len(effects) == 2
+    changed = {**policy, "history_limits": {**limits, "iterations": 2}}
+    result = await run(model, effect, replay=replay, **{
+        **options, **changed, "descriptor": describe_hosted_darwin_tools(Prompts(), replayable=True, **changed),
+    })
+    assert result.status == "replay_changed"
+
+
+@pytest.mark.parametrize("limits", [{"iterations": 0}, {"excerpt_chars": True}, {"unknown": 2}, [1]])
+def test_native_history_limits_reject_invalid_options(limits):
+    with pytest.raises(ValueError, match="history limits"):
+        describe_hosted_darwin_tools(Prompts(), history_limits=limits)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("reply_text", "expected_status"),
     [
