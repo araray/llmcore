@@ -198,6 +198,65 @@ async def test_read_after_write_gets_a_fresh_effect_coordinate_when_the_argument
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_error", [False, True])
+@pytest.mark.parametrize("mode", ["on_action", "on_failure"])
+async def test_hosted_reflection_policy_requires_and_replays_an_evidence_bearing_answer(tool_error, mode):
+    registry = Prompts()
+    policy = {"reflection_mode": mode, "require_final_answer": True}
+    descriptor = describe_hosted_darwin_tools(registry, replayable=True, **policy)
+    rows, phases, effects = [], [], {}
+    feedback = "The receipt contains value 23." if not tool_error else "The assigned receipt cannot be read."
+
+    async def model(request):
+        phases.append(request.operation)
+        if request.operation == "cognitive.plan":
+            return HostedToolModelReply("Plan:\n1. Verify the receipt.")
+        if request.operation == "cognitive.reflect":
+            assert feedback in request.messages[-1].content
+            if not tool_error:
+                assert mode == "on_action"
+                return HostedToolModelReply("Evaluation: Read passed.\nProgress: 100%\nStep_Completed: yes")
+            return HostedToolModelReply("Evaluation: Read failed.\nProgress: 0%\nStep_Completed: no")
+        if request.ordinal == 2:
+            return HostedToolModelReply("", tool_calls=(PROPOSAL,))
+        assert feedback in request.messages[-1].content
+        return HostedToolModelReply(f"Final Answer: {feedback}")
+
+    async def settle(request):
+        assert request.call.id not in effects
+        effects[request.call.id] = ToolResult(
+            tool_call_id=request.call.id, content=feedback, is_error=tool_error,
+        )
+        return effects[request.call.id]
+
+    async def save(receipt):
+        rows.append(receipt.model_dump_json())
+
+    async def replay_effect(request):
+        return effects[request.call.id]
+
+    first = await run(model, settle, descriptor=descriptor, replay=HostedReplay(save), **policy)
+    assert first.status == "returned" and first.response == feedback
+    expected = ["cognitive.plan", "cognitive.think"]
+    if tool_error or mode == "on_action":
+        expected.append("cognitive.reflect")
+    expected.append("cognitive.think")
+    assert phases == expected and len(effects) == 1
+
+    receipts = tuple(HostedPhaseReceipt.model_validate_json(row) for row in rows)
+    replay = HostedReplay(save, receipts, replay_effect)
+    reopened = await run(model, settle, descriptor=descriptor, replay=replay, **policy)
+    assert reopened == first
+    assert phases == expected and len(rows) == len(expected) and len(effects) == 1
+
+    original = describe_hosted_darwin_tools(registry, replayable=True)
+    assert original == describe_hosted_darwin_tools(registry, replayable=True, reflection_mode="on_action")
+    changed = await run(model, settle, descriptor=original, replay=replay)
+    assert changed.status == "replay_changed"
+    assert phases == expected and len(effects) == 1
+
+
+@pytest.mark.asyncio
 async def test_portable_prefix_reconciles_one_unfinished_effect_and_preserves_its_receipt():
     writer = Tool(name="write_receipt", description="Update the admitted receipt", parameters={"type": "object"})
     write = ToolCall(id="provider-write", name=writer.name, arguments={"stage": "ready", "path": "assigned.json"})

@@ -197,10 +197,12 @@ def _check_host_inputs(question, context, provider, model, max_iterations, max_m
 
 async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
-    native_tools=False, replayable=False,
+    native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False,
 ):
     config = AgentsConfig(
         activities={"enabled": False}, planning={"mode": planning_mode},
+        reflection={"mode": reflection_mode},
+        convergence={"require_final_answer": require_final_answer},
         # Native intents go to the host's approval broker with their full
         # arguments. The cycle only sees the result after that handoff.
         validation={"deterministic_guards": not native_tools},

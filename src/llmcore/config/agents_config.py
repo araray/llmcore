@@ -378,6 +378,10 @@ class ConvergenceConfig(BaseModel):
             "(max-iterations / update-stopped exits only)"
         ),
     )
+    require_final_answer: bool = Field(
+        default=False,
+        description="Treat plan progress as guidance and require an explicit final answer",
+    )
     finalize_temperature: float = Field(
         default=0.2,
         ge=0.0,

@@ -950,6 +950,7 @@ class EnhancedAgentState(AgentState):
 
     # Fix #3: Private field for explicit is_finished setting
     _is_finished_override: bool = PrivateAttr(default=False)
+    _require_final_answer: bool = PrivateAttr(default=False)
     _resume_iteration_count_offset: int = PrivateAttr(default=0)
     _resume_successful_iterations_offset: int = PrivateAttr(default=0)
     _resume_failed_iterations_offset: int = PrivateAttr(default=0)
@@ -961,6 +962,8 @@ class EnhancedAgentState(AgentState):
         """
         Check if the agent has finished its task.
 
+        When configured to require a final answer, plan progress is advisory.
+
         Returns True if:
         - All plan steps are completed, OR
         - The goal has been marked as achieved in metadata
@@ -968,6 +971,9 @@ class EnhancedAgentState(AgentState):
         Returns:
             True if the agent's task is complete, False otherwise.
         """
+        if self._require_final_answer:
+            return bool(self.final_answer and self.final_answer.strip())
+
         # P0 Fix #3: Check explicit override first
         if getattr(self, "_is_finished_override", False):
             return True
@@ -988,6 +994,10 @@ class EnhancedAgentState(AgentState):
     def is_finished(self, value: bool) -> None:
         """Allow explicit setting of finished state (P0 Fix #3)."""
         object.__setattr__(self, "_is_finished_override", value)
+
+    def set_completion_policy(self, *, require_final_answer: bool) -> None:
+        """Bind how the current engine run interprets completion."""
+        self._require_final_answer = require_final_answer
 
     def to_resume_snapshot(
         self,

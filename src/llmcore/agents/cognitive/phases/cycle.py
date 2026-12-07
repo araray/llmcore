@@ -501,6 +501,8 @@ class CognitiveCycle:
         """
         from ...tracing import add_span_attributes, create_span, record_span_exception
 
+        convergence = _resolve_convergence(self.agents_config)
+        agent_state.set_completion_policy(require_final_answer=convergence.require_final_answer)
         with create_span(self.tracer, "cognitive.iteration") as span:
             # Start new iteration
             iteration_number = agent_state.iteration_count + 1
@@ -565,6 +567,13 @@ class CognitiveCycle:
                     else "Complete the goal"
                 )
                 current_step_spec = _current_plan_step_spec(agent_state)
+                if (
+                    convergence.require_final_answer
+                    and agent_state.plan_steps_status
+                    and all(status == "completed" for status in agent_state.plan_steps_status)
+                ):
+                    current_step = "Compare the evidence to the assignment. Finish if verified or address any remaining work."
+                    current_step_spec = None
 
                 tool_inventory_config = self.agents_config.tool_inventory
                 if (
@@ -945,6 +954,9 @@ class CognitiveCycle:
         )
 
         convergence = _resolve_convergence(agents_config)
+        agent_state.set_completion_policy(
+            require_final_answer=_resolve_convergence(self.agents_config).require_final_answer,
+        )
         # Convergence interventions need at least one normal iteration ahead
         # of the finalize slot. Single-iteration budgets (wairu's bounded
         # ``run(max_iterations=1)`` outer-loop driving pattern) keep legacy
@@ -1244,6 +1256,9 @@ class CognitiveCycle:
         )
 
         convergence = _resolve_convergence(agents_config)
+        agent_state.set_completion_policy(
+            require_final_answer=_resolve_convergence(self.agents_config).require_final_answer,
+        )
         # See run_until_complete: single-iteration budgets (wairu's bounded
         # outer-loop driving pattern) keep legacy semantics.
         convergence_active = max_iterations > max(1, convergence.finalize_when_remaining)
