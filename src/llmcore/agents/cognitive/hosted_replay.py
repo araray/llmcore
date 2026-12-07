@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ...models import ToolCall, ToolResult
 from .hosted_advice import _StopAdvice
@@ -19,6 +19,26 @@ from .phases.reflect import _parse_reflection_json, _parse_reflection_response
 
 if TYPE_CHECKING:
     from .hosted_tools import HostedToolRequest
+
+
+HOSTED_PROPOSAL_DIAGNOSTIC_LIMIT = 2048
+
+
+class HostedProposalRejection(BaseModel):
+    """Host-generated feedback with no rejected argument values or reasoning."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    status: Literal["invalid_model_reply", "invalid_tool_arguments", "unadmitted_tool_call",
+                    "unsupported_tool_batch", "tool_attempt_limit"]
+    detail: str = Field(min_length=1, max_length=HOSTED_PROPOSAL_DIAGNOSTIC_LIMIT)
+
+    @field_validator("detail")
+    @classmethod
+    def require_safe_line(cls, value):
+        if not value.strip() or not value.isprintable():
+            raise ValueError("Hosted proposal feedback needs one printable diagnostic")
+        return value
 
 
 class HostedPhaseReceipt(BaseModel):
@@ -33,6 +53,7 @@ class HostedPhaseReceipt(BaseModel):
     prompt_tokens: int = Field(ge=0)
     completion_tokens: int = Field(ge=0)
     tool_calls: tuple[ToolCall, ...] = ()
+    proposal_rejection: HostedProposalRejection | None = None
 
 
 @dataclass(frozen=True)

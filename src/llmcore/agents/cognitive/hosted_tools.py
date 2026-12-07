@@ -23,6 +23,7 @@ from .hosted_advice import (
 )
 from .hosted_replay import (
     HostedPhaseReceipt,
+    HostedProposalRejection,
     HostedReplay,
     _canonical_json,
     _fingerprint,
@@ -49,11 +50,13 @@ class HostedToolModelRequest:
     messages: tuple[Message, ...]
     tools: tuple[Tool, ...]
     input_sha256: str | None = None
+    repair_of: int | None = None
 
 
 @dataclass(frozen=True)
 class HostedToolModelReply(AdviceModelReply):
     tool_calls: tuple[ToolCall, ...] = ()
+    proposal_rejection: HostedProposalRejection | None = None
 
 
 @dataclass(frozen=True)
@@ -83,9 +86,15 @@ class HostedToolDeferred(Exception):
         super().__init__(status)
 
 
+class _CorrectProposal(Exception):
+    def __init__(self, rejection: HostedProposalRejection):
+        self.rejection = rejection
+        super().__init__(rejection.status)
+
+
 def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
-    compact_context=False, max_calls_per_reply=1, history_limits=None,
+    compact_context=False, max_calls_per_reply=1, history_limits=None, max_proposal_repairs=0,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
     if type(require_final_answer) is not bool:
@@ -96,6 +105,10 @@ def describe_hosted_darwin_tools(
         raise ValueError("The hosted native call limit requires a positive integer")
     if max_calls_per_reply > 1 and not replayable:
         raise ValueError("Hosted native batches require recorded replay")
+    if type(max_proposal_repairs) is not int or max_proposal_repairs < 0:
+        raise ValueError("Hosted proposal repairs require a nonnegative integer limit")
+    if max_proposal_repairs and not replayable:
+        raise ValueError("Hosted proposal repairs require recorded replay")
     if history_limits is not None and (
         not isinstance(history_limits, dict) or not history_limits.keys() <= _HISTORY_OPTIONS.keys()
         or any(type(value) is not int or value < 1 for value in history_limits.values())
@@ -104,7 +117,8 @@ def describe_hosted_darwin_tools(
     prompts = tuple(_NATIVE_THINK_PROMPT if name == "thinking_prompt" else name for name in _PROMPTS)
     return {
         **_describe_hosted(registry, prompts),
-        "protocol": "llmcore.hosted-darwin-tools.v3" if max_calls_per_reply > 1 else (
+        "protocol": "llmcore.hosted-darwin-tools.v4" if max_proposal_repairs else (
+            "llmcore.hosted-darwin-tools.v3" if max_calls_per_reply > 1 else
             "llmcore.hosted-darwin-tools.v2" if replayable else "llmcore.hosted-darwin-tools.v1"
         ),
         "tools": "host_native",
@@ -114,6 +128,7 @@ def describe_hosted_darwin_tools(
         **({"require_final_answer": True} if require_final_answer else {}),
         **({"compact_context": True} if compact_context else {}),
         **({"history_limits": dict(history_limits)} if history_limits else {}),
+        **({"max_proposal_repairs": max_proposal_repairs} if max_proposal_repairs else {}),
     }
 
 
@@ -162,8 +177,12 @@ class _HostTools:
         self.replayed = False
 
     def require_capacity(self, count):
-        if self.admitted + count > self._cap:
+        if count > self.remaining:
             raise _StopAdvice("tool_attempt_limit")
+
+    @property
+    def remaining(self):
+        return self._cap - self.admitted
 
     def offer(self, request_id, calls, *, replayed):
         grouped = len(calls) > 1
@@ -254,7 +273,7 @@ class _HostTools:
 
 class _ToolModel(_HostModel):
     def __init__(self, provider, model, request_model, model_cap, run_id, tool_host, *, replay=None, binding=None,
-                 max_calls_per_reply=1):
+                 max_calls_per_reply=1, max_proposal_repairs=0):
         super().__init__(provider, model, self._dispatch if replay is not None else request_model, model_cap)
         self._run_id = run_id
         self._tool_host = tool_host
@@ -263,7 +282,36 @@ class _ToolModel(_HostModel):
         self._replay = replay
         self._binding = binding
         self._batch_cap = max_calls_per_reply
+        self._repair_cap = max_proposal_repairs
+        self._repair_of = None
+        self._repairs_used = 0
         self.replayed = 0
+
+    async def chat_completion_with_retry(self, provider, *, context, **kwargs):
+        original = tuple(context)
+        diagnostics = set()
+        self._repair_of = None
+        while True:
+            try:
+                return await super().chat_completion_with_retry(provider, context=context, **kwargs)
+            except _CorrectProposal as exc:
+                issue = exc.rejection
+                signature = issue.status, issue.detail
+                if (self._repairs_used >= self._repair_cap or signature in diagnostics
+                        or not original or original[-1].role != "user"):
+                    raise _StopAdvice(issue.status) from None
+                if self.requests >= self._max_model_attempts:
+                    raise _StopAdvice("model_attempt_limit") from None
+                diagnostics.add(signature)
+                self._repairs_used += 1
+                self._repair_of = self.requests
+                corrected = original[-1].model_copy(update={"content": (
+                    original[-1].content
+                    + "\n\nThe preceding native tool proposal was rejected before any call executed. "
+                    "Correct the proposal using the attached schemas. Preserve the task and existing evidence. "
+                    f"{issue.detail}"
+                )})
+                context = (*original[:-1], corrected)
 
     async def _dispatch(self, request):
         if request.ordinal > len(self._replay.receipts):
@@ -274,7 +322,9 @@ class _ToolModel(_HostModel):
         ):
             raise _StopAdvice("replay_changed")
         self.replayed += 1
-        return HostedToolModelReply(prior.text, prior.prompt_tokens, prior.completion_tokens, prior.tool_calls)
+        return HostedToolModelReply(
+            prior.text, prior.prompt_tokens, prior.completion_tokens, prior.tool_calls, prior.proposal_rejection,
+        )
 
     def _prepare_request(self, operation, context, tools, number):
         tools = tuple(tools or ())
@@ -288,6 +338,7 @@ class _ToolModel(_HostModel):
         if self._replay is not None:
             fingerprint = _fingerprint({
                 "binding": self._binding["sha256"], "operation": operation, "ordinal": number,
+                **({"repair_of": self._repair_of} if self._repair_of is not None else {}),
                 "messages": [message.model_dump(mode="json", exclude={"id", "session_id", "timestamp"}) for message in context],
                 "tools": [tool.model_dump(mode="json") for tool in tools],
             })
@@ -296,7 +347,26 @@ class _ToolModel(_HostModel):
             tuple(message.model_copy(deep=True) for message in context),
             tuple(tool.model_copy(deep=True) for tool in tools),
             fingerprint,
+            self._repair_of,
         )
+
+    async def _record_reply(self, request, reply, calls):
+        receipt = HostedPhaseReceipt(
+            request_id=request.request_id, input_sha256=request.input_sha256, operation=request.operation,
+            text=reply.text, prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens,
+            tool_calls=tuple(calls), proposal_rejection=reply.proposal_rejection,
+        )
+        try:
+            await self._replay.record_model(receipt.model_copy(deep=True))
+        except Exception:
+            raise _StopAdvice("phase_receipt_unavailable") from None
+
+    async def _reject_proposal(self, request, reply, rejection):
+        if not self._repair_cap or request.operation != _THINK or not request.tools:
+            raise _StopAdvice(rejection.status)
+        if request.ordinal > len(self._replay.receipts):
+            await self._record_reply(request, replace(reply, text="", proposal_rejection=rejection), ())
+        raise _CorrectProposal(rejection)
 
     async def _apply_reply(self, request, reply):
         if (not isinstance(reply, HostedToolModelReply) or not isinstance(reply.text, str)
@@ -304,38 +374,45 @@ class _ToolModel(_HostModel):
                 or (not reply.text.strip() and not reply.tool_calls and self._replay is None)
                 or any(type(value) is not int or value < 0 for value in (reply.prompt_tokens, reply.completion_tokens))):
             raise _StopAdvice("invalid_model_reply")
+        if reply.proposal_rejection is not None:
+            if not isinstance(reply.proposal_rejection, HostedProposalRejection) or reply.tool_calls or reply.text:
+                raise _StopAdvice("invalid_model_reply")
+            await self._reject_proposal(request, reply, reply.proposal_rejection)
         if len(reply.tool_calls) > self._batch_cap:
-            raise _StopAdvice("unsupported_tool_batch")
+            await self._reject_proposal(request, reply, HostedProposalRejection(
+                status="unsupported_tool_batch", detail=f"Propose at most {self._batch_cap} calls in one reply.",
+            ))
         replayed = self._replay is not None and request.ordinal <= len(self._replay.receipts)
         calls = []
         provider_ids = set()
         for proposed in reply.tool_calls:
             if (request.operation != _THINK or not isinstance(proposed, ToolCall)
                     or not proposed.id.strip() or proposed.name not in self._offered or proposed.id in provider_ids):
-                raise _StopAdvice("unadmitted_tool_call")
+                await self._reject_proposal(request, reply, HostedProposalRejection(
+                    status="unadmitted_tool_call", detail="Use only offered native tools and unique, nonempty call IDs.",
+                ))
             provider_ids.add(proposed.id)
             try:
                 _require_json(proposed.arguments)
             except (TypeError, ValueError, RecursionError):
-                raise _StopAdvice("invalid_tool_arguments") from None
+                await self._reject_proposal(request, reply, HostedProposalRejection(
+                    status="invalid_tool_arguments", detail="Supply finite JSON arguments for every proposed call.",
+                ))
             if self._replay is not None:
                 # Dictionary order appears in the reflection prompt. Keep
                 # the live and reopened proposal identical after JSON storage.
                 proposed = proposed.model_copy(update={"arguments": json.loads(_canonical_json(proposed.arguments))})
             calls.append(proposed)
         if calls and self._batch_cap > 1:
+            if 0 < self._tool_host.remaining < len(calls):
+                await self._reject_proposal(request, reply, HostedProposalRejection(
+                    status="tool_attempt_limit",
+                    detail=f"Only {self._tool_host.remaining} tool positions remain. Select the next necessary calls.",
+                ))
             self._tool_host.require_capacity(len(calls))
         if self._replay is not None and not replayed:
             reply = replace(reply, text=_portable_text(request.operation, reply.text, self._binding["goal"], bool(calls)))
-            receipt = HostedPhaseReceipt(
-                request_id=request.request_id, input_sha256=request.input_sha256, operation=request.operation,
-                text=reply.text, prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens,
-                tool_calls=tuple(calls),
-            )
-            try:
-                await self._replay.record_model(receipt.model_copy(deep=True))
-            except Exception:
-                raise _StopAdvice("phase_receipt_unavailable") from None
+            await self._record_reply(request, reply, calls)
         payload = _reply_payload(reply)
         if calls:
             payload["tool_calls"] = [self._tool_host.offer(request.request_id, calls, replayed=replayed)]
@@ -364,6 +441,7 @@ async def run_hosted_darwin_tools(
     compact_context: bool = False,
     max_calls_per_reply: int = 1,
     history_limits: dict[str, int] | None = None,
+    max_proposal_repairs: int = 0,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -374,7 +452,7 @@ async def run_hosted_darwin_tools(
     if descriptor != describe_hosted_darwin_tools(
         registry, replayable=replay is not None, reflection_mode=reflection_mode,
         require_final_answer=require_final_answer, compact_context=compact_context, max_calls_per_reply=max_calls_per_reply,
-        history_limits=history_limits,
+        history_limits=history_limits, max_proposal_repairs=max_proposal_repairs,
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
@@ -402,7 +480,7 @@ async def run_hosted_darwin_tools(
         })}
     adapter = _ToolModel(
         provider, model, request_model, max_model_attempts, normalized_id, host, replay=replay, binding=binding,
-        max_calls_per_reply=max_calls_per_reply,
+        max_calls_per_reply=max_calls_per_reply, max_proposal_repairs=max_proposal_repairs,
     )
     status, response, reason = await _run_hosted_cycle(
         registry=registry, descriptor=descriptor, question=question, context=context, provider=provider, model=model,
