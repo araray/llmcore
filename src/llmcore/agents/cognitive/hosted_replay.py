@@ -73,6 +73,14 @@ def _portable_text(operation, text, goal, has_call):
         final = answer.group(1).strip()
         return final if operation == "cognitive.finalize" else f"Final Answer: {final}"
     if operation == "cognitive.finalize":
+        # A Markdown heading can explicitly label a public report, too.
+        # Keep the leading boundary so unmarked deliberation stays private.
+        report = re.fullmatch(
+            r"[ \t]*#{1,6}[ \t]+Final (?:Answer|Report)[ \t]*:?[ \t]*\r?\n(?P<body>.+)",
+            text.strip(), re.IGNORECASE | re.DOTALL,
+        )
+        if report and report["body"].strip():
+            return text.strip()
         raise _StopAdvice("invalid_model_reply")
     if re.search(r"(?:^|\n)Action\s*:", text, re.IGNORECASE):
         raise _StopAdvice("unadmitted_tool_call")

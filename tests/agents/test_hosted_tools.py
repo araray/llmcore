@@ -45,6 +45,46 @@ async def run(model, effect, **overrides):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply_text", "expected_status"),
+    [
+        ("# Final Report\n\nThe saved value is 23.", "returned"),
+        ("Thought: The private value might be 23.\n# Final Report\nThe saved value is 23.", "invalid_model_reply"),
+        ("# Final Report", "invalid_model_reply"),
+    ],
+)
+async def test_hosted_finalization_can_recover_an_explicit_markdown_report(reply_text, expected_status):
+    rows, phases = [], []
+
+    async def model(request):
+        phases.append(request.operation)
+        if request.operation == "cognitive.plan":
+            return HostedToolModelReply("Plan:\n1. Read the receipt.")
+        if request.operation == "cognitive.finalize":
+            assert not request.tools and "value is 23" in request.messages[-1].content
+            return HostedToolModelReply(reply_text)
+        return HostedToolModelReply("", tool_calls=(PROPOSAL,))
+
+    async def effect(request):
+        return ToolResult(tool_call_id=request.call.id, content="The value is 23.")
+
+    async def save(receipt):
+        rows.append(receipt)
+
+    descriptor = describe_hosted_darwin_tools(
+        Prompts(), replayable=True, reflection_mode="on_failure", require_final_answer=True,
+    )
+    result = await run(
+        model, effect, descriptor=descriptor, reflection_mode="on_failure",
+        require_final_answer=True, max_iterations=2, replay=HostedReplay(save),
+    )
+    assert result.status == expected_status
+    assert phases == ["cognitive.plan", "cognitive.think", "cognitive.finalize"]
+    assert result.response == (reply_text if expected_status == "returned" else "")
+    assert len(rows) == (3 if expected_status == "returned" else 2)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tool_error", [False, True])
 async def test_act_loads_scope_and_reuses_the_settled_effect_on_internal_retry(tool_error):
     requests = []
