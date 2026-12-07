@@ -186,7 +186,11 @@ async def update_phase(
                 logger.warning(f"Failed to record episode: {e}")
 
         # 7. Determine if should continue
-        should_continue = _should_continue(agent_state=agent_state, reflection=reflection)
+        convergence = getattr(agents_config, "convergence", None)
+        should_continue = _should_continue(
+            agent_state=agent_state, reflection=reflection,
+            require_final_answer=getattr(convergence, "require_final_answer", False) is True,
+        )
 
         # 8. Create output
         output = UpdateOutput(
@@ -290,6 +294,8 @@ def _create_episode_content(
 def _should_continue(
     agent_state: EnhancedAgentState,
     reflection: Any,  # ReflectOutput
+    *,
+    require_final_answer: bool = False,
 ) -> bool:
     """
     Determine if the cognitive loop should continue.
@@ -308,6 +314,9 @@ def _should_continue(
     # Don't continue if waiting for human approval
     if agent_state.awaiting_human_approval:
         return False
+
+    if require_final_answer:
+        return True
 
     # Don't continue if progress is at 100%
     if reflection.progress_estimate >= 1.0:

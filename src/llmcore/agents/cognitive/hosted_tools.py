@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from uuid import UUID
 
+from ...config.agents_config import ReflectMode
 from ...models import Message, Tool, ToolCall, ToolResult
 from .hosted_advice import (
     _NATIVE_THINK_PROMPT,
@@ -74,7 +75,12 @@ class HostedToolDeferred(Exception):
         super().__init__(status)
 
 
-def describe_hosted_darwin_tools(registry, *, replayable=False) -> dict:
+def describe_hosted_darwin_tools(
+    registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
+) -> dict:
+    reflection = ReflectMode(reflection_mode)
+    if type(require_final_answer) is not bool:
+        raise ValueError("The hosted completion policy requires a boolean")
     prompts = tuple(_NATIVE_THINK_PROMPT if name == "thinking_prompt" else name for name in _PROMPTS)
     return {
         **_describe_hosted(registry, prompts),
@@ -82,6 +88,8 @@ def describe_hosted_darwin_tools(registry, *, replayable=False) -> dict:
         "tools": "host_native",
         "native_calls_per_reply": 1,
         **({"recovery": "host_phase_replay"} if replayable else {}),
+        **({"reflection_mode": reflection.value} if reflection != ReflectMode.ON_ACTION else {}),
+        **({"require_final_answer": True} if require_final_answer else {}),
     }
 
 
@@ -253,6 +261,8 @@ async def run_hosted_darwin_tools(
     request_tool: Callable[[HostedToolRequest], Awaitable[ToolResult]],
     planning_mode: str = "complex_only",
     replay: HostedReplay | None = None,
+    reflection_mode: ReflectMode | str = ReflectMode.ON_ACTION,
+    require_final_answer: bool = False,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -260,7 +270,10 @@ async def run_hosted_darwin_tools(
     or uncertain effect halts this cycle. A replay profile can rebuild the
     same cycle from a proven prefix and an effect reconciliation callback.
     """
-    if descriptor != describe_hosted_darwin_tools(registry, replayable=replay is not None):
+    if descriptor != describe_hosted_darwin_tools(
+        registry, replayable=replay is not None, reflection_mode=reflection_mode,
+        require_final_answer=require_final_answer,
+    ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
     try:
@@ -287,7 +300,7 @@ async def run_hosted_darwin_tools(
     status, response, reason = await _run_hosted_cycle(
         registry=registry, descriptor=descriptor, question=question, context=context, provider=provider, model=model,
         max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=host, native_tools=True,
-        replayable=replay is not None,
+        replayable=replay is not None, reflection_mode=reflection_mode, require_final_answer=require_final_answer,
     )
     if replay is not None and status == "returned" and adapter.replayed != len(replay.receipts):
         status, response = "replay_changed", ""
