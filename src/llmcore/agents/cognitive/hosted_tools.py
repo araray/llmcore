@@ -77,10 +77,13 @@ class HostedToolDeferred(Exception):
 
 def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
+    compact_context=False,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
     if type(require_final_answer) is not bool:
         raise ValueError("The hosted completion policy requires a boolean")
+    if type(compact_context) is not bool:
+        raise ValueError("The hosted context policy requires a boolean")
     prompts = tuple(_NATIVE_THINK_PROMPT if name == "thinking_prompt" else name for name in _PROMPTS)
     return {
         **_describe_hosted(registry, prompts),
@@ -90,6 +93,7 @@ def describe_hosted_darwin_tools(
         **({"recovery": "host_phase_replay"} if replayable else {}),
         **({"reflection_mode": reflection.value} if reflection != ReflectMode.ON_ACTION else {}),
         **({"require_final_answer": True} if require_final_answer else {}),
+        **({"compact_context": True} if compact_context else {}),
     }
 
 
@@ -263,6 +267,7 @@ async def run_hosted_darwin_tools(
     replay: HostedReplay | None = None,
     reflection_mode: ReflectMode | str = ReflectMode.ON_ACTION,
     require_final_answer: bool = False,
+    compact_context: bool = False,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -272,7 +277,7 @@ async def run_hosted_darwin_tools(
     """
     if descriptor != describe_hosted_darwin_tools(
         registry, replayable=replay is not None, reflection_mode=reflection_mode,
-        require_final_answer=require_final_answer,
+        require_final_answer=require_final_answer, compact_context=compact_context,
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
@@ -301,6 +306,7 @@ async def run_hosted_darwin_tools(
         registry=registry, descriptor=descriptor, question=question, context=context, provider=provider, model=model,
         max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=host, native_tools=True,
         replayable=replay is not None, reflection_mode=reflection_mode, require_final_answer=require_final_answer,
+        compact_context=compact_context,
     )
     if replay is not None and status == "returned" and adapter.replayed != len(replay.receipts):
         status, response = "replay_changed", ""
