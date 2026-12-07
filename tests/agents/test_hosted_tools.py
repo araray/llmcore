@@ -49,8 +49,10 @@ async def run(model, effect, **overrides):
     ("reply_text", "expected_status"),
     [
         ("# Final Report\n\nThe saved value is 23.", "returned"),
+        ("# Final Answer: Verification Summary\n\nThe saved value is 23.", "returned"),
         ("Thought: The private value might be 23.\n# Final Report\nThe saved value is 23.", "invalid_model_reply"),
         ("# Final Report", "invalid_model_reply"),
+        ("# Final Answer: Verification Summary", "invalid_model_reply"),
     ],
 )
 async def test_hosted_finalization_can_recover_an_explicit_markdown_report(reply_text, expected_status):
