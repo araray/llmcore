@@ -305,6 +305,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                         requested (true), or only estimate locally (false).
                     ``whisper_timestamps_by_default``: Request verbose word and
                         segment timings on compatible Whisper deployments (default false).
+                    ``supports_thinking_token_budget``: Whether this
+                        deployment accepts separate reasoning budgets.
+                        Set to false for a server without reasoning configured.
 
             log_raw_payloads: If True, request/response payloads are
                 logged at DEBUG level (inherited from
@@ -347,6 +350,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
 
         if httpx is None:
             raise ImportError("Install llmcore[vllm] to use the vllm HTTP transport.")
+        supports_thinking_token_budget = config.get("supports_thinking_token_budget", True)
+        if type(supports_thinking_token_budget) is not bool:
+            raise ConfigError("vLLM supports_thinking_token_budget must be a boolean.")
 
         if OpenAIProvider is None or not openai_available:
             raise ImportError(
@@ -409,6 +415,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                 )
         self._vllm_model_cache = {}
         self._input_modalities: dict[str, frozenset[str] | None] = {}
+        self._supports_thinking_token_budget = supports_thinking_token_budget
         #: Whether default_model came from config; if not, discovery picks
         #: the server's own model.
         self._default_model_configured = bool(config.get("default_model"))
@@ -803,6 +810,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             "repetition_detection": {"type": "object"},
             "return_token_ids": {"type": "boolean"},
         }
+        if not self._supports_thinking_token_budget:
+            vllm_extensions.pop("thinking_token_budget")
         params.update(vllm_extensions)
         return params
 
