@@ -7,7 +7,11 @@ from types import SimpleNamespace
 import pytest
 
 from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
-from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedReplay
+from llmcore.agents.cognitive.hosted_replay import (
+    HostedPhaseReceipt,
+    HostedProposalRejection,
+    HostedReplay,
+)
 from llmcore.agents.cognitive.hosted_tools import (
     HostedToolDeferred,
     HostedToolModelReply,
@@ -42,6 +46,115 @@ async def run(model, effect, **overrides):
         "request_model": model, "request_tool": effect,
     }
     return await run_hosted_darwin_tools(**(admission | overrides))
+
+
+@pytest.mark.asyncio
+async def test_hosted_proposal_repair_reopens_without_resending_rejected_model_request():
+    rejection = HostedProposalRejection(
+        status="invalid_tool_arguments", detail="Call 2 requires the declared path field.",
+    )
+    receipts, proposals, effects = [], [], []
+    policy = {"max_proposal_repairs": 2, "reflection_mode": "on_failure", "require_final_answer": True}
+    descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, **policy)
+    options = {"planning_mode": "on_failure", "descriptor": descriptor, **policy}
+
+    async def model(request):
+        proposals.append(request)
+        if request.ordinal == 1:
+            return HostedToolModelReply("", 20, 5, proposal_rejection=rejection)
+        assert request.repair_of == 1 and rejection.detail in request.messages[-1].content
+        raise AdviceModelRefused("interrupted")
+
+    async def effect(request):
+        effects.append(request)
+        return ToolResult(tool_call_id=request.call.id, content="Receipt value 23")
+
+    async def save(receipt):
+        receipts.append(receipt)
+
+    stopped = await run(model, effect, replay=HostedReplay(save), **options)
+    assert stopped.status == "interrupted"
+    assert len(receipts) == 1 and receipts[0].proposal_rejection == rejection
+    assert not receipts[0].tool_calls and not receipts[0].text and not effects
+
+    async def resumed(request):
+        if not effects:
+            assert request.ordinal == 2 and request.repair_of == 1
+            assert request.input_sha256 == proposals[-1].input_sha256
+            return HostedToolModelReply("", tool_calls=(PROPOSAL,))
+        assert request.ordinal == 3 and request.repair_of is None
+        assert "Receipt value 23" in request.messages[-1].content
+        return HostedToolModelReply("Final Answer: Receipt value 23.")
+
+    result = await run(resumed, effect, replay=HostedReplay(save, tuple(receipts), effect), **options)
+    assert result.status == "returned"
+    assert result.model_requests == 3 and result.tool_requests == 1
+    assert len(receipts) == 3 and [item.call.id for item in effects] == [f"{RUN_ID}/tool/2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change_issue,repair_limit,expected_requests", [(False, 3, 2), (True, 2, 3)])
+async def test_hosted_proposal_repair_stops_on_repeat_or_global_limit(change_issue, repair_limit, expected_requests):
+    receipts = []
+    policy = {"max_proposal_repairs": repair_limit, "max_calls_per_reply": 2}
+    descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, **policy)
+
+    async def model(request):
+        if request.ordinal == 1:
+            return HostedToolModelReply("", tool_calls=(PROPOSAL, PROPOSAL))
+        if change_issue:
+            return HostedToolModelReply("", proposal_rejection=HostedProposalRejection(
+                status="invalid_tool_arguments", detail=f"Use the schema for call {request.ordinal}.",
+            ))
+        return HostedToolModelReply("", tool_calls=(PROPOSAL, PROPOSAL))
+
+    async def no_effect(*args):
+        pytest.fail("A rejected group attempted an effect")
+
+    async def save(receipt):
+        receipts.append(receipt)
+
+    result = await run(
+        model, no_effect, descriptor=descriptor, planning_mode="on_failure", **policy,
+        replay=HostedReplay(save, record_skipped=no_effect),
+    )
+    assert result.status == ("invalid_tool_arguments" if change_issue else "unadmitted_tool_call")
+    assert result.model_requests == len(receipts) == expected_requests and result.tool_requests == 0
+    assert all(row.proposal_rejection and not row.tool_calls and not row.text for row in receipts)
+
+
+@pytest.mark.asyncio
+async def test_hosted_proposal_repair_limit_survives_a_successful_effect():
+    receipts, effects = [], []
+    descriptor = describe_hosted_darwin_tools(
+        Prompts(), replayable=True, max_proposal_repairs=1, reflection_mode="on_failure",
+    )
+
+    async def model(request):
+        if request.ordinal == 2:
+            assert request.repair_of == 1
+            return HostedToolModelReply("", tool_calls=(PROPOSAL,))
+        assert request.repair_of is None
+        issue = HostedProposalRejection(
+            status="invalid_tool_arguments", detail=f"Use the observed revision for proposal {request.ordinal}.",
+        )
+        return HostedToolModelReply("", proposal_rejection=issue)
+
+    async def save(receipt):
+        receipts.append(receipt)
+
+    async def effect(request):
+        effects.append(request)
+        return ToolResult(tool_call_id=request.call.id, content="Observed revision 23")
+
+    result = await run(
+        model, effect, descriptor=descriptor, planning_mode="on_failure", max_proposal_repairs=1,
+        replay=HostedReplay(save), reflection_mode="on_failure",
+    )
+    assert result.status == "invalid_tool_arguments"
+    assert result.model_requests == len(receipts) == 3
+    assert result.tool_requests == len(effects) == 1
+    assert [row.proposal_rejection is not None for row in receipts] == [True, False, True]
 
 
 @pytest.mark.asyncio
