@@ -76,7 +76,7 @@ def _portable_text(operation, text, goal, has_call):
         # A Markdown heading can explicitly label a public report, too.
         # Keep the leading boundary so unmarked deliberation stays private.
         report = re.fullmatch(
-            r"[ \t]*#{1,6}[ \t]+Final (?:Answer|Report)[ \t]*:?[ \t]*\r?\n(?P<body>.+)",
+            r"[ \t]*#{1,6}[ \t]+Final (?:Answer|Report)[ \t]*(?::[^\r\n]*)?\r?\n(?P<body>.+)",
             text.strip(), re.IGNORECASE | re.DOTALL,
         )
         if report and report["body"].strip():
