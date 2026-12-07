@@ -38,8 +38,8 @@
     "currency": "USD",
     "per_million_tokens": {
       "input": 0.09,
-      "output": 0.3,
-      "cached_input": 0.05
+      "output": 0.27,
+      "cached_input": 0.045
     }
   },
   "provider_extension": {
@@ -80,6 +80,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/google/gemma-4-26b-a4b-it",
     "match": "exact key match",
-    "fetched_at": "2026-12-07T11:17:02+00:00"
+    "fetched_at": "2026-12-07T15:17:03+00:00",
+    "capabilities": {
+      "feed": "caps:openrouter",
+      "method": "api",
+      "url": "https://openrouter.ai/api/v1/models",
+      "matched_key": "openrouter/google/gemma-4-26b-a4b-it",
+      "fetched_at": "2026-12-07T15:17:11+00:00"
+    }
   }
 }
