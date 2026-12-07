@@ -42,6 +42,11 @@ class HostedReplay:
     record_model: Callable[[HostedPhaseReceipt], Awaitable[None]]
     receipts: tuple[HostedPhaseReceipt, ...] = ()
     reconcile_effect: Callable[[HostedToolRequest], Awaitable[ToolResult]] | None = None
+    record_skipped: Callable[[HostedToolRequest, str], Awaitable[None]] | None = None
+    finish_batch: Callable[
+        [tuple[HostedToolRequest, ...], tuple[ToolResult | None, ...]],
+        Awaitable[tuple[ToolResult | None, ...]],
+    ] | None = None
 
 
 def _canonical_json(value):

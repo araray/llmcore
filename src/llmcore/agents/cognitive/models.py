@@ -25,7 +25,7 @@ import math
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
@@ -36,6 +36,23 @@ STATE_SNAPSHOT_VERSION = "llmcore.enhanced_agent_state.v1"
 _CONTEXT_COMPRESSION_KEY = "_context_compression"
 #: Working-memory key holding recorded action signatures (redundancy, 2.4).
 ACTION_SIGNATURES_KEY = "action_signatures"
+
+
+class NativeBatchItem(BaseModel):
+    """An outcome for one provider call in a host-executed native batch."""
+
+    provider_call_id: str
+    effect_id: str
+    name: str
+    arguments: dict[str, Any]
+    status: Literal["succeeded", "failed", "not_dispatched"]
+    content: str = ""
+
+
+class NativeBatchResult(ToolResult):
+    """Keep call boundaries when a batch passes through one ACT iteration."""
+
+    calls: tuple[NativeBatchItem, ...] = Field(min_length=2)
 
 
 def _truncate_text(value: Any, max_chars: int) -> tuple[str, bool]:
@@ -793,6 +810,19 @@ class CycleIteration(BaseModel):
                 "execution_success": self.act_output.success,
                 "execution_time_ms": self.act_output.execution_time_ms,
             }
+            if isinstance(result, NativeBatchResult):
+                count = len(result.calls)
+                content_limit = max(1, max_tool_result_chars // count)
+                argument_limit = max(1, max_argument_chars // count)
+                outcomes = []
+                for call in result.calls:
+                    content, truncated = _truncate_text(call.content, content_limit)
+                    outcomes.append({
+                        "provider_call_id": call.provider_call_id, "effect_id": call.effect_id,
+                        "name": call.name, "status": call.status, "content": content, "truncated": truncated,
+                        "arguments": _json_safe(call.arguments, max_string_chars=argument_limit, max_items=20),
+                    })
+                tool_result_payload["calls"] = outcomes
 
         reflect_payload = None
         if self.reflect_output:
@@ -1185,19 +1215,22 @@ class EnhancedAgentState(AgentState):
         if max_iterations == 0:
             return []
 
+        recent = [
+            iteration.to_history_summary(
+                max_observation_chars=max_observation_chars,
+                max_tool_result_chars=max_tool_result_chars,
+                max_argument_chars=max_argument_chars,
+            )
+            for iteration in self.iterations[-max_iterations:]
+        ]
+        # Content can be clipped, but every native batch position must
+        # remain addressable in the next model request.
+        native_positions = max((len((row["tool_result"] or {}).get("calls", ())) for row in recent), default=0)
         summaries = _merge_history_summaries(
-            self.metadata.get("_resume_snapshot_iterations"),
-            [
-                iteration.to_history_summary(
-                    max_observation_chars=max_observation_chars,
-                    max_tool_result_chars=max_tool_result_chars,
-                    max_argument_chars=max_argument_chars,
-                )
-                for iteration in self.iterations[-max_iterations:]
-            ],
+            self.metadata.get("_resume_snapshot_iterations"), recent,
             max_iterations=max_iterations,
             max_string_chars=max(max_observation_chars, max_tool_result_chars, max_argument_chars),
-            max_items=max_items,
+            max_items=max(max_items, native_positions),
         )
         return summaries[-max_iterations:]
 
