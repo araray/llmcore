@@ -30,7 +30,12 @@ from typing import (
     runtime_checkable,
 )
 
-from .context.budgeting import build_context_budget, estimate_tool_schema_tokens, validate_response_token_reserve
+from .context.budgeting import (
+    ContextWindowEvidence,
+    build_context_budget,
+    estimate_tool_schema_tokens,
+    validate_response_token_reserve,
+)
 from .context.guidance import prepend_request_guidance, validate_request_guidance
 from .context.history_handoff import HistoryHandoff, resolve_history_handoffs
 from .context.recovery import (
@@ -64,7 +69,7 @@ from .exceptions import (
     StreamCompletionUnconfirmed,
     VectorStorageError,
 )
-from .memory.manager import MemoryManager
+from .memory.manager import MemoryManager, adapter_context_window
 from .models import (
     ChatSession,
     ContextDocument,
@@ -4160,6 +4165,7 @@ class LLMCore:
         active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
+        include_window_evidence: bool = False,
     ) -> dict[str, Any]:
         """
         Previews the context that would be sent to the LLM without making an API call.
@@ -4196,12 +4202,16 @@ class LLMCore:
             request_guidance: Guidance prepended to this request's user query
             response_token_reserve: Generation capacity to reserve as in :meth:`chat`.
                 Requires an ordinary model context window.
+            include_window_evidence: Report the window and discovery outcome used by
+                this preview. Context refusals expose it as `context_window_evidence`.
+                This makes no additional provider requests.
 
         Returns:
             Dictionary containing:
                 - prepared_messages: List of messages that would be sent
                 - final_token_count: Total token count
                 - max_tokens_for_model: Model's context limit
+                - context_window_evidence: Selection evidence when requested
                 - truncation_actions_taken: Details of any truncation
                 - rag_documents_used: RAG documents if enable_rag=True
                 - rendered_rag_template_content: Formatted RAG prompt if applicable
@@ -4220,13 +4230,27 @@ class LLMCore:
         actual_model = model_name or active_provider.default_model
         instance = self._provider_manager.configured_name(active_provider, provider_name)
         preparation_options: dict[str, Any] = {}
+        window_evidence: ContextWindowEvidence | None = None
+
+        def observe_window(evidence: ContextWindowEvidence) -> None:
+            nonlocal window_evidence
+            window_evidence = evidence
+
         if local_only:
             limit = guarded_input_limit
+            if include_window_evidence:
+                window_evidence = (
+                    ContextWindowEvidence(limit, "guarded_input") if limit is not None
+                    else adapter_context_window(active_provider, actual_model)
+                )
+                limit = window_evidence.tokens
             if limit is None:
                 limit = active_provider.get_max_context_length(actual_model)
             if type(limit) is not int or limit <= 0:
                 raise ConfigError("Local context preview requires a positive model context limit")
             preparation_options.update(local_context_limit=limit, observe_preparation=True)
+        elif include_window_evidence:
+            preparation_options["observe_context_window"] = observe_window
         if tools:
             preparation_options["tool_schema_tokens"] = estimate_tool_schema_tokens(
                 tools, model=actual_model, counter=EstimateCounter() if local_only else None,
@@ -4255,27 +4279,35 @@ class LLMCore:
             chat_session.messages.append(extra)
         chat_session.add_message(current_user_query, Role.USER)
 
-        context_details = await self._memory_manager.prepare_context(
-            session=chat_session,
-            provider_name=instance or active_provider.get_name(),
-            model_name=actual_model,
-            rag_enabled=enable_rag,
-            rag_k=rag_retrieval_k,
-            rag_collection=rag_collection_name,
-            rag_metadata_filter=rag_metadata_filter,
-            active_context_item_ids=active_context_item_ids,
-            explicitly_staged_items=[item.model_copy(deep=True) for item in explicitly_staged_items]
-            if explicitly_staged_items is not None else None,
-            prompt_template_values=prompt_template_values,
-            **preparation_options,
-        )
+        try:
+            context_details = await self._memory_manager.prepare_context(
+                session=chat_session,
+                provider_name=instance or active_provider.get_name(),
+                model_name=actual_model,
+                rag_enabled=enable_rag,
+                rag_k=rag_retrieval_k,
+                rag_collection=rag_collection_name,
+                rag_metadata_filter=rag_metadata_filter,
+                active_context_item_ids=active_context_item_ids,
+                explicitly_staged_items=[item.model_copy(deep=True) for item in explicitly_staged_items]
+                if explicitly_staged_items is not None else None,
+                prompt_template_values=prompt_template_values,
+                **preparation_options,
+            )
+        except ContextLengthError as exc:
+            if window_evidence is not None and window_evidence.tokens == exc.limit:
+                exc.context_window_evidence = window_evidence
+            raise
+        selection = {}
+        if window_evidence is not None and window_evidence.tokens == context_details.max_tokens_for_model:
+            selection["context_window_evidence"] = window_evidence.to_record()
         if local_only:
             context_details.provider = adapter_name(active_provider)
             context_details.model = actual_model
             context_details.max_context_length = context_details.max_tokens_for_model
             context_details.prompt_tokens = context_details.final_token_count + context_details.tool_schema_tokens
-            return {**context_details.model_dump(), "configured_instance": instance}
-        return context_details.model_dump()
+            return {**context_details.model_dump(), "configured_instance": instance, **selection}
+        return {**context_details.model_dump(), **selection}
 
     @staticmethod
     def _with_initial_system_message(session: ChatSession, instruction: str | None) -> ChatSession:

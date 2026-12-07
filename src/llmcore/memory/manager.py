@@ -15,10 +15,12 @@ and coordinate the context preparation process.
 
 import logging
 import os
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..context.budgeting import build_context_budget
+from ..context.budgeting import ContextWindowEvidence, build_context_budget
 from ..context.history_handoff import ResolvedHistoryHandoff
 from ..embedding.manager import EmbeddingManager
 from ..exceptions import ConfigError, ContextError
@@ -43,6 +45,16 @@ if TYPE_CHECKING:
         ConfyConfig = dict[str, Any]
 
 logger = logging.getLogger(__name__)
+
+
+def adapter_context_window(provider, model: str) -> ContextWindowEvidence:
+    """Read the adapter's current window and any provenance it exposes."""
+    describe = getattr(provider, "get_context_window_evidence", None)
+    if callable(describe):
+        evidence = describe(model)
+        if isinstance(evidence, ContextWindowEvidence):
+            return evidence
+    return ContextWindowEvidence(provider.get_max_context_length(model), "adapter_limit")
 
 
 class MemoryManager:
@@ -144,34 +156,30 @@ class MemoryManager:
             logger.warning(f"Invalid items in priority config: {invalid}. Ignoring.")
         return ordered_priorities or list(valid_items)
 
-    async def _get_precise_context_length(self, provider, model: str) -> int:
-        """Gets precise context length for a model using dynamic introspection."""
+    async def _get_precise_context_length(
+        self, provider, model: str, *, observe: Callable[[ContextWindowEvidence], None] | None = None,
+    ) -> int:
+        """Resolve the budget once, optionally reporting the same selection to the caller."""
         try:
             models_details = await provider.get_models_details()
-            for detail in models_details:
-                if detail.id == model:
-                    # A listing may now say "unknown" rather than quote a
-                    # number nobody stated. That is not an answer this method
-                    # can return -- it promises an int and callers size a
-                    # context budget with it -- so fall through to the
-                    # provider's own fallback instead of propagating None.
-                    if detail.context_length is None:
-                        logger.debug(
-                            f"{model} states no context length; using provider fallback."
-                        )
-                        break
-                    logger.debug(
-                        f"Found precise context length for {model}: {detail.context_length} tokens"
-                    )
-                    return detail.context_length
-            else:
-                logger.debug(f"Model {model} not in details, using provider fallback.")
-            return provider.get_max_context_length(model)
+            detail = next((row for row in models_details if row.id == model), None)
+            window = detail.context_length if detail is not None else None
         except Exception as e:
             logger.warning(
                 f"Dynamic model introspection failed for {model}: {e}. Using provider fallback."
             )
+            discovery = "unavailable"
+        else:
+            if type(window) is int and window > 0:
+                if observe is not None:
+                    observe(ContextWindowEvidence(window, "provider_catalog", "advertised"))
+                return window
+            discovery = "missing_model" if detail is None else "missing_window"
+        if observe is None:
             return provider.get_max_context_length(model)
+        evidence = replace(adapter_context_window(provider, model), discovery=discovery)
+        observe(evidence)
+        return evidence.tokens
 
     async def retrieve_relevant_context(self, goal: str) -> list[ContextItem]:
         """
@@ -253,6 +261,7 @@ class MemoryManager:
         active_history_handoff: ResolvedHistoryHandoff | None = None,
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
+        observe_context_window: Callable[[ContextWindowEvidence], None] | None = None,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -278,7 +287,9 @@ class MemoryManager:
             if not target_model:
                 raise ConfigError(f"Target model not determined for provider '{provider.get_name()}'.")
 
-            max_model_tokens = await self._get_precise_context_length(provider, target_model)
+            max_model_tokens = await self._get_precise_context_length(
+                provider, target_model, **({"observe": observe_context_window} if observe_context_window else {}),
+            )
 
         last_user_message = next(
             (msg for msg in reversed(session.messages) if msg.role == LLMCoreRole.USER), None

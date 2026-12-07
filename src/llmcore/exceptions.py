@@ -31,7 +31,10 @@ import math
 import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
+
+if TYPE_CHECKING:
+    from .context.budgeting import ContextWindowEvidence
 
 # =============================================================================
 # BASE EXCEPTION
@@ -654,6 +657,8 @@ class ContextError(LLMCoreError):
 
 class ContextLengthError(ContextError):
     """Raised when the context length exceeds the model's maximum limit, even after truncation attempts."""
+
+    context_window_evidence: "ContextWindowEvidence | None" = None
 
     def __init__(
         self,

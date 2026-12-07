@@ -222,6 +222,38 @@ async def test_response_reserve_prepares_and_previews_the_same_budget(fake_llm, 
     assert override["reserved_response_tokens"] == 1
 
 
+async def test_window_evidence_reuses_the_resolution_for_that_preparation(fake_llm, monkeypatch):
+    from llmcore.exceptions import RequiredContextOverflow
+    from llmcore.models import ModelDetails
+
+    llm, provider = fake_llm
+    checks = []
+
+    async def discover():
+        checks.append(True)
+        if len(checks) == 1:
+            return [ModelDetails(id=provider.default_model, provider_name="fake", context_length=32)]
+        raise ConnectionError("private details")
+
+    monkeypatch.setattr(provider, "get_models_details", discover)
+    options = {"include_window_evidence": True, "response_token_reserve": 1}
+    query = "mandatory " * 60
+    with pytest.raises(RequiredContextOverflow) as caught:
+        await llm.preview_context_for_chat(query, **options)
+    assert caught.value.context_window_evidence.to_record() == {
+        "tokens": 32, "source": "provider_catalog", "discovery": "advertised",
+    }
+    fallback = await llm.preview_context_for_chat(query, **options)
+    assert fallback["context_window_evidence"] == {
+        "tokens": 8192, "source": "adapter_limit", "discovery": "unavailable",
+    }
+    local = await llm.preview_context_for_chat(query, local_only=True, **options)
+    assert local["context_window_evidence"] == {
+        "tokens": 8192, "source": "adapter_limit", "discovery": "not_requested",
+    }
+    assert len(checks) == 2 and not provider.received_contexts
+
+
 async def test_response_reserve_refuses_an_oversized_request_before_dispatch(fake_llm, monkeypatch):
     llm, fake = fake_llm
 

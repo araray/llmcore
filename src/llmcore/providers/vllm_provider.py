@@ -85,7 +85,7 @@ try:
 except ImportError:
     httpx = None  # type: ignore[assignment]
 
-from ..context.budgeting import RenderedChatTokenCount
+from ..context.budgeting import ContextWindowEvidence, RenderedChatTokenCount
 from ..context.recovery import ChatInputRejection, ContextRecoveryDispatch, ContextRequestRejected
 from ..exceptions import ConfigError, ProviderError
 from ..models import Message, ModelDetails, Tool
@@ -477,9 +477,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
 
             ctx_raw = entry.get("max_model_len")
             ctx: int | None = None
-            if isinstance(ctx_raw, int) and ctx_raw > 0:
+            if type(ctx_raw) is int and ctx_raw > 0:
                 ctx = ctx_raw
-            elif ctx_raw is not None:
+            elif isinstance(ctx_raw, str):
                 # Tolerate string-typed max_model_len from custom proxies.
                 try:
                     ctx_int = int(ctx_raw)
@@ -562,23 +562,27 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         Returns:
             The context length in tokens.
         """
+        return self.get_context_window_evidence(model).tokens
+
+    def get_context_window_evidence(self, model: str | None = None) -> ContextWindowEvidence:
+        """Describe the adapter's offline selection, without doing model discovery."""
         model_name = model or self.default_model
 
         # 1. Dynamically discovered value.
         cached = self._vllm_model_cache.get(model_name)
         if cached is not None:
-            return cached
+            return ContextWindowEvidence(cached, "provider_cache")
 
         # 2. Config override.
         if self._fallback_context_length is not None:
-            return self._fallback_context_length
+            return ContextWindowEvidence(self._fallback_context_length, "configured_fallback")
 
         # 3. Registry fallback.
         try:
             if (card := self._chat_model_card(model_name)) is not None:
                 limit = card.get_context_length()
                 if type(limit) is int and limit > 0:
-                    return limit
+                    return ContextWindowEvidence(limit, "model_card")
         except Exception:  # pragma: no cover - registry may not be loaded
             pass
 
@@ -590,7 +594,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             "config.",
             model_name,
         )
-        return 4096
+        return ContextWindowEvidence(4096, "default_fallback")
 
     async def count_rendered_chat_tokens(
         self,

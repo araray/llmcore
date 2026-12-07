@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 from llmcore.tokens import TokenCounter, get_counter
 
@@ -59,6 +59,21 @@ class ContextBudget:
             "reserve_overflow_tokens": self.reserve_overflow_tokens,
             "reserve_overflows_context": self.reserve_overflows_context,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ContextWindowEvidence:
+    """The window selected for one preparation and its source."""
+
+    tokens: int
+    source: Literal[
+        "provider_catalog", "provider_cache", "configured_fallback", "model_card",
+        "default_fallback", "adapter_limit", "guarded_input", "provider_tokenizer",
+    ]
+    discovery: Literal["advertised", "unavailable", "missing_model", "missing_window", "not_requested"] = "not_requested"
+
+    def to_record(self) -> dict[str, int | str]:
+        return {"tokens": self.tokens, "source": self.source, "discovery": self.discovery}
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +161,7 @@ def _nonnegative_int(value: Any) -> int:
 
 
 __all__ = [
+    "ContextWindowEvidence",
     "ContextBudget",
     "RenderedChatTokenCount",
     "build_context_budget",

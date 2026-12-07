@@ -35,6 +35,7 @@ References:
 
 from .budgeting import (
     ContextBudget,
+    ContextWindowEvidence,
     RenderedChatTokenCount,
     build_context_budget,
     estimate_tool_schema_tokens,
@@ -82,6 +83,7 @@ __all__ = [
     "CompressionStrategy",
     "ContentPrioritizer",
     "ContextBudget",
+    "ContextWindowEvidence",
     "ContextChunk",
     "ContextCompressor",
     "ContextRecovery",
