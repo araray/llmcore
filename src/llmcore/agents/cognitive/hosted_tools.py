@@ -95,12 +95,15 @@ class _CorrectProposal(Exception):
 def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
     compact_context=False, max_calls_per_reply=1, history_limits=None, max_proposal_repairs=0,
+    compact_observation_actions=False,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
     if type(require_final_answer) is not bool:
         raise ValueError("The hosted completion policy requires a boolean")
     if type(compact_context) is not bool:
         raise ValueError("The hosted context policy requires a boolean")
+    if type(compact_observation_actions) is not bool or (compact_observation_actions and not compact_context):
+        raise ValueError("Compacting observation actions requires compact hosted context")
     if type(max_calls_per_reply) is not int or max_calls_per_reply < 1:
         raise ValueError("The hosted native call limit requires a positive integer")
     if max_calls_per_reply > 1 and not replayable:
@@ -127,6 +130,7 @@ def describe_hosted_darwin_tools(
         **({"reflection_mode": reflection.value} if reflection != ReflectMode.ON_ACTION else {}),
         **({"require_final_answer": True} if require_final_answer else {}),
         **({"compact_context": True} if compact_context else {}),
+        **({"compact_observation_actions": True} if compact_observation_actions else {}),
         **({"history_limits": dict(history_limits)} if history_limits else {}),
         **({"max_proposal_repairs": max_proposal_repairs} if max_proposal_repairs else {}),
     }
@@ -442,6 +446,7 @@ async def run_hosted_darwin_tools(
     max_calls_per_reply: int = 1,
     history_limits: dict[str, int] | None = None,
     max_proposal_repairs: int = 0,
+    compact_observation_actions: bool = False,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -453,6 +458,7 @@ async def run_hosted_darwin_tools(
         registry, replayable=replay is not None, reflection_mode=reflection_mode,
         require_final_answer=require_final_answer, compact_context=compact_context, max_calls_per_reply=max_calls_per_reply,
         history_limits=history_limits, max_proposal_repairs=max_proposal_repairs,
+        compact_observation_actions=compact_observation_actions,
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
@@ -486,7 +492,7 @@ async def run_hosted_darwin_tools(
         registry=registry, descriptor=descriptor, question=question, context=context, provider=provider, model=model,
         max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=host, native_tools=True,
         replayable=replay is not None, reflection_mode=reflection_mode, require_final_answer=require_final_answer,
-        compact_context=compact_context,
+        compact_context=compact_context, compact_observation_actions=compact_observation_actions,
         history_options={_HISTORY_OPTIONS[key]: value for key, value in descriptor.get("history_limits", {}).items()},
     )
     if replay is not None and status == "returned" and adapter.replayed != len(replay.receipts):
