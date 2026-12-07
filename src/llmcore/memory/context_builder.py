@@ -11,6 +11,7 @@ payload exceeds the model's token limit.
 
 import logging
 from collections import Counter
+from collections.abc import Callable
 from itertools import groupby
 from typing import Any
 
@@ -60,6 +61,7 @@ async def build_context_payload(
     active_history_handoff: ResolvedHistoryHandoff | None = None,
     request_guidance: str | None = None,
     response_token_reserve: int | None = None,
+    measured_input_count: Callable[[list[Message]], int] | None = None,
 ) -> ContextPreparationDetails:
     """
     Assembles and truncates the context payload, returning detailed information.
@@ -135,6 +137,37 @@ async def build_context_payload(
     available_tokens_for_prompt = budget.prompt_tokens_available
     truncation_actions: dict[str, Any] = {"details": [], "budget": budget.to_dict()}
     truncation_applied = False
+    if measured_input_count is not None:
+        if (response_token_reserve is None or protected or intervals or active_context_item_ids
+                or explicitly_staged_items or message_inclusion_map or request_guidance
+                or rendered_retrieval or tool_schema_tokens
+                or len(history) not in (1, 2) or history[-1].role != LLMCoreRole.USER
+                or any(message.role != LLMCoreRole.SYSTEM for message in history[:-1])
+                or final_user_query_content != history[-1].content):
+            raise ContextError("Measured context requires an unmodified standalone text request")
+        query = history[-1].model_copy(update={"id": f"final_query_{history[-1].id}"})
+        text_components = {"system_history": history[:-1], "final_user_query": [query]}
+        messages = [message for category in inclusion_priority for message in text_components.get(category, ())]
+        count = measured_input_count(messages)
+        if budget.reserve_overflows_context or count > available_tokens_for_prompt:
+            raise RequiredContextOverflow(
+                target_model, max_model_tokens, count, available_tokens_for_prompt,
+                budget.reserved_non_prompt_tokens, source="chat_request",
+            )
+        evidence = None
+        if observe_preparation:
+            evidence = ContextPreparationEvidence(
+                sources=tuple("system" if message.role == LLMCoreRole.SYSTEM else "query" for message in messages),
+                changes=(),
+            )
+            evidence._message_objects = tuple(messages)
+        return ContextPreparationDetails(
+            prepared_messages=messages, final_token_count=count, max_tokens_for_model=max_model_tokens,
+            reserved_response_tokens=budget.reserved_output_tokens, tool_schema_tokens=budget.tool_schema_tokens,
+            safety_margin_tokens=budget.safety_margin_tokens, available_context_tokens=available_tokens_for_prompt,
+            truncation_actions_taken={**truncation_actions, "input_token_basis": "provider_tokenizer"},
+            context_truncation_applied=False, preparation_evidence=evidence,
+        )
     if budget.reserve_overflows_context:
         truncation_actions["details"].append(
             "Context reserves exceed the model window by "

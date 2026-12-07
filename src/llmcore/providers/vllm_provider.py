@@ -72,11 +72,13 @@ live server was available. Notes from that audit:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import replace
+from hashlib import sha256
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -89,6 +91,7 @@ from ..context.budgeting import ContextWindowEvidence, RenderedChatTokenCount
 from ..context.recovery import ChatInputRejection, ContextRecoveryDispatch, ContextRequestRejected
 from ..exceptions import ConfigError, ProviderError
 from ..models import Message, ModelDetails, Tool
+from ..models import Role as LLMCoreRole
 from ..routing.destination import native_chat_revision
 from ..routing.reservations import GuardedAttempt, SpendError
 from .base import ContextPayload
@@ -595,6 +598,19 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             model_name,
         )
         return ContextWindowEvidence(4096, "default_fallback")
+
+    def rendered_chat_input_identity(
+        self, messages: list[Message], model: str, response_format: dict[str, Any] | None,
+    ) -> str | None:
+        """Fingerprint the tokenizer input for one standalone text request."""
+        if [message.role for message in messages] not in ([LLMCoreRole.USER], [LLMCoreRole.SYSTEM, LLMCoreRole.USER]):
+            return None
+        payload = [self._build_message_payload(message, model) for message in messages]
+        if any(not isinstance(row["content"], str) for row in payload):
+            return None
+        return sha256(json.dumps(
+            [model, payload, self._chat_template_defaults, response_format], ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
 
     async def count_rendered_chat_tokens(
         self,

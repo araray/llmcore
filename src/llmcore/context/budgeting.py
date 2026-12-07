@@ -8,12 +8,13 @@ concerns. Configuration packages should only supply values.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 from llmcore.tokens import TokenCounter, get_counter
 
 if TYPE_CHECKING:
+    from llmcore.models import Message
     from llmcore.providers.base import BaseProvider
 
 
@@ -96,6 +97,35 @@ class RenderedChatWindow:
     instance: str
     _provider: BaseProvider = field(repr=False)
     _destination_revision: str = field(repr=False)
+    _input_revision: str | None = field(default=None, repr=False)
+    uses_measured_input: bool = False
+
+    def for_exact_input(self) -> RenderedChatWindow | None:
+        """Require the measured payload, including its serving template and schema."""
+        return replace(self, uses_measured_input=True) if self._input_revision is not None else None
+
+    def require_input(self, messages: list[Message], *, response_format: dict[str, Any] | None) -> int:
+        identity = getattr(self._provider, "rendered_chat_input_identity", None)
+        if (not self.uses_measured_input or not self._input_revision or not callable(identity)
+                or identity(messages, self.model, response_format) != self._input_revision):
+            raise ValueError("Prepared messages or response schema differ from the measured chat input")
+        count = self.measurement.input_tokens
+        if type(count) is not int or count < 0:
+            raise ValueError("The rendered input count must be a nonnegative integer")
+        return count
+
+    @staticmethod
+    def require_bounded_generation(options: dict[str, Any], reserved: int) -> None:
+        allowed = {
+            "response_format", "max_tokens", "max_completion_tokens", "thinking_token_budget",
+            "temperature", "top_p", "top_k", "min_p", "seed", "stop",
+            "frequency_penalty", "presence_penalty", "repetition_penalty",
+        }
+        if options.keys() - allowed:
+            raise ValueError("Chat options could change the measured input")
+        caps = [options[name] for name in ("max_tokens", "max_completion_tokens") if name in options]
+        if len(caps) != 1 or type(caps[0]) is not int or not 0 < caps[0] <= reserved:
+            raise ValueError("Measured input requires one output cap within its reserved generation budget")
 
     def require(self, provider: BaseProvider, model: str, instance: str | None) -> int:
         if (provider is not self._provider or model != self.model or instance != self.instance

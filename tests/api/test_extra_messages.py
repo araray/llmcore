@@ -310,6 +310,68 @@ async def test_measured_window_is_used_by_one_direct_deployment(fake_llm, monkey
     assert not other.received_contexts
 
 
+async def test_exact_input_count_requires_the_same_wire_shape_and_bound_output(fake_llm, monkeypatch):
+    from contextlib import asynccontextmanager
+    from hashlib import sha256
+
+    from llmcore.context import RenderedChatTokenCount
+
+    llm, provider = fake_llm
+    template = "original"
+    schema = {"type": "json_object"}
+    text = "required " * 60
+    options = {"provider_name": "fake", "model_name": provider.default_model, "system_message": "role"}
+
+    def identity(messages, model, response_format):
+        payload = repr(([(m.role, m.content) for m in messages], model, template, response_format))
+        return sha256(payload.encode()).hexdigest()
+
+    async def tokenize(*_args, **_kwargs):
+        return RenderedChatTokenCount(input_tokens=16, context_window=48)
+
+    monkeypatch.setattr(provider, "chat_destination_revision", lambda: "stable-destination")
+    monkeypatch.setattr(provider, "rendered_chat_input_identity", identity, raising=False)
+    monkeypatch.setattr(provider, "count_rendered_chat_tokens", tokenize, raising=False)
+    monkeypatch.setattr(provider, "get_supported_parameters",
+                        lambda _model: {"response_format": {}, "max_tokens": {}, "extra_body": {}})
+    window = await llm.measure_rendered_chat_window(
+        [Message(role=Role.SYSTEM, content="role"), Message(role=Role.USER, content=text)],
+        provider_name="fake", model_name=provider.default_model, response_format=schema,
+    )
+    assert window is not None
+    preview = {"response_token_reserve": 30, "response_format": schema}
+    with pytest.raises(RequiredContextOverflow):
+        await llm.preview_context_for_chat(text, **options, **preview, rendered_context_window=window)
+    exact = window.for_exact_input()
+    assert exact is not None
+    prepared = await llm.preview_context_for_chat(text, **options, **preview, rendered_context_window=exact)
+    assert prepared["final_token_count"] == 16 and prepared["available_context_tokens"] == 18
+    assert prepared["truncation_actions_taken"]["input_token_basis"] == "provider_tokenizer"
+    generation = {**options, **preview, "save_session": False, "max_tokens": 30, "rendered_context_window": exact}
+    await llm.chat_with_usage(text, **generation)
+    assert [row.content for row in provider.received_contexts[-1]] == ["role", text]
+
+    with pytest.raises(ValueError, match="differ from the measured"):
+        await llm.chat_with_usage(text + "changed", **generation)
+    with pytest.raises(ValueError, match="differ from the measured"):
+        await llm.chat_with_usage(text, **(generation | {"response_format": {"type": "text"}}))
+    with pytest.raises(ValueError, match="within its reserved"):
+        await llm.chat_with_usage(text, **(generation | {"max_tokens": 31}))
+    with pytest.raises(ValueError, match="could change the measured input"):
+        await llm.chat_with_usage(text, **generation, extra_body={"chat_template": "changed"})
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, *_args):
+            nonlocal template
+            template = "changed while queued"
+            yield
+
+    with pytest.raises(ValueError, match="differ from the measured"):
+        await llm.chat_with_usage(text, **generation, request_schedule=Schedule())
+    assert len(provider.received_contexts) == 1
+
+
 async def test_response_reserve_refuses_an_oversized_request_before_dispatch(fake_llm, monkeypatch):
     llm, fake = fake_llm
 

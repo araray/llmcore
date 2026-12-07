@@ -21,6 +21,7 @@ from contextlib import AsyncExitStack, aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -2069,6 +2070,14 @@ class LLMCore:
             settings=routing_settings,
             from_pool=bool(_guarded_pool_member or (routing_plan is not None and routing_plan.pool)),
         )
+        measured_input_count = None
+        if rendered_context_window is not None and rendered_context_window.uses_measured_input:
+            if response_token_reserve is None or tools or tool_choice is not None or enable_rag or native_search:
+                raise ValueError("Measured context requires a standalone text request with a response reserve")
+            rendered_context_window.require_bounded_generation(provider_kwargs, response_token_reserve)
+            measured_input_count = partial(
+                rendered_context_window.require_input, response_format=provider_kwargs.get("response_format"),
+            )
 
         if stream_receipt and (receipt_options := getattr(active_provider, "stream_receipt_options", None)):
             provider_kwargs.update(receipt_options())
@@ -2187,6 +2196,8 @@ class LLMCore:
             preparation_options["response_token_reserve"] = response_token_reserve
         if rendered_context_limit is not None:
             preparation_options["rendered_context_limit"] = rendered_context_limit
+        if measured_input_count is not None:
+            preparation_options["measured_input_count"] = measured_input_count
         observations = None
         if _guarded_pool_member is not None:
             observations = _guarded_pool_member.observations
@@ -2220,8 +2231,12 @@ class LLMCore:
             initial_rejection = error
             context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
         context_payload = context_details.prepared_messages
-        if rendered_context_window is not None:
+
+        def verify_rendered_context():
             rendered_context_window.require(active_provider, actual_model, active_instance)
+            if measured_input_count is not None:
+                measured_input_count(context_payload)
+
         tool_result_capture = None
         if result_ids:
             tool_result_capture = NativeToolResultCapture(context_details, result_ids)
@@ -2332,6 +2347,7 @@ class LLMCore:
             response_data = await call_provider(
                 active_provider, schedule=request_schedule, instance=active_instance,
                 observations=observations, observed_context=context_details,
+                **({"before_dispatch": verify_rendered_context} if rendered_context_window is not None else {}),
                 **({"deferred_stream_open": True} if scheduled_recorded_stream else {}),
                 **({"scheduled_request": ScheduledChatRequest(destination_revision, tool_result_capture)}
                    if native_scheduled_request else {}),
@@ -4177,21 +4193,25 @@ class LLMCore:
     ) -> RenderedChatWindow | None:
         """Measure rendered chat on an exact configured route without invoking generation.
 
-        The input count describes these messages and settings. Only the deployment
-        window is reused for packing, whose usual input checks still run.
+        The window can be reused for context packing. Use `for_exact_input()`
+        on a supporting adapter to require the same measured messages and settings.
         """
         provider = self._provider_manager.get_provider(provider_name)
         measure = getattr(provider, "count_rendered_chat_tokens", None)
         instance = self._provider_manager.configured_name(provider, provider_name)
         if not instance or not callable(measure) or not (revision := provider.chat_destination_revision()):
             return None
+        input_identity = getattr(provider, "rendered_chat_input_identity", None)
+        input_revision = input_identity(messages, model_name, response_format) if callable(input_identity) else None
         measured = await measure(
             messages, model_name, response_format=response_format,
             reasoning_effort=reasoning_effort, near_limit=near_limit,
         )
         if not isinstance(measured, RenderedChatTokenCount):
             return None
-        window = RenderedChatWindow(measured, model_name, instance, provider, revision)
+        if input_revision is not None and input_identity(messages, model_name, response_format) != input_revision:
+            input_revision = None
+        window = RenderedChatWindow(measured, model_name, instance, provider, revision, input_revision)
         window.require(provider, model_name, instance)
         return window
 
@@ -4220,6 +4240,7 @@ class LLMCore:
         response_token_reserve: int | None = None,
         include_window_evidence: bool = False,
         rendered_context_window: RenderedChatWindow | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Previews the context that would be sent to the LLM without making an API call.
@@ -4261,6 +4282,7 @@ class LLMCore:
                 This makes no additional provider requests.
             rendered_context_window: Use an independently measured serving window for
                 the same configured route. Requires a regular, unguarded preview.
+            response_format: Native schema bound to an exact serving measurement.
 
         Returns:
             Dictionary containing:
@@ -4297,6 +4319,12 @@ class LLMCore:
                 raise ValueError("A rendered context window requires an unguarded non-local preview")
             limit = rendered_context_window.require(active_provider, actual_model, instance)
             preparation_options["rendered_context_limit"] = limit
+            if rendered_context_window.uses_measured_input:
+                if response_token_reserve is None or tools or enable_rag:
+                    raise ValueError("Measured context requires a standalone text request with a response reserve")
+                preparation_options["measured_input_count"] = partial(
+                    rendered_context_window.require_input, response_format=response_format,
+                )
             if include_window_evidence:
                 window_evidence = ContextWindowEvidence(limit, "provider_tokenizer")
         elif local_only:

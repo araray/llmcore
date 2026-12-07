@@ -263,6 +263,7 @@ class MemoryManager:
         response_token_reserve: int | None = None,
         observe_context_window: Callable[[ContextWindowEvidence], None] | None = None,
         rendered_context_limit: int | None = None,
+        measured_input_count: Callable[[list[Message]], int] | None = None,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -348,6 +349,7 @@ class MemoryManager:
             **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
             **({"request_guidance": request_guidance} if request_guidance is not None else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
+            **({"measured_input_count": measured_input_count} if measured_input_count is not None else {}),
         )
 
         # Augment details with RAG info

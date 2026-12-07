@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager, nullcontext
 from dataclasses import replace
 from typing import Any, Protocol
@@ -67,7 +68,8 @@ async def call_provider(
     provider: Any, *, schedule: RequestSchedule | None, model: str, instance: str | None = None,
     observations: ObservationRequest | None = None, observed_context: Any = None,
     context_recovery: ContextRecovery | None = None, deferred_stream_open: bool = False,
-    scheduled_request: ScheduledChatRequest | None = None, **kwargs: Any,
+    scheduled_request: ScheduledChatRequest | None = None, before_dispatch: Callable[[], None] | None = None,
+    **kwargs: Any,
 ) -> Any:
     """Hold the slot through the complete provider reply, including mapped errors."""
     method = provider.chat_completion
@@ -90,6 +92,8 @@ async def call_provider(
         elif context_recovery.retry_after or context_recovery.target or context_recovery.image_limits:
             raise ContextRetryRefused("The rejected route can no longer supply native retry evidence")
     if schedule is None and observations is None:
+        if before_dispatch is not None:
+            before_dispatch()
         return await method(model=model, **kwargs)
     if schedule is not None and "disable_sdk_retries" in inspect.signature(method).parameters:
         kwargs["disable_sdk_retries"] = True
@@ -99,6 +103,8 @@ async def call_provider(
         raise RequestScheduleError("Streaming schedules require a lazy guarded provider attempt")
 
     async def invoke():
+        if before_dispatch is not None:
+            before_dispatch()
         if observation is not None:
             supports_http = getattr(provider, "supports_chat_http_observation", False) is True
             observation.enter_adapter(
