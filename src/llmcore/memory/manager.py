@@ -162,20 +162,26 @@ class MemoryManager:
     ) -> int:
         """Resolve the budget once, optionally reporting the same selection to the caller."""
         try:
-            models_details = await provider.get_models_details()
-            detail = next((row for row in models_details if row.id == model), None)
-            window = detail.context_length if detail is not None else None
+            discover = getattr(type(provider), "discover_context_window", None)
+            if discover is not None:
+                evidence = await discover(provider, model)
+            else:
+                models_details = await provider.get_models_details()
+                detail = next((row for row in models_details if row.id == model), None)
+                window = detail.context_length if detail is not None else None
+                evidence = (ContextWindowEvidence(window, "provider_catalog", "advertised")
+                            if type(window) is int and window > 0 else None)
+                discovery = "missing_model" if detail is None else "missing_window"
         except Exception as e:
             logger.warning(
                 f"Dynamic model introspection failed for {model}: {e}. Using provider fallback."
             )
             discovery = "unavailable"
         else:
-            if type(window) is int and window > 0:
+            if evidence is not None:
                 if observe is not None:
-                    observe(ContextWindowEvidence(window, "provider_catalog", "advertised"))
-                return window
-            discovery = "missing_model" if detail is None else "missing_window"
+                    observe(evidence)
+                return evidence.tokens
         if observe is None:
             return provider.get_max_context_length(model)
         evidence = replace(adapter_context_window(provider, model), discovery=discovery)

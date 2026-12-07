@@ -72,10 +72,12 @@ live server was available. Notes from that audit:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
+import time
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import replace
 from hashlib import sha256
@@ -262,6 +264,10 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     _allow_named_tool_stop = True
     _rendered_chat_tokenizer: bool | str = "auto"
     _chat_template_defaults: Mapping[str, Any] | None = None
+    _context_catalog_ttl_ms = 15000
+    _catalog_timeout_ms = 5000
+    _catalog_checked_at: float | None = None
+    _catalog_refresh: asyncio.Task[list[ModelDetails]] | None = None
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         """Initialise the vLLM provider.
@@ -327,6 +333,12 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         self._rendered_chat_tokenizer = config.get("rendered_chat_tokenizer", "auto")
         if type(self._rendered_chat_tokenizer) is not bool and self._rendered_chat_tokenizer != "auto":
             raise ConfigError('vLLM rendered_chat_tokenizer must be a boolean or "auto"')
+        self._context_catalog_ttl_ms = config.get("context_catalog_ttl_ms", self._context_catalog_ttl_ms)
+        self._catalog_timeout_ms = config.get("catalog_timeout_ms", self._catalog_timeout_ms)
+        if type(self._context_catalog_ttl_ms) is not int or not 0 <= self._context_catalog_ttl_ms <= 2**31 - 1:
+            raise ConfigError("vLLM context_catalog_ttl_ms must be a nonnegative integer")
+        if type(self._catalog_timeout_ms) is not int or not 0 < self._catalog_timeout_ms <= 2**31 - 1:
+            raise ConfigError("vLLM catalog_timeout_ms must be a positive integer")
         template_defaults = config.get("chat_template_kwargs")
         if template_defaults is not None and not isinstance(template_defaults, Mapping):
             raise ConfigError("vLLM chat_template_kwargs must be a mapping")
@@ -419,59 +431,66 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     # Model discovery
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _observe_catalog_result(task: asyncio.Task[list[ModelDetails]]) -> None:
+        if not task.cancelled():
+            task.exception()
+
     async def get_models_details(self) -> list[ModelDetails]:
-        """Discover available models from vLLM's ``/v1/models`` endpoint.
+        """Refresh the serving catalog, joining any refresh already in progress."""
+        task = self._catalog_refresh
+        if task is None or task.done():
+            task = asyncio.create_task(self._fetch_models_details())
+            # A cancelled caller may be the last waiter. Observe the bounded
+            # refresh's exception even when nobody is still awaiting it.
+            task.add_done_callback(self._observe_catalog_result)
+            self._catalog_refresh = task
+        # A short seat deadline should not cancel discovery for other callers.
+        return [row.model_copy(deep=True) for row in await asyncio.shield(task)]
 
-        Uses :mod:`httpx` directly rather than the ``openai`` SDK's
-        :meth:`AsyncOpenAI.models.list` because vLLM's
-        :class:`ModelCard` exposes a non-OpenAI ``max_model_len``
-        field that the SDK is not guaranteed to preserve across
-        versions.
+    async def discover_context_window(self, model: str) -> ContextWindowEvidence:
+        """Resolve preparation against a recent catalog from this adapter."""
+        refreshed = (self._catalog_checked_at is None or
+                     (time.monotonic() - self._catalog_checked_at) * 1000 >= self._context_catalog_ttl_ms)
+        if refreshed or (self._catalog_refresh is not None and not self._catalog_refresh.done()):
+            await self.get_models_details()
+            refreshed = True
+        if (tokens := self._vllm_model_cache.get(model)) is not None:
+            return ContextWindowEvidence(tokens, "provider_catalog" if refreshed else "provider_cache", "advertised")
+        discovery = "missing_window" if model in self._input_modalities else "missing_model"
+        return replace(self.get_context_window_evidence(model), discovery=discovery)
 
-        Populates :attr:`_vllm_model_cache` as a side effect so
-        :meth:`get_max_context_length` can consult it without an extra
-        round trip.
-
-        Returns:
-            A list of :class:`ModelDetails`, one per model served. The
-            ``context_length`` field reflects the server's
-            ``max_model_len`` when available. Context preparation uses
-            the configured/provider fallback when the listing omits it.
-
-        Raises:
-            ProviderError: If the server is unreachable, returns a
-                non-2xx status, or emits malformed JSON.
-        """
-        url = f"{self.base_url.rstrip('/')}/models"
+    async def _fetch_models_details(self) -> list[ModelDetails]:
+        """Read vLLM-specific metadata from the authenticated direct client."""
         try:
-            # The shared direct client carries the configured default_headers
-            # (e.g. the Basic auth of a tunnelled runtime); the separate
-            # client used here before did not, so discovery failed behind
-            # one and context fell back to 4096.
-            resp = await self._get_http().get("/models")
+            async with asyncio.timeout(self._catalog_timeout_ms / 1000):
+                resp = await self._get_http().get("/models")
             resp.raise_for_status()
             data = resp.json()
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                raise ValueError("Expected a model list")
+        except TimeoutError:
+            raise ProviderError(self.get_name(), "Timed out listing vLLM models") from None
         except httpx.HTTPStatusError as e:
             raise ProviderError(
                 self.get_name(),
-                f"Failed to list vLLM models: HTTP {e.response.status_code} from {url}",
-            ) from e
-        except httpx.HTTPError as e:
+                f"Failed to list vLLM models: HTTP {e.response.status_code}",
+            ) from None
+        except httpx.HTTPError:
             raise ProviderError(
                 self.get_name(),
-                f"Transport error listing vLLM models at {url}: {e}",
-            ) from e
-        except ValueError as e:
-            # .json() emits ValueError on malformed payload
+                "Transport error listing vLLM models",
+            ) from None
+        except ValueError:
             raise ProviderError(
                 self.get_name(),
-                f"Malformed /v1/models response from {url}: {e}",
-            ) from e
+                "Malformed vLLM model catalog",
+            ) from None
 
         results: list[ModelDetails] = []
+        model_windows = {}
         input_modalities = {}
-        model_entries = data.get("data", []) if isinstance(data, dict) else []
-        for entry in model_entries:
+        for entry in data["data"]:
             if not isinstance(entry, dict):
                 continue
             mid = entry.get("id")
@@ -492,7 +511,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     pass
 
             if ctx is not None:
-                self._vllm_model_cache[mid] = ctx
+                model_windows[mid] = ctx
             architecture = entry.get("architecture")
             advertised = architecture.get("input_modalities") if isinstance(architecture, dict) else None
             modalities = (
@@ -520,10 +539,23 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     },
                 )
             )
+        self._vllm_model_cache = model_windows
         self._input_modalities = input_modalities
+        self._catalog_checked_at = time.monotonic()
         if results and not getattr(self, "_default_model_configured", True):
             self.default_model = results[0].id
         return results
+
+    async def close(self) -> None:
+        task = self._catalog_refresh
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._catalog_refresh = None
+        self._catalog_checked_at = None
+        self._vllm_model_cache = {}
+        self._input_modalities = {}
+        await super().close()
 
     @staticmethod
     def _heuristic_supports_tools(model_id: str) -> bool:

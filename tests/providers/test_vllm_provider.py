@@ -651,6 +651,78 @@ def _patch_httpx_client(async_client_mock: MagicMock):
 
 class TestGetModelsDetails:
     @pytest.mark.asyncio
+    async def test_preparation_shares_one_refresh_and_expires_the_snapshot(self, provider_no_init):
+        import asyncio
+
+        model = "shared/qwen"
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def respond(*_args):
+            started.set()
+            await release.wait()
+            return _mock_httpx_response({"data": [{"id": model, "max_model_len": 32768}]})
+
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(side_effect=respond)
+        with _patch_httpx_client(mock_client):
+            requests = [asyncio.create_task(provider_no_init.discover_context_window(model)) for _ in range(60)]
+            await started.wait()
+            requests[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await requests[0]
+            assert mock_client.get.await_count == 1
+            release.set()
+            evidence = await asyncio.gather(*requests[1:])
+            assert {(row.tokens, row.source, row.discovery) for row in evidence} == {
+                (32768, "provider_catalog", "advertised"),
+            }
+            cached = await provider_no_init.discover_context_window(model)
+            assert (cached.tokens, cached.source) == (32768, "provider_cache")
+            assert mock_client.get.await_count == 1
+
+            provider_no_init._catalog_checked_at -= 16
+            mock_client.get.side_effect = None
+            mock_client.get.return_value = _mock_httpx_response({"data": [{"id": model, "max_model_len": 8192}]})
+            assert (await provider_no_init.discover_context_window(model)).tokens == 8192
+            assert mock_client.get.await_count == 2
+
+            mock_client.get.return_value = _mock_httpx_response({"data": [{"id": model}]})
+            await provider_no_init.get_models_details()
+            assert mock_client.get.await_count == 3
+            provider_no_init._fallback_context_length = 4096
+            missing = await provider_no_init.discover_context_window(model)
+            assert (missing.tokens, missing.source, missing.discovery) == (4096, "configured_fallback", "missing_window")
+            assert mock_client.get.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_model_catalog_timeout_keeps_last_success_and_allows_new_refresh(self, provider_no_init):
+        import asyncio
+
+        cancelled = asyncio.Event()
+
+        async def stall(*_args):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        model = "shared/qwen"
+        provider_no_init._catalog_timeout_ms = 25
+        provider_no_init._vllm_model_cache[model] = 8192
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(side_effect=stall)
+        with _patch_httpx_client(mock_client):
+            with pytest.raises(ProviderError, match="Timed out listing vLLM models"):
+                await provider_no_init.discover_context_window(model)
+            assert cancelled.is_set()
+            assert provider_no_init.get_max_context_length(model) == 8192
+            mock_client.get.side_effect = None
+            mock_client.get.return_value = _mock_httpx_response({"data": [{"id": model, "max_model_len": 16384}]})
+            assert (await provider_no_init.discover_context_window(model)).tokens == 16384
+            assert mock_client.get.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_parses_max_model_len(self, provider_no_init):
         payload = {
             "object": "list",
