@@ -43,6 +43,14 @@ _HISTORY_OPTIONS = {
 
 
 @dataclass(frozen=True)
+class HostedToolBudget:
+    """Remaining native positions and model requests at one hosted phase."""
+
+    tool_positions: int
+    later_model_requests: int
+
+
+@dataclass(frozen=True)
 class HostedToolModelRequest:
     request_id: str
     operation: str
@@ -51,6 +59,7 @@ class HostedToolModelRequest:
     tools: tuple[Tool, ...]
     input_sha256: str | None = None
     repair_of: int | None = None
+    budget: HostedToolBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -355,6 +364,7 @@ class _ToolModel(_HostModel):
             tuple(tool.model_copy(deep=True) for tool in tools),
             fingerprint,
             self._repair_of,
+            HostedToolBudget(self._tool_host.remaining, self._max_model_attempts - number),
         )
 
     async def _record_reply(self, request, reply, calls):
