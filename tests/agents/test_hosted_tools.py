@@ -157,3 +157,40 @@ async def test_cancellation_unwinds_the_cycle_without_reinvoking_the_host():
     with pytest.raises(asyncio.CancelledError):
         await run(model, tool)
     assert phases == ["cognitive.plan", "cognitive.think"]
+
+
+@pytest.mark.asyncio
+async def test_read_after_write_gets_a_fresh_effect_coordinate_when_the_arguments_match():
+    writer = Tool(name="write_receipt", description="Update the admitted receipt", parameters={"type": "object"})
+    write = ToolCall(id=PROPOSAL.id, name=writer.name, arguments={"path": "assigned.json", "stage": "ready"})
+    stage = "pending"
+    effects = []
+    proposal_sequence = iter((PROPOSAL, write, PROPOSAL))
+
+    async def model(request):
+        if request.operation == "cognitive.plan":
+            return HostedToolModelReply("Plan:\n1. Read, update, then verify the assigned receipt.")
+        if request.operation == "cognitive.reflect":
+            return HostedToolModelReply("Status: On track. Continue with the plan.")
+        assert request.operation == "cognitive.think" and request.tools == (READER, writer)
+        next_proposal = next(proposal_sequence, None)
+        if next_proposal is not None:
+            return HostedToolModelReply("", tool_calls=(next_proposal,))
+        assert "Verified stage ready" in request.messages[-1].content
+        return HostedToolModelReply("Final Answer: Verified stage ready.")
+
+    async def tool(request):
+        nonlocal stage
+        call = request.call
+        effects.append(request)
+        if call.name == writer.name:
+            stage = call.arguments["stage"]
+        message = "Write completed" if call.name == writer.name else f"Verified stage {stage}"
+        return ToolResult(tool_call_id=call.id, content=message)
+
+    result = await run(model, tool, tools=(READER, writer), max_iterations=6, max_model_attempts=12, max_tool_attempts=3)
+    assert result.status == "returned" and result.response == "Verified stage ready."
+    assert [effect.call.name for effect in effects] == [READER.name, writer.name, READER.name]
+    assert effects[0].call.arguments == effects[2].call.arguments
+    assert {effect.provider_call_id for effect in effects} == {PROPOSAL.id}
+    assert len({effect.call.id for effect in effects}) == result.tool_requests == 3

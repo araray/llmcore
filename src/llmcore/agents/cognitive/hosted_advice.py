@@ -199,6 +199,9 @@ async def _run_hosted_cycle(
         # Native intents go to the host's approval broker with their full
         # arguments. The cycle only sees the result after that handoff.
         validation={"deterministic_guards": not native_tools},
+        # An identical probe can observe different state after an effect.
+        # The native host settles retries by operation identity.
+        redundancy={"enabled": not native_tools},
     )
     cycle = CognitiveCycle(
         provider_manager=adapter, memory_manager=_SuppliedContext(context), storage_manager=None,
