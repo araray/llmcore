@@ -149,6 +149,8 @@ class _HostModel:
             reply = await self._request_model(AdviceModelRequest(operation, tuple(context)))
         except AdviceModelRefused as exc:
             raise _StopAdvice(exc.status) from None
+        except Exception:
+            raise _StopAdvice("host_dispatch_failed") from None
         if (not isinstance(reply, AdviceModelReply) or not isinstance(reply.text, str) or not reply.text.strip()
                 or any(type(value) is not int or value < 0 for value in (reply.prompt_tokens, reply.completion_tokens))):
             raise _StopAdvice("invalid_model_reply")
