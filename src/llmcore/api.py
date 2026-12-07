@@ -407,6 +407,26 @@ class LLMCore:
         )
         return instance
 
+    def describe_hosted_advice_engine(self, engine: str) -> dict:
+        """Describe a host-governed advice engine using the effective prompt registry."""
+        from .agents.cognitive.hosted_advice import describe_hosted_darwin_advice
+
+        if engine != "darwin":
+            raise ValueError(f"Unknown hosted advice engine {engine!r}")
+        if getattr(self, "_prompt_registry", None) is None:
+            raise ValueError("Hosted Darwin requires an active Grimoire prompt registry")
+        return describe_hosted_darwin_advice(self._prompt_registry)
+
+    async def run_hosted_advice_engine(self, engine: str, **admission: Any) -> Any:
+        """Execute advice with a caller-provided model dispatcher and pinned descriptor."""
+        from .agents.cognitive.hosted_advice import run_hosted_darwin_advice
+
+        if engine != "darwin":
+            raise ValueError(f"Unknown hosted advice engine {engine!r}")
+        if getattr(self, "_prompt_registry", None) is None:
+            raise ValueError("Hosted Darwin requires an active Grimoire prompt registry")
+        return await run_hosted_darwin_advice(registry=self._prompt_registry, **admission)
+
     def create_enhanced_agent_manager(
         self,
         *,
