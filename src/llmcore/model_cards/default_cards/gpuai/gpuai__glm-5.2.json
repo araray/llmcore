@@ -14,9 +14,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 1.68,
-      "output": 5.28,
-      "cached_input": 0.31
+      "input": 1.61,
+      "output": 5.06,
+      "cached_input": 0.3
     }
   },
   "provider_metadata": {
@@ -48,6 +48,6 @@
     "url": "https://api.gpu.ai/v1/models",
     "matched_key": "gpuai/gpuai/glm-5.2",
     "match": "exact key match",
-    "fetched_at": "2026-12-02T11:17:01+00:00"
+    "fetched_at": "2026-12-07T03:17:04+00:00"
   }
 }
