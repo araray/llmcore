@@ -289,7 +289,7 @@ class _HostTools:
 
 class _ToolModel(_HostModel):
     def __init__(self, provider, model, request_model, model_cap, run_id, tool_host, *, replay=None, binding=None,
-                 max_calls_per_reply=1, max_proposal_repairs=0):
+                 max_calls_per_reply=1, max_proposal_repairs=0, select_tool_names=None):
         super().__init__(provider, model, self._dispatch if replay is not None else request_model, model_cap)
         self._run_id = run_id
         self._tool_host = tool_host
@@ -301,6 +301,7 @@ class _ToolModel(_HostModel):
         self._repair_cap = max_proposal_repairs
         self._repair_of = None
         self._repairs_used = 0
+        self._select_tool_names = select_tool_names
         self.replayed = 0
 
     async def chat_completion_with_retry(self, provider, *, context, **kwargs):
@@ -350,6 +351,18 @@ class _ToolModel(_HostModel):
             not isinstance(tool, Tool) or tool != self._tool_host.definitions.get(tool.name) for tool in tools
         )):
             raise _StopAdvice("unadmitted_tool_catalog")
+        budget = HostedToolBudget(self._tool_host.remaining, self._max_model_attempts - number)
+        if tools and self._select_tool_names is not None:
+            offered = tuple(tool.name for tool in tools)
+            try:
+                selected = self._select_tool_names(number, budget, offered)
+            except Exception:
+                raise _StopAdvice("host_dispatch_failed") from None
+            if (not isinstance(selected, tuple)
+                    or any(not isinstance(name, str) or name not in offered for name in selected)
+                    or len(set(selected)) != len(selected)):
+                raise _StopAdvice("unadmitted_tool_catalog")
+            tools = tuple(tool for tool in tools if tool.name in selected)
         self._offered = frozenset(tool.name for tool in tools)
         self._tool_host.reset_proposal()
         fingerprint = None
@@ -366,7 +379,7 @@ class _ToolModel(_HostModel):
             tuple(tool.model_copy(deep=True) for tool in tools),
             fingerprint,
             self._repair_of,
-            HostedToolBudget(self._tool_host.remaining, self._max_model_attempts - number),
+            budget,
         )
 
     async def _record_reply(self, request, reply, calls):
@@ -465,12 +478,16 @@ async def run_hosted_darwin_tools(
     max_proposal_repairs: int = 0,
     compact_observation_actions: bool = False,
     finalize_on_tool_limit: bool = False,
+    select_tool_names: Callable[[int, HostedToolBudget, tuple[str, ...]], tuple[str, ...]] | None = None,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
     The caller owns authorization, effects, and durable receipts. A deferred
     or uncertain effect halts this cycle. A replay profile can rebuild the
     same cycle from a proven prefix and an effect reconciliation callback.
+    The optional selector receives the model request ordinal, its tool
+    budget and the offered names in catalog order. It may keep a subset.
+    Replay requires the same selection for each saved request.
     """
     if descriptor != describe_hosted_darwin_tools(
         registry, replayable=replay is not None, reflection_mode=reflection_mode,
@@ -481,6 +498,8 @@ async def run_hosted_darwin_tools(
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
+    if select_tool_names is not None and not callable(select_tool_names):
+        raise ValueError("The hosted tool selector must be callable")
     try:
         normalized_id = UUID(run_id).hex
     except (ValueError, TypeError, AttributeError) as exc:
@@ -506,6 +525,7 @@ async def run_hosted_darwin_tools(
     adapter = _ToolModel(
         provider, model, request_model, max_model_attempts, normalized_id, host, replay=replay, binding=binding,
         max_calls_per_reply=max_calls_per_reply, max_proposal_repairs=max_proposal_repairs,
+        select_tool_names=select_tool_names,
     )
     status, response, reason = await _run_hosted_cycle(
         registry=registry, descriptor=descriptor, question=question, context=context, provider=provider, model=model,

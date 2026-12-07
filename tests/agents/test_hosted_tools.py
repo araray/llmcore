@@ -209,6 +209,76 @@ async def test_hosted_proposal_correction_cannot_add_tools():
 
 
 @pytest.mark.asyncio
+async def test_host_selects_the_next_tool_catalog_before_a_replayable_request():
+    writer = READER.model_copy(update={"name": "write_receipt"})
+    tools = (READER, writer)
+    receipts, effects, replayed, scopes = [], [], [], []
+    policy = {
+        "reflection_mode": "on_failure", "require_final_answer": True, "finalize_on_tool_limit": True,
+    }
+    options = {
+        **policy, "planning_mode": "on_failure", "tools": tools,
+        "descriptor": describe_hosted_darwin_tools(Prompts(), replayable=True, **policy),
+    }
+
+    def select(ordinal, budget, names):
+        scopes.append((ordinal, budget.tool_positions, names))
+        return (writer.name,) if budget.tool_positions == 1 else names
+
+    async def model(request):
+        if request.ordinal == 1:
+            assert request.tools == tools
+            return HostedToolModelReply("", tool_calls=(PROPOSAL,))
+        if request.ordinal == 2:
+            assert request.tools == (writer,) and request.repair_of is None
+            action = PROPOSAL.model_copy(update={"name": writer.name})
+            return HostedToolModelReply("", tool_calls=(action,))
+        assert request.operation == "cognitive.finalize" and not request.tools
+        return HostedToolModelReply("Final Answer: Updated the receipt.")
+
+    async def effect(request):
+        effects.append(request)
+        return ToolResult(tool_call_id=request.call.id, content="Settled original receipt")
+
+    async def save(receipt):
+        receipts.append(receipt)
+
+    async def reconcile(request):
+        replayed.append(request)
+        return ToolResult(tool_call_id=request.call.id, content="Settled original receipt")
+
+    async def unexpected(*_):
+        pytest.fail("A settled model request or effect must not be resent")
+
+    first = await run(model, effect, replay=HostedReplay(save), select_tool_names=select, **options)
+    assert first.status == "returned" and first.model_requests == 3 and first.tool_requests == 2
+    assert [request.call.name for request in effects] == [READER.name, writer.name]
+    assert scopes == [(1, 2, (READER.name, writer.name)), (2, 1, (READER.name, writer.name))]
+
+    replay = HostedReplay(unexpected, tuple(receipts), reconcile)
+    assert await run(unexpected, unexpected, replay=replay, select_tool_names=select, **options) == first
+    assert replayed == effects
+
+    replayed.clear()
+    changed = await run(unexpected, unexpected, replay=replay, select_tool_names=lambda *args: args[-1], **options)
+    assert changed.status == "replay_changed"
+    assert replayed == effects[:1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [("unadmitted",), (READER.name, READER.name), [READER.name]])
+async def test_invalid_host_tool_selection_stops_before_model_dispatch(selection):
+    async def unexpected(*_):
+        pytest.fail("The invalid catalog must not be dispatched")
+
+    result = await run(
+        unexpected, unexpected, planning_mode="on_failure", select_tool_names=lambda *_: selection,
+    )
+    assert result.status == "unadmitted_tool_catalog"
+    assert result.model_requests == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change_issue,repair_limit,expected_requests", [(False, 3, 2), (True, 2, 3)])
 async def test_hosted_proposal_repair_stops_on_repeat_or_global_limit(change_issue, repair_limit, expected_requests):
     receipts = []
