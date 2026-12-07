@@ -372,6 +372,47 @@ async def test_exact_input_count_requires_the_same_wire_shape_and_bound_output(f
     assert len(provider.received_contexts) == 1
 
 
+async def test_context_reserves_control_preflight_and_dispatch(fake_llm, monkeypatch):
+    from llmcore.context import ContextReserves
+
+    llm, provider = fake_llm
+    manager = llm._memory_manager
+
+    async def discover():
+        return []
+
+    monkeypatch.setattr(provider, "get_models_details", discover)
+    monkeypatch.setattr(provider, "get_max_context_length", lambda _model: 100)
+    monkeypatch.setattr(manager, "_config", {"context_management": {
+        "reserved_response_tokens": 20, "safety_margin_tokens": 30,
+    }})
+    monkeypatch.setattr(manager, "_cm_config", manager._load_and_parse_cm_config())
+    defaults = llm.default_context_reserves
+    assert defaults == ContextReserves(20, 30)
+
+    text = "required " * 45
+    with pytest.raises(RequiredContextOverflow) as error:
+        await llm.chat_with_usage(text, response_token_reserve=40)
+    assert error.value.available_input == 30 and not provider.received_contexts
+
+    pinned = ContextReserves(15, 25)
+    monkeypatch.setitem(manager._cm_config, "reserved_response_tokens", 90)
+    monkeypatch.setitem(manager._cm_config, "safety_margin_tokens", 80)
+    preview = await llm.preview_context_for_chat(text, context_reserves=pinned)
+    assert preview["available_context_tokens"] == 60
+    assert (preview["reserved_response_tokens"], preview["safety_margin_tokens"]) == (15, 25)
+    await llm.chat_with_usage(text, session_id="pinned", context_reserves=pinned, save_session=False)
+    assert provider.received_contexts[-1][-1].content == text
+    prepared = llm.get_last_interaction_context_info("pinned")
+    assert (prepared.reserved_response_tokens, prepared.safety_margin_tokens) == (15, 25)
+    assert prepared.available_context_tokens == 60
+
+    await llm.chat_with_usage(text, session_id="zero", context_reserves=ContextReserves(0, 0), save_session=False)
+    prepared = llm.get_last_interaction_context_info("zero")
+    assert prepared.available_context_tokens == 100
+    assert (prepared.reserved_response_tokens, prepared.safety_margin_tokens) == (0, 0)
+
+
 async def test_response_reserve_refuses_an_oversized_request_before_dispatch(fake_llm, monkeypatch):
     llm, fake = fake_llm
 

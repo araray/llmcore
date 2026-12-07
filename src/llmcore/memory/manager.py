@@ -20,7 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..context.budgeting import ContextWindowEvidence, build_context_budget
+from ..context.budgeting import ContextReserves, ContextWindowEvidence, build_context_budget
 from ..context.history_handoff import ResolvedHistoryHandoff
 from ..embedding.manager import EmbeddingManager
 from ..exceptions import ConfigError, ContextError
@@ -139,6 +139,7 @@ class MemoryManager:
 
         return {
             "reserved_response_tokens": cm_config_raw.get("reserved_response_tokens", 500),
+            "safety_margin_tokens": cm_config_raw.get("safety_margin_tokens", 0),
             "inclusion_priority_order": inclusion_priority,
             "truncation_priority_order": truncation_priority,
             "user_retained_messages_count": cm_config_raw.get("user_retained_messages_count", 5),
@@ -235,9 +236,15 @@ class MemoryManager:
 
     @property
     def default_response_token_reserve(self) -> int:
-        return build_context_budget(
+        return self.default_context_reserves.reserved_response_tokens
+
+    @property
+    def default_context_reserves(self) -> ContextReserves:
+        budget = build_context_budget(
             context_window_tokens=0, reserved_output_tokens=self._cm_config["reserved_response_tokens"],
-        ).reserved_output_tokens
+            safety_margin_tokens=self._cm_config["safety_margin_tokens"],
+        )
+        return ContextReserves(budget.reserved_output_tokens, budget.safety_margin_tokens)
 
     async def prepare_context(
         self,
@@ -264,6 +271,7 @@ class MemoryManager:
         observe_context_window: Callable[[ContextWindowEvidence], None] | None = None,
         rendered_context_limit: int | None = None,
         measured_input_count: Callable[[list[Message]], int] | None = None,
+        context_reserves: ContextReserves | None = None,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -328,6 +336,7 @@ class MemoryManager:
 
         builder_config = {
             **self._cm_config,
+            **(context_reserves.to_record() if context_reserves is not None else {}),
             "tool_schema_tokens": tool_schema_tokens,
         }
 

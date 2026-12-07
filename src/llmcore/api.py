@@ -32,6 +32,7 @@ from typing import (
 )
 
 from .context.budgeting import (
+    ContextReserves,
     ContextWindowEvidence,
     RenderedChatTokenCount,
     RenderedChatWindow,
@@ -1450,6 +1451,7 @@ class LLMCore:
         active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
+        context_reserves: ContextReserves | None = None,
         rendered_context_window: RenderedChatWindow | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
@@ -1630,6 +1632,7 @@ class LLMCore:
                 Return True to accept, False to reject, or a ToolProposalIssue to save a bounded diagnosis.
                 A ToolProposalSchemaIssue can include declared constraints from the advertised tool.
             response_token_reserve: Output space to retain in an unguarded model context window.
+            context_reserves: Pin the default output reserve and safety margin for unguarded preparation.
             rendered_context_window: A serving tokenizer measurement for the exact direct
                 buffered route, as returned by :meth:`measure_rendered_chat_window`.
                 This overrides the default reserve for one request and makes the current query
@@ -1771,6 +1774,8 @@ class LLMCore:
         validate_response_token_reserve(response_token_reserve)
         if response_token_reserve is not None and spend_guard is not None:
             raise ValueError("A per-request response reserve requires an unguarded model context window")
+        if context_reserves is not None and (not isinstance(context_reserves, ContextReserves) or spend_guard is not None):
+            raise ValueError("Context reserves require an unguarded chat request")
         if rendered_context_window is not None and (
             not isinstance(rendered_context_window, RenderedChatWindow)
             or stream or spend_guard is not None or context_recovery is not None
@@ -2194,6 +2199,8 @@ class LLMCore:
             preparation_options["request_guidance"] = request_guidance
         if response_token_reserve is not None:
             preparation_options["response_token_reserve"] = response_token_reserve
+        if context_reserves is not None:
+            preparation_options["context_reserves"] = context_reserves
         if rendered_context_limit is not None:
             preparation_options["rendered_context_limit"] = rendered_context_limit
         if measured_input_count is not None:
@@ -2266,18 +2273,19 @@ class LLMCore:
             context_details.rag_documents_retrieved = 0 if enable_rag else None
 
         # Calculate available context tokens
-        cm_config = self.config.get("context_management", {})
-        reserved_tokens = context_details.reserved_response_tokens or cm_config.get(
-            "reserved_response_tokens", 500
-        )
-        safety_margin_tokens = context_details.safety_margin_tokens or cm_config.get(
-            "safety_margin_tokens", 0
-        )
+        reserves = context_reserves or self.default_context_reserves
+        prepared_fields = context_details.model_fields_set
         budget = build_context_budget(
             context_window_tokens=context_details.max_context_length,
-            reserved_output_tokens=reserved_tokens,
+            reserved_output_tokens=(
+                context_details.reserved_response_tokens if "reserved_response_tokens" in prepared_fields
+                else (response_token_reserve if response_token_reserve is not None else reserves.reserved_response_tokens)
+            ),
             tool_schema_tokens=tool_schema_tokens,
-            safety_margin_tokens=safety_margin_tokens,
+            safety_margin_tokens=(
+                context_details.safety_margin_tokens if "safety_margin_tokens" in prepared_fields
+                else reserves.safety_margin_tokens
+            ),
         )
         context_details.reserved_response_tokens = budget.reserved_output_tokens
         context_details.safety_margin_tokens = budget.safety_margin_tokens
@@ -3145,6 +3153,7 @@ class LLMCore:
         active_history_handoff: HistoryHandoff | None = None,
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
+        context_reserves: ContextReserves | None = None,
         rendered_context_window: RenderedChatWindow | None = None,
         context_recovery: ContextRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
@@ -3218,6 +3227,7 @@ class LLMCore:
             request_guidance: Pass required guidance for the current query to :meth:`chat`.
             response_token_reserve: Reserve this many tokens for generation during
                 context preparation. Forwarded to :meth:`chat` without changing provider options.
+            context_reserves: Forward pinned context defaults to :meth:`chat`.
             rendered_context_window: Forward a bound serving window to :meth:`chat`.
             context_recovery: Forward native input rejection and retry policy to :meth:`chat`.
             session_input_pin: Require the saved session to match before routing.
@@ -3312,6 +3322,7 @@ class LLMCore:
                 **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
+                **({"context_reserves": context_reserves} if context_reserves is not None else {}),
                 **({"rendered_context_window": rendered_context_window} if rendered_context_window is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
@@ -4181,6 +4192,11 @@ class LLMCore:
         """Configured output space used when a request supplies no override."""
         return self._memory_manager.default_response_token_reserve
 
+    @property
+    def default_context_reserves(self) -> ContextReserves:
+        """Resolved response reserve and margin used by context preparation."""
+        return self._memory_manager.default_context_reserves
+
     async def measure_rendered_chat_window(
         self,
         messages: list[Message],
@@ -4239,6 +4255,7 @@ class LLMCore:
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
         include_window_evidence: bool = False,
+        context_reserves: ContextReserves | None = None,
         rendered_context_window: RenderedChatWindow | None = None,
         response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -4280,6 +4297,7 @@ class LLMCore:
             include_window_evidence: Report the window and discovery outcome used by
                 this preview. Context refusals expose it as `context_window_evidence`.
                 This makes no additional provider requests.
+            context_reserves: Use the same pinned defaults as the unguarded generation request.
             rendered_context_window: Use an independently measured serving window for
                 the same configured route. Requires a regular, unguarded preview.
             response_format: Native schema bound to an exact serving measurement.
@@ -4297,6 +4315,10 @@ class LLMCore:
         if local_only and enable_rag:
             raise ValueError("Local context preview cannot run RAG retrieval")
         validate_response_token_reserve(response_token_reserve)
+        if context_reserves is not None and (
+            not isinstance(context_reserves, ContextReserves) or guarded_input_limit is not None
+        ):
+            raise ValueError("Context reserves require an unguarded context preview")
         if response_token_reserve is not None and guarded_input_limit is not None:
             raise ValueError("A per-request response reserve requires an unguarded model context window")
         if guarded_input_limit is not None and (
@@ -4363,6 +4385,8 @@ class LLMCore:
             preparation_options["request_guidance"] = request_guidance
         if response_token_reserve is not None:
             preparation_options["response_token_reserve"] = response_token_reserve
+        if context_reserves is not None:
+            preparation_options["context_reserves"] = context_reserves
         chat_session = self._with_initial_system_message(chat_session, system_message)
         for extra in extra_messages or ():
             extra = extra.model_copy(deep=True)

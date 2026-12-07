@@ -3354,6 +3354,8 @@ affinity = "session"
 
     # Number of tokens to leave free in the context window for the model's response.
     reserved_response_tokens = 500
+    # Additional prompt headroom, separate from the generation reserve.
+    # safety_margin_tokens = 0
 
     # Minimum number of recent chat messages to try to keep during truncation.
     #

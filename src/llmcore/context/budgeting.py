@@ -18,6 +18,24 @@ if TYPE_CHECKING:
     from llmcore.providers.base import BaseProvider
 
 
+@dataclass(frozen=True, slots=True)
+class ContextReserves:
+    """Default output reserve and safety margin for one chat preparation."""
+
+    reserved_response_tokens: int
+    safety_margin_tokens: int
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not int or not 0 <= value < 2**53 for value in self.to_record().values()):
+            raise ValueError("Context reserves must be bounded nonnegative integers")
+
+    def to_record(self) -> dict[str, int]:
+        return {
+            "reserved_response_tokens": self.reserved_response_tokens,
+            "safety_margin_tokens": self.safety_margin_tokens,
+        }
+
+
 @dataclass(frozen=True)
 class ContextBudget:
     """Token budget split between prompt payload and non-message reserves."""
@@ -214,6 +232,7 @@ def _nonnegative_int(value: Any) -> int:
 
 
 __all__ = [
+    "ContextReserves",
     "ContextWindowEvidence",
     "ContextBudget",
     "RenderedChatTokenCount",
