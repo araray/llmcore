@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from ...models import ToolCall, ToolResult
 from .hosted_advice import _StopAdvice
@@ -32,6 +32,7 @@ class HostedProposalRejection(BaseModel):
     status: Literal["invalid_model_reply", "invalid_tool_arguments", "unadmitted_tool_call",
                     "unsupported_tool_batch", "tool_attempt_limit", "redundant_read"]
     detail: str = Field(min_length=1, max_length=HOSTED_PROPOSAL_DIAGNOSTIC_LIMIT)
+    allowed_tools: tuple[str, ...] = ()
 
     @field_validator("detail")
     @classmethod
@@ -39,6 +40,20 @@ class HostedProposalRejection(BaseModel):
         if not value.strip() or not value.isprintable():
             raise ValueError("Hosted proposal feedback needs one printable diagnostic")
         return value
+
+    @field_validator("allowed_tools")
+    @classmethod
+    def require_distinct_tool_names(cls, value):
+        if len(set(value)) != len(value) or any(not re.fullmatch(r"[a-zA-Z0-9_-]+", name) for name in value):
+            raise ValueError("Hosted proposal corrections require distinct native tool names")
+        return tuple(sorted(value))
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        data = handler(self)
+        if not self.allowed_tools:
+            data.pop("allowed_tools", None)
+        return data
 
 
 class HostedPhaseReceipt(BaseModel):

@@ -136,20 +136,26 @@ async def test_tool_limit_report_needs_settled_evidence_and_remaining_model_capa
 
 
 @pytest.mark.asyncio
-async def test_hosted_proposal_repair_reopens_without_resending_rejected_model_request():
+@pytest.mark.parametrize("narrow", [False, True], ids=["full-catalog", "scoped-correction"])
+async def test_hosted_proposal_repair_reopens_without_resending_rejected_model_request(narrow):
     rejection = HostedProposalRejection(
         status="invalid_tool_arguments", detail="Call 2 requires the declared path field.",
+        allowed_tools=(READER.name,) if narrow else (),
     )
+    tools = (READER, READER.model_copy(update={"name": "another_reader"}))
+    correction_tools = tools[:1] if narrow else tools
     receipts, proposals, effects = [], [], []
     policy = {"max_proposal_repairs": 2, "reflection_mode": "on_failure", "require_final_answer": True}
     descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, **policy)
-    options = {"planning_mode": "on_failure", "descriptor": descriptor, **policy}
+    options = {"planning_mode": "on_failure", "descriptor": descriptor, "tools": tools, **policy}
 
     async def model(request):
         proposals.append(request)
         if request.ordinal == 1:
+            assert request.tools == tools
             return HostedToolModelReply("", 20, 5, proposal_rejection=rejection)
         assert request.repair_of == 1 and rejection.detail in request.messages[-1].content
+        assert request.tools == correction_tools
         raise AdviceModelRefused("interrupted")
 
     async def effect(request):
@@ -162,14 +168,17 @@ async def test_hosted_proposal_repair_reopens_without_resending_rejected_model_r
     stopped = await run(model, effect, replay=HostedReplay(save), **options)
     assert stopped.status == "interrupted"
     assert len(receipts) == 1 and receipts[0].proposal_rejection == rejection
+    assert ("allowed_tools" in receipts[0].model_dump()["proposal_rejection"]) is narrow
     assert not receipts[0].tool_calls and not receipts[0].text and not effects
 
     async def resumed(request):
         if not effects:
             assert request.ordinal == 2 and request.repair_of == 1
+            assert request.tools == correction_tools
             assert request.input_sha256 == proposals[-1].input_sha256
             return HostedToolModelReply("", tool_calls=(PROPOSAL,))
         assert request.ordinal == 3 and request.repair_of is None
+        assert request.tools == tools
         assert "Receipt value 23" in request.messages[-1].content
         return HostedToolModelReply("Final Answer: Receipt value 23.")
 
@@ -177,6 +186,26 @@ async def test_hosted_proposal_repair_reopens_without_resending_rejected_model_r
     assert result.status == "returned"
     assert result.model_requests == 3 and result.tool_requests == 1
     assert len(receipts) == 3 and [item.call.id for item in effects] == [f"{RUN_ID}/tool/2"]
+
+
+@pytest.mark.asyncio
+async def test_hosted_proposal_correction_cannot_add_tools():
+    policy = {"max_proposal_repairs": 2}
+
+    async def model(request):
+        assert request.tools == (READER,)
+        return HostedToolModelReply("", proposal_rejection=HostedProposalRejection(
+            status="invalid_tool_arguments", detail="Correct the path.", allowed_tools=("unadmitted",),
+        ))
+
+    async def unexpected(*args):
+        pytest.fail("The widened correction must not be admitted")
+
+    result = await run(
+        model, unexpected, descriptor=describe_hosted_darwin_tools(Prompts(), replayable=True, **policy),
+        planning_mode="on_failure", replay=HostedReplay(unexpected), **policy,
+    )
+    assert result.status == "unadmitted_tool_catalog" and result.model_requests == 1
 
 
 @pytest.mark.asyncio

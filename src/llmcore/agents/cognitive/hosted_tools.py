@@ -312,7 +312,7 @@ class _ToolModel(_HostModel):
                 return await super().chat_completion_with_retry(provider, context=context, **kwargs)
             except _CorrectProposal as exc:
                 issue = exc.rejection
-                signature = issue.status, issue.detail
+                signature = issue.status, issue.detail, issue.allowed_tools
                 if (self._repairs_used >= self._repair_cap or signature in diagnostics
                         or not original or original[-1].role != "user"):
                     raise _StopAdvice(issue.status) from None
@@ -321,6 +321,8 @@ class _ToolModel(_HostModel):
                 diagnostics.add(signature)
                 self._repairs_used += 1
                 self._repair_of = self.requests
+                if issue.allowed_tools:
+                    kwargs["tools"] = tuple(tool for tool in kwargs["tools"] if tool.name in issue.allowed_tools)
                 corrected = original[-1].model_copy(update={"content": (
                     original[-1].content
                     + "\n\nThe preceding native tool proposal was rejected before any call executed. "
@@ -381,6 +383,8 @@ class _ToolModel(_HostModel):
     async def _reject_proposal(self, request, reply, rejection):
         if not self._repair_cap or request.operation != _THINK or not request.tools:
             raise _StopAdvice(rejection.status)
+        if not frozenset(rejection.allowed_tools) <= self._offered:
+            raise _StopAdvice("unadmitted_tool_catalog")
         if request.ordinal > len(self._replay.receipts):
             await self._record_reply(request, replace(reply, text="", proposal_rejection=rejection), ())
         raise _CorrectProposal(rejection)
