@@ -824,6 +824,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         """Use the shared Chat Completions tap on the direct vLLM client."""
         return self._transport == "httpx" and self._responses_policy == "never"
 
+    supports_chat_read_timeout = supports_chat_http_observation
+
     @property
     def supports_stream_completion_receipts(self) -> bool:
         """Verify the terminal Chat Completions stream on the pinned HTTP route."""

@@ -1516,6 +1516,7 @@ class LLMCore:
         completion_key: str | None = None,
         observe_tool_results: tuple[str, ...] = (),
         expected_destinations: Mapping[str, str] | None = None,
+        http_read_timeout: int | None = None,
         _guarded_pool_member: _GuardedPoolMember | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
@@ -1784,6 +1785,8 @@ class LLMCore:
             expected_destinations: Optional map from canonical resolved target specs to the
                 approved revisions returned by preview_chat_destination. A guarded pool must
                 supply the complete map. Native dispatch rechecks the selected SDK destination.
+            http_read_timeout: Per-request HTTP read timeout in seconds for a supported
+                direct unguarded route. The provider instance and model must be explicit.
             **provider_kwargs: Additional provider-specific parameters (e.g., temperature=0.7,
                 max_tokens=1000). These vary by provider - see provider documentation.
 
@@ -1830,6 +1833,11 @@ class LLMCore:
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
         validate_response_token_reserve(response_token_reserve)
+        if http_read_timeout is not None and (
+            not (provider_name and model_name) or native_search
+            or any(value is not None for value in (target, pool, lane, profile, complexity, routing, spend_guard))
+        ):
+            raise ValueError("A read-timeout override requires one explicit unguarded provider instance and model")
         if response_token_reserve is not None and spend_guard is not None:
             raise ValueError("A per-request response reserve requires an unguarded model context window")
         if context_reserves is not None and (not isinstance(context_reserves, ContextReserves) or spend_guard is not None):
@@ -2097,6 +2105,11 @@ class LLMCore:
             if routing_plan is not None and routing_plan.pool:
                 raise ValueError("A rendered context window cannot size a pool")
             rendered_context_limit = rendered_context_window.require(active_provider, actual_model, active_instance)
+        if http_read_timeout is not None and (
+            routing_plan is not None or active_instance != provider_name
+            or getattr(active_provider, "supports_chat_read_timeout", False) is not True
+        ):
+            raise ConfigError("The selected route does not support a per-request HTTP read timeout")
         if recorded_context_stream and (
             not stream_receipt or not active_instance
             or getattr(active_provider, "supports_native_stream_context_recovery", False) is not True
@@ -2418,6 +2431,7 @@ class LLMCore:
                 **({"scheduled_request": ScheduledChatRequest(destination_revision, tool_result_capture)}
                    if native_scheduled_request else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
+                **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
                 context=context_payload,
                 model=actual_model,
                 stream=stream,
@@ -3218,6 +3232,7 @@ class LLMCore:
         completion_key: str | None = None,
         observe_tool_results: tuple[str, ...] = (),
         expected_destinations: Mapping[str, str] | None = None,
+        http_read_timeout: int | None = None,
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
         """Send a message and return both the response text and its usage.
@@ -3305,6 +3320,7 @@ class LLMCore:
                 silent no-op otherwise. Defaults to ``False``.
             spend_guard: The admission and settlement contract used by :meth:`chat`.
             expected_destinations: Require the specified native SDK destinations, as in :meth:`chat`.
+            http_read_timeout: Per-request HTTP read timeout for a direct route, as in :meth:`chat`.
             stream: Drain a guarded native text stream into one result. This
                 requires an exact target or explicit pool, and a spending guard.
                 Text remains local until the stream has drained and usage is settled.
@@ -3371,6 +3387,7 @@ class LLMCore:
                 **({"spend_guard": spend_guard} if spend_guard is not None else {}),
                 **({"openrouter_quote": openrouter_quote} if openrouter_quote is not None else {}),
                 **({"expected_destinations": expected_destinations} if expected_destinations is not None else {}),
+                **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
                 **({"request_schedule": request_schedule} if request_schedule is not None else {}),
                 **({"attempt_observer": attempt_observer} if attempt_observer is not None else {}),
                 **({"attempt_context": attempt_context} if attempt_context is not None else {}),

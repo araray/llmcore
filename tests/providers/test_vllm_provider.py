@@ -61,6 +61,42 @@ VLLM_BASE_URL = "http://localhost:8000/v1"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_vllm_read_timeout_is_local_to_one_native_request(stream):
+    import httpx
+
+    sent = []
+
+    def receive(request):
+        sent.append((request.extensions["timeout"], json.loads(request.content)))
+        if stream:
+            frame = {"model": "reviewer", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}
+            return httpx.Response(200, text=f"data: {json.dumps(frame)}\n\ndata: [DONE]\n\n",
+                                  headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+    provider = VLLMProvider({"base_url": VLLM_BASE_URL, "transport": "httpx", "default_model": "reviewer"})
+    original = {"connect": 7, "read": 3, "write": 5, "pool": 2}
+    try:
+        async with httpx.AsyncClient(
+            base_url=VLLM_BASE_URL, transport=httpx.MockTransport(receive), timeout=httpx.Timeout(**original),
+        ) as client:
+            provider._http = client
+            context = [Message(role=LLMCoreRole.USER, content="review")]
+            for options in ({"http_read_timeout": 75}, {}):
+                reply = await provider.chat_completion(context, stream=stream, **options)
+                if stream:
+                    assert [frame async for frame in reply]
+                else:
+                    assert reply["choices"]
+    finally:
+        await provider.close()
+    assert [timeout for timeout, _ in sent] == [{**original, "read": 75}, original]
+    assert sent[0][1] == sent[1][1]
+    assert "http_read_timeout" not in sent[0][1]
+
+
+@pytest.mark.asyncio
 async def test_rendered_tokenizer_uses_chat_template_and_proxy_prefix():
     import httpx
 

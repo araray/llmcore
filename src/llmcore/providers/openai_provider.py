@@ -749,6 +749,7 @@ class OpenAIProvider(BaseProvider):
         *,
         verify_stream_terminal: bool = False,
         context_recovery: ContextRecoveryDispatch | None = None,
+        http_read_timeout: int | None = None,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Run a chat completion over the direct transport.
 
@@ -775,6 +776,10 @@ class OpenAIProvider(BaseProvider):
         client = self._get_http()
         context_evidence = context_recovery.check(body) if context_recovery is not None else None
         transport_options = {"follow_redirects": False} if context_evidence is not None else {}
+        timeout = None
+        if http_read_timeout is not None:
+            timeout = httpx.Timeout(**{**client.timeout.as_dict(), "read": http_read_timeout})
+            transport_options.update(timeout=timeout, follow_redirects=False)
 
         if not stream:
             try:
@@ -799,15 +804,19 @@ class OpenAIProvider(BaseProvider):
         return self._stream_via_httpx(
             client, body, model_name, verify_stream_terminal=verify_stream_terminal,
             **({"context_evidence": context_evidence} if context_evidence is not None else {}),
+            **({"timeout": timeout} if timeout is not None else {}),
         )
 
     async def _stream_via_httpx(
         self, client: Any, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
         context_evidence: ChatInputRejection | None = None,
+        timeout: httpx.Timeout | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield chunk dicts from a server-sent-event stream."""
         try:
             transport_options = {"follow_redirects": False} if context_evidence is not None else {}
+            if timeout is not None:
+                transport_options.update(timeout=timeout, follow_redirects=False)
             async with client.stream("POST", "/chat/completions", json=body, **transport_options) as resp:
                 if resp.status_code >= 400 or (context_evidence is not None and not resp.is_success):
                     await resp.aread()
@@ -1184,6 +1193,7 @@ class OpenAIProvider(BaseProvider):
         verify_stream_terminal: bool = False,
         http_capture: HttpCapture | None = None,
         disable_sdk_retries: bool = False,
+        http_read_timeout: int | None = None,
         _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
@@ -1240,6 +1250,12 @@ class OpenAIProvider(BaseProvider):
             or (isinstance(reasoning, Mapping) and reasoning.get("effort") is not None)
         )
         attempts = 3 if self._adaptive_params and not exact_effort else 1
+        if http_read_timeout is not None:
+            if (getattr(self, "supports_chat_read_timeout", False) is not True or _http_dispatch is not None
+                    or type(http_read_timeout) is not int or not 0 < http_read_timeout <= 2**31 - 1):
+                raise ValueError("An HTTP read timeout requires a supported direct text route and positive integer seconds")
+            stream_options["http_read_timeout"] = http_read_timeout
+            attempts = 1
         if _http_dispatch is not None:
             if native_recovery is not None or self._transport != "httpx":
                 raise ValueError("This dispatch requires direct Chat Completions over HTTP")
@@ -1257,6 +1273,8 @@ class OpenAIProvider(BaseProvider):
             use_responses = self._use_responses(model_name, call_kwargs, context, prefer)
             if _http_dispatch is not None and use_responses:
                 raise ValueError("This dispatch requires Chat Completions")
+            if http_read_timeout is not None and use_responses:
+                raise ValueError("A read-timeout override requires Chat Completions")
             try:
                 scope = http_scope(http_capture) if http_capture is not None else nullcontext()
                 with scope:
@@ -1734,6 +1752,7 @@ class OpenAIProvider(BaseProvider):
         native_search: bool = False,
         verify_stream_terminal: bool = False,
         disable_sdk_retries: bool = False,
+        http_read_timeout: int | None = None,
         _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
@@ -1813,6 +1832,7 @@ class OpenAIProvider(BaseProvider):
             return await self._chat_via_httpx(
                 model_name, messages_payload, stream, api_kwargs, verify_stream_terminal=verify_stream_terminal,
                 **({"context_recovery": native_recovery} if native_recovery is not None else {}),
+                **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
             )
 
         if self._vendor is not None and self._vendor.extra_params:
