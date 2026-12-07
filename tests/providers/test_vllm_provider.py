@@ -639,6 +639,19 @@ class TestChatCompletionRepackaging:
             provider_no_init._raise_http_error(response, "qwen")
         assert (error.value.actual, error.value.limit) == (17617, 16384)
 
+    def test_vllm_prompt_rejection_preserves_serving_counts(self, provider_no_init):
+        import httpx
+
+        response = httpx.Response(400, json={"error": {
+            "message": "This model's maximum context length is 32768 tokens. However, your prompt contains 35974 "
+                       "input tokens, which exceeds this limit even without any output tokens. Please reduce the "
+                       "length of the input prompt.",
+            "type": "BadRequestError", "param": "input_tokens", "code": 400,
+        }})
+        with pytest.raises(ContextLengthError) as error:
+            provider_no_init._raise_http_error(response, "qwen")
+        assert (error.value.actual, error.value.limit) == (35974, 32768)
+
     @pytest.mark.parametrize("change", [
         {"type": "invalid_request_error"}, {"n_prompt_tokens": True}, {"n_prompt_tokens": 16384},
     ])

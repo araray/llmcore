@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Any
@@ -94,6 +95,12 @@ logger = logging.getLogger(__name__)
 #: config. Chosen as a small, broadly-available instruct model; users
 #: almost always override.
 DEFAULT_VLLM_MODEL = "meta-llama/Llama-3.1-8B-Instruct"
+
+_VLLM_PROMPT_OVERFLOW = re.compile(
+    r"This model's maximum context length is ([1-9][0-9]{0,14}) tokens\.\s+"
+    r"However, your prompt contains ([1-9][0-9]{0,14}) input tokens, "
+    r"which exceeds this limit even without any output tokens\."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -646,18 +653,24 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         return RenderedChatTokens(len(tokens), self.get_max_context_length(model_name))
 
     def _raise_http_error(self, response: httpx.Response, model_name: str) -> None:
-        """Preserve context-limit counts from a compatible llama.cpp server."""
+        """Preserve counts from a definitive vLLM or llama.cpp prompt rejection."""
         if response.status_code == 400:
             try:
                 error = response.json()["error"]
-                actual, limit = error["n_prompt_tokens"], error["n_ctx"]
-                if error["type"] == "exceed_context_size_error" and type(actual) is int and type(limit) is int:
-                    if actual > limit > 0:
-                        raise ContextLengthError(
-                            model_name, limit, actual, "The server rejected the rendered prompt at its context limit."
-                        )
             except (KeyError, TypeError, ValueError):
-                pass
+                error = None
+            if isinstance(error, dict):
+                actual, limit = None, None
+                if error.get("type") == "exceed_context_size_error":
+                    actual, limit = error.get("n_prompt_tokens"), error.get("n_ctx")
+                elif error.get("type") == "BadRequestError" and error.get("param") == "input_tokens":
+                    message = error.get("message")
+                    if isinstance(message, str) and (match := _VLLM_PROMPT_OVERFLOW.match(message)):
+                        limit, actual = map(int, match.groups())
+                if type(actual) is int and type(limit) is int and actual > limit > 0:
+                    raise ContextLengthError(
+                        model_name, limit, actual, "The server rejected the rendered prompt at its context limit."
+                    )
         super()._raise_http_error(response, model_name)
 
     # ------------------------------------------------------------------
