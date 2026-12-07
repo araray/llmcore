@@ -62,6 +62,7 @@ async def test_act_loads_scope_and_reuses_the_settled_effect_on_internal_retry(t
         assert request.operation in ("cognitive.think", "cognitive.finalize")
         if not effects:
             assert request.tools == (READER,)
+            assert request.messages[0].content == "native_thinking_prompt"
             assert "Only assigned.json is admitted." in request.messages[-1].content
             return HostedToolModelReply("", 21, 5, (PROPOSAL,))
         assert any(feedback in message.content for message in request.messages)

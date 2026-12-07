@@ -10,13 +10,15 @@ from uuid import UUID
 
 from ...models import Message, Tool, ToolCall, ToolResult
 from .hosted_advice import (
+    _NATIVE_THINK_PROMPT,
+    _PROMPTS,
     AdviceModelReply,
     _check_host_inputs,
+    _describe_hosted,
     _HostModel,
     _reply_payload,
     _run_hosted_cycle,
     _StopAdvice,
-    describe_hosted_darwin_advice,
 )
 
 _THINK = "cognitive.think"
@@ -65,8 +67,9 @@ class HostedToolDeferred(Exception):
 
 
 def describe_hosted_darwin_tools(registry) -> dict:
+    prompts = tuple(_NATIVE_THINK_PROMPT if name == "thinking_prompt" else name for name in _PROMPTS)
     return {
-        **describe_hosted_darwin_advice(registry),
+        **_describe_hosted(registry, prompts),
         "protocol": "llmcore.hosted-darwin-tools.v1",
         "tools": "host_native",
         "native_calls_per_reply": 1,

@@ -26,6 +26,7 @@ DEFAULT_TEMPLATE_MAP: dict[str, str] = {
     # Cognitive cycle phases
     "planning_prompt": "llmcore/cognitive/plan",
     "thinking_prompt": "llmcore/cognitive/think",
+    "native_thinking_prompt": "llmcore/cognitive/think_native",
     "validation_prompt": "llmcore/cognitive/validate",
     "reflection_prompt": "llmcore/cognitive/reflect",
     "finalize_prompt": "llmcore/cognitive/finalize",

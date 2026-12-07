@@ -91,6 +91,17 @@ REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
         },
     ),
     RequiredSpell(
+        "native_thinking_prompt",
+        {
+            "goal": "Sample goal",
+            "current_step": "Read the admitted evidence",
+            "history": "No previous actions.",
+            "context": "Evidence included in the grant",
+            "tools": "- read_evidence: Read the assigned evidence",
+            "remaining_steps": "3",
+        },
+    ),
+    RequiredSpell(
         "validation_prompt",
         {
             "goal": "Sample goal",
