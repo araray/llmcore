@@ -413,6 +413,7 @@ class CognitiveCycle:
         agents_config: Optional["AgentsConfig"] = None,
         max_history_iterations: int = 3,
         max_history_observation_chars: int = 3000,
+        include_timing_in_history: bool = True,
     ):
         """
         Initialize the cognitive cycle orchestrator.
@@ -457,6 +458,7 @@ class CognitiveCycle:
         self.agents_config = agents_config
         self.max_history_iterations = max(1, int(max_history_iterations))
         self.max_history_observation_chars = max(1, int(max_history_observation_chars))
+        self.include_timing_in_history = include_timing_in_history
 
     async def run_iteration(
         self,
@@ -1786,6 +1788,11 @@ class CognitiveCycle:
         )
         if not summaries:
             return "No previous actions"
+        if not self.include_timing_in_history:
+            for summary in summaries:
+                summary.pop("duration_ms", None)
+                if result := summary.get("tool_result"):
+                    result.pop("execution_time_ms", None)
 
         return json.dumps({"recent_iterations": summaries}, ensure_ascii=False)
 

@@ -396,7 +396,7 @@ def _bool_variable(value: bool | None) -> str:
     return "" if value is None else str(bool(value)).lower()
 
 
-def _parse_reflection_response(response_text: str, reflect_input: ReflectInput) -> ReflectOutput:
+def _parse_reflection_response(response_text: str, reflect_input: ReflectInput | None = None) -> ReflectOutput:
     """
     Parse the LLM reflection response.
 

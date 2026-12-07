@@ -1,0 +1,79 @@
+"""Portable progress from hosted Darwin phases without raw model reasoning."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ...models import ToolCall, ToolResult
+from .hosted_advice import _StopAdvice
+from .models import PlanInput
+from .phases.plan import _parse_plan_response
+from .phases.reflect import _parse_reflection_json, _parse_reflection_response
+
+if TYPE_CHECKING:
+    from .hosted_tools import HostedToolRequest
+
+
+class HostedPhaseReceipt(BaseModel):
+    """A normalized model result bound to one exact portable request."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    request_id: str
+    input_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    operation: Literal["cognitive.plan", "cognitive.think", "cognitive.reflect", "cognitive.finalize"]
+    text: str
+    prompt_tokens: int = Field(ge=0)
+    completion_tokens: int = Field(ge=0)
+    tool_calls: tuple[ToolCall, ...] = ()
+
+
+@dataclass(frozen=True)
+class HostedReplay:
+    """The host's proven model prefix and its effect reconciliation boundary."""
+
+    record_model: Callable[[HostedPhaseReceipt], Awaitable[None]]
+    receipts: tuple[HostedPhaseReceipt, ...] = ()
+    reconcile_effect: Callable[[HostedToolRequest], Awaitable[ToolResult]] | None = None
+
+
+def _canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _fingerprint(value):
+    return hashlib.sha256(_canonical_json(value).encode()).hexdigest()
+
+
+def _portable_text(operation, text, goal, has_call):
+    if operation == "cognitive.plan":
+        plan = _parse_plan_response(text, PlanInput(goal=goal))
+        steps = [" ".join(step.split()) for step in plan.step_descriptions]
+        return "PLAN:\n" + "\n".join(f"{n}. {step}" for n, step in enumerate(steps, 1))
+    if operation == "cognitive.reflect":
+        reflection = _parse_reflection_json(text) or _parse_reflection_response(text)
+        return _canonical_json({
+            "evaluation": "Recorded reflection",
+            "progress": reflection.progress_estimate * 100,
+            "step_completed": reflection.step_completed,
+            "plan_needs_update": reflection.plan_needs_update,
+            "updated_plan": reflection.updated_plan,
+        })
+    if has_call:
+        return ""
+    answer = re.search(r"(?:^|\n)Final Answer:\s*(.+)", text, re.IGNORECASE | re.DOTALL)
+    if answer and answer.group(1).strip():
+        final = answer.group(1).strip()
+        return final if operation == "cognitive.finalize" else f"Final Answer: {final}"
+    if operation == "cognitive.finalize":
+        raise _StopAdvice("invalid_model_reply")
+    if re.search(r"(?:^|\n)Action\s*:", text, re.IGNORECASE):
+        raise _StopAdvice("unadmitted_tool_call")
+    return "No native action or final answer."

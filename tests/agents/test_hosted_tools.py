@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from llmcore.agents.cognitive.hosted_advice import AdviceModelRefused
+from llmcore.agents.cognitive.hosted_replay import HostedPhaseReceipt, HostedReplay
 from llmcore.agents.cognitive.hosted_tools import (
     HostedToolDeferred,
     HostedToolModelReply,
@@ -194,3 +195,92 @@ async def test_read_after_write_gets_a_fresh_effect_coordinate_when_the_argument
     assert effects[0].call.arguments == effects[2].call.arguments
     assert {effect.provider_call_id for effect in effects} == {PROPOSAL.id}
     assert len({effect.call.id for effect in effects}) == result.tool_requests == 3
+
+
+@pytest.mark.asyncio
+async def test_portable_prefix_reconciles_one_unfinished_effect_and_preserves_its_receipt():
+    writer = Tool(name="write_receipt", description="Update the admitted receipt", parameters={"type": "object"})
+    write = ToolCall(id="provider-write", name=writer.name, arguments={"stage": "ready", "path": "assigned.json"})
+    descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True)
+    rows = []
+    calls = []
+    effect_results = {}
+    reconciled = []
+    applied = []
+    stage = "pending"
+
+    async def model(request):
+        calls.append(request.ordinal)
+        assert request.input_sha256
+        if request.operation == "cognitive.plan":
+            return HostedToolModelReply("Plan:\n1. Edit and verify.\n\nReasoning:\nPrivate plan trace.")
+        if request.operation == "cognitive.reflect":
+            return HostedToolModelReply("Evaluation: Private reflection trace.\nProgress: 10%\nStep_Completed: no")
+        if request.ordinal in (2, 4, 6):
+            proposal = write if request.ordinal == 4 else PROPOSAL
+            return HostedToolModelReply("Thought: Private tool trace.", tool_calls=(proposal,))
+        assert stage == "ready"
+        return HostedToolModelReply("Thought: Private closing trace.\nFinal Answer: Verified ready.")
+
+    async def record(row):
+        rows.append(row.model_dump_json())
+
+    async def settle(request):
+        nonlocal stage
+        if request.call.name == writer.name:
+            applied.append(request.call.id)
+            stage = "ready"
+        result = ToolResult(tool_call_id=request.call.id, content=stage)
+        effect_results[request.call.id] = result
+        return result
+
+    async def await_approval(request):
+        if request.call.name == writer.name:
+            raise HostedToolDeferred("approval_pending")
+        return await settle(request)
+
+    async def reconcile(request):
+        reconciled.append(request.call.id)
+        saved = effect_results.get(request.call.id)
+        return saved if saved is not None else await settle(request)
+
+    settings = {"descriptor": descriptor, "tools": (READER, writer), "max_iterations": 6,
+                "max_model_attempts": 12, "max_tool_attempts": 3}
+    first = await run(model, await_approval, replay=HostedReplay(record), **settings)
+    assert first.status == "approval_pending" and first.pending_effect.call.id == f"{RUN_ID}/tool/4"
+    assert stage == "pending" and calls == [1, 2, 3, 4] and not applied
+    assert all("Private" not in line for line in rows)
+    prefix = tuple(HostedPhaseReceipt.model_validate_json(line) for line in rows)
+
+    changed = await run(model, settle, replay=HostedReplay(record, prefix, reconcile),
+                        **settings, context="A different admitted brief.")
+    assert changed.status == "replay_changed" and not reconciled and calls == [1, 2, 3, 4]
+
+    complete = await run(model, settle, replay=HostedReplay(record, prefix, reconcile), **settings)
+    assert complete.status == "returned" and complete.response == "Verified ready."
+    assert reconciled == [f"{RUN_ID}/tool/2", f"{RUN_ID}/tool/4"]
+    assert applied == [f"{RUN_ID}/tool/4"] and calls == list(range(1, complete.model_requests + 1))
+    assert len(rows) == complete.model_requests and all("Private" not in line for line in rows)
+
+    closed_prefix = tuple(HostedPhaseReceipt.model_validate_json(line) for line in rows)
+    active_calls = calls.copy()
+    reopened = await run(model, settle, replay=HostedReplay(record, closed_prefix, reconcile), **settings)
+    assert reopened.response == complete.response and reopened.status == "returned"
+    assert calls == active_calls and applied == [f"{RUN_ID}/tool/4"]
+
+
+@pytest.mark.asyncio
+async def test_a_lost_phase_receipt_prevents_the_tool_effect():
+    async def model(request):
+        return HostedToolModelReply("", tool_calls=(PROPOSAL,))
+
+    async def lose_receipt(_receipt):
+        raise OSError("journal append failed")
+
+    async def tool(_request):
+        pytest.fail("the model proposal was never made durable")
+
+    result = await run(model, tool, planning_mode="on_failure",
+                       descriptor=describe_hosted_darwin_tools(Prompts(), replayable=True),
+                       replay=HostedReplay(lose_receipt))
+    assert (result.status, result.model_requests, result.tool_requests) == ("phase_receipt_unavailable", 1, 0)

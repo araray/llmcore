@@ -427,7 +427,7 @@ class LLMCore:
             raise ValueError("Hosted Darwin requires an active Grimoire prompt registry")
         return await run_hosted_darwin_advice(registry=self._prompt_registry, **admission)
 
-    def describe_hosted_tool_engine(self, engine: str) -> dict:
+    def describe_hosted_tool_engine(self, engine: str, *, replayable: bool = False) -> dict:
         """Describe an engine that submits native tool proposals to the host."""
         from .agents.cognitive.hosted_tools import describe_hosted_darwin_tools
 
@@ -435,7 +435,7 @@ class LLMCore:
             raise ValueError(f"Unknown hosted tool engine {engine!r}")
         if getattr(self, "_prompt_registry", None) is None:
             raise ValueError("Hosted Darwin requires an active Grimoire prompt registry")
-        return describe_hosted_darwin_tools(self._prompt_registry)
+        return describe_hosted_darwin_tools(self._prompt_registry, replayable=replayable)
 
     async def run_hosted_tool_engine(self, engine: str, **admission: Any) -> Any:
         """Execute with the host's pinned model and native tool dispatchers."""
