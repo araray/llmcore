@@ -1833,11 +1833,16 @@ class LLMCore:
         # byte-for-byte what it was before routing existed.
         validate_request_guidance(request_guidance)
         validate_response_token_reserve(response_token_reserve)
-        if http_read_timeout is not None and (
-            not (provider_name and model_name) or native_search
-            or any(value is not None for value in (target, pool, lane, profile, complexity, routing, spend_guard))
-        ):
-            raise ValueError("A read-timeout override requires one explicit unguarded provider instance and model")
+        timeout_target = None
+        if http_read_timeout is not None:
+            if (native_search or any(value is not None for value in (pool, lane, profile, complexity, routing, spend_guard))
+                    or (target is None and (not provider_name or not model_name))):
+                raise ValueError("A read-timeout override requires one explicit unguarded provider instance and model")
+            pinned = target or Target(provider_name, model_name, instance=provider_name).spec()
+            provider_for_timeout = self._recorded_stream_provider(pinned, provider_name, model_name)
+            if getattr(provider_for_timeout, "supports_chat_read_timeout", False) is not True:
+                raise ConfigError("The selected route does not support a per-request HTTP read timeout")
+            timeout_target = Target.parse(pinned)
         if response_token_reserve is not None and spend_guard is not None:
             raise ValueError("A per-request response reserve requires an unguarded model context window")
         if context_reserves is not None and (not isinstance(context_reserves, ContextReserves) or spend_guard is not None):
@@ -2105,11 +2110,12 @@ class LLMCore:
             if routing_plan is not None and routing_plan.pool:
                 raise ValueError("A rendered context window cannot size a pool")
             rendered_context_limit = rendered_context_window.require(active_provider, actual_model, active_instance)
-        if http_read_timeout is not None and (
-            routing_plan is not None or active_instance != provider_name
-            or getattr(active_provider, "supports_chat_read_timeout", False) is not True
+        if timeout_target is not None and (
+            (routing_plan is not None and (routing_plan.pool is not None or target is None))
+            or (active_provider is not provider_for_timeout)
+            or (active_instance, actual_model) != (timeout_target.instance, timeout_target.model)
         ):
-            raise ConfigError("The selected route does not support a per-request HTTP read timeout")
+            raise ConfigError("The read-timeout override no longer matches the selected provider instance and model")
         if recorded_context_stream and (
             not stream_receipt or not active_instance
             or getattr(active_provider, "supports_native_stream_context_recovery", False) is not True
