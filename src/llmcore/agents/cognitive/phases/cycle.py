@@ -41,10 +41,11 @@ from ..models import (
     ValidateInput,
     ValidateOutput,
     ValidationResult,
+    _truncate_text,
 )
 from ._prompting import messages_from_registry
 from .act import act_phase
-from .observe import observe_phase
+from .observe import _analyze_result, observe_phase
 from .perceive import perceive_phase
 from .plan import plan_phase
 from .reflect import _resolve_reflection_config, reflect_phase
@@ -414,6 +415,7 @@ class CognitiveCycle:
         max_history_iterations: int = 3,
         max_history_observation_chars: int = 3000,
         include_timing_in_history: bool = True,
+        compact_model_history: bool = False,
     ):
         """
         Initialize the cognitive cycle orchestrator.
@@ -459,6 +461,7 @@ class CognitiveCycle:
         self.max_history_iterations = max(1, int(max_history_iterations))
         self.max_history_observation_chars = max(1, int(max_history_observation_chars))
         self.include_timing_in_history = include_timing_in_history
+        self.compact_model_history = compact_model_history
 
     async def run_iteration(
         self,
@@ -1803,13 +1806,52 @@ class CognitiveCycle:
         )
         if not summaries:
             return "No previous actions"
-        if not self.include_timing_in_history:
+        if not self.include_timing_in_history or self.compact_model_history:
             for summary in summaries:
                 summary.pop("duration_ms", None)
                 if result := summary.get("tool_result"):
                     result.pop("execution_time_ms", None)
 
+        if self.compact_model_history:
+            iterations = {item.iteration_number: item for item in agent_state.iterations[-effective_iterations:]}
+            for summary in summaries:
+                _compact_history_summary(summary, iterations.get(summary["iteration_number"]), effective_observation_chars)
+            return json.dumps({"recent_iterations": summaries}, ensure_ascii=False, separators=(",", ":"))
+
         return json.dumps({"recent_iterations": summaries}, ensure_ascii=False)
+
+
+def _compact_history_summary(summary, iteration, bound: int) -> None:
+    for field in (
+        "phase_tokens", "total_tokens_used", "total_prompt_tokens", "total_completion_tokens",
+        "total_cached_tokens", "total_cache_write_tokens", "total_cost",
+    ):
+        summary.pop(field, None)
+    if iteration is None or not (iteration.think_output and iteration.act_output and iteration.observe_output):
+        return
+    action = iteration.think_output.proposed_action
+    result = iteration.act_output.tool_result
+    observation = iteration.observe_output.observation
+    expected = iteration.think_output.expected_outcome
+    action_view = summary.get("action") or {}
+    result_view = summary.get("tool_result") or {}
+    view = summary.get("observation") or {}
+    if (
+        action is None or action.id != result.tool_call_id
+        or action_view.get("id") != action.id or action_view.get("arguments") != action.arguments
+        or result_view.get("content") != _truncate_text(result.content, bound)[0]
+        or view.get("content") != _truncate_text(observation, bound)[0]
+        or observation != _analyze_result(action, result, expected)
+    ):
+        return
+    # The result view already retains at least as many result characters as
+    # this mechanically generated observation. Preserve the extra signal.
+    view.pop("content", None)
+    view.pop("truncated", None)
+    if expected:
+        view["expected_outcome"] = expected[:bound]
+        if len(expected) > bound:
+            view["expected_outcome_truncated"] = True
 
 
 def _current_plan_step_spec(agent_state: EnhancedAgentState) -> PlanStepSpec | None:

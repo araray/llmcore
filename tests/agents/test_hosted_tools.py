@@ -297,10 +297,11 @@ async def test_hosted_reflection_policy_requires_and_replays_an_evidence_bearing
 
 
 @pytest.mark.asyncio
-async def test_portable_prefix_reconciles_one_unfinished_effect_and_preserves_its_receipt():
+@pytest.mark.parametrize("compact_context", [False, True])
+async def test_portable_prefix_reconciles_one_unfinished_effect_and_preserves_its_receipt(compact_context):
     writer = Tool(name="write_receipt", description="Update the admitted receipt", parameters={"type": "object"})
     write = ToolCall(id="provider-write", name=writer.name, arguments={"stage": "ready", "path": "assigned.json"})
-    descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True)
+    descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, compact_context=compact_context)
     rows = []
     calls = []
     effect_results = {}
@@ -315,10 +316,16 @@ async def test_portable_prefix_reconciles_one_unfinished_effect_and_preserves_it
             return HostedToolModelReply("Plan:\n1. Edit and verify.\n\nReasoning:\nPrivate plan trace.")
         if request.operation == "cognitive.reflect":
             return HostedToolModelReply("Evaluation: Private reflection trace.\nProgress: 10%\nStep_Completed: no")
+        assert request.tools == (READER, writer)
+        variables = json.loads(request.messages[-1].content)
+        assert (writer.name in variables["tools"]) is (not compact_context)
         if request.ordinal in (2, 4, 6):
             proposal = write if request.ordinal == 4 else PROPOSAL
             return HostedToolModelReply("Thought: Private tool trace.", tool_calls=(proposal,))
         assert stage == "ready"
+        history = json.loads(variables["history"])["recent_iterations"]
+        assert history[-1]["tool_result"]["content"] == "ready"
+        assert ("content" in history[-1]["observation"]) is (not compact_context)
         return HostedToolModelReply("Thought: Private closing trace.\nFinal Answer: Verified ready.")
 
     async def record(row):
@@ -344,7 +351,7 @@ async def test_portable_prefix_reconciles_one_unfinished_effect_and_preserves_it
         return saved if saved is not None else await settle(request)
 
     settings = {"descriptor": descriptor, "tools": (READER, writer), "max_iterations": 6,
-                "max_model_attempts": 12, "max_tool_attempts": 3}
+                "max_model_attempts": 12, "max_tool_attempts": 3, "compact_context": compact_context}
     first = await run(model, await_approval, replay=HostedReplay(record), **settings)
     assert first.status == "approval_pending" and first.pending_effect.call.id == f"{RUN_ID}/tool/4"
     assert stage == "pending" and calls == [1, 2, 3, 4] and not applied
@@ -353,6 +360,13 @@ async def test_portable_prefix_reconciles_one_unfinished_effect_and_preserves_it
 
     changed = await run(model, settle, replay=HostedReplay(record, prefix, reconcile),
                         **settings, context="A different admitted brief.")
+    assert changed.status == "replay_changed" and not reconciled and calls == [1, 2, 3, 4]
+
+    other_mode = settings | {
+        "compact_context": not compact_context,
+        "descriptor": describe_hosted_darwin_tools(Prompts(), replayable=True, compact_context=not compact_context),
+    }
+    changed = await run(model, settle, replay=HostedReplay(record, prefix, reconcile), **other_mode)
     assert changed.status == "replay_changed" and not reconciled and calls == [1, 2, 3, 4]
 
     complete = await run(model, settle, replay=HostedReplay(record, prefix, reconcile), **settings)

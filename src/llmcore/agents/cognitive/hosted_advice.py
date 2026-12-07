@@ -83,15 +83,19 @@ def _describe_hosted(registry, prompts) -> dict:
 
 
 class _PinnedPrompts:
-    def __init__(self, registry, identities, *, native_tools=False, replayable=False):
+    def __init__(self, registry, identities, *, native_tools=False, replayable=False, compact_context=False):
         self._registry = registry
         self._identities = identities
         self._native_tools = native_tools
         self._replayable = replayable
+        self._compact_context = compact_context
 
     def render_messages(self, template_id, variables):
         if self._native_tools and template_id == "thinking_prompt":
             template_id = _NATIVE_THINK_PROMPT
+        native_decision = template_id == _NATIVE_THINK_PROMPT
+        if self._compact_context and native_decision:
+            variables = {**variables, "tools": "Use the native function schemas attached to this request."}
         expected = self._identities.get(template_id)
         if not expected or _prompt_identity(self._registry, template_id) != expected:
             raise _StopAdvice("engine_changed")
@@ -103,6 +107,13 @@ class _PinnedPrompts:
             instructions = (
                 "This hosted run has no tools. Provide the completed advice after Final Answer:. "
                 "Use that text format instead of proposing an action or calling a finish tool."
+            )
+        elif self._compact_context and native_decision:
+            instructions = (
+                "Use the retained tool results to decide what remains. The plan step is guidance. "
+                "Reuse an observation while its inputs and revision are current. "
+                "After a change, verify the new revision when the assignment requires it. "
+                "When the evidence satisfies the assignment, return the final answer."
             )
         elif self._replayable and template_id == "finalize_prompt":
             instructions = "Start the user-facing result with Final Answer:. Return only the final report."
@@ -197,7 +208,7 @@ def _check_host_inputs(question, context, provider, model, max_iterations, max_m
 
 async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
-    native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False,
+    native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
 ):
     config = AgentsConfig(
         activities={"enabled": False}, planning={"mode": planning_mode},
@@ -214,7 +225,8 @@ async def _run_hosted_cycle(
         provider_manager=adapter, memory_manager=_SuppliedContext(context), storage_manager=None,
         tool_manager=tools, prompt_registry=_PinnedPrompts(
             registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
-        ), agents_config=config, include_timing_in_history=not replayable,
+            compact_context=compact_context,
+        ), agents_config=config, include_timing_in_history=not replayable, compact_model_history=compact_context,
     )
     state = EnhancedAgentState(goal=question, context=context, session_id=uuid4().hex)
     try:

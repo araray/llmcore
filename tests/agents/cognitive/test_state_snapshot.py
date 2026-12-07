@@ -21,6 +21,7 @@ from llmcore.agents.cognitive.models import (
     ValidationResult,
 )
 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
+from llmcore.agents.cognitive.phases.observe import _analyze_result
 from llmcore.agents.single_agent import AgentResult
 from llmcore.agents.tools import ToolManager
 from llmcore.config.agents_config import AgentsConfig
@@ -155,6 +156,62 @@ def test_resume_snapshot_preserves_compressed_history_across_checkpoints(
     assert len(observations) == 2
     assert observations[0].startswith("prior")
     assert observations[1].startswith("next")
+
+
+@pytest.mark.parametrize("standard_observation,large_argument", [(True, False), (False, False), (True, True)])
+def test_compact_model_history_keeps_distinct_evidence(bundled_prompt_registry, standard_observation, large_argument):
+    state = EnhancedAgentState(goal="Inspect the file")
+    iteration = _iteration()
+    action = iteration.think_output.proposed_action
+    if large_argument:
+        action.arguments["needle"] = "needle" * 200
+    result = iteration.act_output.tool_result
+    result.content = "résultat " * 90
+    result.is_error = True
+    iteration.act_output.success = False
+    iteration.think_output.expected_outcome = "A saved revision is required."
+    iteration.observe_output = ObserveOutput(
+        observation=_analyze_result(action, result, iteration.think_output.expected_outcome)
+        if standard_observation else "Check the server logs for the missing revision.",
+        matches_expectation=False, follow_up_needed=True,
+    )
+    state.add_iteration(iteration)
+    cycle = CognitiveCycle(
+        provider_manager=MagicMock(), memory_manager=MagicMock(), storage_manager=MagicMock(),
+        tool_manager=MagicMock(), prompt_registry=bundled_prompt_registry,
+        compact_model_history=True, include_timing_in_history=False,
+    )
+    before = state.to_resume_snapshot()
+    [summary] = json.loads(cycle._build_history(state))["recent_iterations"]
+    assert summary["action"]["id"] == result.tool_call_id
+    assert summary["tool_result"]["content"] == result.content
+    assert summary["tool_result"]["is_error"] is True
+    assert summary["observation"]["follow_up_needed"] is True
+    if standard_observation and not large_argument:
+        assert "content" not in summary["observation"]
+        assert summary["observation"]["expected_outcome"] == iteration.think_output.expected_outcome
+    else:
+        assert summary["observation"]["content"] == iteration.observe_output.observation
+    assert "phase_tokens" not in summary and "total_tokens_used" not in summary
+    assert state.to_resume_snapshot() == before
+
+
+def test_compact_history_keeps_a_distinct_restored_iteration_with_the_same_number(bundled_prompt_registry):
+    state = EnhancedAgentState(goal="Inspect the file")
+    state.add_iteration(_iteration("Retained observation from the earlier checkpoint."))
+    restored = EnhancedAgentState.from_resume_snapshot(state.to_resume_snapshot())
+    later = _iteration()
+    later.observe_output.observation = _analyze_result(
+        later.think_output.proposed_action, later.act_output.tool_result, None,
+    )
+    restored.add_iteration(later)
+    cycle = CognitiveCycle(
+        provider_manager=MagicMock(), memory_manager=MagicMock(), storage_manager=MagicMock(),
+        tool_manager=MagicMock(), prompt_registry=bundled_prompt_registry, compact_model_history=True,
+    )
+    original, live = json.loads(cycle._build_history(restored))["recent_iterations"]
+    assert original["observation"]["content"] == "Retained observation from the earlier checkpoint."
+    assert "content" not in live["observation"]
 
 
 def test_resume_snapshot_rehydrates_pending_action_state() -> None:

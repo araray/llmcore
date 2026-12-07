@@ -429,7 +429,7 @@ class LLMCore:
 
     def describe_hosted_tool_engine(
         self, engine: str, *, replayable: bool = False, reflection_mode: str = "on_action",
-        require_final_answer: bool = False,
+        require_final_answer: bool = False, compact_context: bool = False,
     ) -> dict:
         """Describe an engine that submits native tool proposals to the host."""
         from .agents.cognitive.hosted_tools import describe_hosted_darwin_tools
@@ -440,7 +440,7 @@ class LLMCore:
             raise ValueError("Hosted Darwin requires an active Grimoire prompt registry")
         return describe_hosted_darwin_tools(
             self._prompt_registry, replayable=replayable, reflection_mode=reflection_mode,
-            require_final_answer=require_final_answer,
+            require_final_answer=require_final_answer, compact_context=compact_context,
         )
 
     async def run_hosted_tool_engine(self, engine: str, **admission: Any) -> Any:
