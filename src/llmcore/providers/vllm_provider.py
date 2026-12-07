@@ -896,18 +896,27 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     ) -> dict | AsyncGenerator[dict[str, Any], None]:
         from functools import partial
 
+        extensions = {"thinking_token_budget"}
+        extra_body = params.get("extra_body", {})
+        if "chat_template_kwargs" in extra_body:
+            template = extra_body["chat_template_kwargs"]
+            if (not isinstance(template, dict) or template.keys() != {"enable_thinking"}
+                    or type(template["enable_thinking"]) is not bool):
+                raise SpendError("Guarded vLLM chat template options require only a Boolean enable_thinking")
+            extensions.add("chat_template_kwargs")
+        text_extensions = frozenset(extensions)
         output_key = "max_completion_tokens" if "max_completion_tokens" in params else "max_tokens"
         if stream:
             return attempt.stream_httpx(
                 self._get_http(), messages, params, output_key=output_key,
                 chunks=partial(self._httpx_chat_chunks, verify_stream_terminal=True, require_done=True),
                 extract_text=self.extract_delta_content, check_response=self._raise_http_error,
-                text_extensions=frozenset({"thinking_token_budget"}), named_tool_stop=named_tool_stop,
+                text_extensions=text_extensions, named_tool_stop=named_tool_stop,
                 context_recovery=context_recovery, classify_context_rejection=self._httpx_context_rejection,
             )
         return await attempt.create_httpx(
             self._get_http(), messages, params, output_key=output_key,
-            check_response=self._raise_http_error, text_extensions=frozenset({"thinking_token_budget"}),
+            check_response=self._raise_http_error, text_extensions=text_extensions,
         )
 
     async def chat_completion(

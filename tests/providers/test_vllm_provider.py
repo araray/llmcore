@@ -260,11 +260,17 @@ def provider_no_init(minimal_config):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["reply", "denied", "destination", "redirect", "wrong_model", "extra"])
+@pytest.mark.parametrize("outcome", [
+    "reply", "denied", "destination", "redirect", "wrong_model", "extra",
+    "thinking-default", "thinking-override", "thinking-string", "thinking-extra",
+])
 async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
     import httpx
 
-    provider = VLLMProvider({"base_url": VLLM_BASE_URL, "transport": "httpx", "default_model": "reviewer"})
+    config = {"base_url": VLLM_BASE_URL, "transport": "httpx", "default_model": "reviewer"}
+    if outcome.startswith("thinking-"):
+        config["chat_template_kwargs"] = {"enable_thinking": False}
+    provider = VLLMProvider(config)
     usage = {"prompt_tokens": 4, "completion_tokens": 7}
     traffic = []
     guard = AsyncMock()
@@ -293,19 +299,26 @@ async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
             params = {"thinking_token_budget": 12, "response_format": {"type": "json_object"}}
             if outcome == "extra":
                 params["chat_template"] = "unpriced"
+            if outcome == "thinking-override":
+                params["chat_template_kwargs"] = {"enable_thinking": True}
+            elif outcome == "thinking-string":
+                params["chat_template_kwargs"] = {"enable_thinking": "false"}
+            elif outcome == "thinking-extra":
+                params["chat_template_kwargs"] = {"enable_thinking": False, "clear_thinking": True}
 
             async def request():
                 return await provider.chat_completion([Message(role=LLMCoreRole.USER, content="hi")],
                                                        guarded_attempt=attempt, max_tokens=100, **params)
 
-            errors = {"denied": SpendError, "destination": DestinationChanged, "redirect": ProviderError,
-                      "wrong_model": SpendUnconfirmed, "extra": SpendError}
+            preflight = {"denied": SpendError, "destination": DestinationChanged, "extra": SpendError,
+                         "thinking-string": SpendError, "thinking-extra": SpendError}
+            errors = {**preflight, "redirect": ProviderError, "wrong_model": SpendUnconfirmed}
             if outcome in errors:
                 with pytest.raises(errors[outcome]):
                     await request()
             else:
                 assert (await request())["usage"] == usage
-            if outcome in {"denied", "destination", "extra"}:
+            if outcome in preflight:
                 assert not traffic
                 guard.finish.assert_not_called()
                 if outcome != "denied":
@@ -317,15 +330,17 @@ async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
             assert body["model"] == "reviewer" and body["stream"] is False
             assert body["max_tokens"] == 30 and body["thinking_token_budget"] == 12
             assert body["response_format"] == {"type": "json_object"}
+            if outcome.startswith("thinking-"):
+                assert body["chat_template_kwargs"] == {"enable_thinking": outcome == "thinking-override"}
             model = None if outcome == "redirect" else "other" if outcome == "wrong_model" else "reviewer"
-            guard.finish.assert_awaited_once_with("test-attempt", usage=usage if outcome == "reply" else None, model=model)
+            guard.finish.assert_awaited_once_with("test-attempt", usage=usage if outcome not in errors else None, model=model)
     finally:
         await provider.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
-    "text", "tools", "named-stop", "denied", "destination", "redirect", "wrong-model", "extra",
+    "text", "tools", "named-stop", "denied", "destination", "redirect", "wrong-model", "extra", "thinking-off",
     "no-usage", "no-done", "invalid-event", "late-frame", "disconnect", "close",
 ])
 async def test_guarded_vllm_stream_admits_once_and_verifies_usage(outcome):
@@ -395,6 +410,8 @@ async def test_guarded_vllm_stream_admits_once_and_verifies_usage(outcome):
             options = {"thinking_token_budget": 12}
             if outcome == "extra":
                 options["chat_template"] = "unpriced"
+            if outcome == "thinking-off":
+                options["chat_template_kwargs"] = {"enable_thinking": False}
             if outcome == "named-stop":
                 options["tool_choice"] = {"type": "function", "function": {"name": "read_file"}}
 
@@ -421,7 +438,7 @@ async def test_guarded_vllm_stream_admits_once_and_verifies_usage(outcome):
                 if outcome != "denied":
                     guard.admit.assert_not_awaited()
                 return
-            success = outcome in {"text", "tools", "named-stop"}
+            success = outcome in {"text", "tools", "named-stop", "thinking-off"}
             if success or outcome == "close":
                 replies = await collect()
                 if success:
@@ -437,6 +454,8 @@ async def test_guarded_vllm_stream_admits_once_and_verifies_usage(outcome):
             assert body["model"] == "reviewer" and body["stream"] is True
             assert body["max_tokens"] == 30 and body["thinking_token_budget"] == 12
             assert body["stream_options"] == {"include_usage": True}
+            if outcome == "thinking-off":
+                assert body["chat_template_kwargs"] == {"enable_thinking": False}
             assert bool(body.get("tools")) is tool_stream
             guard.finish.assert_awaited_once_with(
                 "native-turn", usage=counts if success else None, model="reviewer" if success else None,
