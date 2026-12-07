@@ -109,6 +109,53 @@ async def test_native_tool_limit_finalization_replays_the_settled_last_effect(la
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("return_to_host", [False, True])
+async def test_host_handoff_reuses_the_last_effect_and_preserves_a_saved_synthesis(return_to_host):
+    policy = {"finalize_on_tool_limit": True, "allow_host_handoff": True}
+    rows, calls, limits = [], [], []
+
+    async def model(request):
+        calls.append(request.operation)
+        if request.ordinal == 1:
+            return HostedToolModelReply("", 4, 2, (PROPOSAL,))
+        assert request.operation == "cognitive.finalize"
+        return HostedToolModelReply("Final Answer: Observed the recorded result.", 5, 2)
+
+    async def effect(request):
+        return ToolResult(tool_call_id=request.call.id, content="Recorded result")
+
+    async def save(receipt):
+        rows.append(receipt)
+
+    async def handoff(limit):
+        limits.append(limit)
+        assert limit.model_request_id == f"{RUN_ID}/model/1"
+        assert limit.effect_ids == (f"{RUN_ID}/tool/1",)
+        assert limit.later_model_requests == 1
+        return return_to_host
+
+    options = {
+        "descriptor": describe_hosted_darwin_tools(Prompts(), replayable=True, **policy),
+        "max_tool_attempts": 1, "max_model_attempts": 2, "planning_mode": "on_failure", **policy,
+    }
+    initial = await run(model, effect, replay=HostedReplay(save), request_handoff=handoff, **options)
+    assert len(limits) == 1
+    assert initial.status == ("host_handoff" if return_to_host else "returned")
+    assert initial.host_handoff == (limits[0] if return_to_host else None)
+    assert calls == (["cognitive.think"] if return_to_host else ["cognitive.think", "cognitive.finalize"])
+
+    async def unexpected(*_):
+        pytest.fail("The recorded requests and effects must not be dispatched again")
+
+    replayed = await run(
+        unexpected, unexpected, replay=HostedReplay(unexpected, tuple(rows), effect),
+        request_handoff=handoff if return_to_host else unexpected, **options,
+    )
+    assert replayed == initial
+    assert len(limits) == (2 if return_to_host else 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("effect_settled", [False, True])
 async def test_tool_limit_report_needs_settled_evidence_and_remaining_model_capacity(effect_settled):
     rows, phases = [], []

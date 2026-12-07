@@ -214,7 +214,7 @@ def _check_host_inputs(question, context, provider, model, max_iterations, max_m
 async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
-    history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False,
+    history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False, on_tool_limit=None,
 ):
     def tool_limit_reached():
         return finalize_on_tool_limit and tools.remaining == 0
@@ -259,6 +259,8 @@ async def _run_hosted_cycle(
                 return "engine_incomplete", "", state.termination_reason
         reason = TerminationReason.TOOL_ATTEMPT_LIMIT
         state.termination_reason = reason.value
+        if on_tool_limit is not None and await on_tool_limit():
+            return "host_handoff", "", reason.value
         if await cycle._force_finalize(state, reason=reason, provider_name=provider, model_name=model):
             return "returned", state.final_answer, reason.value
         return reason.value, "", reason.value
