@@ -51,6 +51,15 @@ class HostedToolBudget:
 
 
 @dataclass(frozen=True)
+class HostedToolLimit:
+    """The last settled proposal and the model allowance at the tool ceiling."""
+
+    model_request_id: str
+    effect_ids: tuple[str, ...]
+    later_model_requests: int
+
+
+@dataclass(frozen=True)
 class HostedToolModelRequest:
     request_id: str
     operation: str
@@ -83,6 +92,7 @@ class HostedToolRunResult:
     tool_requests: int = 0
     termination_reason: str | None = None
     pending_effect: HostedToolRequest | None = None
+    host_handoff: HostedToolLimit | None = None
 
 
 class HostedToolDeferred(Exception):
@@ -104,7 +114,7 @@ class _CorrectProposal(Exception):
 def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
     compact_context=False, max_calls_per_reply=1, history_limits=None, max_proposal_repairs=0,
-    compact_observation_actions=False, finalize_on_tool_limit=False,
+    compact_observation_actions=False, finalize_on_tool_limit=False, allow_host_handoff=False,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
     if type(require_final_answer) is not bool:
@@ -123,6 +133,8 @@ def describe_hosted_darwin_tools(
         raise ValueError("Hosted proposal repairs require recorded replay")
     if type(finalize_on_tool_limit) is not bool or (finalize_on_tool_limit and not replayable):
         raise ValueError("Hosted tool limit finalization requires a boolean and recorded replay")
+    if type(allow_host_handoff) is not bool or (allow_host_handoff and not finalize_on_tool_limit):
+        raise ValueError("Hosted handoff requires recorded tool limit finalization")
     if history_limits is not None and (
         not isinstance(history_limits, dict) or not history_limits.keys() <= _HISTORY_OPTIONS.keys()
         or any(type(value) is not int or value < 1 for value in history_limits.values())
@@ -145,6 +157,7 @@ def describe_hosted_darwin_tools(
         **({"history_limits": dict(history_limits)} if history_limits else {}),
         **({"max_proposal_repairs": max_proposal_repairs} if max_proposal_repairs else {}),
         **({"finalize_on_tool_limit": True} if finalize_on_tool_limit else {}),
+        **({"allow_host_handoff": True} if allow_host_handoff else {}),
     }
 
 
@@ -479,6 +492,8 @@ async def run_hosted_darwin_tools(
     compact_observation_actions: bool = False,
     finalize_on_tool_limit: bool = False,
     select_tool_names: Callable[[int, HostedToolBudget, tuple[str, ...]], tuple[str, ...]] | None = None,
+    allow_host_handoff: bool = False,
+    request_handoff: Callable[[HostedToolLimit], Awaitable[bool]] | None = None,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -488,18 +503,24 @@ async def run_hosted_darwin_tools(
     The optional selector receives the model request ordinal, its tool
     budget and the offered names in catalog order. It may keep a subset.
     Replay requires the same selection for each saved request.
+    An admitted handoff callback can return control at a settled tool limit
+    before synthesis. A previously recorded synthesis still replays.
     """
     if descriptor != describe_hosted_darwin_tools(
         registry, replayable=replay is not None, reflection_mode=reflection_mode,
         require_final_answer=require_final_answer, compact_context=compact_context, max_calls_per_reply=max_calls_per_reply,
         history_limits=history_limits, max_proposal_repairs=max_proposal_repairs,
         compact_observation_actions=compact_observation_actions,
-        finalize_on_tool_limit=finalize_on_tool_limit,
+        finalize_on_tool_limit=finalize_on_tool_limit, allow_host_handoff=allow_host_handoff,
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
     if select_tool_names is not None and not callable(select_tool_names):
         raise ValueError("The hosted tool selector must be callable")
+    if (request_handoff is not None) != allow_host_handoff or (
+        request_handoff is not None and not callable(request_handoff)
+    ):
+        raise ValueError("Hosted handoff requires its admitted callback")
     try:
         normalized_id = UUID(run_id).hex
     except (ValueError, TypeError, AttributeError) as exc:
@@ -527,6 +548,26 @@ async def run_hosted_darwin_tools(
         max_calls_per_reply=max_calls_per_reply, max_proposal_repairs=max_proposal_repairs,
         select_tool_names=select_tool_names,
     )
+    handoff = None
+
+    async def on_tool_limit():
+        nonlocal handoff
+        if adapter.replayed != len(replay.receipts):
+            return False
+        limit = HostedToolLimit(
+            host.pending[0].model_request_id, tuple(effect.call.id for effect in host.pending),
+            max_model_attempts - adapter.requests,
+        )
+        try:
+            decision = await request_handoff(limit)
+        except Exception:
+            raise _StopAdvice("host_handoff_unconfirmed") from None
+        if type(decision) is not bool:
+            raise _StopAdvice("host_handoff_unconfirmed")
+        if decision:
+            handoff = limit
+        return decision
+
     status, response, reason = await _run_hosted_cycle(
         registry=registry, descriptor=descriptor, question=question, context=context, provider=provider, model=model,
         max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=host, native_tools=True,
@@ -534,7 +575,8 @@ async def run_hosted_darwin_tools(
         compact_context=compact_context, compact_observation_actions=compact_observation_actions,
         history_options={_HISTORY_OPTIONS[key]: value for key, value in descriptor.get("history_limits", {}).items()},
         finalize_on_tool_limit=finalize_on_tool_limit,
+        on_tool_limit=on_tool_limit if allow_host_handoff else None,
     )
     if replay is not None and status == "returned" and adapter.replayed != len(replay.receipts):
         status, response = "replay_changed", ""
-    return HostedToolRunResult(status, response, adapter.requests, host.count, reason, host.deferred)
+    return HostedToolRunResult(status, response, adapter.requests, host.count, reason, host.deferred, handoff)
