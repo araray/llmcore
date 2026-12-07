@@ -243,6 +243,7 @@ class TerminationReason(str, Enum):
     HUMAN_APPROVAL_REQUIRED = "human_approval_required"  # Paused for HITL
     CIRCUIT_BREAKER = "circuit_breaker"  # Circuit breaker tripped
     MAX_ITERATIONS = "max_iterations"  # Budget exhausted without an answer
+    TOOL_ATTEMPT_LIMIT = "tool_attempt_limit"  # Hosted effects exhausted, report from settled evidence
     ERROR = "error"  # Hard error aborted the run
 
 
