@@ -83,10 +83,11 @@ def _describe_hosted(registry, prompts) -> dict:
 
 
 class _PinnedPrompts:
-    def __init__(self, registry, identities, *, native_tools=False):
+    def __init__(self, registry, identities, *, native_tools=False, replayable=False):
         self._registry = registry
         self._identities = identities
         self._native_tools = native_tools
+        self._replayable = replayable
 
     def render_messages(self, template_id, variables):
         if self._native_tools and template_id == "thinking_prompt":
@@ -97,13 +98,17 @@ class _PinnedPrompts:
         messages = self._registry.render_messages(template_id, variables)
         if _prompt_identity(self._registry, template_id) != expected:
             raise _StopAdvice("engine_changed")
+        instructions = None
         if template_id == "thinking_prompt":
-            system = [message for message in messages if message["role"] == "system"]
-            other = [message for message in messages if message["role"] != "system"]
             instructions = (
                 "This hosted run has no tools. Provide the completed advice after Final Answer:. "
                 "Use that text format instead of proposing an action or calling a finish tool."
             )
+        elif self._replayable and template_id == "finalize_prompt":
+            instructions = "Start the user-facing result with Final Answer:. Return only the final report."
+        if instructions:
+            system = [message for message in messages if message["role"] == "system"]
+            other = [message for message in messages if message["role"] != "system"]
             messages = [*system, {"role": "system", "content": instructions}, *other]
         return messages
 
@@ -161,7 +166,7 @@ class _HostModel:
             raise _StopAdvice(exc.status) from None
         except Exception:
             raise _StopAdvice("host_dispatch_failed") from None
-        return self._apply_reply(request, reply)
+        return await self._apply_reply(request, reply)
 
     @staticmethod
     def _prepare_request(operation, context, tools, number):
@@ -170,7 +175,7 @@ class _HostModel:
         return AdviceModelRequest(operation, tuple(context))
 
     @staticmethod
-    def _apply_reply(request, reply):
+    async def _apply_reply(request, reply):
         if (not isinstance(reply, AdviceModelReply) or not isinstance(reply.text, str) or not reply.text.strip()
                 or any(type(value) is not int or value < 0 for value in (reply.prompt_tokens, reply.completion_tokens))):
             raise _StopAdvice("invalid_model_reply")
@@ -192,7 +197,7 @@ def _check_host_inputs(question, context, provider, model, max_iterations, max_m
 
 async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
-    native_tools=False,
+    native_tools=False, replayable=False,
 ):
     config = AgentsConfig(
         activities={"enabled": False}, planning={"mode": planning_mode},
@@ -205,8 +210,9 @@ async def _run_hosted_cycle(
     )
     cycle = CognitiveCycle(
         provider_manager=adapter, memory_manager=_SuppliedContext(context), storage_manager=None,
-        tool_manager=tools, prompt_registry=_PinnedPrompts(registry, descriptor["prompt_hashes"], native_tools=native_tools),
-        agents_config=config,
+        tool_manager=tools, prompt_registry=_PinnedPrompts(
+            registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
+        ), agents_config=config, include_timing_in_history=not replayable,
     )
     state = EnhancedAgentState(goal=question, context=context, session_id=uuid4().hex)
     try:
