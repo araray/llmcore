@@ -1219,8 +1219,8 @@ max_retries = 2
 
   # Reuse a successful model catalog for prompt preparation. 0 refreshes
   # on each preparation, with concurrent lookups sharing one HTTP request.
-  context_catalog_ttl_ms = 15000
-  catalog_timeout_ms = 5000
+  # context_catalog_ttl_ms = 15000
+  # catalog_timeout_ms = 5000
 
   # Request timeout in seconds.  Local cold-starts and large models can
   # be slow; 240s covers most practical cases.
