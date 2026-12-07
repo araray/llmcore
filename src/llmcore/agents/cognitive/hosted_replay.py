@@ -30,7 +30,7 @@ class HostedProposalRejection(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     status: Literal["invalid_model_reply", "invalid_tool_arguments", "unadmitted_tool_call",
-                    "unsupported_tool_batch", "tool_attempt_limit"]
+                    "unsupported_tool_batch", "tool_attempt_limit", "redundant_read"]
     detail: str = Field(min_length=1, max_length=HOSTED_PROPOSAL_DIAGNOSTIC_LIMIT)
 
     @field_validator("detail")
