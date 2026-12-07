@@ -418,6 +418,7 @@ class CognitiveCycle:
         compact_model_history: bool = False,
         finalize_history_iterations: int | None = None,
         finalize_history_observation_chars: int | None = None,
+        compact_observation_actions: bool = False,
     ):
         """
         Initialize the cognitive cycle orchestrator.
@@ -466,6 +467,7 @@ class CognitiveCycle:
         self.finalize_history_observation_chars = finalize_history_observation_chars
         self.include_timing_in_history = include_timing_in_history
         self.compact_model_history = compact_model_history
+        self.compact_observation_actions = compact_observation_actions
 
     async def run_iteration(
         self,
@@ -1821,13 +1823,16 @@ class CognitiveCycle:
         if self.compact_model_history:
             iterations = {item.iteration_number: item for item in agent_state.iterations[-effective_iterations:]}
             for summary in summaries:
-                _compact_history_summary(summary, iterations.get(summary["iteration_number"]), effective_observation_chars)
+                _compact_history_summary(
+                    summary, iterations.get(summary["iteration_number"]), effective_observation_chars,
+                    preserve_action_text=self.compact_observation_actions,
+                )
             return json.dumps({"recent_iterations": summaries}, ensure_ascii=False, separators=(",", ":"))
 
         return json.dumps({"recent_iterations": summaries}, ensure_ascii=False)
 
 
-def _compact_history_summary(summary, iteration, bound: int) -> None:
+def _compact_history_summary(summary, iteration, bound: int, *, preserve_action_text: bool = False) -> None:
     for field in (
         "phase_tokens", "total_tokens_used", "total_prompt_tokens", "total_completion_tokens",
         "total_cached_tokens", "total_cache_write_tokens", "total_cost",
@@ -1844,12 +1849,21 @@ def _compact_history_summary(summary, iteration, bound: int) -> None:
     view = summary.get("observation") or {}
     if (
         action is None or action.id != result.tool_call_id
-        or action_view.get("id") != action.id or action_view.get("arguments") != action.arguments
+        or action_view.get("id") != action.id
         or result_view.get("content") != _truncate_text(result.content, bound)[0]
         or view.get("content") != _truncate_text(observation, bound)[0]
         or observation != _analyze_result(action, result, expected)
     ):
         return
+    if action_view.get("arguments") != action.arguments:
+        if not preserve_action_text:
+            return
+        from .observe import _describe_action
+
+        description = _describe_action(action)
+        if not view["content"].startswith(description + "\nResult: "):
+            return
+        view["action_description"] = description
     # The result view already retains at least as many result characters as
     # this mechanically generated observation. Preserve the extra signal.
     view.pop("content", None)

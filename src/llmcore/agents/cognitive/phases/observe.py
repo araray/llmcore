@@ -136,6 +136,10 @@ async def observe_phase(
 # =============================================================================
 
 
+def _describe_action(action: "ToolCall") -> str:
+    return f"Executed {action.name} with arguments: {action.arguments}"
+
+
 def _analyze_result(action: "ToolCall", result: "ToolResult", expected: str | None) -> str:
     """
     Analyze the tool result and create a structured observation.
@@ -151,7 +155,7 @@ def _analyze_result(action: "ToolCall", result: "ToolResult", expected: str | No
     observation_parts = []
 
     # Basic action description
-    observation_parts.append(f"Executed {action.name} with arguments: {action.arguments}")
+    observation_parts.append(_describe_action(action))
 
     # Result analysis
     if result.is_error:

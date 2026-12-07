@@ -214,6 +214,30 @@ def test_compact_history_keeps_a_distinct_restored_iteration_with_the_same_numbe
     assert "content" not in live["observation"]
 
 
+def test_compact_observation_preserves_clipped_action_without_repeating_result(bundled_prompt_registry):
+    state = EnhancedAgentState(goal="Read numbered lines")
+    iteration = _iteration()
+    action = iteration.think_output.proposed_action
+    action.arguments["ranges"] = [{"path": "notes.md", "anchor": "word " * 230}]
+    result = iteration.act_output.tool_result
+    result.content = "line with revision-bearing evidence\n" * 60
+    iteration.think_output.expected_outcome = "Keep the exact revision."
+    iteration.observe_output.observation = _analyze_result(action, result, iteration.think_output.expected_outcome)
+    state.add_iteration(iteration)
+    kwargs = {
+        "provider_manager": MagicMock(), "memory_manager": MagicMock(), "storage_manager": MagicMock(),
+        "tool_manager": MagicMock(), "prompt_registry": bundled_prompt_registry, "compact_model_history": True,
+    }
+    original = CognitiveCycle(**kwargs)._build_history(state)
+    projected = CognitiveCycle(**kwargs, compact_observation_actions=True)._build_history(state)
+    [summary] = json.loads(projected)["recent_iterations"]
+    assert summary["tool_result"]["content"] == result.content
+    assert "content" not in summary["observation"]
+    assert summary["observation"]["action_description"].endswith(str(action.arguments))
+    assert summary["observation"]["expected_outcome"] == "Keep the exact revision."
+    assert len(projected) < len(original) - 1000
+
+
 def test_resume_snapshot_rehydrates_pending_action_state() -> None:
     tool_call = ToolCall(id="call-approve", name="delete_file", arguments={"path": "/tmp/x"})
     state = EnhancedAgentState(goal="Do work", session_id="session-approval")
