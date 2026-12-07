@@ -33,6 +33,12 @@ from .models import NativeBatchItem, NativeBatchResult
 _THINK = "cognitive.think"
 _BATCH_ACTION = "_hosted_native_batch"
 _RESERVED_NAMES = frozenset({"finish", "final_answer", _BATCH_ACTION})
+_HISTORY_OPTIONS = {
+    "iterations": "max_history_iterations",
+    "excerpt_chars": "max_history_observation_chars",
+    "finalize_iterations": "finalize_history_iterations",
+    "finalize_excerpt_chars": "finalize_history_observation_chars",
+}
 
 
 @dataclass(frozen=True)
@@ -79,7 +85,7 @@ class HostedToolDeferred(Exception):
 
 def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
-    compact_context=False, max_calls_per_reply=1,
+    compact_context=False, max_calls_per_reply=1, history_limits=None,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
     if type(require_final_answer) is not bool:
@@ -90,6 +96,11 @@ def describe_hosted_darwin_tools(
         raise ValueError("The hosted native call limit requires a positive integer")
     if max_calls_per_reply > 1 and not replayable:
         raise ValueError("Hosted native batches require recorded replay")
+    if history_limits is not None and (
+        not isinstance(history_limits, dict) or not history_limits.keys() <= _HISTORY_OPTIONS.keys()
+        or any(type(value) is not int or value < 1 for value in history_limits.values())
+    ):
+        raise ValueError("Hosted history limits require known fields and positive integers")
     prompts = tuple(_NATIVE_THINK_PROMPT if name == "thinking_prompt" else name for name in _PROMPTS)
     return {
         **_describe_hosted(registry, prompts),
@@ -102,6 +113,7 @@ def describe_hosted_darwin_tools(
         **({"reflection_mode": reflection.value} if reflection != ReflectMode.ON_ACTION else {}),
         **({"require_final_answer": True} if require_final_answer else {}),
         **({"compact_context": True} if compact_context else {}),
+        **({"history_limits": dict(history_limits)} if history_limits else {}),
     }
 
 
@@ -351,6 +363,7 @@ async def run_hosted_darwin_tools(
     require_final_answer: bool = False,
     compact_context: bool = False,
     max_calls_per_reply: int = 1,
+    history_limits: dict[str, int] | None = None,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -361,6 +374,7 @@ async def run_hosted_darwin_tools(
     if descriptor != describe_hosted_darwin_tools(
         registry, replayable=replay is not None, reflection_mode=reflection_mode,
         require_final_answer=require_final_answer, compact_context=compact_context, max_calls_per_reply=max_calls_per_reply,
+        history_limits=history_limits,
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
@@ -395,6 +409,7 @@ async def run_hosted_darwin_tools(
         max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=host, native_tools=True,
         replayable=replay is not None, reflection_mode=reflection_mode, require_final_answer=require_final_answer,
         compact_context=compact_context,
+        history_options={_HISTORY_OPTIONS[key]: value for key, value in descriptor.get("history_limits", {}).items()},
     )
     if replay is not None and status == "returned" and adapter.replayed != len(replay.receipts):
         status, response = "replay_changed", ""
