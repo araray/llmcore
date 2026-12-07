@@ -51,7 +51,7 @@ async def test_darwin_uses_real_plan_and_think_with_isolated_advice_context():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["budget_denied", "model_attempt_limit", "engine_changed"])
+@pytest.mark.parametrize("failure", ["budget_denied", "model_attempt_limit", "engine_changed", "host_dispatch_failed"])
 async def test_refusal_attempt_limit_and_prompt_change_stop_further_phases(failure):
     registry = AdvicePrompts()
     admitted = describe_hosted_darwin_advice(registry)
@@ -61,6 +61,8 @@ async def test_refusal_attempt_limit_and_prompt_change_stop_further_phases(failu
         phases.append(request.operation)
         if failure == "budget_denied":
             raise AdviceModelRefused(failure)
+        if failure == "host_dispatch_failed":
+            raise ValueError("Fixture dispatcher error")
         if failure == "engine_changed":
             registry.changed = True
         return AdviceModelReply("Plan:\n1. Check the receipt.")
