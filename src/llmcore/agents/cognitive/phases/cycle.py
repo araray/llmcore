@@ -419,6 +419,7 @@ class CognitiveCycle:
         finalize_history_iterations: int | None = None,
         finalize_history_observation_chars: int | None = None,
         compact_observation_actions: bool = False,
+        reflection_skip_reason: Callable[[], str | None] | None = None,
     ):
         """
         Initialize the cognitive cycle orchestrator.
@@ -468,6 +469,7 @@ class CognitiveCycle:
         self.include_timing_in_history = include_timing_in_history
         self.compact_model_history = compact_model_history
         self.compact_observation_actions = compact_observation_actions
+        self._reflection_skip_reason = reflection_skip_reason
 
     async def run_iteration(
         self,
@@ -809,6 +811,8 @@ class CognitiveCycle:
                     iteration.think_output.proposed_action,
                     action_success,
                 )
+                if reflect_skip_reason is None and self._reflection_skip_reason is not None:
+                    reflect_skip_reason = self._reflection_skip_reason()
 
                 if reflect_skip_reason is not None:
                     # No reflection LLM call: synthesize a deterministic

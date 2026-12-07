@@ -433,6 +433,7 @@ class LLMCore:
         max_calls_per_reply: int = 1, history_limits: dict[str, int] | None = None,
         max_proposal_repairs: int = 0,
         compact_observation_actions: bool = False,
+        finalize_on_tool_limit: bool = False,
     ) -> dict:
         """Describe an engine that submits native tool proposals to the host."""
         from .agents.cognitive.hosted_tools import describe_hosted_darwin_tools
@@ -446,6 +447,7 @@ class LLMCore:
             require_final_answer=require_final_answer, compact_context=compact_context,
             max_calls_per_reply=max_calls_per_reply, history_limits=history_limits, max_proposal_repairs=max_proposal_repairs,
             compact_observation_actions=compact_observation_actions,
+            finalize_on_tool_limit=finalize_on_tool_limit,
         )
 
     async def run_hosted_tool_engine(self, engine: str, **admission: Any) -> Any:

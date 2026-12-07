@@ -49,6 +49,90 @@ async def run(model, effect, **overrides):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("last_effect_failed", [False, True])
+async def test_native_tool_limit_finalization_replays_the_settled_last_effect(last_effect_failed):
+    rows, effects, requests = [], [], []
+    policy = {"finalize_on_tool_limit": True, "reflection_mode": "always", "require_final_answer": True}
+    observed = "Recorded check failed" if last_effect_failed else "Recorded check passed"
+    options = {
+        "descriptor": describe_hosted_darwin_tools(Prompts(), replayable=True, **policy),
+        "max_tool_attempts": 1, "max_model_attempts": 2, "planning_mode": "on_failure", **policy,
+    }
+
+    async def model(request):
+        requests.append(request)
+        if request.ordinal == 1:
+            return HostedToolModelReply("", 4, 2, (PROPOSAL,))
+        raise AdviceModelRefused("interrupted")
+
+    async def effect(request):
+        effects.append(request)
+        return ToolResult(tool_call_id=request.call.id, content=observed, is_error=last_effect_failed)
+
+    async def save(receipt):
+        rows.append(receipt)
+
+    interrupted = await run(model, effect, replay=HostedReplay(save), **options)
+    assert interrupted.status == "interrupted"
+    assert interrupted.termination_reason == "tool_attempt_limit"
+    assert len(effects) == len(rows) == 1
+    final_request = requests[-1]
+    assert final_request.operation == "cognitive.finalize"
+    assert not final_request.tools and final_request.ordinal == 2
+    assert observed in final_request.messages[-1].content
+    assert "tool_attempt_limit" in final_request.messages[-1].content
+
+    async def resume(request):
+        assert request.input_sha256 == final_request.input_sha256 and not request.tools
+        return HostedToolModelReply(f"Final Answer: {observed}.", 5, 3)
+
+    async def reconcile(request):
+        assert request == effects[0]
+        return ToolResult(tool_call_id=request.call.id, content=observed, is_error=last_effect_failed)
+
+    async def unexpected(*_):
+        pytest.fail("No new tool positions remain after the settled effect")
+
+    result = await run(resume, unexpected, replay=HostedReplay(save, tuple(rows), reconcile), **options)
+    assert result.status == "returned" and result.termination_reason == "tool_attempt_limit"
+    assert result.response == f"{observed}."
+    assert result.model_requests == 2 and result.tool_requests == 1 and len(rows) == 2
+
+    def verify_replay(receipt):
+        pytest.fail("The final report already has a durable receipt")
+
+    replayed = await run(unexpected, unexpected, replay=HostedReplay(verify_replay, tuple(rows), reconcile), **options)
+    assert replayed == result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effect_settled", [False, True])
+async def test_tool_limit_report_needs_settled_evidence_and_remaining_model_capacity(effect_settled):
+    rows, phases = [], []
+    policy = {"finalize_on_tool_limit": True, "reflection_mode": "on_failure"}
+
+    async def model(request):
+        phases.append(request.operation)
+        return HostedToolModelReply("", 4, 2, (PROPOSAL,))
+
+    async def effect(request):
+        if not effect_settled:
+            raise HostedToolDeferred("approval_pending")
+        return ToolResult(tool_call_id=request.call.id, content="Recorded check passed")
+
+    async def save(receipt):
+        rows.append(receipt)
+
+    result = await run(
+        model, effect, descriptor=describe_hosted_darwin_tools(Prompts(), replayable=True, **policy),
+        replay=HostedReplay(save), max_tool_attempts=1, max_model_attempts=1, planning_mode="on_failure", **policy,
+    )
+    assert result.status == ("model_attempt_limit" if effect_settled else "approval_pending")
+    assert (result.pending_effect is None) == effect_settled
+    assert not result.response and phases == ["cognitive.think"] and len(rows) == 1
+
+
+@pytest.mark.asyncio
 async def test_hosted_proposal_repair_reopens_without_resending_rejected_model_request():
     rejection = HostedProposalRejection(
         status="invalid_tool_arguments", detail="Call 2 requires the declared path field.",

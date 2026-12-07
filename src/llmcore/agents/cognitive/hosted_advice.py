@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from ...config.agents_config import AgentsConfig
 from ...models import Message
-from .models import EnhancedAgentState
+from .models import EnhancedAgentState, TerminationReason
 from .phases.cycle import CognitiveCycle
 
 _PROMPTS = ("planning_prompt", "thinking_prompt", "reflection_prompt", "finalize_prompt")
@@ -117,6 +117,11 @@ class _PinnedPrompts:
             )
         elif self._replayable and template_id == "finalize_prompt":
             instructions = "Start the user-facing result with Final Answer:. Return only the final report."
+            if variables.get("reason") == TerminationReason.TOOL_ATTEMPT_LIMIT.value:
+                instructions += (
+                    " The native tool allowance is exhausted. Use only settled tool results. "
+                    "Report completed work and observed checks, and identify any remaining work or unverified claims."
+                )
         if instructions:
             system = [message for message in messages if message["role"] == "system"]
             other = [message for message in messages if message["role"] != "system"]
@@ -209,8 +214,14 @@ def _check_host_inputs(question, context, provider, model, max_iterations, max_m
 async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
-    history_options=None, compact_observation_actions=False,
+    history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False,
 ):
+    def tool_limit_reached():
+        return finalize_on_tool_limit and tools.remaining == 0
+
+    def reflection_skip_reason():
+        return TerminationReason.TOOL_ATTEMPT_LIMIT.value if tool_limit_reached() else None
+
     config = AgentsConfig(
         activities={"enabled": False}, planning={"mode": planning_mode},
         reflection={"mode": reflection_mode},
@@ -229,6 +240,7 @@ async def _run_hosted_cycle(
             compact_context=compact_context,
         ), agents_config=config, include_timing_in_history=not replayable, compact_model_history=compact_context,
         compact_observation_actions=compact_observation_actions, **(history_options or {}),
+        reflection_skip_reason=reflection_skip_reason if finalize_on_tool_limit else None,
     )
     state = EnhancedAgentState(goal=question, context=context, session_id=uuid4().hex)
     try:
@@ -239,9 +251,19 @@ async def _run_hosted_cycle(
             async for update in updates:
                 if update.is_final and state.final_answer:
                     return "returned", state.final_answer, state.termination_reason
+                if (
+                    update.status == "in_progress" and not update.is_final and tool_limit_reached()
+                ):
+                    break
+            else:
+                return "engine_incomplete", "", state.termination_reason
+        reason = TerminationReason.TOOL_ATTEMPT_LIMIT
+        state.termination_reason = reason.value
+        if await cycle._force_finalize(state, reason=reason, provider_name=provider, model_name=model):
+            return "returned", state.final_answer, reason.value
+        return reason.value, "", reason.value
     except _StopAdvice as stop:
         return stop.status, "", state.termination_reason
-    return "engine_incomplete", "", state.termination_reason
 
 
 async def run_hosted_darwin_advice(
