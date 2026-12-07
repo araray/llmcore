@@ -353,6 +353,24 @@ class TestErrorParity:
         await p.close()
 
     @respx.mock
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(("status", "delay"), [(429, 6.5), (503, 6.5), (500, None)])
+    async def test_direct_retry_advisory_preserves_only_the_typed_delay(self, status, delay, stream):
+        route = respx.post("https://compat.example/v1/chat/completions").mock(return_value=httpx.Response(
+            status, text="temporarily unavailable", headers={"Retry-After": "6.5", "X-Private-Header": "private"},
+        ))
+        p = _direct(base_url="https://compat.example/v1")
+        try:
+            with pytest.raises(ProviderError) as exc:
+                result = await p.chat_completion(CTX, model="gpt-4o-mini", stream=stream)
+                if stream:
+                    await anext(result)
+            assert route.call_count == 1 and exc.value.status_code == status
+            assert exc.value.retry_after_seconds == delay and exc.value.headers is None
+        finally:
+            await p.close()
+
+    @respx.mock
     async def test_timeouts_are_reported_as_timeouts(self):
         respx.post(f"{BASE_URL}/chat/completions").mock(
             side_effect=httpx.ConnectTimeout("too slow")

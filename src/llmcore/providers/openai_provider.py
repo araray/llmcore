@@ -663,7 +663,7 @@ class OpenAIProvider(BaseProvider):
             or "exceed the configured limit" in lowered
         )
 
-    def _raise_direct_status(self, status: int, body: str, model_name: str) -> None:
+    def _raise_direct_status(self, status: int, body: str, model_name: str, *, headers: Any = None) -> None:
         """Map a direct-transport HTTP failure onto llmcore's exceptions.
 
         Deliberately mirrors the SDK branch below, including the
@@ -701,6 +701,7 @@ class OpenAIProvider(BaseProvider):
             model_name=model_name,
             status_code=status,
             retryable=status == 429 or status >= 500,
+            retry_after_seconds=ProviderError._parse_retry_after(headers) if status in (429, 503) else None,
         )
 
     async def _chat_via_httpx(
@@ -740,7 +741,7 @@ class OpenAIProvider(BaseProvider):
             except httpx.HTTPError as e:
                 raise ProviderError(self.get_name(), f"Connection error: {e}") from e
             if resp.status_code >= 400:
-                self._raise_direct_status(resp.status_code, resp.text, model_name)
+                self._raise_direct_status(resp.status_code, resp.text, model_name, headers=getattr(resp, "headers", None))
             response_dict = resp.json()
             if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
@@ -760,7 +761,7 @@ class OpenAIProvider(BaseProvider):
             async with client.stream("POST", "/chat/completions", json=body) as resp:
                 if resp.status_code >= 400:
                     await resp.aread()
-                    self._raise_direct_status(resp.status_code, resp.text, model_name)
+                    self._raise_direct_status(resp.status_code, resp.text, model_name, headers=getattr(resp, "headers", None))
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -1411,7 +1412,9 @@ class OpenAIProvider(BaseProvider):
 
     def _raise_http_error(self, response: Any, model_name: str) -> None:
         """Hook: raise the error for a failed direct-transport response."""
-        self._raise_direct_status(response.status_code, response.text, model_name)
+        self._raise_direct_status(
+            response.status_code, response.text, model_name, headers=getattr(response, "headers", None),
+        )
 
     def _responses_failed(self, exc: rsp.ResponsesFailed, model_name: str) -> ProviderError:
         """Hook: the error for a response whose ``status`` is ``failed``."""
