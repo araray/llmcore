@@ -28,9 +28,11 @@ from .hosted_replay import (
     _fingerprint,
     _portable_text,
 )
+from .models import NativeBatchItem, NativeBatchResult
 
 _THINK = "cognitive.think"
-_TERMINAL_NAMES = frozenset({"finish", "final_answer"})
+_BATCH_ACTION = "_hosted_native_batch"
+_RESERVED_NAMES = frozenset({"finish", "final_answer", _BATCH_ACTION})
 
 
 @dataclass(frozen=True)
@@ -77,19 +79,25 @@ class HostedToolDeferred(Exception):
 
 def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
-    compact_context=False,
+    compact_context=False, max_calls_per_reply=1,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
     if type(require_final_answer) is not bool:
         raise ValueError("The hosted completion policy requires a boolean")
     if type(compact_context) is not bool:
         raise ValueError("The hosted context policy requires a boolean")
+    if type(max_calls_per_reply) is not int or max_calls_per_reply < 1:
+        raise ValueError("The hosted native call limit requires a positive integer")
+    if max_calls_per_reply > 1 and not replayable:
+        raise ValueError("Hosted native batches require recorded replay")
     prompts = tuple(_NATIVE_THINK_PROMPT if name == "thinking_prompt" else name for name in _PROMPTS)
     return {
         **_describe_hosted(registry, prompts),
-        "protocol": "llmcore.hosted-darwin-tools.v2" if replayable else "llmcore.hosted-darwin-tools.v1",
+        "protocol": "llmcore.hosted-darwin-tools.v3" if max_calls_per_reply > 1 else (
+            "llmcore.hosted-darwin-tools.v2" if replayable else "llmcore.hosted-darwin-tools.v1"
+        ),
         "tools": "host_native",
-        "native_calls_per_reply": 1,
+        "native_calls_per_reply": max_calls_per_reply,
         **({"recovery": "host_phase_replay"} if replayable else {}),
         **({"reflection_mode": reflection.value} if reflection != ReflectMode.ON_ACTION else {}),
         **({"require_final_answer": True} if require_final_answer else {}),
@@ -101,22 +109,30 @@ def _require_json(value):
     json.dumps(value, sort_keys=True, allow_nan=False)
 
 
+def hosted_effect_id(model_request_id: str, position: int = 1, *, batch: bool = False) -> str:
+    run, number = model_request_id.split("/model/", 1)
+    prefix = f"{run}/tool/{number}"
+    return f"{prefix}/{position}" if batch else prefix
+
+
 class _HostTools:
-    def __init__(self, definitions, request_tool, cap, reconcile_effect=None):
+    def __init__(self, definitions, request_tool, cap, replay=None):
         self.definitions = {}
         for definition in definitions:
             if (not isinstance(definition, Tool) or not re.fullmatch(r"[a-zA-Z0-9_-]+", definition.name)
-                    or definition.name in _TERMINAL_NAMES or definition.name in self.definitions):
-                raise ValueError("Hosted Darwin requires unique native tool names and reserves finish and final_answer")
+                    or definition.name in _RESERVED_NAMES or definition.name in self.definitions):
+                raise ValueError("Hosted Darwin requires unique native tool names outside its reserved action names")
             _require_json(definition.parameters)
             self.definitions[definition.name] = definition.model_copy(deep=True)
         if not self.definitions or not callable(request_tool) or type(cap) is not int or cap < 1:
             raise ValueError("Hosted Darwin tools require a catalog, callback and positive effect limit")
         self._request_tool = request_tool
-        self._reconcile_effect = reconcile_effect
+        self._replay = replay
         self._cap = cap
         self.count = 0
-        self.pending = None
+        self.admitted = 0
+        self.pending = ()
+        self.action = None
         self.deferred = None
         self._result = None
         self.replayed = False
@@ -129,22 +145,32 @@ class _HostTools:
         return list(self.definitions)
 
     def reset_proposal(self):
-        self.pending = self._result = None
+        self.pending = ()
+        self.action = self._result = None
         self.replayed = False
 
-    async def execute_tool(self, *, tool_call):
-        pending = self.pending
-        if pending is None or tool_call != pending.call:
-            raise _StopAdvice("unadmitted_tool_call")
-        # Darwin's ACT phase retries a returned error. Reuse the settled
-        # feedback under the same coordinate before considering another effect.
-        if self._result is not None:
-            return self._result.model_copy(deep=True)
-        if self.count >= self._cap:
+    def require_capacity(self, count):
+        if self.admitted + count > self._cap:
             raise _StopAdvice("tool_attempt_limit")
-        self.count += 1
+
+    def offer(self, request_id, calls, *, replayed):
+        grouped = len(calls) > 1
+        self.pending = tuple(
+            HostedToolRequest(request_id, call.id, call.model_copy(
+                deep=True, update={"id": hosted_effect_id(request_id, position, batch=grouped)},
+            ))
+            for position, call in enumerate(calls, 1)
+        )
+        self.action = ToolCall(
+            id=f"{hosted_effect_id(request_id)}/batch", name=_BATCH_ACTION, arguments={},
+        ) if grouped else self.pending[0].call
+        self.replayed = replayed
+        return self.action.model_dump()
+
+    async def _dispatch_effect(self, pending):
         try:
-            dispatch = self._reconcile_effect if self.replayed else self._request_tool
+            dispatch = self._replay.reconcile_effect if self.replayed else self._request_tool
+            self.count += 1
             result = await dispatch(HostedToolRequest(
                 pending.model_request_id, pending.provider_call_id, pending.call.model_copy(deep=True),
             ))
@@ -157,12 +183,66 @@ class _HostTools:
         if not isinstance(result, ToolResult) or result.tool_call_id != pending.call.id:
             self.deferred = pending
             raise _StopAdvice("effect_unconfirmed")
-        self._result = result.model_copy(deep=True)
+        return result.model_copy(deep=True)
+
+    async def _execute_batch(self):
+        results = []
+        blocked_by = None
+        for pending in self.pending:
+            if blocked_by is None:
+                result = await self._dispatch_effect(pending)
+                results.append(result)
+                if result.is_error:
+                    blocked_by = pending.call.id
+            else:
+                try:
+                    await self._replay.record_skipped(pending, blocked_by)
+                except Exception:
+                    self.deferred = pending
+                    raise _StopAdvice("effect_unconfirmed") from None
+                results.append(None)
+        output = tuple(results)
+        if finish := self._replay.finish_batch:
+            try:
+                output = await finish(self.pending, output)
+            except Exception:
+                self.deferred = self.pending[-1]
+                raise _StopAdvice("effect_unconfirmed") from None
+            if not isinstance(output, tuple) or len(output) != len(self.pending) or any(
+                observed is not None if original is None else (
+                    not isinstance(observed, ToolResult)
+                    or (observed.tool_call_id, observed.is_error) != (original.tool_call_id, original.is_error)
+                )
+                for original, observed in zip(results, output, strict=True)
+            ):
+                self.deferred = self.pending[-1]
+                raise _StopAdvice("effect_unconfirmed")
+        calls = tuple(NativeBatchItem(
+            provider_call_id=pending.provider_call_id, effect_id=pending.call.id,
+            name=pending.call.name, arguments=pending.call.arguments,
+            status="not_dispatched" if result is None else "failed" if result.is_error else "succeeded",
+            content="" if result is None else result.content,
+        ) for pending, result in zip(self.pending, output, strict=True))
+        return NativeBatchResult(
+            tool_call_id=self.action.id, is_error=blocked_by is not None, calls=calls,
+            content="\n".join(f"{call.provider_call_id} ({call.name}): {call.status}" for call in calls),
+        )
+
+    async def execute_tool(self, *, tool_call):
+        if not self.pending or tool_call != self.action:
+            raise _StopAdvice("unadmitted_tool_call")
+        # Darwin retries failed ACTs internally. Reuse the original result
+        # without repeating a dispatched or skipped position.
+        if self._result is None:
+            self.require_capacity(len(self.pending))
+            self.admitted += len(self.pending)
+            self._result = await self._execute_batch() if len(self.pending) > 1 else await self._dispatch_effect(self.pending[0])
         return self._result.model_copy(deep=True)
 
 
 class _ToolModel(_HostModel):
-    def __init__(self, provider, model, request_model, model_cap, run_id, tool_host, *, replay=None, binding=None):
+    def __init__(self, provider, model, request_model, model_cap, run_id, tool_host, *, replay=None, binding=None,
+                 max_calls_per_reply=1):
         super().__init__(provider, model, self._dispatch if replay is not None else request_model, model_cap)
         self._run_id = run_id
         self._tool_host = tool_host
@@ -170,6 +250,7 @@ class _ToolModel(_HostModel):
         self._live_request = request_model
         self._replay = replay
         self._binding = binding
+        self._batch_cap = max_calls_per_reply
         self.replayed = 0
 
     async def _dispatch(self, request):
@@ -211,15 +292,16 @@ class _ToolModel(_HostModel):
                 or (not reply.text.strip() and not reply.tool_calls and self._replay is None)
                 or any(type(value) is not int or value < 0 for value in (reply.prompt_tokens, reply.completion_tokens))):
             raise _StopAdvice("invalid_model_reply")
-        if len(reply.tool_calls) > 1:
+        if len(reply.tool_calls) > self._batch_cap:
             raise _StopAdvice("unsupported_tool_batch")
         replayed = self._replay is not None and request.ordinal <= len(self._replay.receipts)
-        proposed = None
-        if reply.tool_calls:
-            [proposed] = reply.tool_calls
+        calls = []
+        provider_ids = set()
+        for proposed in reply.tool_calls:
             if (request.operation != _THINK or not isinstance(proposed, ToolCall)
-                    or not proposed.id.strip() or proposed.name not in self._offered):
+                    or not proposed.id.strip() or proposed.name not in self._offered or proposed.id in provider_ids):
                 raise _StopAdvice("unadmitted_tool_call")
+            provider_ids.add(proposed.id)
             try:
                 _require_json(proposed.arguments)
             except (TypeError, ValueError, RecursionError):
@@ -228,23 +310,23 @@ class _ToolModel(_HostModel):
                 # Dictionary order appears in the reflection prompt. Keep
                 # the live and reopened proposal identical after JSON storage.
                 proposed = proposed.model_copy(update={"arguments": json.loads(_canonical_json(proposed.arguments))})
+            calls.append(proposed)
+        if calls and self._batch_cap > 1:
+            self._tool_host.require_capacity(len(calls))
         if self._replay is not None and not replayed:
-            reply = replace(reply, text=_portable_text(request.operation, reply.text, self._binding["goal"], proposed is not None))
+            reply = replace(reply, text=_portable_text(request.operation, reply.text, self._binding["goal"], bool(calls)))
             receipt = HostedPhaseReceipt(
                 request_id=request.request_id, input_sha256=request.input_sha256, operation=request.operation,
                 text=reply.text, prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens,
-                tool_calls=(proposed,) if proposed is not None else (),
+                tool_calls=tuple(calls),
             )
             try:
                 await self._replay.record_model(receipt.model_copy(deep=True))
             except Exception:
                 raise _StopAdvice("phase_receipt_unavailable") from None
         payload = _reply_payload(reply)
-        if proposed is not None:
-            call = proposed.model_copy(deep=True, update={"id": f"{self._run_id}/tool/{request.ordinal}"})
-            self._tool_host.pending = HostedToolRequest(request.request_id, proposed.id, call)
-            self._tool_host.replayed = replayed
-            payload["tool_calls"] = [call.model_dump()]
+        if calls:
+            payload["tool_calls"] = [self._tool_host.offer(request.request_id, calls, replayed=replayed)]
         return payload
 
 
@@ -268,6 +350,7 @@ async def run_hosted_darwin_tools(
     reflection_mode: ReflectMode | str = ReflectMode.ON_ACTION,
     require_final_answer: bool = False,
     compact_context: bool = False,
+    max_calls_per_reply: int = 1,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -277,7 +360,7 @@ async def run_hosted_darwin_tools(
     """
     if descriptor != describe_hosted_darwin_tools(
         registry, replayable=replay is not None, reflection_mode=reflection_mode,
-        require_final_answer=require_final_answer, compact_context=compact_context,
+        require_final_answer=require_final_answer, compact_context=compact_context, max_calls_per_reply=max_calls_per_reply,
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
@@ -289,11 +372,13 @@ async def run_hosted_darwin_tools(
         if (not isinstance(replay, HostedReplay) or not callable(replay.record_model)
                 or not isinstance(replay.receipts, tuple) or len(replay.receipts) > max_model_attempts
                 or (replay.receipts and not callable(replay.reconcile_effect))
+                or (max_calls_per_reply > 1 and not callable(replay.record_skipped))
+                or (replay.finish_batch is not None and not callable(replay.finish_batch))
                 or any(not isinstance(row, HostedPhaseReceipt) or row.request_id != f"{normalized_id}/model/{n}"
                        for n, row in enumerate(replay.receipts, 1))):
             raise ValueError("Hosted Darwin replay requires a contiguous model prefix and effect reconciliation")
         replay = replace(replay, receipts=tuple(row.model_copy(deep=True) for row in replay.receipts))
-    host = _HostTools(tools, request_tool, max_tool_attempts, replay.reconcile_effect if replay is not None else None)
+    host = _HostTools(tools, request_tool, max_tool_attempts, replay)
     binding = None
     if replay is not None:
         binding = {"goal": question, "sha256": _fingerprint({
@@ -301,7 +386,10 @@ async def run_hosted_darwin_tools(
             "provider": provider, "model": model, "tools": [tool.model_dump(mode="json") for tool in host.get_tool_definitions()],
             "limits": [max_iterations, max_model_attempts, max_tool_attempts, planning_mode],
         })}
-    adapter = _ToolModel(provider, model, request_model, max_model_attempts, normalized_id, host, replay=replay, binding=binding)
+    adapter = _ToolModel(
+        provider, model, request_model, max_model_attempts, normalized_id, host, replay=replay, binding=binding,
+        max_calls_per_reply=max_calls_per_reply,
+    )
     status, response, reason = await _run_hosted_cycle(
         registry=registry, descriptor=descriptor, question=question, context=context, provider=provider, model=model,
         max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=host, native_tools=True,

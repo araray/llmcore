@@ -185,6 +185,104 @@ async def test_only_one_native_proposal_from_the_offered_catalog_reaches_act(cas
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("write_fails", [False, True])
+async def test_hosted_native_batch_keeps_each_result_and_skips_the_suffix_on_failure(write_fails):
+    writer = Tool(name="write_receipt", description="Update a receipt", parameters={"type": "object"})
+    write = ToolCall(id="native-write", name=writer.name, arguments={"value": "ready"})
+    reread = PROPOSAL.model_copy(update={"id": "native-reread"})
+    proposed = (PROPOSAL, write, reread)
+    state = "pending"
+    rows, dispatches, skipped = [], [], []
+
+    async def model(request):
+        if request.operation == "cognitive.plan":
+            return HostedToolModelReply("Plan:\n1. Read, write, and verify.")
+        if not rows or request.ordinal == 2:
+            assert request.operation == "cognitive.think"
+            return HostedToolModelReply("", tool_calls=proposed)
+        if request.operation == "cognitive.reflect":
+            return HostedToolModelReply("Evaluation: Check the observed outcomes.\nProgress: 20%\nStep_Completed: no")
+        history = json.loads(json.loads(request.messages[-1].content)["history"])
+        calls = history["recent_iterations"][-1]["tool_result"]["calls"]
+        assert [call["provider_call_id"] for call in calls] == [call.id for call in proposed]
+        assert [call["effect_id"] for call in calls] == [f"{RUN_ID}/tool/2/{n}" for n in range(1, 4)]
+        assert calls[0]["truncated"] and calls[0]["status"] == "succeeded"
+        if write_fails:
+            assert [c["status"] for c in calls[1:]] == ["failed", "not_dispatched"]
+        else:
+            assert calls[1]["status"] == "succeeded" and "Verified" in calls[1]["content"]
+            assert calls[2]["status"] == "succeeded" and calls[2]["content"] == "ready"
+        return HostedToolModelReply("Final Answer: The observed outcomes were recorded.")
+
+    async def effect(request):
+        nonlocal state
+        dispatches.append(request.provider_call_id)
+        if request.provider_call_id == PROPOSAL.id:
+            return ToolResult(tool_call_id=request.call.id, content="large output\n" * 1000)
+        if request.provider_call_id == write.id:
+            if not write_fails:
+                state = "ready"
+            return ToolResult(tool_call_id=request.call.id, content=state, is_error=write_fails)
+        return ToolResult(tool_call_id=request.call.id, content=state)
+
+    async def save(receipt):
+        rows.append(receipt)
+
+    async def record_skipped(request, blocker):
+        skipped.append((request.provider_call_id, blocker))
+
+    async def finish(requests, results):
+        assert tuple(request.provider_call_id for request in requests) == tuple(call.id for call in proposed)
+        if write_fails:
+            assert results[2] is None
+            return results
+        return (results[0], results[1].model_copy(update={"content": "Verified write"}), results[2])
+
+    policy = {"max_calls_per_reply": 3, "reflection_mode": "on_failure",
+              "require_final_answer": True, "compact_context": True}
+    result = await run(
+        model, effect, tools=(READER, writer), max_tool_attempts=3,
+        descriptor=describe_hosted_darwin_tools(Prompts(), replayable=True, **policy),
+        replay=HostedReplay(save, record_skipped=record_skipped, finish_batch=finish), **policy,
+    )
+    assert result.status == "returned"
+    assert rows[1].tool_calls == proposed
+    assert dispatches == ["native-call-1", "native-write"] + ([] if write_fails else ["native-reread"])
+    assert skipped == ([("native-reread", f"{RUN_ID}/tool/2/2")] if write_fails else [])
+    assert result.tool_requests == len(dispatches)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("violation", ["outside_catalog", "duplicate_id", "effect_cap"])
+async def test_invalid_native_batch_is_rejected_before_saving_or_dispatching_any_effect(violation):
+    rows = []
+    other = PROPOSAL.model_copy(update={"id": "native-other"})
+    if violation == "outside_catalog":
+        other = other.model_copy(update={"name": "outside_catalog"})
+    elif violation == "duplicate_id":
+        other = PROPOSAL
+
+    async def model(request):
+        if request.operation == "cognitive.plan":
+            return HostedToolModelReply("Plan:\n1. Review the receipt.")
+        return HostedToolModelReply("", tool_calls=(PROPOSAL, other))
+
+    async def save(receipt):
+        rows.append(receipt)
+
+    async def unexpected(*_):
+        pytest.fail("An invalid native batch cannot call the effect or skip handlers")
+
+    result = await run(
+        model, unexpected, max_calls_per_reply=2, max_tool_attempts=1 if violation == "effect_cap" else 3,
+        descriptor=describe_hosted_darwin_tools(Prompts(), replayable=True, max_calls_per_reply=2),
+        replay=HostedReplay(save, record_skipped=unexpected),
+    )
+    assert result.status == ("tool_attempt_limit" if violation == "effect_cap" else "unadmitted_tool_call")
+    assert result.tool_requests == 0 and len(rows) == 1
+
+
+@pytest.mark.asyncio
 async def test_cancellation_unwinds_the_cycle_without_reinvoking_the_host():
     phases = []
 
