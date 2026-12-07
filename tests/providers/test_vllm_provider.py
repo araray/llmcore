@@ -100,6 +100,7 @@ def provider_no_init(minimal_config):
     p._vllm_model_cache = {}
     p._fallback_context_length = None
     p._chat_tokenizer = "vllm"
+    p._supports_thinking_token_budget = True
     return p
 
 
@@ -150,6 +151,18 @@ class TestInit:
     def test_init_empty_base_url_raises(self):
         with pytest.raises(ConfigError, match="base_url"):
             VLLMProvider({"base_url": ""})
+
+    def test_thinking_budget_capability_requires_a_boolean(self, minimal_config):
+        with pytest.raises(ConfigError, match="supports_thinking_token_budget"):
+            VLLMProvider({**minimal_config, "supports_thinking_token_budget": "false"})
+
+    def test_non_reasoning_deployment_hides_thinking_budget(self, minimal_config):
+        with patch("llmcore.providers.vllm_provider.OpenAIProvider.__init__", return_value=None):
+            provider = VLLMProvider({**minimal_config, "supports_thinking_token_budget": False})
+        provider.default_model = DEFAULT_VLLM_MODEL
+        params = provider.get_supported_parameters()
+        assert "thinking_token_budget" not in params
+        assert "response_format" in params
 
     def test_init_happy_path_calls_parent(self, minimal_config):
         """Constructor should delegate to OpenAIProvider.__init__ with
@@ -574,6 +587,7 @@ class TestGetSupportedParameters:
             "top_k",
             "repetition_penalty",
             "kv_transfer_params",
+            "thinking_token_budget",
         ):
             assert key in params, f"{key} missing from supported parameters"
 
