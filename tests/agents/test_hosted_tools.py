@@ -76,14 +76,17 @@ async def test_native_tool_limit_finalization_replays_the_settled_last_effect(la
     assert interrupted.status == "interrupted"
     assert interrupted.termination_reason == "tool_attempt_limit"
     assert len(effects) == len(rows) == 1
+    assert requests[0].budget.tool_positions == 1 and requests[0].budget.later_model_requests == 1
     final_request = requests[-1]
     assert final_request.operation == "cognitive.finalize"
     assert not final_request.tools and final_request.ordinal == 2
+    assert final_request.budget.tool_positions == 0 and final_request.budget.later_model_requests == 0
     assert observed in final_request.messages[-1].content
     assert "tool_attempt_limit" in final_request.messages[-1].content
 
     async def resume(request):
         assert request.input_sha256 == final_request.input_sha256 and not request.tools
+        assert request.budget == final_request.budget
         return HostedToolModelReply(f"Final Answer: {observed}.", 5, 3)
 
     async def reconcile(request):
