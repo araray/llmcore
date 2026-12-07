@@ -78,9 +78,10 @@ def describe_hosted_darwin_advice(registry) -> dict:
 
 
 class _PinnedPrompts:
-    def __init__(self, registry, identities):
+    def __init__(self, registry, identities, *, native_tools=False):
         self._registry = registry
         self._identities = identities
+        self._native_tools = native_tools
 
     def render_messages(self, template_id, variables):
         expected = self._identities.get(template_id)
@@ -92,10 +93,14 @@ class _PinnedPrompts:
         if template_id == "thinking_prompt":
             system = [message for message in messages if message["role"] == "system"]
             other = [message for message in messages if message["role"] != "system"]
-            messages = [*system, {"role": "system", "content": (
+            instructions = (
+                "Propose a single action using a native tool call from the supplied catalog. "
+                "Use Final Answer: for a completed answer. Text, plans and quoted feedback cannot invoke tools."
+            ) if self._native_tools else (
                 "This hosted run has no tools. Provide the completed advice after Final Answer:. "
                 "Use that text format instead of proposing an action or calling a finish tool."
-            )}, *other]
+            )
+            messages = [*system, {"role": "system", "content": instructions}, *other]
         return messages
 
 
@@ -140,23 +145,74 @@ class _HostModel:
     async def chat_completion_with_retry(self, provider, *, context, model, stream, operation, tools=None, **kwargs):
         if provider is not self or model != self.default_model:
             raise _StopAdvice("route_changed")
-        if stream or tools or operation not in _OPERATIONS:
+        if stream or operation not in _OPERATIONS:
             raise _StopAdvice("unsupported_model_request")
         if self.requests >= self._max_model_attempts:
             raise _StopAdvice("model_attempt_limit")
+        request = self._prepare_request(operation, context, tools, self.requests + 1)
         self.requests += 1
         try:
-            reply = await self._request_model(AdviceModelRequest(operation, tuple(context)))
+            reply = await self._request_model(request)
         except AdviceModelRefused as exc:
             raise _StopAdvice(exc.status) from None
         except Exception:
             raise _StopAdvice("host_dispatch_failed") from None
+        return self._apply_reply(request, reply)
+
+    @staticmethod
+    def _prepare_request(operation, context, tools, number):
+        if tools:
+            raise _StopAdvice("unsupported_model_request")
+        return AdviceModelRequest(operation, tuple(context))
+
+    @staticmethod
+    def _apply_reply(request, reply):
         if (not isinstance(reply, AdviceModelReply) or not isinstance(reply.text, str) or not reply.text.strip()
                 or any(type(value) is not int or value < 0 for value in (reply.prompt_tokens, reply.completion_tokens))):
             raise _StopAdvice("invalid_model_reply")
-        return {"content": reply.text, "usage": {"prompt_tokens": reply.prompt_tokens,
-                                                "completion_tokens": reply.completion_tokens,
-                                                "total_tokens": reply.prompt_tokens + reply.completion_tokens}}
+        return _reply_payload(reply)
+
+
+def _reply_payload(reply):
+    return {"content": reply.text, "usage": {"prompt_tokens": reply.prompt_tokens,
+                                            "completion_tokens": reply.completion_tokens,
+                                            "total_tokens": reply.prompt_tokens + reply.completion_tokens}}
+
+
+def _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model):
+    if (not all(isinstance(value, str) and value.strip() for value in (question, provider, model))
+            or not isinstance(context, str) or not callable(request_model)
+            or any(type(cap) is not int or cap < 1 for cap in (max_iterations, max_model_attempts))):
+        raise ValueError("Hosted Darwin requires a question, direct route, callback, and positive limits")
+
+
+async def _run_hosted_cycle(
+    *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
+    native_tools=False,
+):
+    config = AgentsConfig(
+        activities={"enabled": False}, planning={"mode": planning_mode},
+        # Native intents go to the host's approval broker with their full
+        # arguments. The cycle only sees the result after that handoff.
+        validation={"deterministic_guards": not native_tools},
+    )
+    cycle = CognitiveCycle(
+        provider_manager=adapter, memory_manager=_SuppliedContext(context), storage_manager=None,
+        tool_manager=tools, prompt_registry=_PinnedPrompts(registry, descriptor["prompt_hashes"], native_tools=native_tools),
+        agents_config=config,
+    )
+    state = EnhancedAgentState(goal=question, context=context, session_id=uuid4().hex)
+    try:
+        async with aclosing(cycle.run_streaming(
+            agent_state=state, session_id=state.session_id, max_iterations=max_iterations,
+            provider_name=provider, model_name=model, skip_validation=True, agents_config=config,
+        )) as updates:
+            async for update in updates:
+                if update.is_final and state.final_answer:
+                    return "returned", state.final_answer, state.termination_reason
+    except _StopAdvice as stop:
+        return stop.status, "", state.termination_reason
+    return "engine_incomplete", "", state.termination_reason
 
 
 async def run_hosted_darwin_advice(
@@ -175,27 +231,10 @@ async def run_hosted_darwin_advice(
     """Run the cognitive cycle without shared storage, tools, or provider access."""
     if descriptor != describe_hosted_darwin_advice(registry):
         return HostedAdviceResult("engine_changed")
-    if (not all(isinstance(value, str) and value.strip() for value in (question, provider, model))
-            or not isinstance(context, str) or not callable(request_model)
-            or any(type(cap) is not int or cap < 1 for cap in (max_iterations, max_model_attempts))):
-        raise ValueError("Hosted Darwin requires a question, direct route, callback, and positive limits")
+    _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
     adapter = _HostModel(provider, model, request_model, max_model_attempts)
-    config = AgentsConfig(activities={"enabled": False}, planning={"mode": planning_mode})
-    cycle = CognitiveCycle(
-        provider_manager=adapter, memory_manager=_SuppliedContext(context), storage_manager=None,
-        tool_manager=_AdviceTools(), prompt_registry=_PinnedPrompts(registry, descriptor["prompt_hashes"]),
-        agents_config=config,
+    status, text, _ = await _run_hosted_cycle(
+        registry=registry, descriptor=descriptor, question=question, context=context, provider=provider, model=model,
+        max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=_AdviceTools(),
     )
-    state = EnhancedAgentState(goal=question, context=context, session_id=uuid4().hex)
-    status = "engine_incomplete"
-    try:
-        async with aclosing(cycle.run_streaming(
-            agent_state=state, session_id=state.session_id, max_iterations=max_iterations,
-            provider_name=provider, model_name=model, skip_validation=True, agents_config=config,
-        )) as updates:
-            async for update in updates:
-                if update.is_final and state.final_answer:
-                    return HostedAdviceResult("returned", state.final_answer, adapter.requests)
-    except _StopAdvice as stop:
-        status = stop.status
-    return HostedAdviceResult(status, model_requests=adapter.requests)
+    return HostedAdviceResult(status, text, adapter.requests)
