@@ -2,7 +2,8 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from llmcore.routing.observations import ObservationRequest
+from llmcore.exceptions import ProviderError
+from llmcore.routing.observations import ObservationRequest, TransportFailure
 from llmcore.routing.scheduling import RequestScheduleError, call_provider
 
 
@@ -102,3 +103,66 @@ async def test_buffered_schedule_observes_release_boundary(release_fails):
     assert boundary.attempt_id == terminal.attempt_id
     assert boundary.elapsed_ns <= terminal.elapsed_ns
     assert terminal.outcome == ("schedule_release_failed" if release_fails else "returned")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", ["httpx", "httpx2"])
+@pytest.mark.parametrize(("stream", "exception", "diagnosis"), [
+    (False, "ConnectError", TransportFailure("connection")),
+    (True, "ReadTimeout", TransportFailure("timeout", "read")),
+    (False, "PoolTimeout", TransportFailure("timeout", "pool")),
+    (False, "WriteTimeout", TransportFailure("timeout", "write")),
+    (False, "ConnectTimeout", TransportFailure("timeout", "connect")),
+])
+async def test_failure_diagnosis_stays_on_the_first_route_after_retry(client, stream, exception, diagnosis):
+    http = pytest.importorskip(client)
+    observations, calls = [], []
+    active = ObservationRequest(observations.append, None)
+    failure = ProviderError("fixture", "private provider message", original_exception=getattr(http, exception)("private"))
+    reply = {"content": "provider reply"}
+
+    class Adapter:
+        def get_name(self):
+            return "fixture"
+
+        async def chat_completion(self, *, model, stream):
+            calls.append(model)
+
+            async def send():
+                if model == "primary":
+                    raise failure
+                return reply
+
+            async def chunks():
+                yield await send()
+
+            return chunks() if stream else await send()
+
+    async def invoke(model):
+        result = await call_provider(Adapter(), schedule=None, model=model, stream=stream, observations=active)
+        if not stream:
+            return result
+        with active.latest.consume_stream():
+            [chunk] = [item async for item in result]
+        return chunk
+
+    with pytest.raises(ProviderError) as caught:
+        await invoke("primary")
+    assert caught.value is failure
+    assert await invoke("fallback") is reply
+    assert calls == ["primary", "fallback"]
+    first, second = (event for event in observations if event.phase == "finished")
+    assert first.request_id == second.request_id and first.attempt_id != second.attempt_id
+    assert (first.ordinal, first.outcome, first.transport_failure) == (1, "failed", diagnosis)
+    assert (second.ordinal, second.outcome, second.transport_failure) == (2, "returned", None)
+    assert "private" not in repr(first)
+
+
+def test_transport_diagnosis_does_not_replace_http_rejection_or_stop_disposition():
+    events = []
+    active = ObservationRequest(events.append, None)
+    error = ProviderError("fixture", status_code=503, original_exception=TimeoutError())
+    active.begin("fixture", "fixture", "fixture", streaming=False).finish("failed", error)
+    assert events[-1].status_code == 503 and events[-1].transport_failure is None
+    active.begin("fixture", "fixture", "fixture", streaming=True).finish("cancelled")
+    assert events[-1].outcome == "cancelled" and events[-1].transport_failure is None

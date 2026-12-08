@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from llmcore.model_cards.schema import ModelCard
-from llmcore.routing.observations import ObservationRequest
+from llmcore.routing.observations import ObservationRequest, TransportFailure
 from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendQuote, SpendUnconfirmed, VerifiedTextReply
 from llmcore.routing.scheduling import call_provider
 
@@ -186,6 +186,7 @@ async def test_admission_and_usage_around_wire_send(outcome):
     assert observations[2].phase == "sdk_entered" and observations[2].reservation_id == attempt
     assert observations[-1].configured_instance == "review-seat" and observations[-1].provider == "deepseek"
     assert observations[-1].outcome == ("unconfirmed" if outcome in {"timeout", "wrong-model"} else "returned")
+    assert observations[-1].transport_failure == (TransportFailure("timeout") if outcome == "timeout" else None)
     assert (observations[-1].prompt_tokens, observations[-1].completion_tokens) == (
         (None, None) if outcome in {"timeout", "incomplete"} else (2, 1)
     )

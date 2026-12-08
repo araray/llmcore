@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -32,6 +33,15 @@ Outcome = Literal[
     "returned", "failed", "cancelled", "closed", "schedule_denied", "schedule_release_failed",
     "budget_denied", "unconfirmed",
 ]
+_TimeoutScope = Literal["connect", "pool", "write", "read"]
+
+
+@dataclass(frozen=True, slots=True)
+class TransportFailure:
+    """Typed diagnosis of a route failure, independent of delivery or spend."""
+
+    kind: Literal["connection", "timeout"]
+    timeout_scope: _TimeoutScope | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +78,7 @@ class AttemptObservation:
     http_observation: Literal["enabled", "unsupported"] | None = None
     context_packing: ContextPacking | None = None
     native_input: PreparedNativeInput | None = None
+    transport_failure: TransportFailure | None = None
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
@@ -103,6 +114,37 @@ def _label(value):
 
 def _count(value):
     return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+
+def _transport_failure(error: BaseException | None) -> TransportFailure | None:
+    # Inspect the exception types of loaded transports without loading an
+    # optional SDK in installations that do not use it.
+    clients = tuple(client for name in ("httpx", "httpx2") if (client := sys.modules.get(name)) is not None)
+    timeout_scopes: tuple[tuple[str, _TimeoutScope], ...] = (
+        ("ConnectTimeout", "connect"), ("PoolTimeout", "pool"),
+        ("WriteTimeout", "write"), ("ReadTimeout", "read"),
+    )
+    for _ in range(6):
+        if error is None:
+            break
+        for name, scope in timeout_scopes:
+            if any(isinstance(error, getattr(client, name, ())) for client in clients):
+                return TransportFailure("timeout", scope)
+        if isinstance(error, TimeoutError) or any(
+            isinstance(error, getattr(client, "TimeoutException", ())) for client in clients
+        ):
+            return TransportFailure("timeout")
+        if isinstance(error, ConnectionError) or any(
+            isinstance(error, getattr(client, "TransportError", ())) for client in clients
+        ):
+            return TransportFailure("connection")
+        if isinstance(error, SpendUnconfirmed) and error.provider_error is not None:
+            error = error.provider_error
+        elif isinstance(error, ProviderError) and error.original_exception is not None:
+            error = error.original_exception
+        else:
+            error = error.__cause__
+    return None
 
 
 class ObservationRequest:
@@ -264,12 +306,17 @@ class ResolvedObservation:
     def finish(self, outcome: Outcome, error: BaseException | None = None):
         if self._stream_observer is not None:
             self._publish_stream_activity()
-        if isinstance(error, SpendUnconfirmed):
-            error = error.provider_error
-        status = error.status_code if isinstance(error, ProviderError) else None
+        provider_error = error.provider_error if isinstance(error, SpendUnconfirmed) else error
+        status = provider_error.status_code if isinstance(provider_error, ProviderError) else None
+        status = status if type(status) is int and 100 <= status <= 599 else None
+        diagnosis = (
+            _transport_failure(error)
+            if error is not None and outcome in ("failed", "unconfirmed") and (status is None or status < 400)
+            else None
+        )
         self.emit(
             "finished", outcome=outcome, reservation_id=self.reservation_id,
-            status_code=status if type(status) is int and 100 <= status <= 599 else None,
+            status_code=status, transport_failure=diagnosis,
             chunks=self.chunks if self.streaming else None,
             **self._response_fields(),
         )
