@@ -25,6 +25,11 @@ CREATE TABLE IF NOT EXISTS job (
     spec TEXT NOT NULL,
     status TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS job_submission (
+    key_sha256 TEXT PRIMARY KEY,
+    input_sha256 TEXT NOT NULL,
+    job_id TEXT NOT NULL UNIQUE REFERENCES job(id)
+);
 CREATE TABLE IF NOT EXISTS task (
     job_id TEXT NOT NULL REFERENCES job(id),
     ordinal INTEGER NOT NULL,
@@ -82,6 +87,14 @@ class TaskLease:
     worker: str
     token: str
     expires_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class JobProgress:
+    job_id: str
+    job_status: JobStatus
+    task_counts: dict[str, int]
+    next_lease_expiry: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +183,7 @@ class ResearchLedger:
         policy: FetchPolicy,
         search: SearchBinding | None = None,
         task_limit: int | None = None,
+        submission: tuple[str, str] | None = None,
     ) -> str:
         if not tasks:
             raise ValueError("Supply at least one research task")
@@ -184,6 +198,10 @@ class ResearchLedger:
             "task_limit": task_limit,
         }
         with self._write() as db:
+            if submission is not None:
+                existing = self._submitted_job(db, *submission)
+                if existing is not None:
+                    return existing
             db.execute("INSERT INTO job VALUES (?, ?, 'running')", (job_id, _json(bound)))
             self._append(db, job_id, "job.created", {"tasks": len(tasks)})
             self._append(db, job_id, "policy.bound", {"policy": bound})
@@ -191,11 +209,50 @@ class ResearchLedger:
                 "INSERT INTO task(job_id, ordinal, kind, input, status) VALUES (?, ?, ?, ?, 'pending')",
                 ((job_id, index, task.kind, task.input) for index, task in enumerate(tasks)),
             )
+            if submission is not None:
+                db.execute("INSERT INTO job_submission VALUES (?, ?, ?)", (*submission, job_id))
         return job_id
+
+    def submitted_job(self, key_sha256: str, input_sha256: str) -> str | None:
+        with closing(self._connect()) as db:
+            return self._submitted_job(db, key_sha256, input_sha256)
+
+    @staticmethod
+    def _submitted_job(db: sqlite3.Connection, key_sha256: str, input_sha256: str) -> str | None:
+        record = db.execute(
+            "SELECT job_id, input_sha256 FROM job_submission WHERE key_sha256=?", (key_sha256,)
+        ).fetchone()
+        if record is None:
+            return None
+        if record["input_sha256"] != input_sha256:
+            raise JobStateError("This research request id is already bound to different inputs")
+        return record["job_id"]
 
     def status(self, job_id: str) -> JobStatus:
         with closing(self._connect()) as db:
             return self._job(db, job_id)["status"]
+
+    def progress(self, job_id: str) -> JobProgress:
+        """Read task counts and the soonest live lease from one database view."""
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            status = self._job(db, job_id)["status"]
+            rows = db.execute(
+                """SELECT CASE
+                          WHEN status IN ('leased','running') AND expires_at <= ? THEN 'expired_leases'
+                          WHEN status IN ('leased','running') THEN 'active_leases'
+                          ELSE status END AS bucket,
+                          COUNT(*) AS count, MIN(expires_at) AS earliest
+                   FROM task WHERE job_id=? GROUP BY bucket""",
+                (self._clock(), job_id),
+            ).fetchall()
+        counts = dict.fromkeys(("pending", "active_leases", "expired_leases", "succeeded", "failed", "cancelled"), 0)
+        next_expiry = None
+        for row in rows:
+            counts[row["bucket"]] = row["count"]
+            if row["bucket"] == "active_leases":
+                next_expiry = row["earliest"]
+        return JobProgress(job_id, status, counts, next_expiry)
 
     def policy(self, job_id: str) -> FetchPolicy:
         with closing(self._connect()) as db:
@@ -391,13 +448,13 @@ class ResearchLedger:
             elif status != "paused":
                 raise JobStateError("Only an active job can be paused")
 
-    def resume(self, job_id: str) -> None:
+    def resume(self, job_id: str, *, allow_terminal: bool = False) -> None:
         with self._write() as db:
             status = self._job(db, job_id)["status"]
             if status == "paused":
                 self._set_status(db, job_id, "running")
                 self._settle(db, job_id)
-            elif status != "running":
+            elif status != "running" and not allow_terminal:
                 raise JobStateError("Only an active job can be resumed")
 
     def cancel(self, job_id: str) -> None:

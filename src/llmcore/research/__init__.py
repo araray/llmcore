@@ -3,7 +3,7 @@
 from .api import CitationRecheck, REPORT_SECTIONS, ReportPage, ReportSection, ResearchClient, RevalidatedSource, SourceEvidence
 from .claims import ClaimCheck, ClaimDraft, EntityBinding
 from .fetch import FetchBroker
-from .ledger import SearchBinding, TaskSpec
+from .ledger import JobProgress, SearchBinding, TaskSpec
 from .policy import FetchPolicy
 from .store import SnapshotStore, StoredSnapshot
 from .types import Extraction, FetchRequest, PassageAnchor, PassagePage, Snapshot, SourceRevalidation
@@ -17,6 +17,7 @@ __all__ = [
     "FetchBroker",
     "FetchPolicy",
     "FetchRequest",
+    "JobProgress",
     "PassageAnchor",
     "PassagePage",
     "REPORT_SECTIONS",

@@ -57,6 +57,72 @@ def _config(endpoint=ENDPOINT):
     }
 
 
+async def test_keyed_job_creation_reopens_the_same_admission_after_policy_change(tmp_path):
+    transport = ResearchSite()
+    left = ResearchClient.from_config(tmp_path, _config(), transport=transport)
+    right = ResearchClient.from_config(tmp_path, _config(), transport=transport)
+    narrowed = ResearchClient.from_config(tmp_path, {}, transport=transport)
+    tasks = (TaskSpec("search", "query"), TaskSpec("fetch", SITE + "/guide"))
+    key = "architecture-sources.1"
+    try:
+        job_id, concurrent = await asyncio.gather(
+            asyncio.to_thread(left.create_job, tasks, request_id=key),
+            asyncio.to_thread(right.create_job, tasks, request_id=key),
+        )
+        assert concurrent == job_id == narrowed.create_job(tasks, request_id=key)
+        with pytest.raises(JobStateError, match="different inputs"):
+            narrowed.create_job(tasks[::-1], request_id=key)
+        with pytest.raises(JobStateError, match="different inputs"):
+            left.create_job(tasks, request_id=key, search_result_limit=1)
+        with pytest.raises(ValueError, match="research request id"):
+            left.create_job(tasks, request_id="invalid request id")
+        with closing(sqlite3.connect(left.ledger.path)) as db:
+            assert db.execute("SELECT count(*) FROM job").fetchone()[0] == 1
+            assert key not in repr(db.execute("SELECT * FROM job_submission").fetchone())
+        assert (await narrowed.job_progress(job_id)).task_counts["pending"] == 2
+        with pytest.raises(SearchRouteNotPermitted):
+            await narrowed.resume(job_id)
+        assert [event.kind for event in left.ledger.events(job_id)] == ["job.created", "policy.bound"]
+        assert transport.requests == []
+    finally:
+        await asyncio.gather(left.aclose(), right.aclose(), narrowed.aclose())
+
+
+async def test_resumed_job_reports_existing_leases_and_reclaims_after_expiry(tmp_path, monkeypatch):
+    now = 10.0
+    site = ResearchSite()
+    client = ResearchClient.from_config(tmp_path, _config(), transport=site)
+    reopened = ResearchClient.from_config(tmp_path, _config(), transport=site)
+    for current in (client, reopened):
+        monkeypatch.setattr(current.ledger, "_clock", lambda: now)
+    try:
+        job = client.create_job((TaskSpec("fetch", SITE + "/guide"),), request_id="recover-guide")
+        first = client.ledger.claim(job, "interrupted-owner")
+        client.ledger.begin(first)
+        await client.pause(job)
+        assert (await reopened.job_progress(job)).job_status == "paused"
+        held = await reopened.resume(job)
+        assert held.job_status == "running"
+        assert held.task_counts["active_leases"] == 1 and held.next_lease_expiry == first.expires_at
+        assert not site.requests
+
+        now = first.expires_at + 1
+        elapsed = await reopened.job_progress(job)
+        assert elapsed.task_counts["expired_leases"] == 1 and elapsed.next_lease_expiry is None
+        finished = await reopened.resume(job)
+        assert finished.job_status == "completed" and finished.task_counts["succeeded"] == 1
+        assert await reopened.resume(job) == finished
+        assert site.requests == ["/robots.txt", "/guide"]
+        assert sum(event.kind == "fetch.result" for event in reopened.ledger.events(job)) == 1
+
+        cancelled = client.create_job((TaskSpec("fetch", SITE + "/guide2"),))
+        await client.cancel(cancelled)
+        assert (await reopened.resume(cancelled)).task_counts["cancelled"] == 1
+        assert site.requests == ["/robots.txt", "/guide"]
+    finally:
+        await asyncio.gather(client.aclose(), reopened.aclose())
+
+
 async def test_verified_passages_page_unicode_after_client_reopen(tmp_path, monkeypatch):
     text = "Título 😀\nSecond café line.\nTail."
     monkeypatch.setattr(sys.modules[__name__], "BODY", text.encode())
@@ -248,7 +314,8 @@ async def test_ambiguous_metered_attempt_is_not_replayed(tmp_path):
         assert client.ledger.begin(lease)
         with closing(sqlite3.connect(client.ledger.path)) as db, db:
             db.execute("UPDATE task SET expires_at=0 WHERE job_id=?", (abandoned,))
-        assert await client.run(abandoned) == "failed"
+        assert (await client.job_progress(abandoned)).task_counts["expired_leases"] == 1
+        assert (await client.resume(abandoned)).job_status == "failed"
         assert route.call_count == 1
         outcomes = [
             event.payload

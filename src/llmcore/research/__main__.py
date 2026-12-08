@@ -34,9 +34,11 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument(
         "--enqueue-only", action="store_true", help="Save the job without sending requests"
     )
+    start.add_argument("--request-id", help="Return the same job on a retry with the same inputs")
     for name, help_text in (
         ("run", "Run available work"),
         ("status", "Print job status"),
+        ("progress", "Show task counts and the next active lease expiration"),
         ("pause", "Pause admission of new attempts"),
         ("resume", "Resume a paused job and run available work"),
         ("cancel", "Cancel an active job"),
@@ -109,13 +111,16 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
             tuple(
                 [TaskSpec("search", query) for query in args.query]
                 + [TaskSpec("fetch", url) for url in args.seed]
-            )
+            ),
+            request_id=args.request_id,
         )
         if args.enqueue_only:
             return {"job_id": job_id, "status": ledger.status(job_id)}, 0
         status = await client.run(job_id)
     else:
         job_id = args.job
+        if command == "progress":
+            return asdict(await client.job_progress(job_id)), 0
         if command == "report":
             return await client.report(job_id), 0
         if command == "claim":

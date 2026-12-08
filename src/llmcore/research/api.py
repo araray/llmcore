@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -36,6 +37,7 @@ from .evidence import (
 )
 from .fetch import FetchBroker
 from .ledger import (
+    JobProgress,
     JobStateError,
     JobStatus,
     LeaseLostError,
@@ -320,8 +322,24 @@ class ResearchClient:
         *,
         task_limit: int | None = None,
         search_result_limit: int | None = None,
+        request_id: str | None = None,
     ) -> str:
         """Create a durable job. Search tasks can admit validated source URLs."""
+        submission = None
+        if request_id is not None:
+            if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", request_id):
+                raise ValueError("Use a research request id of 1 to 128 letters, digits, dots, underscores or hyphens")
+            intent = json.dumps(
+                [1, [[task.kind, task.input] for task in tasks], task_limit, search_result_limit],
+                separators=(",", ":"), allow_nan=False,
+            )
+            submission = (
+                hashlib.sha256(request_id.encode()).hexdigest(),
+                hashlib.sha256(intent.encode()).hexdigest(),
+            )
+            existing = self.ledger.submitted_job(*submission)
+            if existing is not None:
+                return existing
         limit = self._task_limit if task_limit is None else task_limit
         if type(limit) is not int or not 0 < limit <= self._task_limit:
             raise ValueError("Task limit must be within the configured limit")
@@ -354,7 +372,12 @@ class ResearchClient:
             policy=self.fetch_policy,
             search=search,
             task_limit=limit,
+            submission=submission,
         )
+
+    async def job_progress(self, job_id: str) -> JobProgress:
+        """Inspect a saved job without claiming tasks or disclosing its inputs."""
+        return await asyncio.to_thread(self.ledger.progress, job_id)
 
     async def search(self, query: str, *, result_limit: int | None = None) -> dict:
         """Run one search and retain its disclosure, usage and unverified leads."""
@@ -725,6 +748,16 @@ class ResearchClient:
             return await asyncio.to_thread(self.ledger.status, job_id)
         finally:
             del self._active[job_id]
+
+    async def pause(self, job_id: str) -> None:
+        await asyncio.to_thread(self.ledger.pause, job_id)
+
+    async def resume(self, job_id: str) -> JobProgress:
+        """Unpause a job and run available work, or reopen its terminal status."""
+        await asyncio.to_thread(self.ledger.resume, job_id, allow_terminal=True)
+        if job_id not in self._active:
+            await self.run(job_id)
+        return await self.job_progress(job_id)
 
     async def cancel(self, job_id: str) -> None:
         await asyncio.to_thread(self.ledger.cancel, job_id)
