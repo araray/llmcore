@@ -491,7 +491,10 @@ async def test_failover_between_instances_with_the_same_adapter_and_model(fake_l
     assert returned.prompt_tokens is None and usage.tokens_in > 0
 
 
-async def test_attempt_sinks_are_call_local_and_fail_without_changing_provider_input(fake_llm, monkeypatch):
+@pytest.mark.parametrize(("reasoning", "observed_count"), [(3, 3), (0, 0), (None, None), (8, None), (True, None)])
+async def test_attempt_sinks_are_call_local_and_fail_without_changing_provider_input(
+    fake_llm, monkeypatch, reasoning, observed_count,
+):
     llm, fake = fake_llm
     replies = []
     ready = asyncio.Event()
@@ -504,7 +507,8 @@ async def test_attempt_sinks_are_call_local_and_fail_without_changing_provider_i
         await ready.wait()
         return {"content": _FAKE_REPLY, "model": "revision-2",
                 "usage": {"prompt_tokens": 90, "completion_tokens": 7,
-                          "prompt_tokens_details": {"cached_tokens": 64}},
+                          "prompt_tokens_details": {"cached_tokens": 64},
+                          "completion_tokens_details": {"reasoning_tokens": reasoning}},
                 "secret_body": "full response contents"}
 
     def record_first(observation):
@@ -530,6 +534,8 @@ async def test_attempt_sinks_are_call_local_and_fail_without_changing_provider_i
     assert second[-1].sequence == 3 and second[-1].dropped_before == 0
     assert second[-1].reported_model == "revision-2"
     assert (second[-1].prompt_tokens, second[-1].completion_tokens, second[-1].cached_prompt_tokens) == (90, 7, 64)
+    assert first[-1].reasoning_tokens == second[-1].reasoning_tokens == observed_count
+    assert second[0].reasoning_tokens is None
     assert "secret" not in repr(second) and "Never record" not in repr(first)
     with pytest.raises(dataclasses.FrozenInstanceError):
         first[-1].outcome = "failed"

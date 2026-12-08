@@ -79,6 +79,7 @@ class AttemptObservation:
     context_packing: ContextPacking | None = None
     native_input: PreparedNativeInput | None = None
     transport_failure: TransportFailure | None = None
+    reasoning_tokens: int | None = None
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
@@ -211,6 +212,7 @@ class ResolvedObservation:
         self.denied = False
         self.reported_model = None
         self.prompt_tokens = self.completion_tokens = self.cached_prompt_tokens = None
+        self.reasoning_tokens = None
         self.http_capture: HttpCapture | None = None
         self._stream_observer = getattr(request.context_policy, "stream_activity_observer", None) if streaming else None
         if self._stream_observer is not None:
@@ -287,9 +289,17 @@ class ResolvedObservation:
                 cached = details.get("cached_tokens") if isinstance(details, dict) else None
                 if cached is None:
                     cached = usage.get("prompt_cache_hit_tokens", usage.get("cache_read_input_tokens"))
+                output = _count(usage.get("completion_tokens", usage.get("output_tokens")))
+                output_details = usage.get("completion_tokens_details")
+                if output is not None:
+                    if output != self.completion_tokens:
+                        self.reasoning_tokens = None
+                    if isinstance(output_details, dict) and output_details.get("reasoning_tokens") is not None:
+                        reasoning = _count(output_details["reasoning_tokens"])
+                        self.reasoning_tokens = reasoning if reasoning is not None and reasoning <= output else None
+                    self.completion_tokens = output
                 for name, value in (
                     ("prompt_tokens", usage.get("prompt_tokens", usage.get("input_tokens"))),
-                    ("completion_tokens", usage.get("completion_tokens", usage.get("output_tokens"))),
                     ("cached_prompt_tokens", cached),
                 ):
                     if (count := _count(value)) is not None:
@@ -301,6 +311,7 @@ class ResolvedObservation:
         return {
             "reported_model": self.reported_model, "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens, "cached_prompt_tokens": self.cached_prompt_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
         }
 
     def finish(self, outcome: Outcome, error: BaseException | None = None):
