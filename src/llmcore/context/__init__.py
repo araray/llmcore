@@ -67,6 +67,7 @@ from .recovery import (
     ContextRetryRefused,
     ImageLimitRejection,
     ImageRequestLimits,
+    LocalInputLimitRejection,
 )
 from .synthesis import (
     ContextChunk,
@@ -100,6 +101,7 @@ __all__ = [
     "HistoryHandoff",
     "ImageLimitRejection",
     "ImageRequestLimits",
+    "LocalInputLimitRejection",
     "ObjectiveAwareLLMSummarizer",
     "PriorityWeights",
     "ScoredChunk",

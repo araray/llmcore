@@ -94,20 +94,38 @@ class ImageLimitRejection(ChatInputRejection):
             raise ValueError("Invalid native image limit receipt")
 
 
+@dataclass(frozen=True, slots=True)
+class LocalInputLimitRejection(ChatInputRejection):
+    """The serialized input exceeded its estimated budget before transport."""
+
+    input_limit: int
+
+    def __post_init__(self) -> None:
+        ChatInputRejection.__post_init__(self)
+        if (
+            type(self.input_limit) is not int
+            or not 0 <= self.input_limit <= max(0, self.context_window - self.reserved_tokens)
+            or self.input_tokens <= self.input_limit
+        ):
+            raise ValueError("Invalid local input limit receipt")
+
+
 class ContextRequestRejected(ContextLengthError):
     """A definitive refusal at the native boundary or by the provider."""
 
     def __init__(self, receipt: ChatInputRejection):
         self.receipt = receipt
         image_limit = isinstance(receipt, ImageLimitRejection)
-        self.request_not_sent = image_limit
-        self.status_code = None if image_limit else 400
+        input_limit = isinstance(receipt, LocalInputLimitRejection)
+        self.request_not_sent = image_limit or input_limit
+        self.status_code = None if self.request_not_sent else 400
+        reason = "The provider refused the chat input on context length."
+        if image_limit:
+            reason = "The native chat input exceeded its configured image limits."
+        elif input_limit:
+            reason = "The estimated native chat input exceeded its configured token limit."
         super().__init__(
-            receipt.model,
-            receipt.context_window,
-            receipt.input_tokens,
-            "The native chat input exceeded its configured image limits."
-            if image_limit else "The provider refused the chat input on context length.",
+            receipt.model, receipt.context_window, receipt.input_tokens, reason,
         )
 
 
@@ -132,6 +150,7 @@ class ContextRecovery:
     retry_after: ChatInputRejection | None = None
     target: str | None = None
     image_limits: ImageRequestLimits | None = None
+    max_input_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if self.retry_after is not None and not isinstance(self.retry_after, ChatInputRejection):
@@ -142,6 +161,14 @@ class ContextRecovery:
             raise ValueError("A context recovery route needs an exact configured target")
         if self.image_limits is not None and not isinstance(self.image_limits, ImageRequestLimits):
             raise ValueError("Image recovery requires configured native image limits")
+        if self.max_input_tokens is not None and (
+            type(self.max_input_tokens) is not int or self.max_input_tokens <= 0
+        ):
+            raise ValueError("A native input limit must be a positive estimated token count")
+        if isinstance(self.retry_after, LocalInputLimitRejection) and (
+            self.max_input_tokens is None or self.target is not None
+        ):
+            raise ValueError("A local input retry needs a configured limit on the same route")
         if isinstance(self.retry_after, ImageLimitRejection) and (
             self.target is not None or self.image_limits != self.retry_after.limits
         ):
@@ -235,6 +262,12 @@ class ContextRecoveryDispatch:
                 or evidence.input_bytes >= prior.input_bytes
             ):
                 raise ContextRetryRefused("The prepared native context did not shrink")
+        if self.policy.max_input_tokens is not None:
+            limit = min(self.policy.max_input_tokens, max(0, self.context_window - self.reserved_tokens))
+            if isinstance(prior, LocalInputLimitRejection) and prior.input_limit != limit:
+                raise ContextRetryRefused("The estimated native input limit changed")
+            if evidence.input_tokens > limit:
+                raise ContextRequestRejected(LocalInputLimitRejection(*measurement, input_limit=limit))
         return evidence
 
     async def send(

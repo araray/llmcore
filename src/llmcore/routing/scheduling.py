@@ -89,7 +89,8 @@ async def call_provider(
                 media,
                 tuple(message.id for message in kwargs["context"]) if context_recovery.image_limits else (),
             )
-        elif context_recovery.retry_after or context_recovery.target or context_recovery.image_limits:
+        elif (context_recovery.retry_after or context_recovery.target or context_recovery.image_limits
+              or context_recovery.max_input_tokens is not None):
             raise ContextRetryRefused("The rejected route can no longer supply native retry evidence")
     if schedule is None and observations is None:
         if before_dispatch is not None:

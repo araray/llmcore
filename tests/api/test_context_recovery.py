@@ -2130,3 +2130,43 @@ async def test_saved_guarded_completion_preserves_its_destination_revision(nativ
     saved = await llm.get_saved_chat_completion(pin, key)
     assert saved.usage == usage and usage.destination_revision == revision
     assert len(sent) == 1
+
+
+async def test_guarded_input_limit_refuses_before_transport_and_spend(native, priced_guard):
+    from llmcore.context.recovery import LocalInputLimitRejection
+
+    llm, sent, _ = native
+    target = "deepseek:deepseek-fixture#deepseek"
+    pin = await llm.get_session_input_pin("local-input-limit")
+    args = {
+        "target": target,
+        "stream": True,
+        "spend_guard": priced_guard,
+        "session_id": pin.session_id,
+        "session_input_pin": pin,
+        "completion_key": "6" * 32,
+        "expected_destinations": {target: llm.preview_chat_destination(target).revision},
+    }
+    with pytest.raises(ContextRequestRejected) as refused:
+        await llm.chat_with_usage(
+            "Long evidence. " * 40, context_recovery=ContextRecovery(max_input_tokens=100), **args,
+        )
+    proof = refused.value.receipt
+    assert isinstance(proof, LocalInputLimitRejection) and refused.value.request_not_sent
+    assert refused.value.status_code is None and proof.input_tokens > proof.input_limit == 100
+    assert not sent and await llm.get_saved_chat_completion(pin, args["completion_key"]) is None
+    priced_guard.admit.assert_not_awaited()
+
+    retry = ContextRecovery(retry_after=proof, max_input_tokens=100)
+    with pytest.raises(ContextRequestRejected) as still_too_large:
+        await llm.chat_with_usage("Shorter evidence. " * 30, context_recovery=retry, **args)
+    assert still_too_large.value.request_not_sent and still_too_large.value.receipt.input_bytes < proof.input_bytes
+    assert not sent
+    priced_guard.admit.assert_not_awaited()
+    with pytest.raises(ContextRetryRefused, match="input limit changed"):
+        await llm.chat_with_usage(
+            "Complete.", context_recovery=ContextRecovery(retry_after=proof, max_input_tokens=110), **args,
+        )
+    priced_guard.admit.assert_not_awaited()
+    await llm.chat_with_usage("Complete.", context_recovery=retry, **args)
+    assert len(sent) == priced_guard.admit.await_count == 1

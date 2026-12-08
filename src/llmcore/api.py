@@ -2347,12 +2347,12 @@ class LLMCore:
         context_details.reserved_response_tokens = budget.reserved_output_tokens
         context_details.safety_margin_tokens = budget.safety_margin_tokens
         context_details.available_context_tokens = budget.prompt_tokens_available
-        if bound_recovery:
+        if bound_recovery or (context_recovery is not None and context_recovery.max_input_tokens is not None):
             required = [m for m in chat_session.messages if m.role == Role.SYSTEM]
             required.extend(m for m in extra_messages or () if m.role in (Role.USER, Role.TOOL))
             query_text = prepend_request_guidance(message, request_guidance)
             verify_recovery_input(context_payload, current_query.id, query_text, required)
-            if context_details.final_token_count > budget.prompt_tokens_available:
+            if bound_recovery and context_details.final_token_count > budget.prompt_tokens_available:
                 raise ContextRetryRefused("The prepared input exceeds the authorized route's budget")
 
         # F9 dependency: provider-native web-search routing. Additive and
