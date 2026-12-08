@@ -101,6 +101,7 @@ class BaseProvider(abc.ABC):
     # Technical card fallback for adapters that retain an instance-specific routing identity.
     shared_chat_model_card_namespace: ClassVar[str | None] = None
     _model_card_lookup: ModelCardLookup | None = None
+    _chat_response_schema_default: ClassVar[bool] = False
     # Opt in when text streams expose a provider terminal choice, even on empty replies.
     supports_stream_completion_receipts: ClassVar[bool] = False
     # Default denomination of the adapter's documented usage.cost field.
@@ -130,6 +131,15 @@ class BaseProvider(abc.ABC):
         from ..model_cards.registry import get_model_card_registry
 
         return find_chat_model_card(self, model, get_model_card_registry().get)
+
+    def supports_chat_response_schema(self, model: str) -> bool:
+        """Declare native JSON Schema decoding for the configured chat route."""
+        if "response_format" not in self.get_supported_parameters(model):
+            return False
+        card = self._chat_model_card(model)
+        if card is not None and "structured_output" in card.capabilities.model_fields_set:
+            return card.capabilities.structured_output
+        return self._chat_response_schema_default
 
     @abc.abstractmethod
     def get_name(self) -> str:

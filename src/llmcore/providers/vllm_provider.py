@@ -254,6 +254,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
     _whisper_timestamps_by_default = False
     shared_chat_model_card_namespace = "vllm"
+    _chat_response_schema_default = True
 
     #: Per-model cache of ``max_model_len`` discovered from
     #: ``/v1/models``. Populated on :meth:`get_models_details` call;

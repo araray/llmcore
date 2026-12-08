@@ -157,6 +157,33 @@ def minimal_config() -> dict[str, Any]:
     return {"base_url": VLLM_BASE_URL}
 
 
+def test_chat_response_schema_capability_distinguishes_json_only_and_instance_overrides(provider_no_init):
+    from types import SimpleNamespace
+
+    from llmcore.model_cards.schema import ModelCapabilities
+    from llmcore.providers.deepseek_provider import DeepSeekProvider
+
+    def card(**capabilities):
+        return SimpleNamespace(capabilities=ModelCapabilities(**capabilities))
+
+    deployment = provider_no_init
+    deployment._provider_instance_name = "private-ready"
+    cards = {("vllm", "custom-model"): card(vision=True)}
+    deployment._model_card_lookup = lambda provider, model: cards.get((provider, model))
+    assert deployment.supports_chat_response_schema("custom-model") is True
+    cards[("private-ready", "custom-model")] = card(structured_output=False)
+    assert deployment.supports_chat_response_schema("custom-model") is False
+
+    json_only = DeepSeekProvider.__new__(DeepSeekProvider)
+    json_only._provider_instance_name = "json-only"
+    json_only._model_card_lookup = deployment._model_card_lookup
+    cards[("json-only", "custom-model")] = card(json_mode=True)
+    assert "response_format" in json_only.get_supported_parameters("custom-model")
+    assert json_only.supports_chat_response_schema("custom-model") is False
+    cards[("json-only", "custom-model")] = card(structured_output=True)
+    assert json_only.supports_chat_response_schema("custom-model") is True
+
+
 @pytest.fixture
 def full_config() -> dict[str, Any]:
     """A config exercising every honoured field."""
