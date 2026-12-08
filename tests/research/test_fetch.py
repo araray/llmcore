@@ -61,6 +61,70 @@ class FixtureTransport:
         return response
 
 
+@pytest.mark.asyncio
+async def test_revalidation_scopes_validator_to_the_archived_final_url(tmp_path):
+    start, target, moved = (_SITE + path for path in ("/guide", "/current", "/moved"))
+    transport = FixtureTransport({
+        _SITE + "/robots.txt": TransportResponse(404, ()),
+        start: TransportResponse(302, (("Location", target),)),
+        target: TransportResponse(200, (("ETag", '"edition-1"'),), b"old"),
+        moved: TransportResponse(304, ()),
+    })
+    store = SnapshotStore(tmp_path)
+    broker = FetchBroker(FetchPolicy(min_origin_interval_s=0), transport=transport, store=store)
+    original = await broker.fetch(FetchRequest(start))
+    transport.exchanges[target] = TransportResponse(304, (("ETag", '"edition-1"'),))
+    checked = await broker.revalidate(original.snapshot.snapshot_id)
+    assert checked.outcome == "not_modified" and checked.new_snapshot_id is None
+    assert [r.validator for r in transport.requests] == [None, None, None, None, ("If-None-Match", '"edition-1"')]
+    assert await SnapshotStore(tmp_path).latest_revalidation(checked.snapshot_id) == checked
+    assert await store.get(checked.snapshot_id) == original
+
+    transport.exchanges[start] = TransportResponse(302, (("Location", moved),))
+    with pytest.raises(RetrievalError, match="invalid conditional"):
+        await broker.revalidate(checked.snapshot_id)
+    assert all(r.validator is None for r in transport.requests[-2:])
+    assert await store.latest_revalidation(checked.snapshot_id) == checked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_status", [404, 410])
+async def test_revalidation_retains_changed_and_gone_evidence(tmp_path, last_status):
+    target = _SITE + "/guide"
+    transport = FixtureTransport({
+        _SITE + "/robots.txt": TransportResponse(404, ()),
+        target: TransportResponse(200, (("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT"),), b"old"),
+    })
+    store = SnapshotStore(tmp_path)
+    broker = FetchBroker(FetchPolicy(min_origin_interval_s=0), transport=transport, store=store)
+    original = await broker.fetch(FetchRequest(target))
+    snapshot_id = original.snapshot.snapshot_id
+    transport.exchanges[target] = TransportResponse(200, (), b"new")
+    changed = await broker.revalidate(snapshot_id)
+    assert changed.outcome == "changed" and changed.new_snapshot_id != snapshot_id
+    assert transport.requests[-1].validator == ("If-Modified-Since", "Wed, 01 Jan 2025 00:00:00 GMT")
+    assert (await store.get(changed.new_snapshot_id)).body == b"new"
+    transport.exchanges[target] = TransportResponse(last_status, ())
+    gone = await broker.revalidate(snapshot_id)
+    assert (gone.outcome, gone.http_status, gone.new_snapshot_id) == ("gone", last_status, None)
+    assert await SnapshotStore(tmp_path).latest_revalidation(snapshot_id) == gone
+    assert await store.get(snapshot_id) == original
+
+
+@pytest.mark.asyncio
+async def test_truncated_source_cannot_use_its_old_validator(tmp_path):
+    target = _SITE + "/guide"
+    transport = FixtureTransport({
+        _SITE + "/robots.txt": TransportResponse(404, ()),
+        target: TransportResponse(200, (("ETag", '"edition-1"'),), b"truncated", True),
+    })
+    broker = FetchBroker(FetchPolicy(min_origin_interval_s=0), transport=transport, store=SnapshotStore(tmp_path))
+    original = await broker.fetch(FetchRequest(target))
+    checked = await broker.revalidate(original.snapshot.snapshot_id)
+    assert checked.outcome == "incomplete"
+    assert all(r.validator is None for r in transport.requests)
+
+
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     def reject(*args, **kwargs):

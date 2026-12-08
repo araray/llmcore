@@ -46,9 +46,9 @@ from .ledger import (
     TaskSpec,
 )
 from .policy import FetchPolicy, public_url
-from .store import SnapshotStore
+from .store import SnapshotStore, StoredSnapshot
 from .transport import Transport
-from .types import FetchRequest, PassageAnchor, Snapshot
+from .types import FetchRequest, PassageAnchor, Snapshot, SourceRevalidation
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +56,12 @@ class SourceEvidence:
     snapshot: Snapshot
     extraction: ExtractedPage | None
     extraction_issue: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RevalidatedSource:
+    receipt: SourceRevalidation
+    current: SourceEvidence | None
 
 
 def _intersection(bound: FetchPolicy, current: FetchPolicy) -> FetchPolicy:
@@ -284,6 +290,18 @@ class ResearchClient:
         async with self._running_requests:
             return await self._collect(self._broker, request)
 
+    async def revalidate_source(self, snapshot_id: str) -> RevalidatedSource:
+        """Check a retained source without changing the original citation coordinates."""
+        async with self._running_requests:
+            receipt = await self._broker.revalidate(snapshot_id)
+            current = None
+            if receipt.new_snapshot_id:
+                record = await self.store.get(receipt.new_snapshot_id)
+                if record is None:
+                    raise ResearchIntegrityError("The revalidated source is missing its new snapshot")
+                current = await self._extract(record)
+            return RevalidatedSource(receipt, current)
+
     async def _collect(
         self,
         broker: FetchBroker,
@@ -291,7 +309,9 @@ class ResearchClient:
         *,
         effect_id: str | None = None,
     ) -> SourceEvidence:
-        record = await broker.fetch(request, effect_id=effect_id)
+        return await self._extract(await broker.fetch(request, effect_id=effect_id))
+
+    async def _extract(self, record: StoredSnapshot) -> SourceEvidence:
         try:
             page = await asyncio.to_thread(extract_document, record.snapshot, record.body)
         except UnsupportedContentError as error:
@@ -411,12 +431,15 @@ class ResearchClient:
                 if record is None:
                     raise ResearchIntegrityError("Report source is missing its snapshot")
                 snapshot = record.snapshot
+                verified = await self.store.latest_revalidation(snapshot.snapshot_id)
                 sources.append(
                     {
                         **outcome,
                         "fetched_at": snapshot.fetched_at.isoformat(),
                         "body_sha256": snapshot.body_sha256,
                         "tier": snapshot.tier,
+                        **({"revalidation": asdict(verified) | {"checked_at": verified.checked_at.isoformat()}}
+                           if verified is not None else {}),
                     }
                 )
             elif event.kind == "search.result" and payload["status"] == "succeeded":

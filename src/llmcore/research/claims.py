@@ -175,6 +175,7 @@ class _Checker:
     now: datetime | None
     max_age: timedelta | None
     _snapshots: dict[str, StoredSnapshot | IssueCode] = field(default_factory=dict)
+    _freshness: dict[str, IssueCode | None] = field(default_factory=dict)
 
     async def snapshot(self, snapshot_id: object) -> StoredSnapshot | IssueCode:
         if not isinstance(snapshot_id, str) or snapshot_id not in self.admitted:
@@ -229,10 +230,26 @@ class _Checker:
             return IssueCode.ANCHOR_MISMATCH, None
         return None, record.snapshot
 
-    def freshness(self, snapshot: Snapshot) -> IssueCode | None:
+    async def freshness(self, snapshot: Snapshot) -> IssueCode | None:
+        if snapshot.snapshot_id not in self._freshness:
+            self._freshness[snapshot.snapshot_id] = await self._check_freshness(snapshot)
+        return self._freshness[snapshot.snapshot_id]
+
+    async def _check_freshness(self, snapshot: Snapshot) -> IssueCode | None:
+        try:
+            verified = await self.store.latest_revalidation(snapshot.snapshot_id)
+        except ResearchIntegrityError:
+            return IssueCode.INTEGRITY
+        fetched_at = snapshot.fetched_at
+        if verified is not None:
+            if self.now is not None and verified.checked_at > self.now:
+                return IssueCode.FETCHED_IN_FUTURE
+            if verified.outcome not in {"not_modified", "same_representation"}:
+                return IssueCode.STALE_SOURCE
+            fetched_at = max(fetched_at, verified.checked_at)
         if self.max_age is None or self.now is None:
             return None
-        age = self.now - snapshot.fetched_at
+        age = self.now - fetched_at
         if age < timedelta(0):
             return IssueCode.FETCHED_IN_FUTURE
         return IssueCode.STALE_SOURCE if age > self.max_age else None
@@ -286,7 +303,7 @@ async def check_claim(
         record = await checker.snapshot(source_id)
         if isinstance(record, IssueCode):
             issues.append(ClaimIssue(record, "examined", source_id))
-        elif stale := checker.freshness(record.snapshot):
+        elif stale := await checker.freshness(record.snapshot):
             issues.append(ClaimIssue(stale, "examined", source_id))
 
     if draft.evidence:
@@ -300,7 +317,7 @@ async def check_claim(
             assert snapshot is not None
             if bound is not None and snapshot.snapshot_id not in bound:
                 issues.append(ClaimIssue(IssueCode.ENTITY_UNBOUND, "evidence", sid))
-            stale = checker.freshness(snapshot)
+            stale = await checker.freshness(snapshot)
             if stale is not None:
                 issues.append(ClaimIssue(stale, "evidence", sid))
             if len(anchor.exact) > max_quote_chars:

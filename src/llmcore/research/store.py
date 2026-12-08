@@ -8,12 +8,12 @@ import sqlite3
 import threading
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .errors import ResearchIntegrityError
 from .evidence import ExtractedPage, verify_extraction
-from .types import Extraction, Snapshot
+from .types import Extraction, Snapshot, SourceRevalidation
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS research_body (
@@ -36,6 +36,14 @@ CREATE TABLE IF NOT EXISTS research_extraction (
     text TEXT NOT NULL,
     limitations TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS research_source_revalidation (
+    id TEXT PRIMARY KEY,
+    snapshot_id TEXT NOT NULL REFERENCES research_snapshot(id),
+    checked_at TEXT NOT NULL,
+    metadata TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS research_source_revalidation_time
+    ON research_source_revalidation(snapshot_id, checked_at DESC);
 """
 
 
@@ -54,6 +62,13 @@ def _metadata(snapshot: Snapshot) -> str:
 
 def identify_snapshot(snapshot: Snapshot) -> Snapshot:
     return replace(snapshot, snapshot_id=hashlib.sha256(_metadata(snapshot).encode()).hexdigest())
+
+
+def _revalidation_metadata(record: SourceRevalidation) -> str:
+    payload = asdict(record)
+    del payload["revalidation_id"]
+    payload["checked_at"] = record.checked_at.isoformat()
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
 def _verify(record: StoredSnapshot) -> None:
@@ -138,6 +153,52 @@ class SnapshotStore:
 
     async def get(self, snapshot_id: str) -> StoredSnapshot | None:
         return await asyncio.to_thread(self._get, snapshot_id)
+
+    async def put_revalidation(self, record: SourceRevalidation) -> SourceRevalidation:
+        return await asyncio.to_thread(self._put_revalidation, record)
+
+    def _put_revalidation(self, record: SourceRevalidation) -> SourceRevalidation:
+        if record.checked_at.utcoffset() is None:
+            raise ValueError("Source revalidation requires a timezone-aware observation")
+        record = replace(record, checked_at=record.checked_at.astimezone(UTC))
+        metadata = _revalidation_metadata(record)
+        record = replace(record, revalidation_id=hashlib.sha256(metadata.encode()).hexdigest())
+        with closing(self._connect()) as connection, connection:
+            if record.new_snapshot_id and not connection.execute(
+                "SELECT 1 FROM research_snapshot WHERE id = ?", (record.new_snapshot_id,),
+            ).fetchone():
+                raise ResearchIntegrityError("Revalidated source is missing its new snapshot")
+            connection.execute(
+                "INSERT INTO research_source_revalidation VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                (record.revalidation_id, record.snapshot_id, record.checked_at.isoformat(), metadata),
+            )
+        return record
+
+    async def latest_revalidation(self, snapshot_id: str) -> SourceRevalidation | None:
+        return await asyncio.to_thread(self._latest_revalidation, snapshot_id)
+
+    def _latest_revalidation(self, snapshot_id: str) -> SourceRevalidation | None:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """SELECT id, checked_at, metadata FROM research_source_revalidation
+                   WHERE snapshot_id = ? ORDER BY checked_at DESC, rowid DESC LIMIT 1""",
+                (snapshot_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        ident, checked_at, metadata = row
+        try:
+            data = json.loads(metadata)
+            record = SourceRevalidation(
+                **{**data, "revalidation_id": ident, "checked_at": datetime.fromisoformat(data["checked_at"]),
+                   "redirect_chain": tuple(data["redirect_chain"])},
+            )
+            if (checked_at != record.checked_at.isoformat() or record.snapshot_id != snapshot_id
+                    or metadata != _revalidation_metadata(record) or ident != hashlib.sha256(metadata.encode()).hexdigest()):
+                raise ValueError("Source revalidation metadata changed")
+        except (ValueError, AttributeError, TypeError, KeyError):
+            raise ResearchIntegrityError("Source revalidation differs from its content address") from None
+        return record
 
     async def get_fetch_effect(self, effect_id: str) -> StoredSnapshot | None:
         return await asyncio.to_thread(self._get_fetch_effect, effect_id)

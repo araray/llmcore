@@ -34,6 +34,19 @@ class Snapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceRevalidation:
+    revalidation_id: str
+    snapshot_id: str
+    checked_at: datetime
+    outcome: Literal["not_modified", "same_representation", "changed", "gone", "incomplete"]
+    http_status: int
+    final_url: str
+    redirect_chain: tuple[str, ...]
+    validator: Literal["If-None-Match", "If-Modified-Since"] | None
+    new_snapshot_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class Extraction:
     extraction_id: str
     snapshot_id: str

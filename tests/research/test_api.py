@@ -266,6 +266,36 @@ async def test_draft_reports_revalidate_evidence_from_this_job(tmp_path):
     assert downgraded["evidence"] == []
 
 
+async def test_source_change_downgrades_live_report_but_preserves_archived_quote(tmp_path):
+    class Changed(ResearchSite):
+        async def request(self, request):
+            if request.url.path == "/robots.txt":
+                return TransportResponse(404, ())
+            return TransportResponse(200, (("Content-Type", "text/markdown"),), BODY.replace(b"four.", b"five."))
+
+    client = ResearchClient.from_config(tmp_path, _config(), transport=ResearchSite())
+    job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+    assert await client.run(job) == "completed"
+    [source] = (await client.report(job))["sources"]
+    ids = source["snapshot_id"], source["extraction_id"]
+    [finding] = await client.find_in_snapshot(*ids, "The default concurrency is four.")
+    [name] = await client.find_in_snapshot(*ids, "Research fixture")
+    draft = ClaimDraft("research-fixture", "concurrency", "Defaults to four", (finding,))
+    _, verdict = await client.propose_claim(job, draft, EntityBinding(draft.entity_id, (name,)))
+    assert verdict.verified
+
+    reopened = ResearchClient.from_config(tmp_path, _config(), transport=Changed())
+    checked = await reopened.revalidate_source(ids[0])
+    assert checked.receipt.outcome == "changed"
+    assert checked.current is not None and "five." in checked.current.extraction.text
+    assert await reopened.verify_citation(finding)
+    report = await client.report(job)
+    [reported] = report["sources"]
+    assert reported["snapshot_id"] == ids[0] and reported["revalidation"]["outcome"] == "changed"
+    [claim] = report["claims"]
+    assert claim["status"] == "unverified" and not claim["evidence"]
+
+
 @pytest.mark.parametrize("external", [False, True])
 async def test_cancel_aborts_inflight_fetch_and_prevents_the_next_one(tmp_path, external):
     class SlowSite(ResearchSite):

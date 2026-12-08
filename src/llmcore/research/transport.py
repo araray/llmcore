@@ -20,6 +20,7 @@ class TransportRequest:
     url: URL
     addresses: tuple[str, ...]
     max_bytes: int
+    validator: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +110,8 @@ class AiohttpTransport:
                 max_field_size=policy.max_header_bytes,
                 headers={"User-Agent": policy.user_agent, "Accept-Encoding": "identity"},
             ) as session:
-                async with session.get(request.url, allow_redirects=False) as response:
+                headers = dict((request.validator,)) if request.validator is not None else None
+                async with session.get(request.url, allow_redirects=False, headers=headers) as response:
                     header_bytes = sum(len(k) + len(v) + 4 for k, v in response.raw_headers)
                     if header_bytes > policy.max_header_bytes:
                         raise RetrievalError("Response headers exceed the configured limit")

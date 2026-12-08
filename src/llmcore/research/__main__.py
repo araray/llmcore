@@ -51,6 +51,8 @@ def _parser() -> argparse.ArgumentParser:
     quote.add_argument("snapshot")
     quote.add_argument("extraction")
     quote.add_argument("text")
+    revalidate = commands.add_parser("revalidate", help="Check whether an archived host-direct source has changed")
+    revalidate.add_argument("snapshot")
     claim = commands.add_parser("claim", help="Check a JSON claim draft against collected sources")
     claim.add_argument("job")
     claim.add_argument("draft", type=Path)
@@ -76,6 +78,13 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
     if command == "quote":
         anchors = await client.find_verified_citations(args.snapshot, args.extraction, args.text)
         return [asdict(anchor) for anchor in anchors], 0
+    if command == "revalidate":
+        checked = await client.revalidate_source(args.snapshot)
+        page = checked.current.extraction if checked.current is not None else None
+        return {
+            **asdict(checked.receipt), "checked_at": checked.receipt.checked_at.isoformat(),
+            **({"extraction_id": page.extraction.extraction_id} if page is not None else {}),
+        }, 0
     ledger = client.ledger
     if command == "start":
         job_id = client.create_job(
