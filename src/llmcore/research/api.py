@@ -717,7 +717,7 @@ class ResearchClient:
             raise JobStateError("The requested extraction was not found")
         return page
 
-    async def run(self, job_id: str) -> JobStatus:
+    async def run(self, job_id: str, *, resume_paused: bool = False) -> JobStatus:
         """Run available tasks, including deduplicated sources discovered by search."""
         if job_id in self._active:
             raise JobStateError("This research job already has active workers")
@@ -725,7 +725,7 @@ class ResearchClient:
         self._active[job_id] = workers
         try:
             status = await asyncio.to_thread(self.ledger.status, job_id)
-            if status != "running":
+            if status != "running" and not (resume_paused and status == "paused"):
                 return status
             bound = await asyncio.to_thread(self.ledger.policy, job_id)
             policy = _intersection(bound, self.fetch_policy)
@@ -733,6 +733,8 @@ class ResearchClient:
             if binding is not None:
                 self._search_provider(binding)
             broker = self._broker if policy == self.fetch_policy else self._make_broker(policy)
+            if resume_paused:
+                await asyncio.to_thread(self.ledger.resume, job_id, allow_terminal=True)
             while await asyncio.to_thread(self.ledger.status, job_id) == "running":
                 workers.clear()
                 runnable = await asyncio.to_thread(self.ledger.runnable_count, job_id)
@@ -754,9 +756,8 @@ class ResearchClient:
 
     async def resume(self, job_id: str) -> JobProgress:
         """Unpause a job and run available work, or reopen its terminal status."""
-        await asyncio.to_thread(self.ledger.resume, job_id, allow_terminal=True)
         if job_id not in self._active:
-            await self.run(job_id)
+            await self.run(job_id, resume_paused=True)
         return await self.job_progress(job_id)
 
     async def cancel(self, job_id: str) -> None:

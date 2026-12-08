@@ -80,9 +80,11 @@ async def test_keyed_job_creation_reopens_the_same_admission_after_policy_change
             assert db.execute("SELECT count(*) FROM job").fetchone()[0] == 1
             assert key not in repr(db.execute("SELECT * FROM job_submission").fetchone())
         assert (await narrowed.job_progress(job_id)).task_counts["pending"] == 2
+        await left.pause(job_id)
         with pytest.raises(SearchRouteNotPermitted):
             await narrowed.resume(job_id)
-        assert [event.kind for event in left.ledger.events(job_id)] == ["job.created", "policy.bound"]
+        assert (await narrowed.job_progress(job_id)).job_status == "paused"
+        assert [event.kind for event in left.ledger.events(job_id)] == ["job.created", "policy.bound", "job.paused"]
         assert transport.requests == []
     finally:
         await asyncio.gather(left.aclose(), right.aclose(), narrowed.aclose())

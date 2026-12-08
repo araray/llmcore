@@ -141,8 +141,9 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
         if command == "pause":
             ledger.pause(job_id)
         if command == "resume":
-            ledger.resume(job_id)
-        status = await client.run(job_id) if command in {"run", "resume"} else ledger.status(job_id)
+            status = (await client.resume(job_id)).job_status
+        else:
+            status = await client.run(job_id) if command == "run" else ledger.status(job_id)
     return {"job_id": job_id, "status": status}, int(status == "failed")
 
 
