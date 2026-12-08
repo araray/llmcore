@@ -150,6 +150,18 @@ class SpendGuard(Protocol):
     ) -> None: ...
 
 
+@dataclass(frozen=True)
+class VerifiedTextReply:
+    """Visible text and provider usage from one terminal, destination-bound stream."""
+
+    text: str
+    finish_reason: str
+    model: str
+    destination_revision: str
+    prompt_tokens: int
+    completion_tokens: int
+
+
 def reported_token_counts(response: dict[str, Any]) -> dict[str, int] | None:
     """Return complete provider counts that agree with any supplied total."""
     counts = response.get("usage")
@@ -251,6 +263,24 @@ class GuardedAttempt:
         except Exception as exc:
             raise SpendUnconfirmed("Dispatched attempt could not be settled") from exc
 
+    def _text_reply_limit(self, body: dict) -> int:
+        limit = getattr(self.guard, "verified_text_reply_limit", 0)
+        if (type(limit) is int and limit > 0 and self.expected_destination_revision and not body.get("tools")
+                and callable(getattr(self.guard, "stage_verified_text_reply", None))):
+            return limit
+        return 0
+
+    async def _stage_text_reply(self, attempt, text, reason, usage):
+        if (reason not in ("stop", "length") or usage is None
+                or usage["prompt_tokens"] > self.quote.input_limit or usage["completion_tokens"] > self.quote.output_limit):
+            return
+        try:
+            await self.guard.stage_verified_text_reply(attempt, VerifiedTextReply(
+                text, reason, self.quote.model, self.expected_destination_revision, **usage,
+            ))
+        except Exception as exc:
+            raise SpendUnconfirmed("Dispatched text reply could not be saved for settlement") from exc
+
     def _confirm_pool_usage(self, usage: dict[str, int] | None) -> None:
         if self.quote.configured_instance is None:
             return
@@ -329,6 +359,15 @@ class GuardedAttempt:
         except BaseException:
             await self._finish(attempt, usage=None, model=None)
             raise
+        if (limit := self._text_reply_limit(body)) and not raw.get("error"):
+            choices = raw.get("choices")
+            if isinstance(choices, list) and len(choices) == 1 and isinstance(choice := choices[0], dict):
+                message = choice.get("message")
+                if (choice.get("index", 0) == 0 and isinstance(message, dict) and message.get("role") == "assistant"
+                        and not any(message.get(key) for key in ("tool_calls", "function_call", "refusal"))
+                        and isinstance(content := message.get("content"), str)
+                        and len(content.encode(errors="surrogatepass")) <= limit):
+                    await self._stage_text_reply(attempt, content, choice.get("finish_reason"), usage)
         await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
@@ -443,9 +482,12 @@ class GuardedAttempt:
     ) -> AsyncGenerator[dict[str, Any], None]:
         if self.tool_result_capture is not None:
             self.tool_result_capture.observe(body["messages"])
+        size_limit = self._text_reply_limit(body) if not sdk else 0
 
         async def consume() -> AsyncGenerator[dict[str, Any], None]:
             opened = prepare()
+            text_parts: list[str] | None = [] if size_limit else None
+            size = 0
             evidence = NativeStreamEvidence(
                 allow_tools=bool(body.get("tools")), allow_usage_trailer=allow_usage_trailer,
                 named_tool_stop=named_tool_stop,
@@ -465,15 +507,22 @@ class GuardedAttempt:
                             raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
                         has_usage = chunk.get("usage") is not None
                         counts = reported_token_counts(chunk) if has_usage else None
-                        evidence.observe(chunk, extract_text(chunk), reported_usage=counts is not None)
+                        text = extract_text(chunk)
+                        evidence.observe(chunk, text, reported_usage=counts is not None)
                         if evidence.invalid:
                             raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
+                        if text_parts is not None and text:
+                            size += len(text.encode(errors="surrogatepass"))
+                            if size <= size_limit:
+                                text_parts.append(text)
+                            else:
+                                text_parts = None
                         if has_usage:
                             usage = counts
                             if usage is None or not evidence.finish_reason:
                                 raise SpendUnconfirmed("Stream did not supply a valid terminal usage receipt")
                         yield chunk
-                evidence.require_terminal(allow_rejection=self.allow_tool_proposal_rejection)
+                reason, _ = evidence.require_terminal(allow_rejection=self.allow_tool_proposal_rejection)
                 if usage is None:
                     raise SpendUnconfirmed("Stream ended without a provider usage receipt")
             except BaseException as exc:
@@ -499,6 +548,8 @@ class GuardedAttempt:
                 ) from exc
             if self.observation is not None:
                 self.observation.received({"model": self.quote.model, "usage": usage}, sdk=sdk)
+            if text_parts is not None:
+                await self._stage_text_reply(attempt, "".join(text_parts), reason, usage)
             await self._finish(attempt, usage=usage, model=self.quote.model)
             self._confirm_pool_usage(usage)
 

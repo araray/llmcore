@@ -4,7 +4,7 @@ import pytest
 
 from llmcore.model_cards.schema import ModelCard
 from llmcore.routing.observations import ObservationRequest
-from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendQuote
+from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendQuote, SpendUnconfirmed, VerifiedTextReply
 from llmcore.routing.scheduling import call_provider
 
 
@@ -25,6 +25,89 @@ def card():
 
 def quote():
     return SpendQuote.from_card("deepseek", "review", card(), 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["confirmed", "settlement_failure", "missing_usage", "over_limit", "oversized"])
+async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
+    from contextlib import asynccontextmanager
+
+    guard = MagicMock()
+    guard.admit = AsyncMock()
+    guard.verified_text_reply_limit = 3 if outcome == "oversized" else 16
+    guard.stage_verified_text_reply = AsyncMock()
+    guard.finish = AsyncMock(side_effect=OSError if outcome == "settlement_failure" else None)
+    dispatch = GuardedAttempt(guard, quote(), expected_destination_revision="test-destination")
+    tok = 3 if outcome == "over_limit" else 2
+    envelope = {"id": "response", "model": "review"}
+
+    async def frames():
+        yield {**envelope, "choices": [{"delta": {"content": "a€"}, "finish_reason": None}]}
+        yield {**envelope, "choices": [{"delta": {}, "finish_reason": "stop"}]}
+        if outcome != "missing_usage":
+            yield {**envelope, "choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": tok}}
+
+    @asynccontextmanager
+    async def prepared():
+        yield frames()
+
+    async def invoke():
+        stream = dispatch._verified_stream(
+            {"messages": []}, prepared,
+            extract_text=lambda chunk: (chunk["choices"][0]["delta"].get("content", "") if chunk["choices"] else ""),
+        )
+        return [chunk async for chunk in stream]
+
+    if outcome in ("missing_usage", "settlement_failure"):
+        with pytest.raises(SpendUnconfirmed):
+            await invoke()
+    else:
+        await invoke()
+    attempt = guard.admit.await_args.args[0]
+    if outcome in ("confirmed", "settlement_failure"):
+        guard.stage_verified_text_reply.assert_awaited_once_with(
+            attempt, VerifiedTextReply("a€", "stop", "review", "test-destination", 1, 2),
+        )
+        calls = [call[0] for call in guard.mock_calls]
+        assert calls.index("stage_verified_text_reply") < calls.index("finish")
+    else:
+        guard.stage_verified_text_reply.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [True, False])
+async def test_pinned_buffered_http_text_reply_only_stages_terminal_text(terminal):
+    import httpx
+
+    from llmcore.routing.destination import native_chat_request_revision
+
+    base_url = "http://127.0.0.1:9100/v1/"
+    revision = native_chat_request_revision(base_url + "chat/completions")
+    guard = MagicMock()
+    guard.admit = AsyncMock()
+    guard.verified_text_reply_limit = 128
+    guard.stage_verified_text_reply = AsyncMock()
+    guard.finish = AsyncMock()
+    usage = {"prompt_tokens": 2, "completion_tokens": 1}
+
+    def request(req):
+        reply = {"role": "assistant", "content": "a", "reasoning_content": "private reasoning"}
+        return httpx.Response(200, json={
+            "model": "review", "usage": usage,
+            "choices": [{"message": reply, "finish_reason": "stop" if terminal else "tool_calls"}],
+        })
+
+    async with httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(request)) as client:
+        dispatch = GuardedAttempt(guard, quote(), expected_destination_revision=revision)
+        await dispatch.create_httpx(client, [], {}, output_key="max_tokens", check_response=MagicMock())
+    attempt = guard.admit.await_args.args[0]
+    guard.finish.assert_awaited_once_with(attempt, usage=usage, model="review")
+    if terminal:
+        guard.stage_verified_text_reply.assert_awaited_once_with(
+            attempt, VerifiedTextReply("a", "stop", "review", revision, 2, 1),
+        )
+    else:
+        guard.stage_verified_text_reply.assert_not_awaited()
 
 
 def test_quotes_use_upper_tariff_and_pin_card_contents():
