@@ -747,7 +747,8 @@ class LLMCore:
             effective_file_paths.append(config_file_path)
 
         # --- Discover downstream app defaults (optional imports) ---
-        app_defaults: dict[str, dict[str, Any]] = {}
+        # Wairu and llmcore can share a TOML profile with separate research sections.
+        app_defaults: dict[str, dict[str, Any]] = {"wairu": {}}
         app_prefixes: dict[str, str] = {}
 
         try:

@@ -59,6 +59,21 @@ def _make_user_config(tmp_path: Path, **overrides) -> str:
 class TestConfyParameterNames:
     """Verify LLMCore passes the correct parameter names to confy.Config."""
 
+    def test_wairu_archive_settings_stay_out_of_llmcore_research_policy(self, tmp_path, monkeypatch):
+        from llmcore.api import LLMCore
+        from llmcore.research import ResearchClient
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        profile = _write_toml(tmp_path / "wairu.toml", '''
+            [wairu.research]
+            host_store_dir = "/owner/evidence"
+        ''')
+        config = LLMCore.load_config(profile, load_dotenv_file=False)
+        assert config.get("wairu.research.host_store_dir") == "/owner/evidence"
+        assert "host_store_dir" not in config.get("research")
+        client = ResearchClient.from_config(tmp_path / "archive", config)
+        assert client.store.path.parent == tmp_path / "archive"
+
     def test_read_config_without_discovering_dotenv(self, tmp_path, monkeypatch):
         from llmcore.api import LLMCore
 
