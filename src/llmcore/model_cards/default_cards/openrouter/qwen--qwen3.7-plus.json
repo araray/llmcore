@@ -33,10 +33,10 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.32,
-      "output": 1.28,
-      "cached_input": 0.064,
-      "cache_write": 0.4
+      "input": 0.2208,
+      "output": 0.8808,
+      "cached_input": 0.0448,
+      "cache_write": 0.2752
     }
   },
   "lifecycle": {
@@ -55,13 +55,6 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/qwen/qwen3.7-plus",
     "match": "exact key match",
-    "fetched_at": "2026-12-07T15:17:03+00:00",
-    "capabilities": {
-      "feed": "caps:openrouter",
-      "method": "api",
-      "url": "https://openrouter.ai/api/v1/models",
-      "matched_key": "openrouter/qwen/qwen3.7-plus",
-      "fetched_at": "2026-12-07T15:17:11+00:00"
-    }
+    "fetched_at": "2026-12-08T11:17:03+00:00"
   }
 }
