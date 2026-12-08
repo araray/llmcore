@@ -405,10 +405,15 @@ async def test_native_history_limits_are_projected_and_pin_replay():
             if request.operation == "cognitive.finalize":
                 assert len(history) == 2
                 assert all(row["tool_result"]["content"] == feedback for row in history)
+                shortened = json.loads(request.reduced_history_prompt)
+                retained = json.loads(shortened.pop("history"))
+                assert retained == {"recent_iterations": history[-1:], "older_iterations_omitted": 1}
+                assert shortened == {key: value for key, value in prompt.items() if key != "history"}
                 return HostedToolModelReply("Final Answer: The evidence was reviewed.")
             assert len(history) == 1
             assert len(history[0]["tool_result"]["content"]) <= 96
             assert history[0]["tool_result"]["truncated"] is True
+        assert request.reduced_history_prompt is None
         return HostedToolModelReply("", tool_calls=(PROPOSAL,))
 
     async def effect(request):
@@ -421,7 +426,10 @@ async def test_native_history_limits_are_projected_and_pin_replay():
     async def reconcile(request):
         return ToolResult(tool_call_id=request.call.id, content=feedback)
 
-    policy = {"require_final_answer": True, "reflection_mode": "on_failure", "history_limits": limits}
+    policy = {
+        "require_final_answer": True, "reflection_mode": "on_failure", "history_limits": limits,
+        "retry_history_iterations": 1,
+    }
     descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, **policy)
     options = {"descriptor": descriptor, "max_iterations": 3, "planning_mode": "on_failure", **policy}
     result = await run(model, effect, replay=HostedReplay(save), **options)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -83,14 +84,50 @@ def _describe_hosted(registry, prompts) -> dict:
 
 
 class _PinnedPrompts:
-    def __init__(self, registry, identities, *, native_tools=False, replayable=False, compact_context=False):
+    def __init__(
+        self, registry, identities, *, native_tools=False, replayable=False, compact_context=False,
+        retry_history_iterations=0,
+    ):
         self._registry = registry
         self._identities = identities
         self._native_tools = native_tools
         self._replayable = replayable
         self._compact_context = compact_context
+        self._retry_history_iterations = retry_history_iterations
+        self._reduced_history = None
 
     def render_messages(self, template_id, variables):
+        rendered = self._render_messages(template_id, variables)
+        self._reduced_history = None
+        limit = self._retry_history_iterations
+        if not limit or template_id not in {"thinking_prompt", "finalize_prompt"}:
+            return rendered
+        try:
+            rows = json.loads(variables.get("history", "")).get("recent_iterations")
+        except (ValueError, TypeError, AttributeError):
+            return rendered
+        if not isinstance(rows, list) or len(rows) <= limit:
+            return rendered
+        shortened = self._render_messages(template_id, {
+            **variables,
+            "history": json.dumps({
+                "recent_iterations": rows[-limit:],
+                "older_iterations_omitted": len(rows) - limit,
+            }, ensure_ascii=False, separators=(",", ":")),
+        })
+        if (shortened and rendered and shortened[:-1] == rendered[:-1]
+                and shortened[-1]["role"] == rendered[-1]["role"] == "user"
+                and 0 < len(shortened[-1]["content"].encode()) < len(rendered[-1]["content"].encode())):
+            self._reduced_history = tuple((row["role"], row["content"]) for row in rendered), shortened[-1]["content"]
+        return rendered
+
+    def take_reduced_history(self, context):
+        projection, self._reduced_history = self._reduced_history, None
+        if projection and tuple((message.role, message.content) for message in context) == projection[0]:
+            return projection[1]
+        return None
+
+    def _render_messages(self, template_id, variables):
         if self._native_tools and template_id == "thinking_prompt":
             template_id = _NATIVE_THINK_PROMPT
         native_decision = template_id == _NATIVE_THINK_PROMPT
@@ -215,6 +252,7 @@ async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
     history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False, on_tool_limit=None,
+    retry_history_iterations=0,
 ):
     def tool_limit_reached():
         return finalize_on_tool_limit and tools.remaining == 0
@@ -233,12 +271,16 @@ async def _run_hosted_cycle(
         # The native host settles retries by operation identity.
         redundancy={"enabled": not native_tools},
     )
+    prompts = _PinnedPrompts(
+        registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
+        compact_context=compact_context, retry_history_iterations=retry_history_iterations,
+    )
+    if retry_history_iterations:
+        adapter.take_reduced_history = prompts.take_reduced_history
     cycle = CognitiveCycle(
         provider_manager=adapter, memory_manager=_SuppliedContext(context), storage_manager=None,
-        tool_manager=tools, prompt_registry=_PinnedPrompts(
-            registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
-            compact_context=compact_context,
-        ), agents_config=config, include_timing_in_history=not replayable, compact_model_history=compact_context,
+        tool_manager=tools, prompt_registry=prompts,
+        agents_config=config, include_timing_in_history=not replayable, compact_model_history=compact_context,
         compact_observation_actions=compact_observation_actions, **(history_options or {}),
         reflection_skip_reason=reflection_skip_reason if finalize_on_tool_limit else None,
     )
