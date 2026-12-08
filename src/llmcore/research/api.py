@@ -78,6 +78,17 @@ class RevalidatedSource:
     current: SourceEvidence | None
 
 
+@dataclass(frozen=True, slots=True)
+class CitationRecheck:
+    """The result of comparing one exact historical quote to one source observation."""
+
+    revalidation_id: str
+    original: PassageAnchor
+    outcome: Literal["still_present", "moved", "gone", "ambiguous", "unconfirmed"]
+    citation: PassageAnchor | None = None
+    reason: str = ""
+
+
 ReportSection = Literal["sources", "leads", "claims", "failures", "disclosures"]
 REPORT_SECTIONS: tuple[ReportSection, ...] = ("sources", "leads", "claims", "failures", "disclosures")
 
@@ -100,6 +111,14 @@ class ReportPage:
         return end if end < self.total else None
 
 
+def _admitted_source(event: LedgerEvent) -> dict | None:
+    if event.kind == "fetch.result" and event.payload["status"] == "succeeded":
+        return event.payload["outcome"]
+    if event.kind == "source.readmitted":
+        return event.payload
+    return None
+
+
 def _report_projection(events: tuple[LedgerEvent, ...]) -> tuple[dict[ReportSection, list[dict]], dict]:
     """Group the verified ledger before loading any stored bodies or claims."""
     sections: dict[ReportSection, list[dict]] = {section: [] for section in REPORT_SECTIONS}
@@ -108,8 +127,8 @@ def _report_projection(events: tuple[LedgerEvent, ...]) -> tuple[dict[ReportSect
     reserved, assumed = 0, 0
     for event in events:
         payload = event.payload
-        if event.kind == "fetch.result" and payload["status"] == "succeeded":
-            sections["sources"].append(payload["outcome"])
+        if source := _admitted_source(event):
+            sections["sources"].append(source)
         elif event.kind == "search.result" and payload["status"] == "succeeded":
             outcome = payload["outcome"]
             for hit in outcome["hits"]:
@@ -444,6 +463,43 @@ class ResearchClient:
             return False
         return await asyncio.to_thread(verify_anchor, record.snapshot, record.body, page, anchor)
 
+    async def recheck_citation(
+        self, snapshot_id: str, extraction_id: str, start: int, end: int,
+        quote_sha256: str, revalidation_id: str,
+    ) -> CitationRecheck:
+        """Compare a verified quote with the exact archived successor, without fetching again."""
+        if type(start) is not int or type(end) is not int or not 0 <= start < end:
+            raise ValueError("Supply valid offsets for the original citation")
+        if end - start > min(self._max_quote_chars, self._passage_limit):
+            raise ValueError("The citation exceeds the configured quote limit")
+        receipt = await self.store.get_revalidation(snapshot_id, revalidation_id)
+        if receipt is None:
+            raise JobStateError("No matching revalidation for the original snapshot")
+        original = (await self.read_verified_passage(snapshot_id, extraction_id, start=start, limit=end - start)).anchor
+        if original.text_end != end or original.quote_sha256 != quote_sha256:
+            raise ValueError("The original offsets and quote digest do not match")
+        if receipt.outcome in {"not_modified", "same_representation"}:
+            return CitationRecheck(revalidation_id, original, "still_present", original)
+        if receipt.outcome == "gone":
+            return CitationRecheck(revalidation_id, original, "gone", reason="source_unavailable")
+        if receipt.outcome == "incomplete":
+            return CitationRecheck(revalidation_id, original, "unconfirmed", reason="incomplete_snapshot")
+        async with self._running_requests:
+            record = await self.store.get(receipt.new_snapshot_id) if receipt.new_snapshot_id else None
+            if record is None:
+                raise ResearchIntegrityError("The revalidation's successor snapshot is missing")
+            page = (await self._extract(record)).extraction
+            if page is None:
+                return CitationRecheck(revalidation_id, original, "unconfirmed", reason="no_extractable_text")
+            matches = await asyncio.to_thread(find_in_page, page, original.exact, limit=2)
+        if not matches:
+            return CitationRecheck(revalidation_id, original, "gone", reason="quote_absent")
+        if len(matches) != 1:
+            return CitationRecheck(revalidation_id, original, "ambiguous", reason="multiple_exact_matches")
+        current = matches[0]
+        outcome = "still_present" if current.text_start == original.text_start else "moved"
+        return CitationRecheck(revalidation_id, original, outcome, current)
+
     async def find_verified_citations(
         self,
         snapshot_id: str,
@@ -485,12 +541,46 @@ class ResearchClient:
         )
         return claim_id, check
 
+    async def admit_revalidated_source(self, job_id: str, snapshot_id: str, revalidation_id: str) -> dict:
+        """Explicitly add a changed source to a job's evidence without revising existing claims."""
+        events = await asyncio.to_thread(self.ledger.events, job_id)
+        admitted = self._admitted_sources(events)
+        if snapshot_id not in admitted:
+            raise JobStateError("The original snapshot was not admitted by this job")
+        latest = await self.store.latest_revalidation(snapshot_id)
+        if (latest is None or latest.revalidation_id != revalidation_id
+                or latest.outcome != "changed" or not latest.new_snapshot_id):
+            raise JobStateError("Choose the latest complete revalidation that changed this source")
+        record = await self.store.get(latest.new_snapshot_id)
+        if record is None:
+            raise ResearchIntegrityError("The revalidation's successor snapshot is missing")
+        snapshot = record.snapshot
+        policy = _intersection(await asyncio.to_thread(self.ledger.policy, job_id), self.fetch_policy)
+        hops = (snapshot.requested_url, *snapshot.redirect_chain, snapshot.final_url)
+        hosts = {public_url(url, policy).raw_host for url in hops}
+        if (snapshot.tier != "T1_host_bytes" or snapshot.fetcher_id != "host_direct"
+                or snapshot.truncated or snapshot.body_len > policy.max_bytes
+                or len(snapshot.redirect_chain) > policy.max_redirects
+                or (snapshot.robots == "override" and not hosts.issubset(policy.robots_overrides))):
+            raise JobStateError("The revalidated source exceeds the job's current fetch policy")
+        async with self._running_requests:
+            evidence = await self._extract(record)
+        page = evidence.extraction
+        if page is None:
+            raise JobStateError("The revalidated source has no extractable text")
+        payload = {
+            "url": snapshot.final_url, "snapshot_id": snapshot.snapshot_id, "truncated": False,
+            "extraction_id": page.extraction.extraction_id, "extraction_issue": None,
+            "revalidated_from": snapshot_id, "revalidation_id": revalidation_id,
+        }
+        if snapshot.snapshot_id not in admitted:
+            await asyncio.to_thread(self.ledger.record_source_admission, job_id, payload)
+        return payload
+
     @staticmethod
     def _admitted_sources(events: tuple[LedgerEvent, ...]) -> frozenset[str]:
         return frozenset(
-            event.payload["outcome"]["snapshot_id"]
-            for event in events
-            if event.kind == "fetch.result" and event.payload["status"] == "succeeded"
+            source["snapshot_id"] for event in events if (source := _admitted_source(event))
         )
 
     async def _check_claim(

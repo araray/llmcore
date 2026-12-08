@@ -552,6 +552,20 @@ class ResearchLedger:
                 self._append(db, job_id, "claim.checked", payload)
         return claim_id
 
+    def record_source_admission(self, job_id: str, source: dict) -> None:
+        with self._write() as db:
+            self._job(db, job_id)
+            exists = db.execute(
+                """SELECT 1 FROM event WHERE job_id=? AND (
+                    (kind='source.readmitted' AND json_extract(payload, '$.snapshot_id')=?) OR
+                    (kind='fetch.result' AND json_extract(payload, '$.status')='succeeded'
+                     AND json_extract(payload, '$.outcome.snapshot_id')=?)
+                ) LIMIT 1""",
+                (job_id, source["snapshot_id"], source["snapshot_id"]),
+            ).fetchone()
+            if exists is None:
+                self._append(db, job_id, "source.readmitted", source)
+
     @staticmethod
     def _job(db: sqlite3.Connection, job_id: str) -> sqlite3.Row:
         row = db.execute("SELECT * FROM job WHERE id=?", (job_id,)).fetchone()

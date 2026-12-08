@@ -175,15 +175,19 @@ class SnapshotStore:
         return record
 
     async def latest_revalidation(self, snapshot_id: str) -> SourceRevalidation | None:
-        return await asyncio.to_thread(self._latest_revalidation, snapshot_id)
+        return await asyncio.to_thread(self._read_revalidation, snapshot_id, None)
 
-    def _latest_revalidation(self, snapshot_id: str) -> SourceRevalidation | None:
+    async def get_revalidation(self, snapshot_id: str, revalidation_id: str) -> SourceRevalidation | None:
+        """Read one exact observation for the original archived snapshot."""
+        return await asyncio.to_thread(self._read_revalidation, snapshot_id, revalidation_id)
+
+    def _read_revalidation(self, snapshot_id: str, revalidation_id: str | None) -> SourceRevalidation | None:
         with closing(self._connect()) as connection:
-            row = connection.execute(
-                """SELECT id, checked_at, metadata FROM research_source_revalidation
-                   WHERE snapshot_id = ? ORDER BY checked_at DESC, rowid DESC LIMIT 1""",
-                (snapshot_id,),
-            ).fetchone()
+            query = "SELECT id, checked_at, metadata FROM research_source_revalidation WHERE snapshot_id = ?"
+            if revalidation_id is None:
+                row = connection.execute(query + " ORDER BY checked_at DESC, rowid DESC LIMIT 1", (snapshot_id,)).fetchone()
+            else:
+                row = connection.execute(query + " AND id = ?", (snapshot_id, revalidation_id)).fetchone()
         if row is None:
             return None
         ident, checked_at, metadata = row

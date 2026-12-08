@@ -1,6 +1,6 @@
 """Host-native web retrieval and source evidence."""
 
-from .api import REPORT_SECTIONS, ReportPage, ReportSection, ResearchClient, RevalidatedSource, SourceEvidence
+from .api import CitationRecheck, REPORT_SECTIONS, ReportPage, ReportSection, ResearchClient, RevalidatedSource, SourceEvidence
 from .claims import ClaimCheck, ClaimDraft, EntityBinding
 from .fetch import FetchBroker
 from .ledger import SearchBinding, TaskSpec
@@ -9,6 +9,7 @@ from .store import SnapshotStore, StoredSnapshot
 from .types import Extraction, FetchRequest, PassageAnchor, PassagePage, Snapshot, SourceRevalidation
 
 __all__ = [
+    "CitationRecheck",
     "ClaimCheck",
     "ClaimDraft",
     "EntityBinding",

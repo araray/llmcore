@@ -344,6 +344,105 @@ async def test_source_change_downgrades_live_report_but_preserves_archived_quote
     [claim] = report["claims"]
     assert claim["status"] == "unverified" and not claim["evidence"]
 
+    current_ids = checked.receipt.new_snapshot_id, checked.current.extraction.extraction.extraction_id
+    [replacement] = await reopened.find_in_snapshot(*current_ids, "The default concurrency is five.")
+    [current_name] = await reopened.find_in_snapshot(*current_ids, "Research fixture")
+    new_draft = ClaimDraft(draft.entity_id, draft.feature_key, "Defaults to five", (replacement,))
+    new_entity = EntityBinding(draft.entity_id, (current_name,))
+    _, premature = await reopened.propose_claim(job, new_draft, new_entity)
+    assert not premature.verified
+
+    receipt_id = checked.receipt.revalidation_id
+    another_job = reopened.create_job((TaskSpec("fetch", SITE + "/guide2"),))
+    with pytest.raises(JobStateError, match="original snapshot was not admitted"):
+        await reopened.admit_revalidated_source(another_job, ids[0], receipt_id)
+    with pytest.raises(JobStateError, match="latest complete revalidation"):
+        await reopened.admit_revalidated_source(job, ids[0], "0" * 64)
+
+    stricter_config = _config()
+    stricter_config["research"]["fetch"]["max_bytes"] = 10
+    restricted = ResearchClient.from_config(tmp_path, stricter_config, transport=Changed())
+    try:
+        with pytest.raises(JobStateError, match="current fetch policy"):
+            await restricted.admit_revalidated_source(job, ids[0], receipt_id)
+    finally:
+        await restricted.aclose()
+
+    admitted, repeated = await asyncio.gather(
+        reopened.admit_revalidated_source(job, ids[0], receipt_id),
+        reopened.admit_revalidated_source(job, ids[0], receipt_id),
+    )
+    assert admitted == repeated
+    assert admitted["snapshot_id"] == current_ids[0] and admitted["revalidated_from"] == ids[0]
+    assert sum(event.kind == "source.readmitted" for event in reopened.ledger.events(job)) == 1
+    _, current_verdict = await reopened.propose_claim(job, new_draft, new_entity)
+    assert current_verdict.verified
+    revised = await reopened.report(job)
+    assert {row["snapshot_id"] for row in revised["sources"]} == {ids[0], current_ids[0]}
+    verified = [row for row in revised["claims"] if row["status"] == "supported"]
+    assert verified and all(row["evidence"][0]["snapshot_id"] == current_ids[0] for row in verified)
+    assert await reopened.verify_citation(finding)
+
+
+@pytest.mark.parametrize(("case", "outcome"), [
+    ("same_offset", "still_present"), ("moved", "moved"), ("duplicate", "ambiguous"),
+    ("changed_quote", "gone"), ("gone_source", "gone"), ("partial", "unconfirmed"),
+    ("unsupported", "unconfirmed"), ("validated", "still_present"),
+])
+async def test_recheck_citation_uses_exact_archived_revalidation(tmp_path, case, outcome):
+    quote = "The default concurrency is four."
+    old = f"# 🧭 Guide\n{quote}\n".encode()
+    headers = (("Content-Type", "text/markdown"), ("ETag", '"original"'))
+
+    class Versions(ResearchSite):
+        response = TransportResponse(200, headers, old)
+
+        async def request(self, request):
+            self.requests.append(request.url.path)
+            return TransportResponse(404, ()) if request.url.path == "/robots.txt" else self.response
+
+    site = Versions()
+    client = ResearchClient.from_config(tmp_path, _config(), transport=site)
+    source = await client.fetch(FetchRequest(SITE + "/guide"))
+    sid, eid = source.snapshot.snapshot_id, source.extraction.extraction.extraction_id
+    [anchor] = await client.find_verified_citations(sid, eid, quote)
+    changed = (("Content-Type", "text/markdown"), ("ETag", '"changed"'))
+    site.response = {
+        "same_offset": TransportResponse(200, changed, old + b"Appendix\n"),
+        "moved": TransportResponse(200, changed, b"# New introduction\n\n" + old),
+        "duplicate": TransportResponse(200, changed, old + quote.encode()),
+        "changed_quote": TransportResponse(200, changed, old.replace(b"four", b"five")),
+        "gone_source": TransportResponse(410, ()),
+        "partial": TransportResponse(200, changed, old, truncated=True),
+        "unsupported": TransportResponse(200, (("Content-Type", "application/pdf"),), b"%PDF"),
+        "validated": TransportResponse(304, (("ETag", '"original"'),)),
+    }[case]
+    receipt = (await client.revalidate_source(sid)).receipt
+    args = (sid, eid, anchor.text_start, anchor.text_end, anchor.quote_sha256, receipt.revalidation_id)
+    if case == "moved":
+        site.response = TransportResponse(404, ())
+        newer = (await client.revalidate_source(sid)).receipt
+        assert newer.outcome == "gone"
+    before = list(site.requests)
+    reopened = ResearchClient.from_config(tmp_path, _config(), transport=site)
+    result = await reopened.recheck_citation(*args)
+    assert result.revalidation_id == receipt.revalidation_id and result.outcome == outcome
+    assert result.original.exact == quote and result.original.snapshot_id == sid
+    assert await reopened.verify_citation(anchor)
+    if outcome in {"still_present", "moved"}:
+        assert result.citation is not None and await reopened.verify_citation(result.citation)
+        assert result.citation.snapshot_id == (receipt.new_snapshot_id or sid)
+        assert (result.citation.text_start != anchor.text_start) is (outcome == "moved")
+        assert result.citation.byte_spans[0][0] > result.citation.text_start
+    else:
+        assert result.citation is None
+    if case == "moved":
+        with pytest.raises(ValueError, match="quote digest"):
+            await reopened.recheck_citation(*args[:4], "0" * 64, args[-1])
+        with pytest.raises(JobStateError, match="No matching revalidation"):
+            await reopened.recheck_citation(receipt.new_snapshot_id, *args[1:])
+    assert before == site.requests
+
 
 async def test_report_pages_reopen_one_verified_source_at_a_time(tmp_path, monkeypatch):
     config = _config()

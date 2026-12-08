@@ -53,6 +53,17 @@ def _parser() -> argparse.ArgumentParser:
     quote.add_argument("text")
     revalidate = commands.add_parser("revalidate", help="Check whether an archived host-direct source has changed")
     revalidate.add_argument("snapshot")
+    recheck = commands.add_parser("recheck-citation", help="Compare one quote with a retained source revalidation")
+    recheck.add_argument("snapshot")
+    recheck.add_argument("extraction")
+    recheck.add_argument("revalidation")
+    recheck.add_argument("quote_sha256")
+    recheck.add_argument("--start", type=int, required=True)
+    recheck.add_argument("--end", type=int, required=True)
+    admit = commands.add_parser("admit-source", help="Add a refreshed snapshot to a job's draft evidence")
+    admit.add_argument("job")
+    admit.add_argument("snapshot")
+    admit.add_argument("revalidation")
     claim = commands.add_parser("claim", help="Check a JSON claim draft against collected sources")
     claim.add_argument("job")
     claim.add_argument("draft", type=Path)
@@ -85,6 +96,13 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
             **asdict(checked.receipt), "checked_at": checked.receipt.checked_at.isoformat(),
             **({"extraction_id": page.extraction.extraction_id} if page is not None else {}),
         }, 0
+    if command == "recheck-citation":
+        checked = await client.recheck_citation(
+            args.snapshot, args.extraction, args.start, args.end, args.quote_sha256, args.revalidation,
+        )
+        return asdict(checked), 0
+    if command == "admit-source":
+        return await client.admit_revalidated_source(args.job, args.snapshot, args.revalidation), 0
     ledger = client.ledger
     if command == "start":
         job_id = client.create_job(
