@@ -86,7 +86,7 @@ def _describe_hosted(registry, prompts) -> dict:
 class _PinnedPrompts:
     def __init__(
         self, registry, identities, *, native_tools=False, replayable=False, compact_context=False,
-        retry_history_iterations=0,
+        retry_history_iterations=0, retry_history_excerpt_chars=None,
     ):
         self._registry = registry
         self._identities = identities
@@ -94,6 +94,7 @@ class _PinnedPrompts:
         self._replayable = replayable
         self._compact_context = compact_context
         self._retry_history_iterations = retry_history_iterations
+        self._retry_history_excerpt_chars = retry_history_excerpt_chars
         self._reduced_history = None
 
     def render_messages(self, template_id, variables):
@@ -106,13 +107,21 @@ class _PinnedPrompts:
             rows = json.loads(variables.get("history", "")).get("recent_iterations")
         except (ValueError, TypeError, AttributeError):
             return rendered
-        if not isinstance(rows, list) or len(rows) <= limit:
+        if not isinstance(rows, list) or not rows:
+            return rendered
+        retained = rows[-limit:]
+        omitted = len(rows) - len(retained)
+        changed = (
+            _clip_retry_history(retained, self._retry_history_excerpt_chars)
+            if self._retry_history_excerpt_chars is not None else False
+        )
+        if not omitted and not changed:
             return rendered
         shortened = self._render_messages(template_id, {
             **variables,
             "history": json.dumps({
-                "recent_iterations": rows[-limit:],
-                "older_iterations_omitted": len(rows) - limit,
+                "recent_iterations": retained,
+                "older_iterations_omitted": omitted,
             }, ensure_ascii=False, separators=(",", ":")),
         })
         if (shortened and rendered and shortened[:-1] == rendered[:-1]
@@ -241,6 +250,30 @@ def _reply_payload(reply):
                                             "total_tokens": reply.prompt_tokens + reply.completion_tokens}}
 
 
+def _clip_retry_history(rows, chars):
+    """Clip result and observation text without removing native call positions."""
+    def clip(record, field, marker, limit):
+        if not isinstance(record, dict) or not isinstance(value := record.get(field), str) or len(value) <= limit:
+            return False
+        record[field] = value[:limit]
+        record[marker] = True
+        return True
+
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        observation, result = row.get("observation"), row.get("tool_result")
+        changed |= clip(observation, "content", "truncated", chars)
+        changed |= clip(observation, "expected_outcome", "expected_outcome_truncated", chars)
+        changed |= clip(result, "content", "truncated", chars)
+        if isinstance(result, dict) and isinstance(calls := result.get("calls"), list) and calls:
+            limit = max(1, chars // len(calls))
+            for call in calls:
+                changed |= clip(call, "content", "truncated", limit)
+    return changed
+
+
 def _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model):
     if (not all(isinstance(value, str) and value.strip() for value in (question, provider, model))
             or not isinstance(context, str) or not callable(request_model)
@@ -252,7 +285,7 @@ async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
     history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False, on_tool_limit=None,
-    retry_history_iterations=0,
+    retry_history_iterations=0, retry_history_excerpt_chars=None,
 ):
     def tool_limit_reached():
         return finalize_on_tool_limit and tools.remaining == 0
@@ -274,6 +307,7 @@ async def _run_hosted_cycle(
     prompts = _PinnedPrompts(
         registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
         compact_context=compact_context, retry_history_iterations=retry_history_iterations,
+        retry_history_excerpt_chars=retry_history_excerpt_chars,
     )
     if retry_history_iterations:
         adapter.take_reduced_history = prompts.take_reduced_history

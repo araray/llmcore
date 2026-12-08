@@ -391,9 +391,12 @@ async def test_hosted_proposal_repair_limit_survives_a_successful_effect():
 
 
 @pytest.mark.asyncio
-async def test_native_history_limits_are_projected_and_pin_replay():
+@pytest.mark.parametrize("retry_excerpt", [None, 48])
+async def test_native_history_limits_are_projected_and_pin_replay(retry_excerpt):
     rows, phases, effects = [], [], []
     limits = {"iterations": 1, "excerpt_chars": 96, "finalize_iterations": 2, "finalize_excerpt_chars": 240}
+    if retry_excerpt is not None:
+        limits["retry_excerpt_chars"] = retry_excerpt
     feedback = "Observed assigned value " + ("x" * 120) + " explicit ending"
 
     async def model(request):
@@ -407,12 +410,27 @@ async def test_native_history_limits_are_projected_and_pin_replay():
                 assert all(row["tool_result"]["content"] == feedback for row in history)
                 shortened = json.loads(request.reduced_history_prompt)
                 retained = json.loads(shortened.pop("history"))
-                assert retained == {"recent_iterations": history[-1:], "older_iterations_omitted": 1}
+                if retry_excerpt is None:
+                    assert retained == {"recent_iterations": history[-1:], "older_iterations_omitted": 1}
+                else:
+                    assert retained["older_iterations_omitted"] == 1
+                    [row] = retained["recent_iterations"]
+                    assert row["tool_result"]["content"] == feedback[:retry_excerpt]
+                    assert row["tool_result"]["truncated"] is True
+                    assert row["tool_result"]["tool_call_id"] == history[-1]["tool_result"]["tool_call_id"]
                 assert shortened == {key: value for key, value in prompt.items() if key != "history"}
                 return HostedToolModelReply("Final Answer: The evidence was reviewed.")
             assert len(history) == 1
             assert len(history[0]["tool_result"]["content"]) <= 96
             assert history[0]["tool_result"]["truncated"] is True
+            if retry_excerpt is not None:
+                retry = json.loads(request.reduced_history_prompt)
+                retained = json.loads(retry["history"])
+                assert retained["older_iterations_omitted"] == 0
+                [row] = retained["recent_iterations"]
+                assert row["tool_result"]["content"] == feedback[:retry_excerpt]
+                assert row["action"] == history[0]["action"]
+                return HostedToolModelReply("", tool_calls=(PROPOSAL,))
         assert request.reduced_history_prompt is None
         return HostedToolModelReply("", tool_calls=(PROPOSAL,))
 
@@ -620,6 +638,15 @@ async def test_hosted_native_batch_keeps_each_result_and_skips_the_suffix_on_fai
         else:
             assert calls[1]["status"] == "succeeded" and "Verified" in calls[1]["content"]
             assert calls[2]["status"] == "succeeded" and calls[2]["content"] == "ready"
+        reduced = json.loads(json.loads(request.reduced_history_prompt)["history"])
+        [iteration] = reduced["recent_iterations"]
+        retry_calls = iteration["tool_result"]["calls"]
+        assert reduced["older_iterations_omitted"] == 0
+        assert [(call["provider_call_id"], call["effect_id"], call["status"]) for call in retry_calls] == [
+            (call["provider_call_id"], call["effect_id"], call["status"]) for call in calls
+        ]
+        assert retry_calls[0]["truncated"] is True and len(retry_calls[0]["content"]) == 48
+        assert retry_calls[1:] == calls[1:]
         return HostedToolModelReply("Final Answer: The observed outcomes were recorded.")
 
     async def effect(request):
@@ -647,7 +674,8 @@ async def test_hosted_native_batch_keeps_each_result_and_skips_the_suffix_on_fai
         return (results[0], results[1].model_copy(update={"content": "Verified write"}), results[2])
 
     policy = {"max_calls_per_reply": 3, "reflection_mode": "on_failure",
-              "require_final_answer": True, "compact_context": True}
+              "require_final_answer": True, "compact_context": True,
+              "retry_history_iterations": 1, "history_limits": {"retry_excerpt_chars": 144}}
     result = await run(
         model, effect, tools=(READER, writer), max_tool_attempts=3,
         descriptor=describe_hosted_darwin_tools(Prompts(), replayable=True, **policy),

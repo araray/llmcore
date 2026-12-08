@@ -40,6 +40,7 @@ _HISTORY_OPTIONS = {
     "finalize_iterations": "finalize_history_iterations",
     "finalize_excerpt_chars": "finalize_history_observation_chars",
 }
+_RETRY_HISTORY_EXCERPT = "retry_excerpt_chars"
 
 
 @dataclass(frozen=True)
@@ -142,10 +143,12 @@ def describe_hosted_darwin_tools(
     ):
         raise ValueError("Hosted retry history requires a nonnegative limit and recorded replay")
     if history_limits is not None and (
-        not isinstance(history_limits, dict) or not history_limits.keys() <= _HISTORY_OPTIONS.keys()
+        not isinstance(history_limits, dict) or not history_limits.keys() <= {*_HISTORY_OPTIONS, _RETRY_HISTORY_EXCERPT}
         or any(type(value) is not int or value < 1 for value in history_limits.values())
     ):
         raise ValueError("Hosted history limits require known fields and positive integers")
+    if history_limits and _RETRY_HISTORY_EXCERPT in history_limits and not retry_history_iterations:
+        raise ValueError("Hosted retry excerpts require a retry history iteration limit")
     prompts = tuple(_NATIVE_THINK_PROMPT if name == "thinking_prompt" else name for name in _PROMPTS)
     return {
         **_describe_hosted(registry, prompts),
@@ -589,8 +592,9 @@ async def run_hosted_darwin_tools(
         max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=host, native_tools=True,
         replayable=replay is not None, reflection_mode=reflection_mode, require_final_answer=require_final_answer,
         compact_context=compact_context, compact_observation_actions=compact_observation_actions,
-        history_options={_HISTORY_OPTIONS[key]: value for key, value in descriptor.get("history_limits", {}).items()},
+        history_options={option: history_limits[key] for key, option in _HISTORY_OPTIONS.items() if key in (history_limits or {})},
         retry_history_iterations=retry_history_iterations,
+        retry_history_excerpt_chars=(history_limits or {}).get(_RETRY_HISTORY_EXCERPT),
         finalize_on_tool_limit=finalize_on_tool_limit,
         on_tool_limit=on_tool_limit if allow_host_handoff else None,
     )
