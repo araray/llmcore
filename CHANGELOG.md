@@ -7,6 +7,142 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Security, fixes and enforced gates from a review of the code (2026-12-09)
+
+Read **Changed behaviour** before upgrading: five items can change what an
+existing program does.
+
+#### Security
+
+- **The OpenAI key is sent to OpenAI only.** `OpenAIProvider` is also the
+  class behind xAI, Groq, Together, gpu.ai and DeepInfra, and it fell back to
+  `OPENAI_API_KEY` for any instance that had no key of its own. With only
+  that variable set, llmcore built five clients that would send the OpenAI
+  key to another company. The variable is now read for OpenAI's address and
+  for the instance named `openai`; every other instance needs its own key,
+  and the error names the variable to set. The DeepInfra embedding model had
+  the same fallback and no longer has it.
+- **The calculator tool does not call `eval()`.** It filtered its input and
+  evaluated the rest; the filter could be made to produce `__class__`, which
+  reaches every loaded class of the host process. The expression is now
+  parsed and its syntax tree computed: numbers, arithmetic, comparisons, `pi`,
+  `e` and thirteen functions. A power that would need more than 10,000 bits
+  is refused before it is computed.
+- **A host's tool stays with the manager it was given to.**
+  `ToolManager.register_runtime_tool` wrote the callable into a registry the
+  whole process shares, so a second manager could run or replace it.
+
+#### Changed behaviour
+
+- **Providers that borrowed `OPENAI_API_KEY` now need their own key** (see
+  Security). A section typed as a compatible vendor, such as
+  `[providers.fast]` with `type = "groq"`, now gets that vendor's endpoint and
+  key variable; it used to send Groq's model names to OpenAI.
+- **Retries have one owner.** The vendor SDK, the `provider_retry_*` policy
+  and the router each retried the same request: a pool sent six requests to a
+  target that kept answering 503 before it tried the next one. The layer that
+  retries now owns the retries of its call, and the SDK underneath makes none
+  for that call. Measured against a stub that always answers 503: a pool
+  target gets 2 requests, was 6.
+- **`llm.chat()` follows `[llmcore] provider_retry_*`**, which it ignored.
+  The default `provider_retry_max_attempts` goes from 2 to 3, the number of
+  requests a direct chat made before through the SDK.
+- **A pool skips a member that has no key.** It raised `ConfigError` out of
+  the whole call. The member is now marked ineligible with the variable to
+  set, and the next member is chosen. A pool with no usable member raises
+  `NoTargetAvailableError` with each reason. A target named by the caller
+  still raises `ConfigError`.
+- **A failed tool is a failure.** `ToolManager.execute_tool` never set
+  `ToolResult.is_error`, so the Darwin loop treated an unknown tool, bad
+  arguments and a raising tool as successes. A failure is now a `ToolResult`
+  with `is_error=True` and an `error_type` (`unknown_tool`,
+  `invalid_arguments`, `execution_failed`, `tool_reported`). A tool signals a
+  failure by raising `ToolExecutionError` or returning a `ToolFailure`; the
+  search tools and the sandbox tools do. A plain string is a success whatever
+  it says. See section 8.6 of `docs/Agentic_System_Guide.md`.
+- **`AgentMode.MULTI` is refused when it is chosen**, with
+  `AgentModeNotAvailableError` (an `LLMCoreError` and a `NotImplementedError`),
+  not at some later point of the run. No multi-agent loop exists.
+- **`estimate_session_cost` prices each call with the model that served it**
+  and adds them up. It priced the whole session with one model. Sessions
+  recorded before this release have no per-call records and are estimated as
+  before.
+- **`httpx` is a core dependency** (new dependency, `httpx>=0.27.0`). See
+  Fixed.
+
+#### Added
+
+- `LLMCore.create(load_dotenv_file=False)` turns off the search for a `.env`
+  file in the working directory and its parents;
+  `llm.get_dotenv_file_path()` returns the file that was loaded, or `None`.
+- `llm.get_model_context_length_info(model, provider)` returns the context
+  window together with its source: `model_card`, `provider` or `default`. A
+  window that is only an assumption (4,096 tokens for an unknown model) is
+  reported as one, logged once per model, and carried in
+  `ContextPreparationDetails.max_context_length_source`.
+  `get_model_context_length` returns `None` for a model that has no token
+  window, such as an image model.
+- Every `chat()` call, streamed or not, appends a record to
+  `session.metadata["interactions"]`: provider, model, prompt, completion,
+  cached and cache-write tokens, cost, and whether the counts came from the
+  vendor or from llmcore's estimate. `SessionTokenStats` gains `total_cost`
+  and `estimated_interactions`.
+- `llm.get_ignored_environment_variables()` lists the `LLMCORE_*` variables
+  that are set and change no setting, each with the spelling that would work
+  when there is one. The same list is logged as warnings by `create()`.
+  Values are never printed.
+- `ToolFailure`, `ToolExecutionError`, `AgentModeNotAvailableError` and
+  `ContextLengthInfo` are exported from `llmcore`.
+
+#### Fixed
+
+- **`import llmcore` failed after an install without extras**, and after
+  `pip install "llmcore[openai]"`. Three provider modules that are always
+  loaded (OpenRouter, Poe, vLLM) import `httpx` unconditionally; it was
+  declared only in extras, and the vendor SDKs no longer install it. CI
+  installs every extra and did not notice.
+- **`CognitiveCycle.run_until_complete()` raised `ModuleNotFoundError`** when
+  no agents configuration was passed: a relative import had one dot too few.
+  Two more such imports sat under `TYPE_CHECKING`.
+- **A WebP file had no MIME type on Python 3.11 and 3.12** unless the host's
+  `/etc/mime.types` listed it (Replicate and Higgsfield artifacts,
+  `MediaRef.from_url`, `MediaRef.from_path`).
+- **`estimate_session_cost` raised `AttributeError`** for a session that had
+  no provider recorded.
+- **Four tests failed on `main`.** Three spend-ledger tests depended on the
+  current date, and one enum test had not followed a new termination reason.
+
+#### Documentation and configuration that now say what the code does
+
+- **Installing.** The names `llmcore`, `confy` and `grimoire` on PyPI belong
+  to other projects, and `pip install llmcore` in a fresh environment installs
+  one of them. `README.md`, `docs/MANUAL.md` and `AGENTS.md` give the GitHub
+  commands, which were run in a fresh environment. The comment in
+  `pyproject.toml` that said grimoire is "not on PyPI" is corrected.
+- **`[agents.routing]` is marked "not applied".** Nothing reads the table, and
+  `agents.routing.ModelRouter` is called by no agent loop. The model is
+  chosen by the top-level `[routing]` section. The table's tier lists, which
+  named retired models, are now empty.
+- **`[moderation]`** says who applies it: the host application through
+  `build_moderation_gateway` and `build_moderation_policy`, not `chat()`.
+
+#### Gates that are now enforced
+
+- **Coverage.** `fail_under` was 85 and nothing checked it; the suite measures
+  72.9%. The floor is now 72 and CI fails below it.
+- **Complexity.** `C901` was ignored. It is now part of the blocking lint
+  command, `ruff check src/ tests/ --select E9,F63,F7,C901`, with the ceiling
+  at the most complex function in the tree (46). An exception is a
+  `# noqa: C901` on the function, with the reason.
+- **Missing imports in the type checker.** `ignore_missing_imports` was set
+  for every module, which also hid imports of llmcore's own modules that do
+  not exist. It is now set for a list of third-party modules.
+- **New tests that guard the above without the network:** the package imports
+  when only core dependencies can be imported; every import of one of
+  llmcore's own modules names a module that exists; every key of
+  `[moderation]` changes what is built; no module uses `ModelRouter` or reads
+  `[agents.routing]`.
+
 ### Added — a manual, how-to guides and a generated reference (2026-12-08)
 
 The documentation is now organised by kind and indexed in `docs/README.md`.
