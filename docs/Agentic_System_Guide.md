@@ -927,7 +927,7 @@ The sandbox system provides these built-in tools:
 | `get_recorded_files` | List tracked files |
 | `semantic_search` | Search vector store |
 | `episodic_search` | Search episodic memory |
-| `calculator` | Safe math calculations |
+| `calculator` | Arithmetic. The expression is parsed and computed, never run as Python (see 8.6) |
 | `finish` | Complete task with answer |
 | `human_approval` | Request HITL approval |
 
@@ -1013,28 +1013,34 @@ MY_TOOL_SCHEMA = {
 
 ### 8.4 Registering Tools with ToolManager
 
+A host application gives a tool to one `ToolManager` with
+`register_runtime_tool`: the schema the model sees, a key, and the callable.
+
 ```python
-from llmcore.agents.tools import ToolManager, register_implementation
-from llmcore.models import Tool
+from llmcore import Tool
+from llmcore.agents.tools import ToolManager
 
-# 1. Register implementation function
-register_implementation(
-    key="llmcore.tools.custom.my_tool",
-    func=my_custom_tool,
-    description="Process queries"
+tool_manager = ToolManager(llm._memory_manager, llm._storage_manager)
+tool_manager.register_runtime_tool(
+    Tool(
+        name="my_custom_tool",
+        description="A custom tool that processes queries",
+        parameters=MY_TOOL_SCHEMA["parameters"],
+    ),
+    "myapp.my_custom_tool",   # the key
+    my_custom_tool,           # the callable
 )
-
-# 2. Create tool definition
-tool_def = Tool(
-    name="my_custom_tool",
-    description="A custom tool that processes queries",
-    parameters=MY_TOOL_SCHEMA["parameters"]
-)
-
-# 3. Add to ToolManager
-tool_manager._tool_definitions.append(tool_def)
-tool_manager._implementation_map["my_custom_tool"] = "llmcore.tools.custom.my_tool"
 ```
+
+The callable belongs to that manager only. A second manager in the same
+process cannot run it or replace it, and two managers may use the same key for
+different callables. Pass `replace=False` to get a `ValueError` when the tool
+name or the key is already taken.
+
+`register_implementation` (8.2) is different: it adds the callable to the
+registry that the whole process shares. Use it for an implementation that
+database toolkit rows name by key and that every manager should be able to
+load. Do not use it for a host's own tools.
 
 ### 8.5 Tool Best Practices
 
@@ -1050,18 +1056,22 @@ else:
     raise RuntimeError("Sandbox required for this tool")
 ```
 
-2. **Handle errors gracefully**: Return informative error messages
+2. **Report a failure as a failure**: raise `ToolExecutionError` or return a
+   `ToolFailure`. Do not return the error as ordinary text: a plain string is
+   a success, whatever it says (see 8.6).
 
 ```python
+from llmcore import ToolExecutionError, ToolFailure
+
 try:
     result = await sandbox.execute_shell(command)
     if result.exit_code != 0:
-        return f"Command failed (exit {result.exit_code}): {result.stderr}"
+        return ToolFailure(f"Command failed (exit {result.exit_code}): {result.stderr}")
     return result.stdout
-except SandboxTimeoutError:
-    return "Command timed out - try a simpler approach"
-except SandboxExecutionError as e:
-    return f"Execution error: {e}"
+except SandboxTimeoutError as e:
+    raise ToolExecutionError(
+        "Command timed out - try a simpler approach", tool_name="run_command"
+    ) from e
 ```
 
 3. **Document thoroughly**: LLMs use descriptions to decide when to use tools
@@ -1089,6 +1099,154 @@ async def analyze_code(
     """
     pass
 ```
+
+### 8.6 Tool Failures
+
+`ToolManager.execute_tool` returns a `ToolResult`. Its `is_error` field says
+whether the call failed, and `error_type` says why. The agent loops read these
+fields; they do not look for words such as "error" in the text.
+
+| `error_type` | When |
+|---|---|
+| `unknown_tool` | The model asked for a tool that is not loaded for this run |
+| `invalid_arguments` | The arguments do not fit the tool's signature, or the tool raised `ToolExecutionError(kind="invalid_arguments")` |
+| `execution_failed` | The tool raised `ToolExecutionError` (its default kind) or any other exception |
+| `tool_reported` | The tool returned a `ToolFailure` |
+| `None` | The call succeeded |
+
+A tool says that it failed in one of two ways:
+
+- **Raise `ToolExecutionError`** when the tool could not do the work. Pass
+  `kind="invalid_arguments"` when the input was the problem.
+- **Return `ToolFailure("...")`** when the tool ran and has to report that the
+  outcome is a failure. `ToolFailure` is a `str`, so code that reads the text
+  keeps working.
+
+A plain string is always a success. The output of a command or the content of
+a record may itself begin with `ERROR:`, and the loop must not take that for a
+failure of the tool.
+
+```python
+import asyncio
+
+from llmcore import LLMCore, Tool, ToolCall, ToolExecutionError, ToolFailure
+from llmcore.agents.tools import ToolManager
+
+ORDERS = {"1001": "shipped", "1002": "ERROR: label printer offline, retry queued"}
+
+
+def order_status(order_id: str) -> str:
+    if not order_id.isdigit():
+        # The input cannot be used.
+        raise ToolExecutionError(
+            "order_id must contain digits only",
+            tool_name="order_status",
+            kind="invalid_arguments",
+        )
+    if order_id not in ORDERS:
+        # The tool worked and has to report that it found nothing.
+        return ToolFailure(f"No order with id {order_id}.")
+    return ORDERS[order_id]  # a plain string is a success, whatever it says
+
+
+ORDER_STATUS = Tool(
+    name="order_status",
+    description="Return the shipping status of an order.",
+    parameters={
+        "type": "object",
+        "properties": {"order_id": {"type": "string"}},
+        "required": ["order_id"],
+    },
+)
+
+
+async def main():
+    llm = await LLMCore.create()
+    tools = ToolManager(llm._memory_manager, llm._storage_manager)
+    tools.register_runtime_tool(ORDER_STATUS, "shop.order_status", order_status)
+
+    calls = [
+        ("order_status", {"order_id": "1001"}),
+        ("order_status", {"order_id": "1002"}),
+        ("order_status", {"order_id": "9999"}),
+        ("order_status", {"order_id": "abc"}),
+        ("order_status", {}),
+        ("refund_order", {"order_id": "1001"}),
+    ]
+    for number, (name, arguments) in enumerate(calls, 1):
+        result = await tools.execute_tool(
+            ToolCall(id=f"call_{number}", name=name, arguments=arguments)
+        )
+        print(f"{name}({arguments})")
+        print(f"  is_error={result.is_error}  error_type={result.error_type}")
+        print(f"  content={result.content!r}")
+    await llm.close()
+
+
+asyncio.run(main())
+```
+
+```text
+order_status({'order_id': '1001'})
+  is_error=False  error_type=None
+  content='shipped'
+order_status({'order_id': '1002'})
+  is_error=False  error_type=None
+  content='ERROR: label printer offline, retry queued'
+order_status({'order_id': '9999'})
+  is_error=True  error_type=tool_reported
+  content='ERROR: No order with id 9999.'
+order_status({'order_id': 'abc'})
+  is_error=True  error_type=invalid_arguments
+  content='ERROR: order_id must contain digits only'
+order_status({})
+  is_error=True  error_type=invalid_arguments
+  content="ERROR: Invalid arguments for tool 'order_status': missing a required argument: 'order_id'"
+refund_order({'order_id': '1001'})
+  is_error=True  error_type=unknown_tool
+  content="ERROR: Tool 'refund_order' not loaded for this run. Available tools: ['order_status']"
+```
+
+The second call is a success: the text that begins with `ERROR:` is the
+order's own status. A tool that raises any other exception is reported as
+`execution_failed` with the exception's message:
+
+```text
+stock_level({'sku': 'A-17'})
+  is_error=True  error_type=execution_failed
+  content="ERROR: Error executing tool 'stock_level': the warehouse API did not answer in 5 s"
+```
+
+**The calculator.** It accepts numbers, `+ - * / // % **`, parentheses,
+comparisons, the constants `pi` and `e`, and the functions `abs round min max
+sum pow sqrt sin cos tan log log10 exp`. The expression is parsed and its
+syntax tree is computed; nothing is passed to `eval()`. Anything else is
+refused as `invalid_arguments`, and so is a power whose result would need more
+than 10,000 bits:
+
+```text
+calculator({'expression': '2 ** 10 + sqrt(16)'})
+  is_error=False  error_type=None
+  content='1028.0'
+calculator({'expression': 'max([3, 9, 4]) * pi'})
+  is_error=False  error_type=None
+  content='28.274333882308138'
+calculator({'expression': '1 / 0'})
+  is_error=True  error_type=execution_failed
+  content='ERROR: Calculation error: division by zero'
+calculator({'expression': "__import__('os').getcwd()"})
+  is_error=True  error_type=invalid_arguments
+  content='ERROR: Calculation error: only calls such as sqrt(2) are supported'
+calculator({'expression': '9 ** 9 ** 9'})
+  is_error=True  error_type=invalid_arguments
+  content='ERROR: Calculation error: the result of the power is too large'
+```
+
+**Agent modes.** `AgentMode.SINGLE` and `AgentMode.LEGACY` can be run.
+`AgentMode.MULTI` is a reserved name with no implementation: creating a
+manager with it, setting it as the default, or passing it to `run()` raises
+`AgentModeNotAvailableError`, which is both an `LLMCoreError` and a
+`NotImplementedError`. `AgentMode.available()` lists the modes that run.
 
 ---
 
