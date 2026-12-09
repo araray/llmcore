@@ -1432,7 +1432,7 @@ Per-provider settings for embedding generation. The model is chosen by `llmcore.
 | `embedding.ollama.timeout` | integer |  | `120` | Request timeout in seconds. |
 | `embedding.ollama.dimensions` | integer |  | *(unset)* | Output dimensions requested from the server. Not listed in the default config. |
 | `embedding.ollama.truncate` | boolean |  | *(unset)* | Whether the server truncates input that exceeds the model's context. Not listed in the default config. |
-| `embedding.deepinfra.api_key` | secret |  | *(unset)* | API key for DeepInfra embeddings. Resolution order: this key, `api_key_env_var`, then `DEEPINFRA_TOKEN`, then `DEEPINFRA_API_KEY`. |
+| `embedding.deepinfra.api_key` | secret |  | *(unset)* | API key for DeepInfra embeddings. Resolution order: this key, `api_key_env_var`, then `DEEPINFRA_TOKEN`, then `DEEPINFRA_API_KEY`. With none of them the first embedding call raises `ConfigError`; `OPENAI_API_KEY` is not used for this endpoint. |
 | `embedding.deepinfra.api_key_env_var` | string |  | *(unset)* | Environment variable that holds the API key. |
 | `embedding.deepinfra.default_model` | string |  | `Qwen/Qwen3-Embedding-8B` | **Not applied.** Replaced by the model named in the embedding identifier. |
 | `embedding.deepinfra.base_url` | url |  | `https://api.deepinfra.com/v1/openai` | OpenAI-compatible API root. |

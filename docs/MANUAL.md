@@ -167,6 +167,8 @@ Two behaviours to know about:
   named `openai`, where a `base_url` is your own gateway in front of OpenAI.
   A section named after itself reads `<SECTION>_API_KEY`: `[providers.fast]`
   with `type = "groq"` reads `FAST_API_KEY`, then `GROQ_API_KEY`.
+  The same holds for embeddings: `deepinfra:` embedding models read
+  `DEEPINFRA_TOKEN` or `DEEPINFRA_API_KEY` and never `OPENAI_API_KEY`.
 
 ### Environment variables for settings
 
