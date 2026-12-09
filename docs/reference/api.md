@@ -510,7 +510,7 @@ create_enhanced_agent_manager(
     context_synthesizer: Any | None = None,
     memory_backend: Any | None = None,
 ) -> Any
-describe_hosted_advice_engine(engine: str) -> dict
+describe_hosted_advice_engine(engine: str, *, replayable: bool = False) -> dict
 async run_hosted_advice_engine(engine: str, **admission: Any) -> Any
 describe_hosted_tool_engine(
     engine: str,
