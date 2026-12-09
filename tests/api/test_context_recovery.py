@@ -2134,38 +2134,102 @@ async def test_required_local_image_reaches_native_wire_or_refuses_before_send(n
     assert media == [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2UtZml4dHVyZQ=="}}]
 
 
-@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+@pytest.mark.parametrize("provider", ["kimi", "deepseek", "openai"])
 @pytest.mark.parametrize("bound", ["count", "encoded_bytes"])
-async def test_native_image_limit_refuses_before_transport_and_verifies_retry(native, provider, bound):
+async def test_native_image_limit_refuses_before_transport_and_verifies_retry(native, monkeypatch, provider, bound):
     from llmcore.context import ImageLimitRejection, ImageRequestLimits
 
     llm, sent, _ = native
     target = f"{provider}:{provider}-fixture"
+    prefix = []
+    if provider == "openai":
+        monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
+        prefix = [
+            Message(role="system", content="Keep the system instructions."),
+            Message(role="user", content="Review first."),
+            Message(role="assistant", content="Reviewed.", metadata={"reasoning_items": [
+                {"id": "rs_fixture", "type": "reasoning", "summary": [], "encrypted_content": "fixture-reasoning"},
+            ]}),
+        ]
     images = [Message(id=label, role="user", content=label, metadata={"inline_images": [
         {"data": data, "media_type": "image/png"},
     ]}) for label, data in (("older", "b2xkZXI="), ("recent", "bmV3"))]
     limit = (ImageRequestLimits(max_count=1) if bound == "count"
              else ImageRequestLimits(max_encoded_bytes=len("data:image/png;base64,bmV3")))
     with pytest.raises(ContextRequestRejected) as rejected:
-        await llm.chat("Test both.", target=target, extra_messages=images, context_recovery=ContextRecovery(image_limits=limit))
+        await llm.chat("Test both.", target=target, extra_messages=[*prefix, *images],
+                       context_recovery=ContextRecovery(image_limits=limit))
     refusal = rejected.value
     proof = refusal.receipt
     assert isinstance(proof, ImageLimitRejection) and refusal.request_not_sent and refusal.status_code is None
     assert proof.image_count == 2 and proof.offload_count == 1 and proof.image_source_ids == ("older",)
+    assert proof.record().get("api") == ("responses" if provider == "openai" else None)
     assert proof.image_encoded_bytes == len("data:image/png;base64,bmV3") + len("data:image/png;base64,b2xkZXI=")
     assert sent == []
     retry = ContextRecovery(retry_after=proof, image_limits=limit)
     with pytest.raises(ContextRetryRefused, match="still exceeds"):
-        await llm.chat("Test both.", extra_messages=images, context_recovery=retry)
+        await llm.chat("Test both.", extra_messages=[*prefix, *images], context_recovery=retry)
     with pytest.raises(ContextRetryRefused, match="selected older|still exceeds"):
-        await llm.chat("Test both.", extra_messages=images[:1], context_recovery=retry)
+        await llm.chat("Test both.", extra_messages=[*prefix, images[0]], context_recovery=retry)
     assert sent == []
     placeholder = Message(role="assistant", content="Saved older image. " * 40)
-    assert await llm.chat("Test both.", extra_messages=[placeholder, images[1]], context_recovery=retry) == "Done."
+    result = await llm.chat("Test both.", extra_messages=[*prefix, placeholder, images[1]], context_recovery=retry)
+    assert result == ("Saved Responses reply." if provider == "openai" else "Done.")
     [wire] = sent
     assert wire["model"] == f"{provider}-fixture"
     assert "data:image/png;base64,bmV3" in json.dumps(wire)
     assert "data:image/png;base64,b2xkZXI=" not in json.dumps(wire)
+    if provider == "openai":
+        assert wire["instructions"] == prefix[0].content
+        assert "input_indices" not in wire and "messages" not in wire
+        assert wire["input"][-2]["content"] == [
+            {"type": "input_text", "text": "recent"},
+            {"type": "input_image", "image_url": "data:image/png;base64,bmV3"},
+        ]
+
+
+async def test_larger_responses_route_checks_the_exact_image_part(native, monkeypatch):
+    from llmcore.providers import openai_responses
+    from llmcore.providers.openai_provider import OpenAIProvider
+
+    llm, sent, failures = native
+    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
+    llm._provider_manager._providers["larger"] = OpenAIProvider({
+        "api_key": "fixture", "default_model": "gpt-6.2-sol", "responses_api": "always",
+    })
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(
+        side_effect=lambda adapter, model: 65536 if model == "gpt-6.2-sol" else 8192,
+    ))
+    image = Message(role="user", content="Diagram caption.", metadata={"inline_images": [
+        {"url": "https://offline.invalid/diagram.png", "detail": "high"},
+    ]})
+    failures.append((400, "context_length_exceeded"))
+    with pytest.raises(ContextRequestRejected) as rejected:
+        await llm.chat("Inspect the diagram.", target=OPENAI_TARGET, extra_messages=[image],
+                       context_recovery=ContextRecovery())
+    receipt = rejected.value.receipt
+    assert receipt.api == "responses" and len(sent) == 1
+    target = llm.preview_context_retry_target("larger:gpt-6.2-sol").spec()
+    policy = ContextRecovery(retry_after=receipt, target=target)
+    build = openai_responses.build_responses_request
+
+    def replace_image(*args, **kwargs):
+        body = build(*args, **kwargs)
+        for item in body["input"]:
+            if isinstance(parts := item.get("content"), list):
+                for part in parts:
+                    if part["type"] == "input_image":
+                        part["image_url"] = "https://offline.invalid/different.png"
+        return body
+
+    with monkeypatch.context() as changed:
+        changed.setattr(openai_responses, "build_responses_request", replace_image)
+        with pytest.raises(ContextRetryRefused, match="would omit or change prepared media"):
+            await llm.chat("Inspect the diagram.", extra_messages=[image], context_recovery=policy)
+    assert len(sent) == 1
+    assert await llm.chat("Inspect the diagram.", extra_messages=[image], context_recovery=policy) == "Saved Responses reply."
+    assert sent[1]["model"] == "gpt-6.2-sol"
+    assert sent[1]["input"] == sent[0]["input"]
 
 
 async def test_bound_route_keeps_the_inline_image_and_its_caption(native):

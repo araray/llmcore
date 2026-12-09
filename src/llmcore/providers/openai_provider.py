@@ -1631,6 +1631,10 @@ class OpenAIProvider(BaseProvider):
         elif native_search and (profile := self._profile()) is not None and profile.search_route == "responses":
             extra_tools.extend(dict(t) for t in profile.search_tools)
         kwargs.pop("stream_options", None)
+        input_indices: list[int] | None = (
+            [] if native_recovery is not None and (native_recovery.policy.image_limits or native_recovery.prepared_media)
+            else None
+        )
         body = rsp.build_responses_request(
             model_name,
             context,
@@ -1638,6 +1642,7 @@ class OpenAIProvider(BaseProvider):
             tools=tools,
             tool_choice=tool_choice,
             extra_tools=extra_tools,
+            input_indices=input_indices,
             **kwargs,
         )
         if not body["input"]:
@@ -1655,6 +1660,7 @@ class OpenAIProvider(BaseProvider):
         return await self._responses_sdk(
             body, model_name, stream, verify_stream_terminal=verify_stream_terminal,
             disable_sdk_retries=disable_sdk_retries, context_recovery=native_recovery,
+            input_indices=tuple(input_indices or ()),
         )
 
     async def _responses_httpx(self, body: dict[str, Any], model_name: str) -> dict[str, Any]:
@@ -1722,10 +1728,13 @@ class OpenAIProvider(BaseProvider):
         self, body: dict[str, Any], model_name: str, stream: bool, *, verify_stream_terminal: bool = False,
         disable_sdk_retries: bool = False,
         context_recovery: ContextRecoveryDispatch | None = None,
+        input_indices: tuple[int, ...] = (),
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         try:
             if context_recovery is not None:
-                result = await context_recovery.send_responses(self._client, body, stream=stream)
+                result = await context_recovery.send_responses(
+                    self._client, body, stream=stream, input_indices=input_indices,
+                )
             else:
                 sdk_kwargs = {k: v for k, v in body.items() if k in self._SDK_RESPONSES_KWARGS}
                 extra = {k: v for k, v in body.items() if k not in self._SDK_RESPONSES_KWARGS}

@@ -203,22 +203,30 @@ class ContextRecoveryDispatch:
             raise ContextRetryRefused(reason)
         raise ConfigError(reason)
 
-    def check(self, body: dict, *, api: str = CHAT_COMPLETIONS_API) -> ChatInputRejection:
+    def check(
+        self, body: dict, *, api: str = CHAT_COMPLETIONS_API, input_indices: tuple[int, ...] = (),
+    ) -> ChatInputRejection:
         """Check and measure the final native body before any spend admission."""
         prior = self.policy.retry_after
         if prior is not None and prior.api != api:
             self.refuse_configuration("The context retry's native API changed")
+        messages = body.get("messages", ())
+        sources = self.prepared_sources
         if api == RESPONSES_API:
-            if self.policy.image_limits or (self.policy.target and self.prepared_media):
-                self.refuse_configuration("Responses recovery requires a verified native media projection")
+            messages = body["input"]
             if (
                 any(body.get(key) is not None for key in ("previous_response_id", "conversation"))
                 or body.get("background")
                 or body.get("truncation") not in (None, "disabled")
-                or any(item.get("type") == "item_reference" for item in body["input"])
+                or any(item.get("type") == "item_reference" for item in messages)
             ):
                 self.refuse_configuration("Responses recovery requires complete local input without server-side truncation")
-        messages = body.get("messages", ())
+            if self.policy.image_limits:
+                if len(input_indices) != len(messages) or any(
+                    index < 0 or index >= len(sources) for index in input_indices
+                ):
+                    self.refuse_configuration("Responses recovery could not verify serialized image origins")
+                sources = tuple(sources[index] for index in input_indices)
         measurement = (
             self.provider,
             self.instance,
@@ -230,7 +238,8 @@ class ContextRecoveryDispatch:
         evidence = ChatInputRejection(*measurement, api=api)
         route = f"{self.provider}:{self.model}#{self.instance}"
         if limits := self.policy.image_limits:
-            images = _wire_images(messages, self.prepared_sources)
+            image_type = "input_image" if api == RESPONSES_API else "image_url"
+            images = _wire_images(messages, sources, image_type=image_type)
             count, size = len(images), sum(length for _, length in images)
             if limits.exceeded(count, size):
                 if prior is not None:
@@ -242,10 +251,12 @@ class ContextRecoveryDispatch:
                     if not limits.exceeded(count - removed, remaining):
                         break
                 origins = [origin for origin, _ in images[:removed]]
-                sources = tuple(dict.fromkeys(origins)) if removed <= 8 and all(origins) else ()
-                raise ContextRequestRejected(ImageLimitRejection(*measurement, limits, count, size, removed, sources))
+                offload_sources = tuple(dict.fromkeys(origins)) if removed <= 8 and all(origins) else ()
+                raise ContextRequestRejected(ImageLimitRejection(
+                    *measurement, limits, count, size, removed, offload_sources, api=api,
+                ))
             if isinstance(prior, ImageLimitRejection) and (
-                len(self.prepared_sources) != len(messages)
+                len(sources) != len(messages)
                 or any(origin in prior.image_source_ids for origin, _ in images)
             ):
                 raise ContextRetryRefused("The prepared retry still includes a selected older image occurrence")
@@ -266,7 +277,9 @@ class ContextRecoveryDispatch:
                 raise ContextRetryRefused(
                     "The prepared native input exceeds the authorized route's budget"
                 )
-            if any(
+            if api == RESPONSES_API and self.prepared_media:
+                self._verify_responses_media(messages, input_indices)
+            elif any(
                 index >= len(messages)
                 or not _retains_media(original, messages[index].get("content"))
                 for index, original in self.prepared_media
@@ -291,6 +304,16 @@ class ContextRecoveryDispatch:
             if evidence.input_tokens > limit:
                 raise ContextRequestRejected(LocalInputLimitRejection(*measurement, input_limit=limit, api=api))
         return evidence
+
+    def _verify_responses_media(self, items, input_indices):
+        from llmcore.providers.openai_responses import retains_user_media
+
+        if len(items) != len(input_indices):
+            self.refuse_configuration("Responses recovery could not verify serialized media origins")
+        user_items = {index: item for index, item in zip(input_indices, items, strict=True)
+                      if item.get("role") == "user"}
+        if any(not retains_user_media(original, user_items.get(index, {})) for index, original in self.prepared_media):
+            raise ContextRetryRefused("The authorized Responses route would omit or change prepared media")
 
     async def send(
         self, client: Any, messages: list[dict], params: dict, *, stream: bool = False,
@@ -317,11 +340,13 @@ class ContextRecoveryDispatch:
                 raise ContextRequestRejected(evidence) from None
             raise
 
-    async def send_responses(self, client: Any, body: dict, *, stream: bool = False) -> Any:
+    async def send_responses(
+        self, client: Any, body: dict, *, stream: bool = False, input_indices: tuple[int, ...] = (),
+    ) -> Any:
         from openai import APIStatusError, AsyncStream
         from openai.types.responses import Response, ResponseStreamEvent
 
-        evidence = self.check(body, api=RESPONSES_API)
+        evidence = self.check(body, api=RESPONSES_API, input_indices=input_indices)
         try:
             return await client.with_options(max_retries=0).post(
                 "/responses",
@@ -337,7 +362,7 @@ class ContextRecoveryDispatch:
             raise
 
 
-def _wire_images(messages, sources):
+def _wire_images(messages, sources, *, image_type="image_url"):
     """Count serialized image occurrences and the full bytes of inline data URLs."""
     images = []
     for index, message in enumerate(messages):
@@ -346,7 +371,7 @@ def _wire_images(messages, sources):
             continue
         origin = sources[index] if len(sources) == len(messages) else None
         for part in content:
-            if not isinstance(part, dict) or part.get("type") != "image_url":
+            if not isinstance(part, dict) or part.get("type") != image_type:
                 continue
             image = part.get("image_url")
             url = image.get("url") if isinstance(image, dict) else image

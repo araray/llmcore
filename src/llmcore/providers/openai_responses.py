@@ -142,15 +142,19 @@ def _assistant_items(msg: Message) -> list[dict[str, Any]]:
     return items
 
 
-def messages_to_input(messages: Iterable[Message]) -> tuple[str | None, list[dict[str, Any]]]:
+def messages_to_input(
+    messages: Iterable[Message], *, input_indices: list[int] | None = None,
+) -> tuple[str | None, list[dict[str, Any]]]:
     """Split llmcore messages into Responses ``instructions`` and ``input`` items.
 
     System messages become ``instructions`` (joined in order). Tool results
     become ``function_call_output`` items keyed by their ``tool_call_id``.
+    When requested, record the originating message index beside each item.
     """
     instructions: list[str] = []
     items: list[dict[str, Any]] = []
-    for msg in messages:
+    for index, msg in enumerate(messages):
+        first_item = len(items)
         role = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
         if role == "system":
             if msg.content:
@@ -167,7 +171,35 @@ def messages_to_input(messages: Iterable[Message]) -> tuple[str | None, list[dic
                     "output": msg.content or "",
                 }
             )
+        if input_indices is not None:
+            input_indices.extend([index] * (len(items) - first_item))
     return ("\n\n".join(instructions) or None), items
+
+
+def retains_user_media(original: Message, item: Mapping[str, Any]) -> bool:
+    """Verify an admitted attachment against the exact Responses item."""
+    role = original.role.value if hasattr(original.role, "value") else str(original.role)
+    if role != "user" or item.get("role") != role:
+        return False
+    metadata = original.metadata or {}
+    if any(key.startswith("inline_") and key != "inline_images" and value for key, value in metadata.items()):
+        return False
+    content = item.get("content")
+    if not isinstance(content, list):
+        return False
+    if "content_parts" in metadata:
+        return content == metadata["content_parts"] and all(
+            isinstance(part, dict) and part.get("type") in {"input_text", "input_image", "input_file"}
+            for part in content
+        )
+    images = metadata.get("inline_images")
+    if not isinstance(images, (list, tuple)) or not images:
+        return False
+    expected = [_image_part(image) for image in images]
+    if any(part is None for part in expected):
+        return False
+    caption = [{"type": "input_text", "text": original.content}] if original.content else []
+    return content == [*caption, *expected]
 
 
 def tools_to_responses(tools: Iterable[Tool]) -> list[dict[str, Any]]:
@@ -231,6 +263,7 @@ def build_responses_request(
     tools: Iterable[Tool] | None = None,
     tool_choice: Any = None,
     extra_tools: Iterable[Mapping[str, Any]] | None = None,
+    input_indices: list[int] | None = None,
     **params: Any,
 ) -> dict[str, Any]:
     """A complete ``POST /responses`` body.
@@ -244,7 +277,7 @@ def build_responses_request(
     reasoning is requested whenever reasoning is in play, so the chain can be
     sent back on the next turn.
     """
-    instructions, items = messages_to_input(messages)
+    instructions, items = messages_to_input(messages, input_indices=input_indices)
     body: dict[str, Any] = {"model": model, "input": items, "stream": stream}
     if instructions:
         body["instructions"] = params.pop("instructions", None) or instructions
