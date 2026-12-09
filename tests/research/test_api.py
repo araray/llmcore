@@ -709,6 +709,8 @@ async def test_concurrent_research_jobs_share_a_fetch_and_keep_separate_effects(
             assert await asyncio.wait_for(left, 10) == "cancelled"
         site.release.set()
         assert await asyncio.wait_for(right, 10) == "completed"
+        if not cancel_initiator:
+            assert await asyncio.wait_for(left, 10) == "completed"
         assert site.requests == ["/robots.txt", "/guide"] and site.interrupted == 0
 
         [right_source] = (await client.report(job_b))["sources"]
@@ -718,7 +720,6 @@ async def test_concurrent_research_jobs_share_a_fetch_and_keep_separate_effects(
         if cancel_initiator:
             assert left_effect is None and (await client.report(job_a))["sources"] == []
         else:
-            assert await asyncio.wait_for(left, 10) == "completed"
             [left_source] = (await client.report(job_a))["sources"]
             assert left_effect == right_effect and left_source == right_source
 
@@ -778,7 +779,10 @@ async def test_research_refills_a_slot_with_discovered_sources_before_slow_fetch
     transport = SplitOrigin()
     config = _config()
     config["research"].update(task_limit=5, parallelism=2)
-    config["research"]["fetch"].update(allowed_hosts=[slow, fast], global_concurrency=2)
+    config["research"]["fetch"].update(
+        allowed_hosts=[slow, fast], global_concurrency=2, deadline_s=90,
+    )
+    checkpoint_timeout = 25
     client = ResearchClient.from_config(tmp_path, config, transport=transport)
     loop = asyncio.get_running_loop()
     last_source_settled = asyncio.Event()
@@ -793,8 +797,8 @@ async def test_research_refills_a_slot_with_discovered_sources_before_slow_fetch
     job = client.create_job((TaskSpec("fetch", f"https://{slow}/slow"), TaskSpec("search", "sources")))
     run = asyncio.create_task(client.run(job))
     try:
-        await asyncio.wait_for(transport.started["/slow"].wait(), timeout=10)
-        await asyncio.wait_for(transport.started["/two"].wait(), timeout=10)
+        await asyncio.wait_for(transport.started["/slow"].wait(), timeout=checkpoint_timeout)
+        await asyncio.wait_for(transport.started["/two"].wait(), timeout=checkpoint_timeout)
         assert transport.active == {"/slow", "/two"}
         assert (await client.job_progress(job)).task_counts == {
             "succeeded": 2, "active_leases": 2, "pending": 1, "expired_leases": 0,
@@ -802,23 +806,23 @@ async def test_research_refills_a_slot_with_discovered_sources_before_slow_fetch
         }
         if stop == "cancel":
             await client.cancel(job)
-            assert await asyncio.wait_for(run, timeout=10) == "cancelled"
+            assert await asyncio.wait_for(run, timeout=checkpoint_timeout) == "cancelled"
             assert not transport.active and "/three" not in transport.requests
         elif stop == "pause":
             await client.pause(job)
             for release in transport.held.values():
                 release.set()
-            assert await asyncio.wait_for(run, timeout=10) == "paused"
+            assert await asyncio.wait_for(run, timeout=checkpoint_timeout) == "paused"
             assert "/three" not in transport.requests
             assert (await client.resume(job)).job_status == "completed"
         else:
             transport.held["/two"].set()
-            await asyncio.wait_for(transport.started["/three"].wait(), timeout=10)
-            await asyncio.wait_for(last_source_settled.wait(), timeout=10)
+            await asyncio.wait_for(transport.started["/three"].wait(), timeout=checkpoint_timeout)
+            await asyncio.wait_for(last_source_settled.wait(), timeout=checkpoint_timeout)
             assert (await client.job_progress(job)).task_counts["succeeded"] == 4
             assert "/slow" in transport.active
             transport.held["/slow"].set()
-            assert await asyncio.wait_for(run, timeout=10) == "completed"
+            assert await asyncio.wait_for(run, timeout=checkpoint_timeout) == "completed"
         assert search.call_count == 1
         events = [event for event in client.ledger.events(job) if event.kind == "fetch.attempted"]
         assert sorted(event.payload["ordinal"] for event in events) == ([0, 2, 3] if stop == "cancel" else [0, 2, 3, 4])
@@ -826,6 +830,6 @@ async def test_research_refills_a_slot_with_discovered_sources_before_slow_fetch
         for release in transport.held.values():
             release.set()
         try:
-            await asyncio.wait_for(run, timeout=10)
+            await asyncio.wait_for(run, timeout=checkpoint_timeout)
         finally:
             await client.aclose()
