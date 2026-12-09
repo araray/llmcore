@@ -182,6 +182,12 @@ class PoeProvider(OpenAIProvider):
     _models_cache: list[dict[str, Any]] | None = None
     _httpx_session: httpx.AsyncClient | None = None
 
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        # The inherited client installs its hooks during construction, before
+        # we normalize a native backend whose optional dependency is missing.
+        return self._backend != "native" or not _fastapi_poe_available
+
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         """Initialise the PoeProvider.
 

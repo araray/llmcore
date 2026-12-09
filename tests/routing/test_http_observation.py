@@ -15,7 +15,10 @@ from llmcore.routing.observations import ObservationRequest
 from llmcore.routing.scheduling import call_provider
 
 KEY = b"x" * 32
-MODELS = {"deepseek": "deepseek-v4-flash", "kimi": "moonshot-v1-8k", "gpuai": "gpuai/qwen3.8-flash"}
+MODELS = {
+    "deepseek": "deepseek-v4-flash", "kimi": "moonshot-v1-8k",
+    "gpuai": "gpuai/qwen3.8-flash", "poe": "gpt-5.4-mini",
+}
 VLLM_MODEL = "qwen4"
 
 
@@ -41,12 +44,14 @@ def _provider(server, monkeypatch, name="deepseek", **options):
     from llmcore.providers.deepseek_provider import DeepSeekProvider
     from llmcore.providers.gpuai_provider import GpuAiProvider
     from llmcore.providers.kimi_provider import KimiProvider
+    from llmcore.providers.poe_provider import PoeProvider
     from llmcore.providers.vllm_provider import VLLMProvider
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     port = server.sockets[0].getsockname()[1]
     provider_type = {
-        "deepseek": DeepSeekProvider, "kimi": KimiProvider, "gpuai": GpuAiProvider, "vllm": VLLMProvider,
+        "deepseek": DeepSeekProvider, "kimi": KimiProvider, "gpuai": GpuAiProvider,
+        "poe": PoeProvider, "vllm": VLLMProvider,
     }[name]
     if name == "vllm":
         options = {"transport": "httpx", **options}
@@ -66,6 +71,7 @@ def _call(provider, *, stream=False, observations=None, **params):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("name", "transport"), [
     ("deepseek", "sdk"), ("kimi", "sdk"), ("vllm", "httpx"), ("gpuai", "sdk"), ("gpuai", "httpx"),
+    ("poe", "sdk"), ("poe", "httpx"),
 ])
 async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(monkeypatch, name, transport):
     model = MODELS.get(name, VLLM_MODEL)
