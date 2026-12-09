@@ -1756,13 +1756,14 @@ max_retries = 2
   [providers.commandcode]
   # type = "commandcode"  # auto-detected from the section name (aliases: command_code, command-code)
   #
-  # Command Code's Provider API: one key for 98+ models (Claude, GPT, Gemini,
+  # Command Code's Provider API: one key for 110+ models (Claude, GPT, Gemini,
   # Grok, DeepSeek, Kimi, GLM, Qwen, MiniMax, ...). The gateway speaks several
   # protocols and each model answers on some of them. llmcore reads each
   # model's routes from the live /models catalog: Claude goes to /messages,
   # GPT to /responses (see responses_api), everything else to
   # /chat/completions, and typesafe/jev to /systemone (provider.system_one).
-  # Requires a GOAT plan or higher; the $1 Go plan has no API access.
+  # GOAT plans and higher include API usage. The Go plan and accounts with no
+  # plan pay for API calls from credits.
 
   # --- Authentication (environment variable strongly preferred) ---
   # Looked up in order: api_key, api_key_env_var, CMD_API_KEY,
@@ -1803,6 +1804,16 @@ max_retries = 2
   #   "never": always /chat/completions.
   # Per call: llm.chat(..., responses=True|False).
   responses_api = "openai"
+
+  # --- Anthropic Messages API ---
+  # Claude answers only on /messages. A few open models (Kimi K3, GLM-5.3
+  # Flash, DeepSeek V4 / V4.1 Flash, Ergo 1.0) list it as a second wire:
+  #   "exclusive" (default): /messages only for models served nowhere else.
+  #     The open models stay on their OpenAI wire, where reasoning_effort and
+  #     responses= apply and reasoning tokens are reported.
+  #   "all": every model that lists /messages uses it.
+  # Per call: llm.chat(..., route="messages" | "chat" | "responses").
+  messages_api = "exclusive"
 
   # --- Catalog ---
   # Seconds the live /models catalog (routes, context windows) is trusted

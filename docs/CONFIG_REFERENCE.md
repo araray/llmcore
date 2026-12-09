@@ -702,11 +702,12 @@ PYEOF`
 
 ## ⌘ Provider: Command Code
 
-Command Code's Provider API: one key for 98+ models over four routes. Claude
+Command Code's Provider API: one key for 110+ models over four routes. Claude
 goes to `/messages`, GPT to `/responses` (by default), every other chat model to
 `/chat/completions`, and `typesafe/jev` to `/systemone`. Each model's route is read from the live
-`/models` catalog. Aliases: `command_code`, `command-code`. Needs a GOAT plan or
-higher. Guide: [CommandCode_provider_usage.md](CommandCode_provider_usage.md).
+`/models` catalog. Aliases: `command_code`, `command-code`. GOAT plans and
+higher include API usage; the Go plan and plan-less accounts pay from credits.
+Guide: [CommandCode_provider_usage.md](CommandCode_provider_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -717,6 +718,7 @@ higher. Guide: [CommandCode_provider_usage.md](CommandCode_provider_usage.md).
 | `providers.commandcode.transport` | enum |  | `httpx` | `httpx` (direct) or `sdk` (official OpenAI / Anthropic SDKs) |
 | `providers.commandcode.zdr` | boolean |  | *(unset)* | Send `x-cmd-zdr: 1` on every request. When unset, `CMD_ZDR=1` decides; an explicit `false` overrides it. Per call: `zdr=True` |
 | `providers.commandcode.responses_api` | enum |  | `openai` | Models on both routes: `openai` (GPT → `/responses`), `all`, or `never`; per call `responses=` |
+| `providers.commandcode.messages_api` | enum |  | `exclusive` | Which models use `/messages`: `exclusive` (only models served nowhere else, i.e. Claude) or `all` (every model that lists it); per call `route=` |
 | `providers.commandcode.catalog_ttl` | integer |  | `3600` | Seconds the live `/models` catalog is trusted |
 | `providers.commandcode.timeout` | integer |  | `120` | Request timeout in seconds |
 | `providers.commandcode.max_retries` | integer |  | `2` | Retries on the SDK transport and for System One |

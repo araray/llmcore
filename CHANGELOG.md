@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed — Command Code refreshed against the live gateway (2026-12-08)
+
+Audited against Command Code's current docs and the live API, with both
+transports. The provider worked, with four things out of date.
+
+- **Open models that also answer on `/messages` stay on their OpenAI wire.**
+  Kimi K3, GLM-5.3 Flash, DeepSeek V4 Flash, DeepSeek V4.1 Flash and Ergo 1.0
+  now list `/messages` next to `/chat/completions` and `/responses`. llmcore
+  treated `/messages` as Claude's only wire, so these five had silently moved
+  to the Anthropic lane, where `reasoning_effort` drew an "unsupported
+  parameter" warning, `responses=` was ignored and no reasoning tokens were
+  reported. `/messages` is now the default only for models served nowhere else
+  (Claude). The vendor's docs name Chat Completions as the open models' home
+  and give `/messages` an outage of its own (`503 overloaded_error`).
+- **New: `route=` per call and `messages_api` in config.**
+  `route="messages" | "chat" | "responses"` names the wire for one call, wins
+  over `responses=`, and is refused before the request when the model does not
+  list it. `messages_api = "all"` (default `"exclusive"`) sends every model
+  that lists `/messages` there. `route_for(model, route=...)` answers the same
+  question without a call.
+- **Error mapping follows the current error table.**
+  - `403 upgrade_required` is now `insufficient_credit`, not `auth`. The Go
+    plan has API access paid from credits, so this status means "out of
+    credits", and the key works again once credits are added. The message no
+    longer says the Go plan is CLI-only.
+  - `/messages` errors carry no code (Anthropic's envelope). The wording is
+    read instead, so `error_code` is `unsupported_model` on every route and the
+    stale-catalog retry also works from the Anthropic lane.
+  - `404` with `type: model_not_found` (a model the catalog lists whose
+    upstream is gone) is `model_not_found`, so routing fails over. It was
+    reported as "route not found".
+  - `422 cmd_zdr_unsupported_tool`, `503 overloaded_error`, a refused
+    `previous_response_id` and a refused audio/file/document part each get a
+    message that says what to do.
+- **Trace ids on streamed Claude calls.** The Anthropic lane's streaming path
+  kept no `x-trace-id`, on success or on error. It does now.
+- **Usage:** `reasoning_tokens_estimated` is passed through when the gateway
+  had to estimate a reasoning count. Cache writes are read from the new
+  top-level `cache_creation_input_tokens` as well as the old place.
+- **Cards: 118 (was 100).** 20 models added (GPT-6.2 Sol and Astra, GLM-5.4,
+  Qwen 4 Max, MiniMax M4, Step 5, Hy4 and Hy4 Flash, Gemini 4 Neon, Inkling 2
+  Small and Mini, Muse Ember 1.1, Ergo 1.0, SubQ Savant 1.4 and six free rows),
+  2 retired (Step 5 Preview, the free Inkling 2 Small). Prices are transcribed
+  from Command Code's pricing page; every existing row was checked again and
+  none had moved. Cards no longer claim audio or video input, which the
+  gateway's schema refuses, and record the default wire
+  (`provider_extension.route`). Existing cards also picked up the capability
+  data their vendor cards gained in PR #60.
+- **Fixed:** the lanes' `_raise_direct_status` did not accept the `headers`
+  argument `OpenAIProvider` has passed since 2026-12-07. Not reached today,
+  because the lanes override the callers, but one refactor away from a
+  `TypeError` on every HTTP error.
+- **Live tests** no longer depend on a free model that was retired after three
+  weeks. The free model is configurable (`COMMANDCODE_TEST_FREE_MODEL`) and a
+  retired one skips. 34 live tests pass on both transports.
+- **Found and documented, not fixable here:** `/responses` is stateless through
+  the gateway (its `gen_...` ids are refused as `previous_response_id`, and
+  there is no retrieval); `web_search` is still accepted and still does not
+  run; responses no longer name the upstream that served them; successful
+  calls over `transport = "sdk"` carry no trace id.
+
 ### Fixed — review findings on PR #60
 
 - **Anthropic cards lost their new capability fields on load.**

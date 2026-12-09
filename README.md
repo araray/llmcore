@@ -119,7 +119,7 @@ by trial and error.
   cascades, and prompt transforms. Plus proxy mode, so an unmodified agent
   harness routes through llmcore by setting two environment variables. Off by
   default; see [`Routing_usage.md`](docs/Routing_usage.md).
-- **Command Code** — one key for 98+ models (Claude, GPT, Gemini, Grok, DeepSeek,
+- **Command Code** — one key for 110+ models (Claude, GPT, Gemini, Grok, DeepSeek,
   Kimi, GLM, Qwen, MiniMax, …) through a gateway that speaks several protocols.
   llmcore routes each model to the route that serves it from the live catalog
   (Claude over Messages, GPT over the OpenAI Responses API by default),
@@ -596,10 +596,11 @@ parse_reasoning = true          # split reasoning into reasoning_content
 timeout = 300
 
 [providers.commandcode]
-# Command Code: 98+ models, one key (CMD_API_KEY). Routed per model from the live catalog.
+# Command Code: 110+ models, one key (CMD_API_KEY). Routed per model from the live catalog.
 default_model = "claude-sonnet-5-5"   # short names work: "kimi-k3", "glm-5.3"
 # zdr = true                          # zero-data-retention upstreams only (or env CMD_ZDR=1)
 responses_api = "openai"              # GPT over the Responses API; "all" | "never"
+# messages_api = "all"                # open models that list /messages use it too
 
 [providers.typesafe]
 # TypeSafe.ai System One (typed judgments, NOT chat). API key via TYPESAFE_API_KEY.
@@ -657,7 +658,7 @@ export LLMCORE_STORAGE__SESSION__DB_URL="postgresql://user:pass@localhost/llmcor
 export LLMCORE_LOG_LEVEL="DEBUG"
 export LLMCORE_LOG_RAW_PAYLOADS="true"
 export TYPESAFE_API_KEY="..."          # TypeSafe.ai System One
-export CMD_API_KEY="..."               # Command Code (98+ models, one key)
+export CMD_API_KEY="..."               # Command Code (110+ models, one key)
 ```
 
 ---

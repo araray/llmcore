@@ -89,7 +89,7 @@ PROVIDER_MAP: dict[str, type[BaseProvider]] = {
     "higgsfield": HiggsfieldProvider,
     # Deepgram: speech/audio provider (STT/TTS/Voice Agent) — native SDK.
     "deepgram": DeepgramProvider,
-    # Command Code: one key for 98+ models over three wire protocols, routed
+    # Command Code: one key for 110+ models over three wire protocols, routed
     # per model from the live catalog (see commandcode_provider).
     "commandcode": CommandCodeProvider,
     "command_code": CommandCodeProvider,
