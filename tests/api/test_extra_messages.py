@@ -224,10 +224,13 @@ async def test_response_reserve_prepares_and_previews_the_same_budget(fake_llm, 
 
 async def test_window_evidence_reuses_the_resolution_for_that_preparation(fake_llm, monkeypatch):
     from llmcore.exceptions import RequiredContextOverflow
+    from llmcore.memory import context_catalog
     from llmcore.models import ModelDetails
 
     llm, provider = fake_llm
     checks = []
+    now = 100.0
+    monkeypatch.setattr(context_catalog, "monotonic", lambda: now)
 
     async def discover():
         checks.append(True)
@@ -243,6 +246,13 @@ async def test_window_evidence_reuses_the_resolution_for_that_preparation(fake_l
     assert caught.value.context_window_evidence.to_record() == {
         "tokens": 32, "source": "provider_catalog", "discovery": "advertised",
     }
+    with pytest.raises(RequiredContextOverflow) as cached:
+        await llm.preview_context_for_chat(query, **options)
+    assert cached.value.context_window_evidence.to_record() == {
+        "tokens": 32, "source": "provider_cache", "discovery": "advertised",
+    }
+    assert len(checks) == 1
+    now += llm._memory_manager._context_catalog._ttl + 1
     fallback = await llm.preview_context_for_chat(query, **options)
     assert fallback["context_window_evidence"] == {
         "tokens": 8192, "source": "adapter_limit", "discovery": "unavailable",
