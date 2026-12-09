@@ -54,10 +54,11 @@ await llm.delete_session("s1")
 ```python
 cost = llm.estimate_cost("openai", "gpt-5.4-mini", prompt_tokens=1000, completion_tokens=200)
 cost.total_cost, cost.currency                                    # USD
-await llm.record_agent_usage("s1", [{"provider": usage.provider, "model": usage.model,   # after each call;
-    "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens}])  # chat() does not record it
-stats = await llm.get_session_token_stats("s1")                   # exact only for recorded calls
-cost = await llm.estimate_session_cost("s1")                      # 0.0 and pricing_source='unavailable' if none recorded
+(await llm.get_session("s1")).metadata["interactions"]            # one record per chat() call: tokens, cost, usage_source
+stats = await llm.get_session_token_stats("s1")                   # totals; .total_cost, .estimated_interactions
+cost = await llm.estimate_session_cost("s1")                      # each call priced with its own model; check .pricing_source
+await llm.record_agent_usage("s1", [{"provider": "openai", "model": "gpt-5.4-mini",   # agent runs are recorded by
+    "prompt_tokens": 1200, "completion_tokens": 300}])                                 # their host, into the same list
 provider = llm.get_provider("openai")
 await provider.count_tokens("some text", "gpt-5.4-mini")
 provider.get_max_context_length("gpt-5.4-mini")

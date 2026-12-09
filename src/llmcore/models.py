@@ -701,6 +701,10 @@ class SessionTokenStats(BaseModel):
         first_interaction_at: Timestamp of the first interaction.
         last_interaction_at: Timestamp of the most recent interaction.
         by_model: Token breakdown by model used (for multi-model sessions).
+        total_cost: Sum of the cost recorded for each interaction, or ``None``
+            when no interaction has a price.
+        estimated_interactions: How many interactions carry llmcore's own
+            token estimate because the vendor reported no usage.
     """
 
     session_id: str = Field(description="Session identifier.")
@@ -735,6 +739,20 @@ class SessionTokenStats(BaseModel):
         description=(
             "Token usage breakdown by model. Format: "
             "{'model_name': {'prompt': int, 'completion': int, 'count': int}}"
+        ),
+    )
+    total_cost: float | None = Field(
+        default=None,
+        description=(
+            "Sum of the cost recorded for each interaction, priced from the model "
+            "card of the model that answered. None when no interaction has a price."
+        ),
+    )
+    estimated_interactions: int = Field(
+        default=0,
+        description=(
+            "Interactions whose counts are llmcore's own estimate because the "
+            "vendor's response carried no usage."
         ),
     )
 
@@ -788,7 +806,10 @@ class CostEstimate(BaseModel):
     currency: str = Field(default="USD", description="Currency code (ISO 4217).")
     pricing_source: str = Field(
         default="model_card",
-        description="Source of pricing data: 'model_card', 'estimated', 'unavailable'.",
+        description=(
+            "Source of pricing data: 'model_card', 'estimated', 'unavailable', or "
+            "'partial' for a session total in which some calls have no price."
+        ),
     )
 
     # Token counts for reference

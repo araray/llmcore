@@ -377,35 +377,53 @@ cost.currency            # 'USD'
 cost.pricing_source      # 'model_card'
 ```
 
-Totals for a whole conversation need one extra step. `chat()` does not write
-the vendor's token counts into the session, so record them yourself after each
-call:
+Totals for a whole conversation come from the session. `chat()` appends one
+record for each call to `session.metadata["interactions"]`, with the token
+counts the vendor reported and the cost at the model card's price:
 
 ```python
-text, usage = await llm.chat_with_usage("What is my name?", session_id="demo")
-await llm.record_agent_usage("demo", [{
-    "provider": usage.provider, "model": usage.model,
-    "prompt_tokens": usage.prompt_tokens,
-    "completion_tokens": usage.completion_tokens,
-}])
+await llm.chat("My name is Ana. Say hi in three words.", session_id="demo")
+await llm.chat("What is my name?", session_id="demo")
+
+session = await llm.get_session("demo")
+session.metadata["interactions"][-1]      # shown without its 'timestamp'
+# {'provider': 'openai', 'model': 'gpt-5.4-mini', 'prompt_tokens': 35,
+#  'completion_tokens': 9, 'total_tokens': 44, 'cached_tokens': 0,
+#  'cache_write_tokens': 0, 'cost': 6.675e-05, 'source': 'chat',
+#  'usage_source': 'provider'}
 
 stats = await llm.get_session_token_stats("demo")
 stats.total_prompt_tokens, stats.total_completion_tokens, stats.interaction_count
-# (49, 2, 2) after two recorded calls
+# (52, 16, 2)
 cost = await llm.estimate_session_cost("demo")
-cost.total_cost, cost.pricing_source     # (4.575e-05, 'model_card')
+round(cost.total_cost, 8), cost.pricing_source, cost.model_id
+# (0.000111, 'model_card', 'gpt-5.4-mini')
 ```
 
-Without recorded usage both methods still answer, but with less:
+What the records mean:
 
-- `get_session_token_stats` falls back to the token count stored on each
-  message. That counts each message once, so it leaves out the system message
-  and the history that is sent again on every turn, and the newest exchange is
-  missing until the next call. Two calls that the vendor billed as 49 prompt
-  tokens showed as 16.
-- `estimate_session_cost` does not know which model was used. It returns
-  `total_cost=0.0` with `pricing_source='unavailable'`. Check `pricing_source`
-  before trusting a zero.
+- `usage_source` is `'provider'` when the counts are the vendor's, which
+  includes a stream whose last chunk reports usage. When a response carries no
+  usage, llmcore counts the prepared prompt and the reply itself and marks the
+  record `'estimated'`. `stats.estimated_interactions` says how many of those
+  a session has. Cached and cache-write tokens are known only from the vendor.
+- Each call is priced with the model that answered it, so a session that used
+  several models (a pool, or a different `model_name` from one call to the
+  next) adds up correctly. `cost.model_id` names the model that used the most
+  tokens. `cost.pricing_source` is `'partial'` when some calls have no price
+  and `'unavailable'` when none has; check it before trusting a total.
+  `stats.total_cost` is the sum of the recorded costs, or `None`.
+- An agent run is not a `chat()` call. Its host records it with
+  `await llm.record_agent_usage(session_id, records)`, and those records join
+  the same list with `source: 'darwin'`.
+- `chat(save_session=False)` keeps the record in memory only. A streamed turn
+  that produced no text is not recorded.
+- A session saved by an earlier version has no records for its old turns. With
+  no records at all, `get_session_token_stats` falls back to the token count
+  stored on each message, which counts each message once and so leaves out the
+  system message and the history sent again on every turn, and
+  `estimate_session_cost` returns `total_cost=0.0` with
+  `pricing_source='unavailable'`.
 
 To count before sending, ask the provider, which uses the model's own tokenizer
 where one exists:

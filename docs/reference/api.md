@@ -1234,7 +1234,7 @@ get_context_item(item_id: str) -> ContextItem | None
 | `cache_write_cost` | `float` | `0.0` | Cost for tokens written to the prompt cache. |
 | `total_cost` | `float` | `0.0` | Total estimated cost. |
 | `currency` | `str` | `"USD"` | Currency code (ISO 4217). |
-| `pricing_source` | `str` | `"model_card"` | Source of pricing data: 'model_card', 'estimated', 'unavailable'. |
+| `pricing_source` | `str` | `"model_card"` | Source of pricing data: 'model_card', 'estimated', 'unavailable', or 'partial' for a session total in which some calls have no price. |
 | `prompt_tokens` | `int` | `0` | Prompt tokens in this estimate. |
 | `completion_tokens` | `int` | `0` | Completion tokens in this estimate. |
 | `cached_tokens` | `int` | `0` | Cached tokens (subset of prompt). |
@@ -1274,6 +1274,8 @@ format_cost(precision: int = 4) -> str
 | `first_interaction_at` | `datetime \| None` | `None` | Timestamp of first interaction (UTC). |
 | `last_interaction_at` | `datetime \| None` | `None` | Timestamp of most recent interaction (UTC). |
 | `by_model` | `dict[str, dict[str, int]]` | `{}` | Token usage breakdown by model. Format: {'model_name': {'prompt': int, 'completion': int, 'count': int}} |
+| `total_cost` | `float \| None` | `None` | Sum of the cost recorded for each interaction, priced from the model card of the model that answered. None when no interaction has a price. |
+| `estimated_interactions` | `int` | `0` | Interactions whose counts are llmcore's own estimate because the vendor's response carried no usage. |
 
 ### `ChatUsage`
 

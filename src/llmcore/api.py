@@ -1830,6 +1830,16 @@ class LLMCore:
             # Cache AFTER all fields are populated
             self._transient_last_interaction_info_cache[chat_session.id] = context_details
 
+            # One usage record for this call, in the session's interaction log.
+            self._record_chat_interaction(
+                chat_session,
+                active_provider,
+                actual_model,
+                response_data,
+                context_details.prompt_tokens,
+                completion_tokens,
+            )
+
             # Build assistant message metadata (Issue 3 fix: track provider/model)
             assistant_metadata: dict[str, Any] = {
                 "provider": active_provider.get_name(),
@@ -2350,8 +2360,15 @@ class LLMCore:
             Text chunks from the LLM response
         """
         full_response = ""
+        # Vendors report a stream's usage in its last chunk, or spread over
+        # several; later values replace earlier ones.
+        stream_usage: dict[str, Any] = {}
         try:
             async for chunk in provider_stream:
+                if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
+                    stream_usage.update(
+                        {key: value for key, value in chunk["usage"].items() if value is not None}
+                    )
                 text_delta = self._extract_delta_content(chunk, provider)
                 if text_delta:
                     full_response += text_delta
@@ -2367,6 +2384,15 @@ class LLMCore:
 
                 # Cache the updated context details
                 self._transient_last_interaction_info_cache[session.id] = context_details
+
+                self._record_chat_interaction(
+                    session,
+                    provider,
+                    model,
+                    {"usage": stream_usage} if stream_usage else None,
+                    context_details.prompt_tokens,
+                    completion_tokens,
+                )
 
                 # Build assistant message metadata (Issue 3 fix: track provider/model)
                 assistant_metadata: dict[str, Any] = {
@@ -2386,6 +2412,82 @@ class LLMCore:
                 session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
                 if do_save:
                     await self._session_manager.save_session(session)
+
+    def _record_chat_interaction(
+        self,
+        session: ChatSession,
+        provider: BaseProvider,
+        model: str,
+        response: Any,
+        prompt_estimate: int,
+        completion_estimate: int,
+    ) -> dict[str, Any] | None:
+        """Append one ``chat()`` call to the session's interaction log.
+
+        ``get_session_token_stats`` and ``estimate_session_cost`` read
+        ``session.metadata["interactions"]``. Nothing wrote to it for a plain
+        ``chat()``, so both reported a handful of tokens and no cost however
+        much a session had used.
+
+        The counts are the vendor's when the response carries a usage block
+        (``usage_source: "provider"``), which is the only place cached and
+        cache-write tokens are visible. Otherwise they are llmcore's own count
+        of the prepared prompt and of the reply (``usage_source:
+        "estimated"``). ``cost`` comes from the model card for the model that
+        answered, and is ``None`` when the card has no price.
+
+        Bookkeeping only: a failure here is logged and never fails the call.
+
+        Args:
+            session: The session the call belongs to.
+            provider: The provider that answered.
+            model: The model that answered.
+            response: The response dictionary, or ``{"usage": ...}`` collected
+                from a stream, or ``None``.
+            prompt_estimate: llmcore's token count of the prepared prompt.
+            completion_estimate: llmcore's token count of the reply.
+
+        Returns:
+            The record that was appended, or ``None`` when nothing was.
+        """
+        try:
+            from .agents.cognitive.phases.usage import extract_usage
+
+            name = provider.get_name()
+            usage_source = "provider"
+            usage = extract_usage(response, name, model) if response is not None else None
+            if usage is None or usage.prompt_tokens <= 0:
+                usage_source = "estimated"
+                usage = extract_usage(
+                    {
+                        "usage": {
+                            "prompt_tokens": max(0, int(prompt_estimate or 0)),
+                            "completion_tokens": max(0, int(completion_estimate or 0)),
+                        }
+                    },
+                    name,
+                    model,
+                )
+            if usage is None:
+                return None
+            record: dict[str, Any] = {
+                "timestamp": datetime.now(UTC).isoformat(),
+                "provider": str(name),
+                "model": str(model),
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+                "cached_tokens": usage.cached_tokens,
+                "cache_write_tokens": usage.cache_write_tokens,
+                "cost": usage.cost,
+                "source": "chat",
+                "usage_source": usage_source,
+            }
+            session.metadata.setdefault("interactions", []).append(record)
+            return record
+        except Exception:
+            logger.debug("Could not record usage for session %s", session.id, exc_info=True)
+            return None
 
     def _extract_full_content(self, response_data: dict[str, Any], provider: BaseProvider) -> str:
         """
@@ -2598,7 +2700,9 @@ class LLMCore:
         to provide summary statistics useful for monitoring and cost estimation.
 
         The method uses two data sources:
-        1. Session metadata's "interactions" list (preferred, contains detailed data)
+        1. Session metadata's "interactions" list (preferred, contains detailed data).
+           ``chat()`` appends one record for each call, with the counts the
+           vendor reported; ``record_agent_usage`` appends agent runs.
         2. Message token counts (fallback for sessions without interaction tracking)
 
         Args:
@@ -2646,6 +2750,11 @@ class LLMCore:
                 stats.total_cached_tokens += cached_tokens
                 stats.total_cache_write_tokens += cache_write_tokens
                 stats.interaction_count += 1
+                if interaction.get("usage_source") == "estimated":
+                    stats.estimated_interactions += 1
+                recorded_cost = interaction.get("cost")
+                if isinstance(recorded_cost, (int, float)) and not isinstance(recorded_cost, bool):
+                    stats.total_cost = (stats.total_cost or 0.0) + float(recorded_cost)
 
                 # Track max values
                 stats.max_prompt_tokens = max(stats.max_prompt_tokens, prompt_tokens)
@@ -2849,7 +2958,13 @@ class LLMCore:
         Estimate total cost for all interactions in a session.
 
         Uses recorded interaction data and model card pricing to calculate
-        cumulative session costs.
+        cumulative session costs. Each recorded call is priced with the model
+        that answered it and the results are added, so a session that used
+        several models is costed correctly. ``model_id`` and ``provider`` on
+        the result name the model that used the most tokens, and
+        ``pricing_source`` is ``"partial"`` when some calls have no price.
+        A session with no recorded calls is estimated from its message token
+        counts at one model's rates, as before.
 
         Args:
             session_id: Session to estimate cost for.
@@ -2874,29 +2989,85 @@ class LLMCore:
         if session is None:
             raise SessionNotFoundError(f"Session not found: {session_id}")
 
-        # Determine primary model used (model with most interactions)
-        primary_model = "unknown"
-        if stats.by_model:
-            primary_model = max(stats.by_model.items(), key=lambda x: x[1].get("count", 0))[0]
-
-        # Get provider from session metadata or use default
-        provider = session.metadata.get("provider")
-        if not provider:
+        fallback_provider = session.metadata.get("provider")
+        if not fallback_provider:
             # Try to get from context info cache
             context_info = self._transient_last_interaction_info_cache.get(session_id)
-            if context_info:
-                provider = context_info.provider
-            else:
-                provider = self._default_provider
+            fallback_provider = (context_info.provider if context_info else None) or str(
+                self.config.get("llmcore.default_provider", "ollama")
+            )
 
-        # Calculate cost using the estimate_cost method
-        return self.estimate_cost(
-            provider_name=provider,
-            model_name=primary_model,
-            prompt_tokens=stats.total_prompt_tokens,
-            completion_tokens=stats.total_completion_tokens,
-            cached_tokens=stats.total_cached_tokens,
+        interactions = [
+            item for item in session.metadata.get("interactions", []) if isinstance(item, dict)
+        ]
+        if not interactions:
+            # Nothing was recorded call by call: one estimate over the totals.
+            primary_model = "unknown"
+            if stats.by_model:
+                primary_model = max(stats.by_model.items(), key=lambda x: x[1].get("count", 0))[0]
+            return self.estimate_cost(
+                provider_name=fallback_provider,
+                model_name=primary_model,
+                prompt_tokens=stats.total_prompt_tokens,
+                completion_tokens=stats.total_completion_tokens,
+                cached_tokens=stats.total_cached_tokens,
+            )
+
+        def _count(value: Any) -> int:
+            try:
+                return max(0, int(value or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        # Each call is priced on its own, with the model that answered it. A
+        # session can mix models, and a model that prices by context size is
+        # charged by the size of each prompt, not of their sum.
+        parts = [
+            self.estimate_cost(
+                provider_name=str(item.get("provider") or fallback_provider),
+                model_name=str(item.get("model") or "unknown"),
+                prompt_tokens=_count(item.get("prompt_tokens")),
+                completion_tokens=_count(item.get("completion_tokens")),
+                cached_tokens=min(
+                    _count(item.get("cached_tokens")), _count(item.get("prompt_tokens"))
+                ),
+                cache_write_tokens=_count(item.get("cache_write_tokens")),
+            )
+            for item in interactions
+        ]
+        priced = [part for part in parts if part.pricing_source != "unavailable"]
+        served = {(part.provider, part.model_id) for part in parts}
+        heaviest = max(parts, key=lambda part: part.prompt_tokens + part.completion_tokens)
+
+        total = CostEstimate(
+            input_cost=sum(part.input_cost for part in parts),
+            output_cost=sum(part.output_cost for part in parts),
+            cached_discount=sum(part.cached_discount for part in parts),
+            reasoning_cost=sum(part.reasoning_cost for part in parts),
+            cache_write_cost=sum(part.cache_write_cost for part in parts),
+            total_cost=sum(part.total_cost for part in parts),
+            prompt_tokens=sum(part.prompt_tokens for part in parts),
+            completion_tokens=sum(part.completion_tokens for part in parts),
+            cached_tokens=sum(part.cached_tokens for part in parts),
+            cache_write_tokens=sum(part.cache_write_tokens for part in parts),
+            provider=heaviest.provider,
+            model_id=heaviest.model_id,
         )
+        if not priced:
+            total.pricing_source = "unavailable"
+        elif len(priced) < len(parts):
+            total.pricing_source = "partial"
+        else:
+            total.pricing_source = "model_card"
+        if priced:
+            total.currency = priced[0].currency
+        if len(served) == 1:
+            # One model throughout: its rates describe the whole total.
+            total.input_price_per_million = heaviest.input_price_per_million
+            total.output_price_per_million = heaviest.output_price_per_million
+            total.cached_price_per_million = heaviest.cached_price_per_million
+            total.cache_write_price_per_million = heaviest.cache_write_price_per_million
+        return total
 
     async def preview_context_for_chat(
         self,
