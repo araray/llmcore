@@ -1,0 +1,74 @@
+# llmcore
+
+> llmcore is an async Python library (3.11+) that puts 25 model providers behind one interface, `LLMCore.chat()`, and adds sessions, model cards with prices and context windows, routing with failover, generative media, web search, RAG, agents and remote GPU runtimes as optional subsystems. It is a library, not a service. Paths below are relative to the repository root.
+
+Facts to hold before reading further:
+
+- Create the object with `llm = await LLMCore.create(...)`. `LLMCore()` alone is not usable.
+- `await llm.chat("text")` returns a string. With `stream=True` it returns an async generator: `async for piece in await llm.chat("text", stream=True)`.
+- Choose where a call goes with `provider_name=` and `model_name=`, or with `target="provider:model"`, which needs no config section, only the vendor's key in the environment.
+- Credentials come from the vendor's own environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...). A `.env` file in the current directory or a parent is loaded automatically. Settings use `LLMCORE_<SECTION>__<KEY>` with two underscores between levels, for example `LLMCORE_LLMCORE__DEFAULT_PROVIDER`.
+- Errors derive from `LLMCoreError`. A vendor failure is `ProviderError` with `status_code`, `retryable` and `retry_after_seconds`.
+
+## Start here
+
+- [Manual](docs/MANUAL.md): install, configure, chat, stream, sessions, tokens and cost, tools, structured output, model cards, errors, logging. Every example was run live and shows real output.
+- [Cheat sheet](docs/reference/cheatsheet.md): the most-used calls on one page. The smallest page that is enough to write correct calling code.
+- [Documentation index](docs/README.md): every page, grouped by kind, for a human reader.
+- [Project overview](README.md): what llmcore covers, with a short example of each subsystem.
+
+## Reference
+
+- [API reference](docs/reference/api.md): generated from the code. Every public method of `LLMCore` grouped by task with exact signatures, the subsystem objects (`llm.media`, `llm.routing`, `llm.runtimes`), the provider interface, data models, exceptions and exports. Look up a call here before writing it.
+- [Providers reference](docs/reference/providers.md): generated from the code. Every provider name with aliases, class, key variables, pip extra, default model and media capabilities; search providers, embedding models and storage backends.
+- [Command-line reference](docs/reference/cli.md): generated from the code. Every command, argument and option of `llmcore-routing`, `llmcore-runtimes`, `llmcore-storage`, `llmcore-bridge`, `python -m llmcore.research` and the repository tools.
+- [Configuration reference](docs/CONFIG_REFERENCE.md): every configuration key with type, default and meaning.
+- [Model cards](docs/model_cards.md): the model card schema field by field, where cards are stored, the registry API, and `cardctl`.
+
+## How-to guides
+
+- [How-to index](docs/howto/README.md): the list of recipes, by job.
+- [Fail over between providers](docs/howto/fail_over_between_providers.md): define a pool of targets and keep working when a vendor is rate limited, out of credit or down.
+- [Debug a failing call](docs/howto/debug_a_failing_call.md): read the exception, inspect what was sent and what came back, turn on logging, rule out llmcore.
+- [Add a custom model card](docs/howto/add_a_custom_model_card.md): describe a model llmcore has no card for, or override a shipped card's price or context window.
+- [Add a provider](docs/howto/add_a_provider.md): the nine places a new vendor must be added, in order, with the command that proves each step.
+- [Refresh model cards](docs/howto/refresh_model_cards.md): update the shipped models and prices with `cardctl`, and the overlay files that hold prices.
+- [Keep the docs current](docs/howto/keep_the_docs_current.md): which pages are generated, what to run after a change, what the documentation tests check.
+
+## Guides: core
+
+- [chat_with_usage](docs/USAGE_chat_with_usage.md): `LLMCore.chat_with_usage()`, which returns the reply together with its token counts.
+- [Routing](docs/Routing_usage.md): targets, failover pools and their strategies, lanes chosen by classifiers, cascades, prompt transforms, proxy mode for agent harnesses, and how to inspect a routing decision.
+- [Search providers](docs/Search_providers_usage.md): `llm.web_search()` and related calls over Bright Data, Serper, SerpApi, Semantic Scholar and SearXNG.
+- [Research](docs/Research_usage.md): `llmcore.research`, a client that collects sources under a fetch policy, stores snapshots, verifies quotations and checks claims against evidence.
+- [External RAG integration](docs/External_RAG_integration_guide.md): using your own retrieval engine with llmcore as the model backend, without retrieving twice.
+- [Semantiscan configuration](docs/SEMANTISCAN_CONFIG_GUIDE.md): the `[semantiscan]` configuration section.
+
+## Guides: agents
+
+- [Agent system](docs/Agentic_System_Guide.md): the Darwin agent system: cognitive cycle, goal classification, personas, sandboxed execution, human approval, observability.
+- [Hosted engines](docs/Hosted_engines_usage.md): running Darwin's loop inside your application, which makes every model call and every tool call itself.
+
+## Guides: running models yourself
+
+- [Local servers](docs/Local_servers_usage.md): vLLM, llama.cpp and Ollama: setup, model discovery, context length, token counting, tool calls, reasoning budgets.
+- [Remote GPU runtimes](docs/Runtimes_usage.md): `llm.runtimes`: size an open-weights model, rent compute, serve it and attach the endpoint as a provider, with spend limits.
+
+## Guides: providers
+
+- [Command Code](docs/CommandCode_provider_usage.md): 110+ chat models behind one key, routed per model over three wire formats.
+- [FriendliAI](docs/Friendli_provider_usage.md): serverless, dedicated and container endpoints.
+- [gpu.ai](docs/GpuAI_provider_usage.md): chat and embeddings.
+- [TypeSafe.ai](docs/TypeSafe_provider_usage.md): typed judgments with calibrated probabilities: yes/no, choice, score.
+- [Deepgram](docs/Deepgram_provider_usage.md): speech to text, text to speech, voice agent.
+- [ElevenLabs](docs/ElevenLabs_provider_usage.md): speech, sound effects, music, voice design.
+- [fal](docs/Fal_provider_usage.md): image, video and audio generation.
+- [Replicate](docs/Replicate_provider_usage.md): image, video and audio generation through one generic adapter.
+- [Hugging Face media](docs/HuggingFace_media_usage.md): the media half of the `huggingface` provider.
+
+## Working on llmcore
+
+- [AGENTS.md](AGENTS.md): instructions for an agent changing this repository: layout, commands, rules, checks to run before finishing.
+- [Diagrams](docs/Diagrams_usage.md): the documentation diagrams are generated from code; how to change and rebuild them.
+- [Examples data](docs/examples/README.md): data files that accompany the guides.
+- [Changelog](CHANGELOG.md): what changed in each release.

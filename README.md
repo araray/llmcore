@@ -14,8 +14,8 @@
   <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"/></a>
   <a href="https://github.com/araray/llmcore"><img alt="Version" src="https://img.shields.io/badge/version-0.53.0-green.svg"/></a>
   <a href="https://github.com/araray/llmcore/actions"><img alt="CI" src="https://img.shields.io/badge/CI-lint%20%2B%20py3.11%20%2B%20py3.12-brightgreen.svg"/></a>
-  <a href="#-at-a-glance"><img alt="Providers" src="https://img.shields.io/badge/providers-24-blue.svg"/></a>
-  <a href="#-model-cards"><img alt="Model cards" src="https://img.shields.io/badge/model%20cards-2419-blue.svg"/></a>
+  <a href="#-at-a-glance"><img alt="Providers" src="https://img.shields.io/badge/providers-25-blue.svg"/></a>
+  <a href="#-model-cards"><img alt="Model cards" src="https://img.shields.io/badge/model%20cards-2786-blue.svg"/></a>
 </p>
 
 <p align="center">
@@ -25,12 +25,13 @@
   <a href="#-generative-media">Media</a> •
   <a href="#-remote-gpu-runtimes">Runtimes</a> •
   <a href="#-installation">Installation</a> •
-  <a href="#-architecture">Architecture</a>
+  <a href="#-architecture">Architecture</a> •
+  <a href="docs/README.md">Documentation</a>
 </p>
 
 ---
 
-**llmcore** gives you one async interface over 24 model providers, plus the
+**llmcore** gives you one async interface over 25 model providers, plus the
 subsystems that usually get rebuilt per project: conversation persistence,
 retrieval, a generative-media layer (image/audio/video), tool-using agents with
 sandboxed execution, and provisioning for remotely served open-weights models.
@@ -41,18 +42,19 @@ subsystem beyond chat is optional and off until configured.
 
 ## 📊 At a glance
 
-Counts are measured from this repository, not estimated.
+Counts are measured from this repository, not estimated. They were last
+measured on 2026-12-08.
 
 | | |
 |---|---|
-| **Providers** | **24** behind one interface (plus 13 alias spellings) |
-| **Transport** | **22 of 24** have two transports — 18 direct-first with an SDK fallback, 4 SDK-first with direct available. The other 2 have no vendor SDK |
-| **Model cards** | **2,419** across 23 providers, generated from live APIs |
+| **Providers** | **25** behind one interface (plus 13 alias spellings) |
+| **Transport** | **23 of 25** have two transports: a direct HTTP path and an SDK path. The other 2 (DeepSeek, Kimi) have no official vendor SDK |
+| **Model cards** | **2,786** across 23 providers, generated from live APIs |
 | **Media capabilities** | **19** — image, video, speech, music, SFX, OCR, voice design |
-| **Install extras** | **36**, so you install only the providers you use |
-| **Tests** | **6,396** collected; 5,622 run in the default (no-infrastructure) profile |
-| **Coverage** | **66%** statement+branch, measured on that profile |
-| **Source** | ~156k lines across 318 modules |
+| **Install extras** | **37**, so you install only the providers you use |
+| **Tests** | **8,140** collected; 7,822 run in the default (no-infrastructure) profile |
+| **Coverage** | **72%** statement+branch, measured on that profile |
+| **Source** | ~188k lines across 375 modules |
 
 > Coverage is reported as measured. `pyproject.toml` sets a `fail_under` of 85%,
 > which the suite does not currently meet — that gate is a target, not a
@@ -67,11 +69,11 @@ by trial and error.
 
 | Model type | Cards | | Model type | Cards |
 |---|---:|---|---|---:|
-| chat | 1,814 | | audio | 71 |
-| image-generation | 156 | | stt | 58 |
-| tts | 125 | | multimodal | 13 |
-| embedding | 87 | | video-generation | 8 |
-| vision | 72 | | ocr / code / other | 15 |
+| chat | 1,984 | | audio | 72 |
+| image-generation | 177 | | vision | 71 |
+| tts | 131 | | stt | 64 |
+| embedding | 127 | | video-generation | 53 |
+| multimodal | 90 | | ocr / code / decision / other | 17 |
 
 ---
 
@@ -79,18 +81,18 @@ by trial and error.
 
 | Category | What it does |
 |----------|--------------|
-| **🔌 Providers** | 24 vendors, one `chat()` call. Streaming, tool calling, structured output, reasoning extraction, vision, exact tokenizers where the vendor exposes one |
+| **🔌 Providers** | 25 vendors, one `chat()` call. Streaming, tool calling, structured output, reasoning extraction, vision, exact tokenizers where the vendor exposes one |
 | **🎨 Generative media** | `llm.media` — image generate/edit/upscale, video generate/interpolate, TTS (+streaming), ASR, music, SFX, voice design. Async jobs with polling, a webhook receiver, and a content-addressed artifact store |
 | **🖥️ Remote GPU runtimes** | `llm.runtimes` — size an open-weights model, provision compute, serve it, and attach the endpoint as a provider instance. Spend ceilings and idle reaping are enforced, not optional |
 | **🧭 Routing** | `target=`/`pool=`/`lane=` on `chat()` — reach any provider+model without a config section, fail over on 429 / empty wallet / timeout, route by request kind, keep PII on your own hardware, and run as an OpenAI-compatible proxy for agent harnesses |
 | **💬 Sessions** | Persistent conversations over SQLite/PostgreSQL/JSON, transient sessions, per-call usage via `chat_with_usage()` |
 | **🔍 RAG** | ChromaDB/pgvector, semantic search, context injection, external-RAG bridge |
-| **🌐 Web search** | Bright Data, Serper.dev, SerpApi, Semantic Scholar (keyless) |
+| **🌐 Web search** | Bright Data, Serper.dev, SerpApi, Semantic Scholar (keyless), SearXNG (self-hosted) |
 | **🤖 Agents** | 8-phase cognitive cycle, goal classification, fast-path execution, circuit breaker, personas |
 | **🔒 Sandboxing** | Docker and VM/SSH isolation with security policies and output tracking |
 | **👤 Human-in-the-loop** | Risk assessment, approval workflows, audit logging |
 | **📊 Observability** | Structured events, metrics, execution replay, context diagnostics |
-| **📚 Model cards** | 2,419 cards with capability validation and cost estimation, refreshed by `cardctl` |
+| **📚 Model cards** | 2,786 cards with capability validation and cost estimation, refreshed by `cardctl` |
 
 ### Recent additions (v0.51 → v0.53)
 
@@ -108,10 +110,9 @@ by trial and error.
   stays the fallback, so no public ingress is required.
 - **`llmcore.runtimes`** — provision remote GPU compute and attach it as a
   provider. Off by default; `up()` refuses without explicit spend confirmation.
-- **Dual transport** — 21 of 23 providers now call the vendor API directly with
+- **Dual transport** — 23 of 25 providers can call the vendor API directly with
   the SDK as a fallback (or the reverse, where an SDK owns something llmcore
-  should not reimplement). See
-  the provider support matrix §7.1.
+  should not reimplement).
 - **`cardctl doctor`** — audits that every registered provider has a card
   adapter, so a new provider cannot ship without model cards.
 - **`llmcore.routing`** — five composable layers: dynamic targets, failover
@@ -459,8 +460,9 @@ pip install llmcore
 
 ### Provider extras
 
-Each provider is its own extra, so you install only what you use. All 35 extras
-are listed in `pyproject.toml`.
+Each provider is its own extra, so you install only what you use. All 37 extras
+are listed in `pyproject.toml`; the extra for each provider is in the
+[providers reference](docs/reference/providers.md).
 
 ```bash
 # Chat and reasoning
@@ -489,7 +491,7 @@ pip install "llmcore[higgsfield]"    # image + video
 pip install "llmcore[typesafe]"
 
 # Web search
-pip install "llmcore[brightdata]" "llmcore[serper]" "llmcore[serpapi]" "llmcore[semanticscholar]"
+pip install "llmcore[brightdata]" "llmcore[serper]" "llmcore[serpapi]" "llmcore[semanticscholar]" "llmcore[searxng]"
 ```
 
 ### With Storage Backends
@@ -559,7 +561,7 @@ default_embedding_model = "text-embedding-3-small"
 log_level = "INFO"
 
 [providers.openai]
-# API key via: LLMCORE_PROVIDERS__OPENAI__API_KEY or OPENAI_API_KEY
+# API key via: OPENAI_API_KEY
 default_model = "gpt-5.4"
 timeout = 60
 
@@ -641,35 +643,44 @@ default_timeout_seconds = 300
 ### Environment Variables
 
 ```bash
-# Provider API Keys
-export LLMCORE_PROVIDERS__OPENAI__API_KEY="sk-..."
-export LLMCORE_PROVIDERS__ANTHROPIC__API_KEY="sk-ant-..."
-export LLMCORE_PROVIDERS__GEMINI__API_KEY="..."
-
-# Or use standard provider env vars
+# Provider API keys: the vendor's own variable
 export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
+export GOOGLE_API_KEY="..."
+export TYPESAFE_API_KEY="..."          # TypeSafe.ai System One
+export CMD_API_KEY="..."               # Command Code (110+ models, one key)
 
-# Storage
+# Settings: LLMCORE_<SECTION>__<KEY>, two underscores between levels
+export LLMCORE_LLMCORE__DEFAULT_PROVIDER="openai"
+export LLMCORE_PROVIDERS__OPENAI__DEFAULT_MODEL="gpt-5.4"
 export LLMCORE_STORAGE__SESSION__TYPE="postgres"
 export LLMCORE_STORAGE__SESSION__DB_URL="postgresql://user:pass@localhost/llmcore"
 
-# Logging
-export LLMCORE_LOG_LEVEL="DEBUG"
-export LLMCORE_LOG_RAW_PAYLOADS="true"
-export TYPESAFE_API_KEY="..."          # TypeSafe.ai System One
-export CMD_API_KEY="..."               # Command Code (110+ models, one key)
+# Logging (keys of the [llmcore] section, so the section name is repeated)
+export LLMCORE_LLMCORE__LOG_LEVEL="DEBUG"
+export LLMCORE_LLMCORE__LOG_RAW_PAYLOADS="true"
 ```
+
+A `.env` file in the working directory or a parent directory is loaded
+automatically when `LLMCore.create()` runs; variables already set in the
+environment win over it.
+
+The `LLMCORE_<SECTION>__<KEY>` form reaches keys that have a value in the
+packaged defaults. A key that is absent there, such as a provider's `api_key`,
+is not set by it: use the vendor's variable, a config file or
+`config_overrides`. The key variables for every provider are in the
+[providers reference](docs/reference/providers.md), and the rules are in the
+[manual](docs/MANUAL.md#4-configuration).
 
 ---
 
 ## 🔌 Providers
 
-24 providers behind one interface. **Transport** shows which can call the vendor
+25 providers behind one interface. **Transport** shows which can call the vendor
 API directly and which fall back to a vendor SDK — llmcore prefers direct calls
 so an SDK lagging the API does not block you, and keeps the SDK where it owns
-something non-trivial. Full detail in
-the provider support matrix.
+something non-trivial. The [providers reference](docs/reference/providers.md)
+lists every name, alias, key variable and extra, generated from the code.
 
 ### Chat and reasoning
 
@@ -683,7 +694,7 @@ the provider support matrix.
 | **Kimi (Moonshot)** | `kimi-k3.1-pro`, `kimi-k3`, `kimi-k2.7-code`, `kimi-k2.6` | direct only¹ | Reasoning replay, per-family effort, Responses lane, exact tokenizer |
 | **Z.ai (GLM)** | `glm-5.3`, `glm-5.2`, `glm-5.1`, `glm-4.7`, `glm-5.3-flash` | SDK → direct | Tools, vision, image/video, TTS/ASR/OCR, embeddings, web search |
 | **Mistral** | `mistral-large-3`, `mistral-large-2512`, `magistral-medium-latest`, `magistral-small-latest` | direct + SDK | Tools, vision, FIM, OCR, embeddings, audio |
-| **Qwen** | `qwen3-max`, `qwen3-coder-480b` | direct | Streaming, tools |
+| **gpu.ai** | 14 serverless chat models and one embedding model | direct + SDK | OpenAI-compatible; GPU rental is a [runtime backend](docs/Runtimes_usage.md) |
 | **Groq** | Llama, Qwen, Whisper, Kimi on LPU hardware | direct + SDK | Low-latency inference |
 | **Together** | Open-weights catalog (Llama, Qwen, DeepSeek, FLUX) | direct + SDK | Chat, images, embeddings |
 | **FriendliAI** | `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash`, `google/gemma-4-31B-it` + your dedicated endpoints | direct → SDK | Reasoning effort/budget, regex-constrained output, exact tokenizer |
@@ -711,8 +722,9 @@ client, which llmcore already speaks. Verified against PyPI rather than assumed.
 
 > **Model names move fast.** The table shows what is in the bundled card
 > registry at this release. `cardctl generate <provider>` refreshes it from the
-> live API, and `llm.list_models()` reports what your keys can actually reach —
-> prefer that over anything written here.
+> live API, and `await llm.get_provider_model_details("<provider>", fetch_remote=True)`
+> reports what your keys can actually reach — prefer that over anything written
+> here.
 
 ### Switching Providers
 
@@ -1020,7 +1032,7 @@ Pre-built, security-hardened images organized by tier:
 
 ## 📚 Model cards
 
-**2,419 cards across 23 providers**, generated from live provider APIs and
+**2,786 cards across 23 providers**, generated from live provider APIs and
 bundled with the package. Each carries context window, capability flags, pricing
 and lifecycle — so capability and cost questions are answered locally instead of
 by trial and error against a paid endpoint.
@@ -1079,20 +1091,19 @@ card = registry.get("anthropic", "claude-4.5-sonnet")  # Resolves alias
 
 | Provider | Cards | | Provider | Cards |
 |---|---:|---|---|---:|
-| openrouter | 620 | | mistral | 66 |
-| poe | 497 | | anthropic | 19 |
-| huggingface | 305 | | kimi | 16 |
-| deepinfra | 229 | | zai | 13 |
-| ollama | 176 | | elevenlabs | 11 |
-| deepgram | 147 | | fal | 9 |
-| openai | 133 | | deepseek / friendli / replicate | 7 each |
-| commandcode | 100 | | | |
-| google | 44 | | higgsfield | 6 |
-| | | | qwen · xai · typesafe | 3 · 3 · 1 |
-- **xAI**: Grok-4, Grok-4-Heavy
-- **DeepInfra**: DeepSeek-V3/R1, Llama 3.x, Qwen, Mistral, FLUX (image), Whisper (STT), Kokoro (TTS), embeddings
-- **Deepgram**: Nova-3, Nova-2, Whisper, Flux (STT); Aura-2 (TTS); Voice Agent
-- **TypeSafe.ai**: Jev 1.13 (`decision` model type; aliases `jev-latest`, `jev-preview`)
+| openrouter | 942 | | gpuai | 52 |
+| poe | 497 | | anthropic | 21 |
+| huggingface | 298 | | kimi | 18 |
+| deepinfra | 246 | | zai | 14 |
+| deepgram | 147 | | elevenlabs · fal | 11 each |
+| openai | 136 | | deepseek · friendli · replicate | 7 each |
+| commandcode | 118 | | higgsfield | 6 |
+| ollama | 96 | | qwen · xai | 3 each |
+| mistral | 73 | | typesafe | 2 |
+| google | 71 | | | |
+
+The `qwen` directory holds cards for reference; there is no `qwen` provider
+class. Reach Qwen models through a provider that hosts them.
 
 ### Custom Model Cards
 
@@ -1291,91 +1302,69 @@ response = await llm.chat(
 
 ## 📖 API Reference
 
-### Core Classes
+The full reference is generated from the code, so it matches the version you
+have: **[docs/reference/api.md](docs/reference/api.md)**. It lists every public
+method of `LLMCore` grouped by task with exact signatures, the subsystem objects,
+the provider interface, the data models, the exception hierarchy and all 203
+names exported by `llmcore`.
 
-| Class | Description |
-|-------|-------------|
-| `LLMCore` | Main facade for all LLM operations |
-| `AgentManager` | Manages autonomous agent execution |
-| `StorageManager` | Handles session and vector storage |
-| `ProviderManager` | Manages LLM provider connections |
+The names most programs start with:
 
-### Data Models
+| Name | What it is |
+|---|---|
+| `LLMCore` | The facade: `create`, `chat`, `chat_with_usage`, sessions, model cards, search, RAG |
+| `llm.media`, `llm.routing`, `llm.runtimes` | The media, routing and remote-runtime subsystems |
+| `Message`, `Role`, `Tool`, `ToolCall` | Messages and tool definitions |
+| `ChatSession`, `ContextItem`, `ContextDocument` | Stored conversations and attached context |
+| `ChatUsage`, `CostEstimate`, `ModelCard` | Token counts, prices, model metadata |
+| `AgentManager` | Entry point to the agent system |
+| `LLMCoreError` | Base of every exception; `ProviderError`, `ConfigError`, `ContextLengthError`, `StorageError`, `MediaError`, `RoutingError` and `SandboxError` derive from it |
 
-| Model | Description |
-|-------|-------------|
-| `ChatSession` | Conversation session with messages |
-| `Message` | Individual chat message (user/assistant/system) |
-| `ContextDocument` | Document for RAG/context |
-| `Tool` | Function/tool definition |
-| `ToolCall` | Tool invocation by LLM |
-| `ToolResult` | Result of tool execution |
-| `ModelCard` | Model metadata and capabilities |
-
-### Exceptions
-
-```python
-from llmcore import (
-    LLMCoreError,          # Base exception
-    ConfigError,           # Configuration issues
-    ProviderError,         # LLM provider errors
-    StorageError,          # Storage operations
-    SessionStorageError,   # Session storage specific
-    VectorStorageError,    # Vector storage specific
-    SessionNotFoundError,  # Session lookup failure
-    ContextError,          # Context management
-    ContextLengthError,    # Context exceeds limits
-    EmbeddingError,        # Embedding generation
-    SandboxError,          # Sandbox execution
-    SandboxInitializationError,
-    SandboxExecutionError,
-    SandboxTimeoutError,
-    SandboxAccessDenied,
-    SandboxResourceError,
-    SandboxConnectionError,
-    SandboxCleanupError,
-)
-```
+One page of the most-used calls: [docs/reference/cheatsheet.md](docs/reference/cheatsheet.md).
 
 ---
 
 ## 📚 Documentation
 
-**Reference**
+Everything is indexed in **[docs/README.md](docs/README.md)**, grouped by kind.
+
+| Kind | Start with |
+|---|---|
+| **Manual** | [docs/MANUAL.md](docs/MANUAL.md) — install, configure, chat, stream, sessions, tools, cost, errors, with real output |
+| **How-to guides** | [docs/howto/](docs/howto/README.md) — fail over between providers, debug a failing call, add a custom model card, add a provider, refresh model cards |
+| **Reference** | [API](docs/reference/api.md) · [providers](docs/reference/providers.md) · [command line](docs/reference/cli.md) · [configuration](docs/CONFIG_REFERENCE.md) · [model cards](docs/model_cards.md) · [cheat sheet](docs/reference/cheatsheet.md) |
+| **For AI agents** | [llms.txt](llms.txt) lists every page with a one-line description; [AGENTS.md](AGENTS.md) has the rules and commands for changing this repository |
+
+**Subsystem guides**
 
 | Document | What it covers |
 |---|---|
-| [Configuration reference](docs/CONFIG_REFERENCE.md) | Every config key |
-| [Model cards](docs/model_cards.md) | Card schema, the `cardctl` workflow, `doctor` |
-| [`chat_with_usage` guide](docs/USAGE_chat_with_usage.md) | Per-call token and cost accounting |
-| [Agentic system guide](docs/Agentic_System_Guide.md) | Cognitive cycle, tools, HITL |
+| [Routing](docs/Routing_usage.md) | Dynamic targets, pools, lanes, cascades, the privacy path, proxy mode, and how to inspect a decision |
+| [Remote GPU runtimes](docs/Runtimes_usage.md) | How to size, start, watch and stop remote GPU runtimes, and what it does not claim |
+| [Local servers](docs/Local_servers_usage.md) | vLLM, llama.cpp and Ollama: setup, context length, token counting, tools |
+| [Search providers](docs/Search_providers_usage.md) | Web and scholarly search across five providers |
+| [Research](docs/Research_usage.md) | Collecting sources under a fetch policy, verifying quotations and claims |
+| [Agentic system](docs/Agentic_System_Guide.md) | Cognitive cycle, tools, sandboxing, human approval |
+| [Hosted engines](docs/Hosted_engines_usage.md) | Darwin's loop driven by your own application |
 | [External RAG integration](docs/External_RAG_integration_guide.md) | Bringing your own retrieval |
-
-**Design and status**
-
-| Document | What it covers |
-|---|---|
-| Provider support matrix | Per provider: tracked SDK version and commit, transport duality, capability matrix, and a live-validation log recording what was actually called |
-| Provider modernization plan | Phased plan for the remaining gaps in that matrix |
-| Media subsystem spec | Design, the rollout, and what each vendor taught the abstraction |
-| [Runtimes usage guide](docs/Runtimes_usage.md) | How to size, start, watch and stop remote GPU runtimes, and what it does not claim |
-| Remote runtime spec | Runtime safety model and the Colab backend design |
-| [Routing usage guide](docs/Routing_usage.md) | How to use routing: dynamic targets, pools, lanes, cascades, the privacy path, proxy mode, and what it does not claim |
-| Routing subsystem spec | The design: five layers, the failure taxonomy, prior art borrowed, and the measured corrections to it |
-| [Diagrams usage guide](docs/Diagrams_usage.md) | How the diagrams in these docs are generated, and how to add or change one |
+| [`chat_with_usage`](docs/USAGE_chat_with_usage.md) | Per-call token accounting |
+| [Diagrams](docs/Diagrams_usage.md) | How the diagrams in these docs are generated, and how to add or change one |
 
 **Per-provider guides**
 
-[fal](docs/Fal_provider_usage.md) ·
-[ElevenLabs](docs/ElevenLabs_provider_usage.md) ·
-[Replicate](docs/Replicate_provider_usage.md) ·
-[Hugging Face media](docs/HuggingFace_media_usage.md) ·
-[Deepgram](docs/Deepgram_provider_usage.md) ·
-[FriendliAI](docs/Friendli_provider_usage.md) ·
-[TypeSafe.ai](docs/TypeSafe_provider_usage.md) ·
 [Command Code](docs/CommandCode_provider_usage.md) ·
-[Search providers](docs/Search_providers_usage.md)
-(rationale)
+[FriendliAI](docs/Friendli_provider_usage.md) ·
+[gpu.ai](docs/GpuAI_provider_usage.md) ·
+[TypeSafe.ai](docs/TypeSafe_provider_usage.md) ·
+[Deepgram](docs/Deepgram_provider_usage.md) ·
+[ElevenLabs](docs/ElevenLabs_provider_usage.md) ·
+[fal](docs/Fal_provider_usage.md) ·
+[Replicate](docs/Replicate_provider_usage.md) ·
+[Hugging Face media](docs/HuggingFace_media_usage.md)
+
+The three reference pages under `docs/reference/` are generated by
+`python -m tools.docgen`, and `tests/docs/` fails when they are stale, when a
+link breaks, or when an example names a method that does not exist.
 
 ---
 
@@ -1391,7 +1380,7 @@ llmcore/
 │   ├── config/               # Configuration system
 │   │   ├── default_config.toml
 │   │   └── models.py
-│   ├── providers/            # 24 provider adapters
+│   ├── providers/            # 25 provider adapters
 │   │   ├── openai_provider.py      # base for deepinfra/vllm/poe/openrouter
 │   │   ├── anthropic_provider.py
 │   │   ├── gemini_provider.py
@@ -1432,6 +1421,7 @@ llmcore/
 │   │   └── default_cards/
 │   └── memory/               # Memory management
 ├── tools/cardctl/            # Model-card generator (adapters + doctor)
+├── tools/docgen/             # Generates docs/reference/ from the code
 ├── container_images/         # Sandbox Docker images
 ├── examples/                 # Usage examples
 ├── tests/                    # Test suite
@@ -1474,6 +1464,8 @@ ship quietly:
 | `tests/tools/test_cardctl_coverage.py` | Every registered provider has a `cardctl` adapter, so a new provider cannot ship without model cards |
 | `tests/media/test_media_subsystem.py` | Every declared media capability is backed by its protocol |
 | `tests/providers/test_context_length_error_mapping.py` | Static AST check that providers raise `ContextLengthError` with the right keywords |
+| `tests/docs/test_reference_docs.py` | The generated reference pages match the code; every public `LLMCore` method, provider and command is listed |
+| `tests/docs/test_docs_consistency.py` | Links resolve, every page is indexed, documented calls match real signatures, documented environment variables set a real key |
 
 ---
 
