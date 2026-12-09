@@ -1857,7 +1857,9 @@ class LLMCore:
             if (
                 not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
                 or not expected_destinations or enable_rag or native_search
-                or any(value is not None for value in (pool, lane, profile, complexity, effort, routing)) or provider_kwargs
+                or any(value is not None for value in (pool, lane, profile, complexity, effort, routing))
+                or provider_kwargs.keys() - {"response_format"}
+                or ("response_format" in provider_kwargs and not openrouter_quote.structured_outputs)
             ):
                 raise SpendError("Managed OpenRouter spending requires a pinned request with its quoted cap")
             if openrouter_quote.local_tools:

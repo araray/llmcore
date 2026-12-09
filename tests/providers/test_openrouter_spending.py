@@ -70,6 +70,36 @@ def test_openrouter_quote_pins_canonical_identity_and_preserves_legacy_records(e
     assert len({legacy.price_revision, pinned.price_revision, revised.price_revision}) == 3
 
 
+def test_structured_quote_binds_the_exact_endpoint_and_preserves_text_quotes(endpoint):
+    compatible = replace(endpoint, supported_parameters=("max_tokens", "response_format", "structured_outputs"))
+    other = replace(compatible, tag="other/fp4")
+    quote_options = {"configured_instance": "openrouter"}
+    base = OpenRouterTextQuote.from_catalog([compatible], endpoint.model, endpoint.tag, 64, **quote_options)
+    structured = OpenRouterTextQuote.from_catalog(
+        [compatible], endpoint.model, endpoint.tag, 64, advertise_structured_outputs=True, **quote_options,
+    )
+    unsupported = OpenRouterTextQuote.from_catalog(
+        [endpoint, other], endpoint.model, endpoint.tag, 64, advertise_structured_outputs=True, **quote_options,
+    )
+    assert structured.structured_outputs and OpenRouterTextQuote.from_record(structured.record()) == structured
+    assert not base.structured_outputs and OpenRouterTextQuote.from_record(base.record()) == base
+    assert not unsupported.structured_outputs
+    assert structured.price_revision != base.price_revision
+    assert structured.output_limit == base.output_limit and structured.ceiling_nusd == base.ceiling_nusd
+    messages = [{"role": "user", "content": "Return a ballot."}]
+    schema = {"type": "json_schema", "json_schema": {"name": "ballot", "schema": {"type": "object"}, "strict": True}}
+    body = structured.body(messages, stream=True, response_format=schema)
+    assert body["response_format"] == schema
+    assert {key: val for key, val in body.items() if key != "response_format"} == base.body(messages, stream=True)
+    with pytest.raises(SpendError, match="does not admit"):
+        base.body(messages, response_format=schema)
+    with pytest.raises(SpendError, match="native JSON Schema"):
+        structured.body(messages, response_format={"type": "json_object"})
+    with pytest.raises(SpendError, match="serializable"):
+        malformed = dict(schema, json_schema=dict(schema["json_schema"], schema={"const": float("inf")}))
+        structured.body(messages, response_format=malformed)
+
+
 async def test_managed_stream_opens_on_pull_and_closes_an_unconfirmed_attempt(endpoint, monkeypatch):
     pytest.importorskip("openai")
     from llmcore.providers.openrouter_provider import OpenRouterProvider

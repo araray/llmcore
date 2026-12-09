@@ -57,6 +57,24 @@ def _ceil_nusd(amount: Decimal) -> int:
     return -(-(numerator * 10**9) // denominator)
 
 
+def _validate_response_format(response_format: dict) -> None:
+    if (not isinstance(response_format, dict) or response_format.keys() != {"type", "json_schema"}
+            or response_format["type"] != "json_schema"):
+        raise SpendError("Managed OpenRouter response_format must contain a native JSON Schema")
+    spec = response_format["json_schema"]
+    if (not isinstance(spec, dict) or not {"name", "schema"} <= spec.keys()
+            or spec.keys() - {"name", "schema", "strict", "description"}
+            or not isinstance(spec["name"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", spec["name"])
+            or not isinstance(spec["schema"], dict)
+            or ("description" in spec and not isinstance(spec["description"], str))
+            or ("strict" in spec and type(spec["strict"]) is not bool)):
+        raise SpendError("Invalid managed OpenRouter JSON Schema envelope")
+    try:
+        json.dumps(response_format, ensure_ascii=False, allow_nan=False).encode()
+    except (TypeError, ValueError, RecursionError):
+        raise SpendError("Managed OpenRouter JSON Schema must be serializable") from None
+
+
 @dataclass(frozen=True, kw_only=True)
 class OpenRouterTextQuote(SpendQuote):
     """One public catalog tariff for a single text endpoint."""
@@ -66,6 +84,7 @@ class OpenRouterTextQuote(SpendQuote):
     canonical_model: str | None = None
     local_tools: bool = False
     reasoning_effort: str | None = None
+    structured_outputs: bool = False
     charge_basis: str = field(default=OPENROUTER_MANAGED_BILLING, init=False)
 
     def __post_init__(self) -> None:
@@ -73,6 +92,8 @@ class OpenRouterTextQuote(SpendQuote):
             self.reasoning_effort not in OPENROUTER_REASONING_EFFORTS or self.canonical_model is None
         ):
             raise SpendError("Managed reasoning effort requires a canonical OpenRouter quote")
+        if type(self.structured_outputs) is not bool or (self.structured_outputs and self.local_tools):
+            raise SpendError("Managed structured outputs require a transient text quote")
 
     def record(self) -> dict:
         record = asdict(self)
@@ -82,6 +103,8 @@ class OpenRouterTextQuote(SpendQuote):
             record.pop("local_tools")
         if self.reasoning_effort is None:
             record.pop("reasoning_effort")
+        if not self.structured_outputs:
+            record.pop("structured_outputs")
         return record
 
     @classmethod
@@ -97,6 +120,7 @@ class OpenRouterTextQuote(SpendQuote):
                 or not isinstance(quote.serving_provider, str) or not quote.serving_provider
                 or ("local_tools" in record and quote.local_tools is not True)
                 or ("reasoning_effort" in record and quote.reasoning_effort is None)
+                or ("structured_outputs" in record and not quote.structured_outputs)
                 or not isinstance(quote.price_revision, str) or not re.fullmatch(r"[0-9a-f]{64}", quote.price_revision)
                 or any(type(value) is not int or not 0 <= value <= _MAX_NUSD for value in (
                     quote.input_limit, quote.output_limit, quote.input_nusd, quote.output_nusd,
@@ -107,11 +131,18 @@ class OpenRouterTextQuote(SpendQuote):
             canonical_model_slug(quote.model, quote.canonical_model)
         return quote
 
-    def body(self, messages: list[dict], *, stream: bool = False, tools: list[Tool] | None = None) -> dict:
+    def body(
+        self, messages: list[dict], *, stream: bool = False, tools: list[Tool] | None = None,
+        response_format: dict | None = None,
+    ) -> dict:
         if tools and not (self.local_tools and stream and all(isinstance(tool, Tool) for tool in tools)):
             raise SpendError("Managed OpenRouter requires a tool-enabled stream quote for local functions")
         if not messages or not all(self._valid_message(row) for row in messages):
             raise SpendError("Managed OpenRouter requests require plain text messages")
+        if response_format is not None:
+            if not self.structured_outputs:
+                raise SpendError("The OpenRouter quote does not admit native JSON Schema")
+            _validate_response_format(response_format)
 
         def per_million(nusd: int) -> str:
             whole, fraction = divmod(nusd, 1000)
@@ -125,6 +156,7 @@ class OpenRouterTextQuote(SpendQuote):
             "provider": {"only": [self.endpoint], "allow_fallbacks": False, "require_parameters": True,
                          "max_price": {"prompt": per_million(self.input_nusd), "completion": per_million(self.output_nusd),
                                        "request": "0"}},
+            **({"response_format": response_format} if response_format is not None else {}),
             "transforms": [], "plugins": [],
         }
 
@@ -151,7 +183,7 @@ class OpenRouterTextQuote(SpendQuote):
     def from_catalog(
         cls, catalog: Iterable[OpenRouterEndpointPrice], model: str, endpoint: str, output_limit: int,
         *, configured_instance: str | None = None, canonical_model: str | None = None, local_tools: bool = False,
-        reasoning_effort: str | None = None,
+        reasoning_effort: str | None = None, advertise_structured_outputs: bool = False,
     ) -> OpenRouterTextQuote:
         model = exact_model_slug(model)
         if canonical_model is not None:
@@ -179,6 +211,9 @@ class OpenRouterTextQuote(SpendQuote):
             raise SpendError("The OpenRouter endpoint does not advertise local function tools")
         if reasoning_effort is not None and "reasoning" not in row.supported_parameters:
             raise SpendError("The exact OpenRouter endpoint does not advertise reasoning controls")
+        if type(advertise_structured_outputs) is not bool or (advertise_structured_outputs and local_tools):
+            raise SpendError("Managed structured outputs require a transient text quote")
+        structured_outputs = advertise_structured_outputs and "structured_outputs" in row.supported_parameters
         prices = dict(row.pricing)
         if (len(prices) != len(row.pricing) or not {"prompt", "completion"} <= prices.keys()
                 or any(not _valid_amount(value) for value in prices.values())
@@ -191,6 +226,7 @@ class OpenRouterTextQuote(SpendQuote):
             {"basis": OPENROUTER_MANAGED_BILLING, "model": model, "endpoint": row.tag, "serving_provider": row.provider_name,
              **({"canonical_model": canonical_model} if canonical_model is not None else {}),
              **({"local_tools": True} if local_tools else {}),
+             **({"structured_outputs": True} if structured_outputs else {}),
              "context": row.context_length, "output": row.max_completion_tokens, "parameters": sorted(row.supported_parameters),
              "pricing": {name: rate.as_integer_ratio() for name, rate in prices.items()}},
             sort_keys=True, separators=(",", ":"),
@@ -200,7 +236,7 @@ class OpenRouterTextQuote(SpendQuote):
             input_limit=row.context_length, output_limit=output_limit, input_nusd=_ceil_nusd(input_rate),
             output_nusd=_ceil_nusd(prices["completion"]), configured_instance=configured_instance,
             endpoint=row.tag, serving_provider=row.provider_name, canonical_model=canonical_model, local_tools=local_tools,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=reasoning_effort, structured_outputs=structured_outputs,
         )
         if quote.ceiling_nusd > _MAX_NUSD:
             raise SpendError("The OpenRouter reservation exceeds the ledger's range")

@@ -634,7 +634,7 @@ class OpenRouterProvider(OpenAIProvider):
 
     async def prepare_managed_text_quote(
         self, model: str, output_limit: int, *, bind_canonical: bool = True, local_tools: bool = False,
-        reasoning_effort: str | None = None,
+        reasoning_effort: str | None = None, advertise_structured_outputs: bool = False,
     ) -> OpenRouterTextQuote:
         """Pin this configured instance and verify its public catalog before a guarded send."""
         endpoint = self._guarded_endpoint
@@ -653,11 +653,13 @@ class OpenRouterProvider(OpenAIProvider):
             raise SpendError(exc.message) from None
         return OpenRouterTextQuote.from_catalog(
             catalog, model, endpoint, output_limit, configured_instance=self.get_name(), canonical_model=canonical,
-            local_tools=local_tools,
-            reasoning_effort=reasoning_effort,
+            local_tools=local_tools, reasoning_effort=reasoning_effort,
+            advertise_structured_outputs=advertise_structured_outputs,
         )
 
-    async def _prepare_managed_text(self, context, model, attempt: GuardedAttempt, *, stream: bool = False, tools=None):
+    async def _prepare_managed_text(
+        self, context, model, attempt: GuardedAttempt, *, stream: bool = False, tools=None, response_format=None,
+    ):
         quote = attempt.quote
         guard = attempt.guard
         if (not isinstance(quote, OpenRouterTextQuote) or quote.model != model or not attempt.expected_destination_revision
@@ -666,23 +668,25 @@ class OpenRouterProvider(OpenAIProvider):
             raise SpendError("Managed OpenRouter requires a pinned text quote, destination and charge-aware guard")
         current = await self.prepare_managed_text_quote(
             model, quote.output_limit, bind_canonical=quote.canonical_model is not None,
-            local_tools=quote.local_tools,
-            reasoning_effort=quote.reasoning_effort,
+            local_tools=quote.local_tools, reasoning_effort=quote.reasoning_effort,
+            advertise_structured_outputs=quote.structured_outputs,
         )
         if quote != current:
             raise SpendError("The OpenRouter model revision or endpoint tariff changed after preview")
         messages = [self._build_message_payload(message, model) for message in context]
-        body = quote.body(messages, stream=stream, tools=tools)
+        body = quote.body(messages, stream=stream, tools=tools, response_format=response_format)
         if attempt.tool_result_capture is not None:
             attempt.tool_result_capture.observe(body["messages"])
         return body, attempt._sdk_sender(self._client)
 
-    async def _managed_text_completion(self, context, model, attempt: GuardedAttempt, http_capture) -> dict:
+    async def _managed_text_completion(
+        self, context, model, attempt: GuardedAttempt, http_capture, *, response_format=None,
+    ) -> dict:
         from openai import APIStatusError
         from openai.types.chat import ChatCompletion
 
         quote = attempt.quote
-        body, send = await self._prepare_managed_text(context, model, attempt)
+        body, send = await self._prepare_managed_text(context, model, attempt, response_format=response_format)
         reservation = await attempt._admit()
         try:
             with http_scope(http_capture) if http_capture is not None else nullcontext():
@@ -716,12 +720,14 @@ class OpenRouterProvider(OpenAIProvider):
 
     async def _managed_text_stream(
         self, context, model, attempt: GuardedAttempt, http_capture, tools=None,
-        context_recovery: ContextRecoveryDispatch | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None, *, response_format=None,
     ) -> AsyncGenerator[dict, None]:
         from openai import APIStatusError, AsyncAPIResponse
 
         quote = attempt.quote
-        body, send = await self._prepare_managed_text(context, model, attempt, stream=True, tools=tools)
+        body, send = await self._prepare_managed_text(
+            context, model, attempt, stream=True, tools=tools, response_format=response_format,
+        )
         context_evidence = context_recovery.check(body) if context_recovery is not None else None
         evidence = NativeStreamEvidence(allow_tools=bool(tools), allow_usage_trailer=True)
         pieces = []
@@ -895,7 +901,7 @@ class OpenRouterProvider(OpenAIProvider):
             if (
                 (local_tools and not (stream and guarded_attempt.completion_key))
                 or (tools and not local_tools) or tool_choice not in (None, "auto")
-                or (verify_stream_terminal and not local_tools) or kwargs
+                or (verify_stream_terminal and not local_tools) or kwargs.keys() - {"response_format"}
             ):
                 raise SpendError("Managed OpenRouter requires a pinned text or local-function request")
             if context_recovery is not None and (
@@ -904,8 +910,10 @@ class OpenRouterProvider(OpenAIProvider):
                 context_recovery.refuse_configuration("Managed OpenRouter context recovery requires its original text route")
             model_name = model or self.default_model
             if stream:
-                return self._managed_text_stream(context, model_name, guarded_attempt, http_capture, tools, context_recovery)
-            return await self._managed_text_completion(context, model_name, guarded_attempt, http_capture)
+                return self._managed_text_stream(
+                    context, model_name, guarded_attempt, http_capture, tools, context_recovery, **kwargs,
+                )
+            return await self._managed_text_completion(context, model_name, guarded_attempt, http_capture, **kwargs)
         kwargs = self._shape_request(model or self.default_model, kwargs, exact_effort=verify_stream_terminal)
         if verify_stream_terminal:
             kwargs["verify_stream_terminal"] = True
