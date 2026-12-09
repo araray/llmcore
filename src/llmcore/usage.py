@@ -32,7 +32,10 @@ References:
 from __future__ import annotations
 
 import hashlib
+import json
+from collections import Counter
 from dataclasses import dataclass
+from itertools import pairwise, takewhile
 
 from .models import ContextPreparationDetails
 
@@ -65,6 +68,61 @@ class NativeToolResultCapture:
 
     def observe(self, wire_messages: list[dict]) -> None:
         self.results = observed_tool_results(self.details, self.requested, wire_messages=wire_messages)
+
+    def observe_anthropic_messages(self, wire_messages: list[dict]) -> None:
+        """Match local text results to unique, adjacent native Messages pairs."""
+        uses = Counter()
+        results = Counter()
+        blocks = []
+        for message in wire_messages:
+            content = message.get("content")
+            content = content if isinstance(content, list) and all(isinstance(block, dict) for block in content) else []
+            role = message.get("role")
+            blocks.append((role, content))
+            if role == "assistant":
+                uses.update(block["id"] for block in content
+                            if block.get("type") == "tool_use" and isinstance(block.get("id"), str))
+            elif role == "user":
+                results.update(block["tool_use_id"] for block in content
+                               if block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str))
+
+        paired = {}
+        for (role, calls), (next_role, feedback) in pairwise(blocks):
+            if (role, next_role) != ("assistant", "user"):
+                continue
+            by_call = {block["id"]: block for block in calls
+                       if block.get("type") == "tool_use" and isinstance(block.get("id"), str)}
+            for block in takewhile(lambda part: part.get("type") == "tool_result", feedback):
+                call_id = block.get("tool_use_id")
+                if isinstance(call_id, str) and uses[call_id] == results[call_id] == 1 and call_id in by_call:
+                    paired[call_id] = (calls, by_call[call_id], block)
+
+        original = {message.id: message for message in self.details.prepared_messages}
+        verified = []
+        for result in observed_tool_results(self.details, self.requested):
+            if result.call_id not in paired:
+                continue
+            calls, call, feedback = paired[result.call_id]
+            source = original[result.message_id]
+            if (feedback.get("content") == source.content
+                    and feedback.get("is_error", False) is bool(source.metadata.get("is_error"))
+                    and _matches_anthropic_call(original[result.request_id], calls, call)):
+                verified.append(result)
+        self.results = tuple(verified)
+
+
+def _matches_anthropic_call(original, blocks, call):
+    if native := original.metadata.get("anthropic_content"):
+        return json.dumps(native, sort_keys=True) == json.dumps(blocks, sort_keys=True)
+    tool = next((item for item in original.tool_calls if item.get("id") == call["id"]), {})
+    function = tool.get("function") or {}
+    arguments = function.get("arguments", "{}")
+    try:
+        expected = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except (ValueError, RecursionError):
+        return False
+    return (function.get("name") == call.get("name")
+            and json.dumps(expected, sort_keys=True) == json.dumps(call.get("input"), sort_keys=True))
 
 
 def observed_tool_results(

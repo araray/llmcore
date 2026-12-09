@@ -241,8 +241,9 @@ class ScheduledChatRequest:
             _scheduled_request.reset(token)
 
     def check(self, url, endpoint, data):
-        if self.seen or endpoint != "chat_completions" or self.revision != native_chat_request_revision(url):
-            raise StreamCompletionUnconfirmed("The stream requires a single request at its pinned Chat Completions destination")
+        api = {"chat_completions": CHAT_COMPLETIONS_API, "messages": ANTHROPIC_MESSAGES_API}.get(endpoint)
+        if self.seen or api is None or self.revision != native_chat_request_revision(url, api=api):
+            raise StreamCompletionUnconfirmed("The stream requires a single request at its pinned native destination")
         self.seen = True
         if self.tool_results is None:
             return
@@ -256,7 +257,14 @@ class ScheduledChatRequest:
         if (not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages)
                 or body.get("stream") is not True):
             raise StreamCompletionUnconfirmed("Tool-result evidence requires a native streaming message list")
-        self.tool_results.observe(messages)
+        if api == ANTHROPIC_MESSAGES_API:
+            self.tool_results.observe_anthropic_messages(messages)
+        else:
+            self.tool_results.observe(messages)
+
+
+def has_scheduled_chat_request() -> bool:
+    return _scheduled_request.get() is not None
 
 
 def _stream_tap(source, body, stream_type):

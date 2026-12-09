@@ -84,7 +84,8 @@ from ..context.recovery import ContextRecoveryDispatch, ContextRequestRejected
 from ..exceptions import ConfigError, ContextLengthError, ProviderError, StreamCompletionUnconfirmed
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
-from ..routing.http_observation import HttpCapture, http_scope, messages_http_hooks
+from ..routing.destination import native_chat_revision
+from ..routing.http_observation import HttpCapture, has_scheduled_chat_request, http_scope, messages_http_hooks
 from ..tokens import EstimateCounter as _EstimateCounter
 from .anthropic_stream_receipt import verified_message_chunks, verified_sse_events
 from .base import BaseProvider, ContextPayload
@@ -205,6 +206,11 @@ class AnthropicProvider(BaseProvider):
     @property
     def supports_native_stream_context_recovery(self) -> bool:
         return self.supports_native_context_recovery
+
+    def chat_destination_revision(self) -> str | None:
+        if self.supports_native_context_recovery:
+            return native_chat_revision(self._client, api=ANTHROPIC_MESSAGES_API)
+        return None
 
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True}
@@ -1430,10 +1436,13 @@ class AnthropicProvider(BaseProvider):
           ``extra_tools=[...]`` passes raw tool declarations (server tools).
         """
         model_name = model or self.default_model
-        if context_recovery is None:
+        scheduled = has_scheduled_chat_request()
+        if context_recovery is None and not scheduled:
             await self._ensure_capabilities()
-        elif not self.supports_native_context_recovery:
+        elif not self.supports_native_context_recovery and context_recovery is not None:
             context_recovery.refuse_configuration("Anthropic recovery requires the direct Messages SDK route")
+        elif not self.supports_native_context_recovery:
+            raise ConfigError("Scheduled Anthropic streaming requires the direct Messages SDK route")
         dropped = [k for k in ("temperature", "top_p", "top_k") if kwargs.pop(k, None) is not None]
         if dropped and not AnthropicProvider._warned_sampling:
             AnthropicProvider._warned_sampling = True
@@ -1457,6 +1466,7 @@ class AnthropicProvider(BaseProvider):
                 if (
                     attempt == 0
                     and context_recovery is None
+                    and not scheduled
                     and choice not in (None, "auto", "none")
                     and self._rejects_forced_tool_choice(str(exc))
                 ):
@@ -1557,8 +1567,11 @@ class AnthropicProvider(BaseProvider):
             raise ProviderError(self.get_name(), "Anthropic client not initialized.")
 
         model_name = model or self.default_model
-        if context_recovery is not None and stream and not verify_stream_terminal:
-            context_recovery.refuse_configuration("Anthropic streaming recovery requires a verified terminal receipt")
+        if stream and not verify_stream_terminal:
+            if context_recovery is not None:
+                context_recovery.refuse_configuration("Anthropic streaming recovery requires a verified terminal receipt")
+            if has_scheduled_chat_request():
+                raise ConfigError("Scheduled Anthropic streaming requires a verified terminal receipt")
 
         if not (isinstance(context, list) and all(isinstance(msg, Message) for msg in context)):
             raise ProviderError(self.get_name(), "Unsupported context type.")
@@ -1713,18 +1726,21 @@ class AnthropicProvider(BaseProvider):
             logger.error(f"Unexpected error during Anthropic chat: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"An unexpected error occurred: {e}")
 
-    async def _send_context_recovery_messages(
-        self, model: str, messages: list[dict], params: dict, recovery: ContextRecoveryDispatch, *, stream: bool,
+    async def _send_fenced_messages(
+        self, model: str, messages: list[dict], params: dict, recovery: ContextRecoveryDispatch | None, *, stream: bool,
     ) -> Any:
         from anthropic import AsyncStream
         from anthropic.types import Message as AnthropicMessage
         from anthropic.types import RawMessageStreamEvent
 
         if params.keys() - (_RECOVERY_MESSAGE_FIELDS | {"system", "timeout"}):
-            recovery.refuse_configuration("Anthropic recovery requires a complete local Messages request")
+            reason = "Fenced Anthropic requests require a complete local Messages request"
+            if recovery is not None:
+                recovery.refuse_configuration(reason)
+            raise ConfigError(reason)
         body = {key: value for key, value in params.items() if key != "timeout"}
         body.update(model=model, messages=messages, stream=stream)
-        evidence = recovery.check(body, api=ANTHROPIC_MESSAGES_API)
+        evidence = recovery.check(body, api=ANTHROPIC_MESSAGES_API) if recovery is not None else None
         options = {"follow_redirects": False}
         if "timeout" in params:
             options["timeout"] = params["timeout"]
@@ -1734,7 +1750,7 @@ class AnthropicProvider(BaseProvider):
                 stream_cls=AsyncStream[RawMessageStreamEvent] if stream else None,
             )
         except AnthropicBadRequestError as exc:
-            if self._is_native_input_rejection(exc):
+            if evidence is not None and self._is_native_input_rejection(exc):
                 raise ContextRequestRejected(evidence) from None
             raise
 
@@ -1791,7 +1807,7 @@ class AnthropicProvider(BaseProvider):
                 sdk_kwargs["system"] = system_prompt
             with http_scope(http_capture):
                 if context_recovery is not None:
-                    response = await self._send_context_recovery_messages(
+                    response = await self._send_fenced_messages(
                         model_name, messages_payload, sdk_kwargs, context_recovery, stream=False,
                     )
                 else:
@@ -1904,8 +1920,8 @@ class AnthropicProvider(BaseProvider):
             if system_prompt is not None:
                 sdk_kwargs["system"] = system_prompt
             with http_scope(http_capture):
-                if context_recovery is not None:
-                    raw_stream = await self._send_context_recovery_messages(
+                if context_recovery is not None or has_scheduled_chat_request():
+                    raw_stream = await self._send_fenced_messages(
                         model_name, messages_payload, sdk_kwargs, context_recovery, stream=True,
                     )
                 else:

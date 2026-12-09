@@ -2888,7 +2888,7 @@ class LLMCore:
         )
 
     def can_observe_scheduled_stream_results(self, target: str) -> bool:
-        """Check for terminal receipts and a native Chat Completions request boundary."""
+        """Check for terminal receipts and a pinned native request boundary."""
         provider = self._pinned_chat_provider(target, None, None)
         return provider is not None and self._can_observe_scheduled_stream_results(provider)
 

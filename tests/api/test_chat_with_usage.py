@@ -612,6 +612,42 @@ async def test_stream_attempt_only_finishes_when_consumed(fake_llm, monkeypatch,
     assert final.completion_tokens == (None if close_early else 5)
 
 
+@pytest.mark.parametrize("change", [None, "signature", "order", "duplicate", "content", "error"])
+def test_anthropic_tool_result_proof_requires_one_exact_native_pair(change):
+    from copy import deepcopy
+
+    from llmcore.usage import NativeToolResultCapture
+
+    call = {"type": "tool_use", "id": "toolu_one", "name": "read", "input": {"page": 1}}
+    thinking = {"type": "thinking", "thinking": "Read.", "signature": "fixture-signature"}
+    assistant = Message(role="assistant", content="", metadata={"anthropic_content": [thinking, call]}, tool_calls=[
+        {"id": "toolu_one", "type": "function", "function": {"name": "read", "arguments": '{"page":1}'}},
+    ])
+    result = Message(role="tool", tool_call_id="toolu_one", content="Page one.")
+    receipt = NativeToolResultCapture(ContextPreparationDetails(prepared_messages=[assistant, result]), frozenset({result.id}))
+    reply = {"type": "tool_result", "tool_use_id": "toolu_one", "content": result.content}
+    wire = deepcopy([
+        {"role": "assistant", "content": [thinking, call]},
+        {"role": "user", "content": [reply, {"type": "text", "text": "Continue."}]},
+    ])
+    if change == "signature":
+        wire[0]["content"][0]["signature"] = "different"
+    if change == "order":
+        wire[-1]["content"].reverse()
+    if change == "duplicate":
+        wire[1:1] = deepcopy(wire)
+    if change == "content":
+        wire[-1]["content"][0]["content"] = "Changed page."
+    if change == "error":
+        wire[-1]["content"][0]["is_error"] = True
+    receipt.observe_anthropic_messages(wire)
+    if change is None:
+        [proof] = receipt.results
+        assert (proof.request_id, proof.message_id, proof.call_id) == (assistant.id, result.id, result.tool_call_id)
+    else:
+        assert receipt.results == ()
+
+
 def test_stream_activity_reports_cumulative_payload_counts_and_flushes_before_finish(monkeypatch):
     from llmcore.routing import observations
     from llmcore.routing.context_manifest import AttemptContextPolicy

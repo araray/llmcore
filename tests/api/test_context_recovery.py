@@ -2117,8 +2117,9 @@ async def test_bound_route_cannot_drop_a_current_inline_image(native):
     assert sent == []
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "recorded-stream"])
-async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, monkeypatch, stream):
+@pytest.mark.parametrize(("stream", "scheduled"), [(False, False), (True, False), (True, True)],
+                         ids=["buffered", "recorded-stream", "scheduled-worker"])
+async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, monkeypatch, stream, scheduled):
     from llmcore.context.recovery import ContextRecoveryDispatch
     from llmcore.providers.anthropic_provider import AnthropicProvider
     from llmcore.routing.context_manifest import AttemptContextPolicy
@@ -2132,17 +2133,18 @@ async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, 
     monkeypatch.setattr(AnthropicProvider, "_NO_FORCED_TOOL_CHOICE", set())
     llm._provider_manager._providers["anthropic"] = provider
     assert provider.supports_native_context_recovery and llm.can_record_context_stream(target=target)
+    assert llm.can_observe_scheduled_stream_results(target)
     signed_call = [
         {"type": "thinking", "thinking": "Checking the file.", "signature": "fixture-signed"},
         {"type": "tool_use", "id": "toolu_keep", "name": "read", "input": {"path": "fixture.txt"}},
     ]
     old = [Message(role="user", content="Older request."), Message(role="assistant", content="Prior detail. " * 800)]
+    tool_use = Message(role="assistant", content="", metadata={"anthropic_content": signed_call}, tool_calls=[
+        {"id": "toolu_keep", "type": "function", "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'}},
+    ])
     await llm._session_manager.save_session(ChatSession(id="anthropic-retry", messages=[
         Message(role="system", content="Workspace instructions."),
-        *old, Message(role="user", content="Read the file."),
-        Message(role="assistant", content="", metadata={"anthropic_content": signed_call}, tool_calls=[
-            {"id": "toolu_keep", "type": "function", "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'}},
-        ]),
+        *old, Message(role="user", content="Read the file."), tool_use,
     ]))
     pin = await llm.get_session_input_pin("anthropic-retry")
     result = Message(role="tool", tool_call_id="toolu_keep", content="Verified output.")
@@ -2187,7 +2189,17 @@ async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, 
 
     monkeypatch.setattr(http.AsyncHTTPTransport, "handle_async_request", serve)
 
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, instance, selected):
+            assert (instance, selected) == ("anthropic", model)
+            yield
+
     async def send(**options):
+        if scheduled:
+            options.setdefault("target", target)
+            options.update(request_schedule=Schedule(), expected_destinations={target: provider.chat_destination_revision()},
+                           observe_tool_results=(result.id, "unavailable"))
         request = dict(session_id=pin.session_id, extra_messages=[result], tools=[tool],
                        required_tool_result_ids=(result.id,), retain_tool_requests=True,
                        output_config={"format": shape, "effort": "high"}, **options)
@@ -2252,7 +2264,12 @@ async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, 
     assert any(block.get("tool_use_id") == "toolu_keep" and block["content"] == "Verified output."
                for message in reduced["messages"] for block in message["content"])
     if stream:
-        assert (await llm.get_saved_chat_completion(pin, "a" * 32)).assistant.content == "Verified."
+        saved = await llm.get_saved_chat_completion(pin, "a" * 32)
+        assert saved.assistant.content == "Verified."
+        if scheduled:
+            assert saved.usage.tool_results == (ObservedToolResult(
+                result.id, tool_use.id, result.tool_call_id, hashlib.sha256(result.content.encode()).hexdigest(),
+            ),)
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
