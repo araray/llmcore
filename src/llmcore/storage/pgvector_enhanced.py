@@ -331,9 +331,6 @@ class EnhancedPgVectorStorage(BaseVectorStorage):
             return
 
         async with self._pool.connection() as conn:
-            if register_vector_async:
-                await register_vector_async(conn)
-
             async with conn.transaction():
                 # Create pgvector extension
                 await conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
@@ -449,48 +446,18 @@ class EnhancedPgVectorStorage(BaseVectorStorage):
             raise VectorStorageError("psycopg dict_row not available")
 
         async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                f"SELECT vector_dimension FROM {self._collections_table} WHERE name = %s", (name,)
-            )
+            lookup = f"SELECT vector_dimension FROM {self._collections_table} WHERE name = %s FOR KEY SHARE"
+            await cur.execute(lookup, (name,))
             existing = await cur.fetchone()
 
-            if existing:
-                if existing["vector_dimension"] != dimension:
-                    raise ConfigError(
-                        f"Collection '{name}' exists with dimension {existing['vector_dimension']}, "
-                        f"but {dimension} was requested"
-                    )
-                # Update metadata if provided
-                if description or provider or model_name or metadata:
-                    updates = []
-                    params = []
-                    if description:
-                        updates.append("description = %s")
-                        params.append(description)
-                    if provider:
-                        updates.append("embedding_model_provider = %s")
-                        params.append(provider)
-                    if model_name:
-                        updates.append("embedding_model_name = %s")
-                        params.append(model_name)
-                    if metadata:
-                        updates.append("metadata = metadata || %s")
-                        params.append(Jsonb(metadata))
-
-                    if updates:
-                        params.append(name)
-                        await cur.execute(
-                            f"UPDATE {self._collections_table} SET {', '.join(updates)} WHERE name = %s",
-                            tuple(params),
-                        )
-            else:
-                # Create new collection
+            if existing is None:
                 await cur.execute(
                     f"""
                     INSERT INTO {self._collections_table}
                     (name, vector_dimension, description, embedding_model_provider,
                      embedding_model_name, hnsw_m, hnsw_ef_construction, metadata)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (name) DO NOTHING
                     """,
                     (
                         name,
@@ -503,7 +470,40 @@ class EnhancedPgVectorStorage(BaseVectorStorage):
                         Jsonb(metadata or {}),
                     ),
                 )
-                logger.info(f"Created vector collection '{name}' with dimension {dimension}")
+                if cur.rowcount:
+                    logger.info(f"Created vector collection '{name}' with dimension {dimension}")
+                    return
+                await cur.execute(lookup, (name,))
+                existing = await cur.fetchone()
+                if existing is None:
+                    raise VectorStorageError(f"Collection '{name}' was removed during creation")
+
+            if existing["vector_dimension"] != dimension:
+                raise ConfigError(
+                    f"Collection '{name}' exists with dimension {existing['vector_dimension']}, "
+                    f"but {dimension} was requested"
+                )
+
+            updates = []
+            params = []
+            if description:
+                updates.append("description = %s")
+                params.append(description)
+            if provider:
+                updates.append("embedding_model_provider = %s")
+                params.append(provider)
+            if model_name:
+                updates.append("embedding_model_name = %s")
+                params.append(model_name)
+            if metadata:
+                updates.append("metadata = metadata || %s")
+                params.append(Jsonb(metadata))
+
+            if updates:
+                await cur.execute(
+                    f"UPDATE {self._collections_table} SET {', '.join(updates)} WHERE name = %s",
+                    (*params, name),
+                )
 
     # =========================================================================
     # CAPABILITIES
@@ -882,8 +882,7 @@ class EnhancedPgVectorStorage(BaseVectorStorage):
             sql += " ORDER BY distance ASC LIMIT %s"
             params.append(k)
 
-            conn.row_factory = dict_row
-            async with conn.cursor() as cur:
+            async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(sql, tuple(params))
                 async for row in cur:
                     # Convert distance to similarity score
@@ -1080,9 +1079,7 @@ class EnhancedPgVectorStorage(BaseVectorStorage):
                 params.append(k)
 
                 results: list[HybridSearchResult] = []
-                conn.row_factory = dict_row
-
-                async with conn.cursor() as cur:
+                async with conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(sql, tuple(params))
                     rank = 1
                     async for row in cur:
@@ -1160,8 +1157,7 @@ class EnhancedPgVectorStorage(BaseVectorStorage):
                 row = result.fetchone()
             else:
                 async with self._pool.connection() as conn:
-                    conn.row_factory = dict_row
-                    async with conn.cursor() as cur:
+                    async with conn.cursor(row_factory=dict_row) as cur:
                         await cur.execute(
                             f"""
                             SELECT name, vector_dimension, description, embedding_model_provider,
@@ -1224,9 +1220,6 @@ class EnhancedPgVectorStorage(BaseVectorStorage):
                 params.append(user_id)
 
             async with self._pool.connection() as conn:
-                # Explicitly use dict_row to avoid KeyError when the pool
-                # returns a connection whose row_factory was previously set
-                # to dict_row by another method (e.g. get_collection_metadata).
                 async with conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(count_sql, tuple(params))
                     count_row = await cur.fetchone()
@@ -1248,6 +1241,12 @@ class EnhancedPgVectorStorage(BaseVectorStorage):
         except Exception as e:
             logger.error(f"Error getting collection info: {e}", exc_info=True)
             raise VectorStorageError(f"Failed to get collection info: {e}")
+
+    async def ensure_collection(self, name: str, *, metadata: dict[str, Any] | None = None) -> None:
+        """Ensure a collection at the configured vector table dimension."""
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                await self._ensure_collection_exists(conn, name, self._default_vector_dimension, metadata=metadata)
 
     async def create_collection(
         self,
@@ -1446,8 +1445,7 @@ class EnhancedPgVectorStorage(BaseVectorStorage):
                 params.append(user_id)
 
             async with self._pool.connection() as conn:
-                conn.row_factory = dict_row
-                async with conn.cursor() as cur:
+                async with conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(sql, tuple(params))
                     row = await cur.fetchone()
 
