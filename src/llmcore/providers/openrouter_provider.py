@@ -927,7 +927,7 @@ class OpenRouterProvider(OpenAIProvider):
             if not self.supports_native_context_recovery:
                 context_recovery.refuse_configuration("OpenRouter context recovery requires Chat Completions over the OpenAI SDK")
             kwargs = self._recovery_request(model or self.default_model, kwargs, context_recovery)
-            kwargs["_context_recovery"] = context_recovery
+            kwargs["context_recovery"] = context_recovery
         if self._backend == "sdk" and self._openrouter_client:
             return await self._chat_completion_sdk(
                 context, model, stream, tools, tool_choice, disable_sdk_retries=disable_sdk_retries, **kwargs,

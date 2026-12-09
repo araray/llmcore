@@ -964,7 +964,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             if not self.supports_httpx_context_recovery or (guarded_attempt is not None and not stream):
                 context_recovery.refuse_configuration("vLLM context recovery requires a compatible direct HTTPX request")
             if guarded_attempt is None:
-                kwargs["_context_recovery"] = context_recovery
+                kwargs["context_recovery"] = context_recovery
         if guarded_attempt is not None:
             from functools import partial
 

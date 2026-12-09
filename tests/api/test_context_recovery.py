@@ -40,6 +40,7 @@ from llmcore.usage import ObservedToolResult
 
 OPENROUTER_MODEL = "z-ai/glm-5.3-flash"
 OPENROUTER_TARGET = f"openrouter:{OPENROUTER_MODEL}"
+OPENAI_TARGET = "openai:openai-fixture"
 
 
 def _tool_stream_choices(scenario):
@@ -98,6 +99,7 @@ async def native(tmp_path, monkeypatch, request):
     from llmcore.providers.deepseek_provider import DeepSeekProvider
     from llmcore.providers.kimi_provider import KimiProvider
     from llmcore.providers.manager import ProviderManager
+    from llmcore.providers.openai_provider import OpenAIProvider
     from llmcore.providers.openrouter_provider import OpenRouterProvider
 
     class Requests(list):
@@ -224,6 +226,12 @@ async def native(tmp_path, monkeypatch, request):
             "default_model": OPENROUTER_MODEL,
             "backend": "openai",
             "provider_preferences": {"order": ["z-ai"], "zdr": True},
+        })
+        manager._providers["openai"] = OpenAIProvider({
+            "api_key": "fixture",
+            "default_model": "openai-fixture",
+            "responses_api": "never",
+            "max_retries": 3,
         })
         manager._default_provider_name = "kimi"
 
@@ -1668,24 +1676,27 @@ async def test_exact_input_rejection_and_strict_retry(native, provider):
 @pytest.mark.parametrize(
     "status,code", [(400, "other_code"), (307, ""), (429, "context_length_exceeded")]
 )
-async def test_only_a_canonical_400_can_supply_a_retry_receipt(native, status, code):
+@pytest.mark.parametrize("target", ["kimi:kimi-fixture", OPENAI_TARGET])
+async def test_only_a_canonical_400_can_supply_a_retry_receipt(native, status, code, target):
     llm, sent, failures = native
     failures.append((status, code))
     with pytest.raises(LLMCoreError) as failed:
-        await llm.chat("Original.", target="kimi:kimi-fixture", context_recovery=ContextRecovery())
+        await llm.chat("Original.", target=target, context_recovery=ContextRecovery())
     assert not isinstance(failed.value, ContextRequestRejected)
     assert len(sent) == 1
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
-@pytest.mark.parametrize("code", [
-    "context_length_exceeded",
-    {"code": 400, "metadata": {"error_type": "context_length_exceeded"}},
-], ids=["compat-code", "typed-metadata"])
-async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(native, stream, code):
+@pytest.mark.parametrize(("target", "code"), [
+    pytest.param(OPENROUTER_TARGET, "context_length_exceeded", id="openrouter-compat-code"),
+    pytest.param(OPENROUTER_TARGET, {"code": 400, "metadata": {"error_type": "context_length_exceeded"}},
+                 id="openrouter-typed-metadata"),
+    pytest.param(OPENAI_TARGET, "context_length_exceeded", id="openai"),
+])
+async def test_sdk_fences_a_smaller_retry_and_keeps_the_active_tool_pair(native, stream, target, code):
     llm, sent, failures = native
-    if stream and not llm.can_record_context_stream(target=OPENROUTER_TARGET):
-        pytest.skip("requires the OpenRouter stream receipt adapter")
+    provider, model = target.split(":", 1)
+    assert not stream or llm.can_record_context_stream(target=target)
     old = [Message(role="user", content="Earlier task."), Message(role="assistant", content="Old detail. " * 800)]
     call = Message(role="assistant", content="")
     call.tool_calls = [{"id": "inspection", "type": "function",
@@ -1712,9 +1723,9 @@ async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(
 
     failures.append((400, code))
     with pytest.raises(ContextRequestRejected) as rejection:
-        await send(target=OPENROUTER_TARGET, context_recovery=ContextRecovery())
+        await send(target=target, context_recovery=ContextRecovery())
     proof = rejection.value.receipt
-    assert (proof.provider, proof.instance, proof.model) == ("openrouter", "openrouter", OPENROUTER_MODEL)
+    assert (proof.provider, proof.instance, proof.model) == (provider, provider, model)
     assert proof.input_bytes > 9_000 and proof.input_tokens > 1 and len(sent) == 1
     retry = ContextRecovery(retry_after=proof)
     with pytest.raises(ContextRetryRefused, match="did not shrink"):
@@ -1725,14 +1736,33 @@ async def test_openrouter_fences_a_smaller_retry_and_keeps_the_active_tool_pair(
 
     handoff = HistoryHandoff(tuple(message.id for message in old), history_handoff_digest(old), "Previously settled.")
     answer, usage = await send(context_recovery=retry, history_handoff=handoff)
-    assert answer == ("Two reads." if stream else "Done.") and usage.configured_instance == "openrouter"
+    assert answer == ("Two reads." if stream else "Done.") and usage.configured_instance == provider
     assert len(sent) == 2 and sent[0]["messages"][-3:] == sent[1]["messages"][-3:]
     assert sent[1]["messages"][-3]["tool_calls"] == call.tool_calls
     assert sent[1]["messages"][-2]["tool_call_id"] == "inspection"
     for body in sent:
-        assert body["model"] == OPENROUTER_MODEL and body["stream"] is stream
-        assert body["provider"] == {"order": ["z-ai"], "zdr": True, "allow_fallbacks": False}
-        assert body["transforms"] == []
+        assert body["model"] == model and body["stream"] is stream
+        if provider == "openrouter":
+            assert body["provider"] == {"order": ["z-ai"], "zdr": True, "allow_fallbacks": False}
+            assert body["transforms"] == []
+        else:
+            assert "provider" not in body and "transforms" not in body
+
+
+async def test_openai_context_recovery_keeps_the_admitted_sdk_request(native):
+    llm, sent, _ = native
+    assert llm.preview_context_retry_target(OPENAI_TARGET).instance == "openai"
+    for options, error in (
+        ({"responses": True}, "requires a compatible native Chat Completions route"),
+        ({"extra_body": {"tools": []}}, "requires the prepared Chat Completions fields"),
+    ):
+        with pytest.raises(ConfigError, match=error):
+            await llm.chat("Check.", target=OPENAI_TARGET, context_recovery=ContextRecovery(), **options)
+    llm.get_provider("openai").config.pop("responses_api")
+    assert not llm.can_record_context_stream(target=OPENAI_TARGET)
+    with pytest.raises(ConfigError, match="must support native Chat Completions"):
+        llm.preview_context_retry_target(OPENAI_TARGET)
+    assert not sent
 
 
 _VLLM_INPUT_REJECTION = {
@@ -1834,14 +1864,14 @@ async def test_vllm_requires_an_http_input_rejection(native, status, error):
 
 
 @pytest.mark.parametrize("scenario", ["context-error-after-text", "transport-failure"])
-async def test_openrouter_partial_stream_cannot_authorize_a_context_retry(native, scenario):
+@pytest.mark.parametrize("target", [OPENROUTER_TARGET, OPENAI_TARGET])
+async def test_sdk_partial_stream_cannot_authorize_a_context_retry(native, scenario, target):
     llm, sent, _ = native
-    if not llm.can_record_context_stream(target=OPENROUTER_TARGET):
-        pytest.skip("requires the OpenRouter stream receipt adapter")
+    assert llm.can_record_context_stream(target=target)
     pin = await llm.get_session_input_pin("partial-gateway")
     completion = "e" * 32
     parts = await llm.chat(
-        scenario, stream=True, session_id=pin.session_id, target=OPENROUTER_TARGET, completion_key=completion,
+        scenario, stream=True, session_id=pin.session_id, target=target, completion_key=completion,
         session_input_pin=pin, context_recovery=ContextRecovery(),
     )
     assert await anext(parts) == "Saved stream."

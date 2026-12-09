@@ -536,8 +536,22 @@ class OpenAIProvider(BaseProvider):
 
     @property
     def supports_stream_completion_receipts(self) -> bool:
-        # Older profiles for compatible gateways keep their buffered path.
-        return type(self) is OpenAIProvider and self._responses_policy in ("auto", "always")
+        return type(self) is OpenAIProvider and (
+            self._responses_policy in ("auto", "always") or self.supports_native_stream_context_recovery
+        )
+
+    @property
+    def supports_native_context_recovery(self) -> bool:
+        return (
+            type(self) is OpenAIProvider
+            and self._transport == "sdk"
+            and self._responses_policy == "never"
+            and str(getattr(self, "config", {}).get("responses_api", "")).lower() == "never"
+        )
+
+    @property
+    def supports_native_stream_context_recovery(self) -> bool:
+        return self.supports_native_context_recovery
 
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True}
@@ -1197,6 +1211,7 @@ class OpenAIProvider(BaseProvider):
         http_capture: HttpCapture | None = None,
         disable_sdk_retries: bool = False,
         http_read_timeout: int | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
         _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
@@ -1236,7 +1251,7 @@ class OpenAIProvider(BaseProvider):
                 prefer = True
             elif (profile := self._profile()) is not None and profile.search_route == "responses":
                 prefer = True  # xAI: search exists only on /responses
-        native_recovery = kwargs.pop("_context_recovery", None)
+        native_recovery = context_recovery
         supported = self.get_supported_parameters(model_name)
         unknown = [key for key in kwargs if key not in supported]
         if unknown:
@@ -1264,10 +1279,15 @@ class OpenAIProvider(BaseProvider):
                 raise ValueError("This dispatch requires direct Chat Completions over HTTP")
             attempts = 1
         if native_recovery is not None:
-            if (self._transport != "sdk" and not self.supports_httpx_context_recovery) or self._use_responses(
+            if not self.supports_native_context_recovery or self._use_responses(
                 model_name, self._apply_model_rules(model_name, kwargs.copy()), context, prefer,
             ):
                 native_recovery.refuse_configuration("Context recovery requires a compatible native Chat Completions route")
+            extensions = kwargs.get("extra_body")
+            if isinstance(extensions, Mapping) and (
+                {"model", "messages", "stream", "tools", "tool_choice", "response_format"} & extensions.keys()
+            ):
+                native_recovery.refuse_configuration("Context recovery requires the prepared Chat Completions fields")
             kwargs["_context_recovery"] = native_recovery
             attempts = 1
         last_error: ProviderError | None = None
