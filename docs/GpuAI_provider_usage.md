@@ -55,6 +55,11 @@ explicit capability flags when provided, including models that omit
 the parameter list. The reply to a tool call uses the same native
 assistant and tool messages as other Chat Completions providers.
 
+Chat Completions also supports llmcore's opt-in HTTP observation on
+both transports. Observers receive per-exchange timing, status and
+byte counts. Closing a partially consumed SDK stream closes the wire
+response and records its observed prefix with the closed outcome.
+
 ## Two things to know before you trust a number
 
 ### `max_tokens` includes reasoning, so a small budget returns nothing

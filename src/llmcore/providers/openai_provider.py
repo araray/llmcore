@@ -1836,7 +1836,10 @@ class OpenAIProvider(BaseProvider):
 
                 async def stream_wrapper():
                     try:
-                        async with resp if verify_stream_terminal else nullcontext():
+                        # The SDK closes on exhaustion, but a caller can stop
+                        # before an additional read advances the SDK iterator.
+                        owns_response = verify_stream_terminal or isinstance(resp, openai.AsyncStream)
+                        async with resp if owns_response else nullcontext():
                             async for chunk in resp:  # type: ignore
                                 if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
                                     logger.debug(

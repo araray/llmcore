@@ -92,6 +92,11 @@ class GpuAiProvider(OpenAIProvider):
     #: just gained.
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
 
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        # Both transports use the inherited Chat Completions request path.
+        return type(self) is GpuAiProvider
+
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         """Initialise the gpu.ai provider.
 

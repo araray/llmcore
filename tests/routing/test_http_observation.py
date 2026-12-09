@@ -15,7 +15,7 @@ from llmcore.routing.observations import ObservationRequest
 from llmcore.routing.scheduling import call_provider
 
 KEY = b"x" * 32
-MODELS = {"deepseek": "deepseek-v4-flash", "kimi": "moonshot-v1-8k"}
+MODELS = {"deepseek": "deepseek-v4-flash", "kimi": "moonshot-v1-8k", "gpuai": "gpuai/qwen3.8-flash"}
 VLLM_MODEL = "qwen4"
 
 
@@ -39,14 +39,20 @@ def _provider(server, monkeypatch, name="deepseek", **options):
     pytest.importorskip("openai")
     pytest.importorskip("httpx2")
     from llmcore.providers.deepseek_provider import DeepSeekProvider
+    from llmcore.providers.gpuai_provider import GpuAiProvider
     from llmcore.providers.kimi_provider import KimiProvider
     from llmcore.providers.vllm_provider import VLLMProvider
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     port = server.sockets[0].getsockname()[1]
-    provider_type = {"deepseek": DeepSeekProvider, "kimi": KimiProvider, "vllm": VLLMProvider}[name]
+    provider_type = {
+        "deepseek": DeepSeekProvider, "kimi": KimiProvider, "gpuai": GpuAiProvider, "vllm": VLLMProvider,
+    }[name]
     if name == "vllm":
         options = {"transport": "httpx", **options}
+    elif name == "gpuai":
+        monkeypatch.delenv("GPUAI_API_KEY", raising=False)
+        monkeypatch.delenv("GPU_AI_API_KEY", raising=False)
     return provider_type({"api_key": "test-token", "base_url": f"http://127.0.0.1:{port}/v1",
                           "default_model": MODELS.get(name, VLLM_MODEL), **options})
 
@@ -58,8 +64,10 @@ def _call(provider, *, stream=False, observations=None, **params):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", [*MODELS, "vllm"])
-async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(monkeypatch, name):
+@pytest.mark.parametrize(("name", "transport"), [
+    ("deepseek", "sdk"), ("kimi", "sdk"), ("vllm", "httpx"), ("gpuai", "sdk"), ("gpuai", "httpx"),
+])
+async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(monkeypatch, name, transport):
     model = MODELS.get(name, VLLM_MODEL)
     both = asyncio.Event()
     delivered = {}
@@ -93,7 +101,7 @@ async def test_overlapping_requests_on_one_client_keep_separate_byte_evidence(mo
 
     server = await asyncio.start_server(peer, "127.0.0.1", 0)
     async with server:
-        provider = _provider(server, monkeypatch, name)
+        provider = _provider(server, monkeypatch, name, transport=transport)
         try:
             await asyncio.gather(query("north"), query("south"))
         finally:
@@ -302,7 +310,7 @@ async def test_kimi_responses_path_keeps_semantic_observation_without_a_body_sin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("end", ["eof", "closed", "failed"])
-@pytest.mark.parametrize(("name", "encoding"), [("deepseek", "identity"), ("kimi", "gzip")])
+@pytest.mark.parametrize(("name", "encoding"), [("deepseek", "identity"), ("kimi", "gzip"), ("gpuai", "identity")])
 async def test_raw_sse_bytes_keep_a_separate_end_state_from_the_sdk_chunks(monkeypatch, end, name, encoding):
     frame = b"data: " + json.dumps({
         "id": "response", "model": MODELS[name], "object": "chat.completion.chunk", "created": 1,
