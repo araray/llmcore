@@ -285,6 +285,14 @@ path = ""
 # scores text per category, then a policy applies thresholds and decides
 # allow / warn / block. Consumers (e.g. wairu's ToolDispatcher) opt in.
 #
+# WHO APPLIES IT: the host application, not llmcore. llm.chat(),
+# chat_with_usage() and agent runs do not read this table. A host builds the
+# gateway and the policy from it with
+# llmcore.moderation.build_moderation_gateway(config) and
+# build_moderation_policy(config), then calls llmcore.moderation.moderate()
+# on its own inputs and outputs. Setting enabled = true in a program that
+# does not do that changes nothing.
+#
 # SAFETY: with fail_safe = true (the default), a gateway error while
 # moderation is ENABLED results in a BLOCK decision — never a silent allow.
 [moderation]
