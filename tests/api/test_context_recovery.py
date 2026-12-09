@@ -6,6 +6,7 @@ import importlib.util
 import json
 import socket
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1902,7 +1903,7 @@ async def test_openai_context_recovery_keeps_the_admitted_sdk_request(native):
             await llm.chat("Check.", target=OPENAI_TARGET, context_recovery=ContextRecovery(), **options)
     llm.get_provider("openai").config.pop("responses_api")
     assert not llm.can_record_context_stream(target=OPENAI_TARGET)
-    with pytest.raises(ConfigError, match="must support native Chat Completions"):
+    with pytest.raises(ConfigError, match="does not support native context recovery"):
         llm.preview_context_retry_target(OPENAI_TARGET)
     assert not sent
 
@@ -2050,7 +2051,7 @@ async def test_openrouter_recovery_declines_fallbacks_and_uncertified_transports
     assert sent[-1]["models"] == ["another/model"] and "allow_fallbacks" not in sent[-1]["provider"]
 
     monkeypatch.setattr(llm.get_provider("openrouter"), "_transport", "httpx")
-    with pytest.raises(ConfigError, match="must support native Chat Completions"):
+    with pytest.raises(ConfigError, match="does not support native context recovery"):
         llm.preview_context_retry_target(OPENROUTER_TARGET)
     assert len(sent) == 1
 
@@ -2114,6 +2115,144 @@ async def test_bound_route_cannot_drop_a_current_inline_image(native):
             context_recovery=ContextRecovery(target=target),
         )
     assert sent == []
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "recorded-stream"])
+async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, monkeypatch, stream):
+    from llmcore.context.recovery import ContextRecoveryDispatch
+    from llmcore.providers.anthropic_provider import AnthropicProvider
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    pytest.importorskip("anthropic")
+    http = pytest.importorskip("httpx2")
+    llm, sent, _ = native
+    model = "claude-sonnet-4-6"
+    target = f"anthropic:{model}#anthropic"
+    provider = AnthropicProvider({"api_key": "offline-fixture", "default_model": model, "capability_lookup": False})
+    monkeypatch.setattr(AnthropicProvider, "_NO_FORCED_TOOL_CHOICE", set())
+    llm._provider_manager._providers["anthropic"] = provider
+    assert provider.supports_native_context_recovery and llm.can_record_context_stream(target=target)
+    signed_call = [
+        {"type": "thinking", "thinking": "Checking the file.", "signature": "fixture-signed"},
+        {"type": "tool_use", "id": "toolu_keep", "name": "read", "input": {"path": "fixture.txt"}},
+    ]
+    old = [Message(role="user", content="Older request."), Message(role="assistant", content="Prior detail. " * 800)]
+    await llm._session_manager.save_session(ChatSession(id="anthropic-retry", messages=[
+        Message(role="system", content="Workspace instructions."),
+        *old, Message(role="user", content="Read the file."),
+        Message(role="assistant", content="", metadata={"anthropic_content": signed_call}, tool_calls=[
+            {"id": "toolu_keep", "type": "function", "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'}},
+        ]),
+    ]))
+    pin = await llm.get_session_input_pin("anthropic-retry")
+    result = Message(role="tool", tool_call_id="toolu_keep", content="Verified output.")
+    tool = Tool(name="read", description="Read a file.", parameters={"type": "object"})
+    shape = {"type": "json_schema", "schema": {"type": "object"}}
+    failures = [(400, "invalid_request_error", "prompt is too long: 200100 tokens > 200000 maximum")]
+    late = False
+
+    async def serve(_transport, request):
+        assert request.method == "POST"
+        body = json.loads(await request.aread())
+        if request.url.path == "/v1/messages/count_tokens":
+            return http.Response(200, json={"input_tokens": (len(json.dumps(body)) + 3) // 4})
+        assert request.url.path == "/v1/messages"
+        sent.append(body)
+        if failures:
+            status, kind, message = failures.pop(0)
+            return http.Response(status, json={"type": "error", "error": {"type": kind, "message": message}},
+                                 headers={"Location": "https://api.anthropic.com/redirect"} if status == 307 else {})
+        content = {"type": "text", "text": "Verified."}
+        envelope = {"type": "message", "role": "assistant", "id": "msg_fixture", "model": model,
+                    "content": [content], "stop_reason": "end_turn", "stop_sequence": None,
+                    "usage": {"input_tokens": 23, "output_tokens": 1}}
+        if not stream:
+            return http.Response(200, json=envelope)
+        events = [
+            {"type": "message_start", "message": {**envelope, "content": [], "stop_reason": None}},
+            {"type": "content_block_start", "index": 0, "content_block": {**content, "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Verified."}},
+            {"type": "content_block_stop", "index": 0},
+        ]
+        if late:
+            events.append({"type": "error", "error": {
+                "type": "invalid_request_error", "message": "prompt is too long",
+            }})
+        else:
+            events.extend([{"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                            "usage": {"output_tokens": 1}}, {"type": "message_stop"}])
+        return http.Response(200, headers={"content-type": "text/event-stream"}, content="".join(
+            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+        ))
+
+    monkeypatch.setattr(http.AsyncHTTPTransport, "handle_async_request", serve)
+
+    async def send(**options):
+        request = dict(session_id=pin.session_id, extra_messages=[result], tools=[tool],
+                       required_tool_result_ids=(result.id,), retain_tool_requests=True,
+                       output_config={"format": shape, "effort": "high"}, **options)
+        if stream:
+            iterator = await llm.chat("Continue.", **request, stream=True, session_input_pin=pin, completion_key="a" * 32)
+            return "".join([piece async for piece in iterator])
+        return await llm.chat("Continue.", **request)
+
+    events = []
+    with pytest.raises(ContextRequestRejected) as stopped:
+        await send(target=target, context_recovery=ContextRecovery(), attempt_observer=events.append,
+                   attempt_context=AttemptContextPolicy(capture_native_input=True))
+    proof = stopped.value.receipt
+    assert proof.record()["api"] == "anthropic_messages"
+    original, = sent
+    measured = {key: original[key] for key in ("messages", "system", "tools")}
+    measured["output_config"] = {"format": shape}
+    assert proof.input_bytes == len(json.dumps(measured, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+    [observed] = [event.native_input for event in events if event.phase == "native_input_prepared"]
+    assert (observed.exchange, observed.input_tokens, observed.input_bytes) == (1, proof.input_tokens, proof.input_bytes)
+    retry = ContextRecovery(retry_after=type(proof)(**proof.record()))
+    cut = HistoryHandoff(tuple(message.id for message in old), history_handoff_digest(old), "Earlier request summarized.")
+    with pytest.raises(ContextRetryRefused, match="did not shrink"):
+        await send(context_recovery=retry)
+    with pytest.raises(ContextRetryRefused, match="native API changed"):
+        await send(context_recovery=ContextRecovery(retry_after=replace(proof, api="chat_completions")), history_handoff=cut)
+    with pytest.raises(ContextRetryRefused, match="complete local Messages request"):
+        await provider.chat_completion(
+            [Message(role="user", content="Continue.")], extra_body={"container": "opaque"},
+            context_recovery=ContextRecoveryDispatch(
+                retry, proof.provider, proof.instance, proof.model, proof.context_window, proof.reserved_tokens,
+            ),
+        )
+    assert sent == [original]
+
+    if stream:
+        late = True
+        with pytest.raises(StreamCompletionUnconfirmed):
+            await send(context_recovery=retry, history_handoff=cut)
+        assert await llm.get_saved_chat_completion(pin, "a" * 32) is None
+        sent.pop()
+        late = False
+    for status, kind, message in (
+        (307, "invalid_request_error", "prompt is too long"),
+        (429, "rate_limit_error", "prompt is too long"),
+        (400, "invalid_request_error", "tool_choice: type tool and any are not supported for this model"),
+        (400, "invalid_request_error", "prompt is too long: 2 tokens > 3 maximum"),
+    ):
+        failures.append((status, kind, message))
+        with pytest.raises(LLMCoreError) as other:
+            await send(context_recovery=retry, history_handoff=cut, tool_choice="any")
+        assert not isinstance(other.value, ContextRequestRejected) and len(sent) == 2
+        assert sent.pop()["tool_choice"] == {"type": "any"}
+        assert not failures
+    assert await send(context_recovery=retry, history_handoff=cut) == "Verified."
+    _, reduced = sent
+    assert reduced["model"] == original["model"] and reduced["tools"] == original["tools"]
+    assert reduced["output_config"] == original["output_config"]
+    assert "Workspace instructions." in reduced["system"]
+    assert reduced["messages"][-3:] == original["messages"][-3:]
+    assert {"role": "assistant", "content": signed_call} in reduced["messages"]
+    assert any(block.get("tool_use_id") == "toolu_keep" and block["content"] == "Verified output."
+               for message in reduced["messages"] for block in message["content"])
+    if stream:
+        assert (await llm.get_saved_chat_completion(pin, "a" * 32)).assistant.content == "Verified."
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

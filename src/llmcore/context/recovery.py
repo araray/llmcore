@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, NoReturn
 
-from llmcore.context.native_input import CHAT_COMPLETIONS_API, RESPONSES_API, measure_native_input
+from llmcore.context.native_input import ANTHROPIC_MESSAGES_API, CHAT_COMPLETIONS_API, RESPONSES_API, measure_native_input
 from llmcore.exceptions import ConfigError, ContextLengthError
 from llmcore.models import Message
 
@@ -46,8 +46,9 @@ class ChatInputRejection:
             )
             or type(self.reserved_tokens) is not int
             or self.reserved_tokens < 0
-            or self.api not in (CHAT_COMPLETIONS_API, RESPONSES_API)
+            or self.api not in (CHAT_COMPLETIONS_API, RESPONSES_API, ANTHROPIC_MESSAGES_API)
             or (self.api == RESPONSES_API and self.provider != "openai")
+            or (self.api == ANTHROPIC_MESSAGES_API and self.provider != "anthropic")
         ):
             raise ValueError("Invalid native context rejection receipt")
 
@@ -227,6 +228,8 @@ class ContextRecoveryDispatch:
                 ):
                     self.refuse_configuration("Responses recovery could not verify serialized image origins")
                 sources = tuple(sources[index] for index in input_indices)
+        if api == ANTHROPIC_MESSAGES_API and (self.policy.image_limits or self.prepared_media):
+            self.refuse_configuration("Anthropic recovery cannot verify this native media projection")
         measurement = (
             self.provider,
             self.instance,

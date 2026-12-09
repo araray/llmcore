@@ -13,7 +13,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from llmcore.context.native_input import PreparedNativeInput, measure_native_input
+from llmcore.context.native_input import (
+    ANTHROPIC_MESSAGES_API, CHAT_COMPLETIONS_API, RESPONSES_API, PreparedNativeInput, measure_native_input,
+)
 from llmcore.exceptions import StreamCompletionUnconfirmed
 from llmcore.routing.destination import native_chat_request_revision
 
@@ -123,9 +125,11 @@ class HttpCapture:
             self.emit(number, "exchange_limit")
         if number > MAX_EXCHANGES:
             return None
-        if (self.native_input_observer is not None and endpoint == "chat_completions"
+        if (self.native_input_observer is not None and endpoint in ("chat_completions", "messages", "responses")
                 and isinstance(data, bytes) and len(data) <= MAX_FINGERPRINT_BYTES):
-            self._measure_native_input(data, number)
+            api = {"chat_completions": CHAT_COMPLETIONS_API, "messages": ANTHROPIC_MESSAGES_API,
+                   "responses": RESPONSES_API}[endpoint]
+            self._measure_native_input(data, number, api)
         if self.observer is None:
             return None
         body = _Body(self, number, "request", endpoint=endpoint)
@@ -135,12 +139,13 @@ class HttpCapture:
         body.deliver(body.byte_count, None, "buffered" if isinstance(data, bytes) else "unavailable")
         return _Body(self, number, "response")
 
-    def _measure_native_input(self, data, number):
+    def _measure_native_input(self, data, number, api):
         try:
             body = json.loads(data)
-            if isinstance(body, dict) and isinstance(body.get("messages"), list):
-                self.native_input_observer(PreparedNativeInput(number, *measure_native_input(body)))
-        except (ValueError, RecursionError):
+            field = "input" if api == RESPONSES_API else "messages"
+            if isinstance(body, dict) and isinstance(body.get(field), list):
+                self.native_input_observer(PreparedNativeInput(number, *measure_native_input(body, api=api)))
+        except (TypeError, ValueError, RecursionError):
             pass  # Optional counts have no bearing on dispatch.
 
 

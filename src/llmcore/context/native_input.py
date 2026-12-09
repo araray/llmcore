@@ -7,9 +7,11 @@ from llmcore.tokens import EstimateCounter
 
 CHAT_COMPLETIONS_API = "chat_completions"
 RESPONSES_API = "responses"
+ANTHROPIC_MESSAGES_API = "anthropic_messages"
 _INPUT_FIELDS = {
     CHAT_COMPLETIONS_API: ("messages", "tools", "response_format"),
     RESPONSES_API: ("input", "instructions", "tools", "text"),
+    ANTHROPIC_MESSAGES_API: ("messages", "system", "tools"),
 }
 
 
@@ -25,8 +27,11 @@ class PreparedNativeInput:
 
 def measure_native_input(body: dict, *, api: str = CHAT_COMPLETIONS_API) -> tuple[int, int]:
     """Return the character-ratio estimate and canonical input bytes."""
+    input_fields = {key: body[key] for key in _INPUT_FIELDS[api] if key in body}
+    if api == ANTHROPIC_MESSAGES_API and "format" in (body.get("output_config") or {}):
+        input_fields["output_config"] = {"format": body["output_config"]["format"]}
     encoded = json.dumps(
-        {key: body[key] for key in _INPUT_FIELDS[api] if key in body},
+        input_fields,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

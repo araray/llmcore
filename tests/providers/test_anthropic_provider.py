@@ -249,6 +249,19 @@ class TestMessageConversion:
         assert system[0]["text"] == "Cached system prompt"
         assert system[0]["cache_control"] == {"type": "ephemeral"}
 
+    def test_multiple_system_messages_keep_their_order_and_cache_boundaries(self, provider: AnthropicProvider):
+        messages = [
+            Message(role=LLMCoreRole.SYSTEM, content="Workspace rules.", metadata={"cache_control": {"type": "ephemeral"}}),
+            Message(role=LLMCoreRole.USER, content="Current task."),
+            Message(role=LLMCoreRole.SYSTEM, content="Saved handoff."),
+        ]
+        system, conversation = provider._convert_llmcore_msgs_to_anthropic(messages)
+        assert system == [
+            {"type": "text", "text": "Workspace rules.", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "Saved handoff."},
+        ]
+        assert conversation == [{"role": "user", "content": [{"type": "text", "text": "Current task."}]}]
+
     def test_multi_turn_conversation(
         self, provider: AnthropicProvider, multi_turn_messages: list[Message]
     ):

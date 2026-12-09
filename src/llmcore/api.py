@@ -2779,7 +2779,7 @@ class LLMCore:
         )
 
     def preview_context_retry_target(self, target: str, *, guarded: bool = False) -> Target:
-        """Resolve an already configured native Chat Completions recovery target."""
+        """Resolve an already configured target that supports native context recovery."""
         selected = self.preview_chat_target(target)
         provider = self._provider_manager.resolve_target(selected, autoprovision=False)
         if (
@@ -2787,7 +2787,7 @@ class LLMCore:
             or getattr(provider, "responses_api", None) == "always"
             or (guarded and getattr(provider, "supports_guarded_context_recovery", False) is not True)
         ):
-            raise ConfigError("The context recovery route must support native Chat Completions")
+            raise ConfigError("The configured route does not support native context recovery")
         return selected
 
     def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int) -> SpendQuote:
