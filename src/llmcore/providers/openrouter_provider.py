@@ -526,9 +526,11 @@ class OpenRouterProvider(OpenAIProvider):
             raise ProviderError(self.get_name(), f"Failed to list models: {e}")
         return details_list
 
-    async def get_model_endpoint_prices(self, model: str) -> tuple[OpenRouterEndpointPrice, ...]:
+    async def get_model_endpoint_prices(
+        self, model: str, *, endpoint: str | None = None,
+    ) -> tuple[OpenRouterEndpointPrice, ...]:
         """Read public endpoint rates without using the configured credential."""
-        return await read_endpoint_prices(model)
+        return await read_endpoint_prices(model, endpoint=endpoint)
 
     async def _fetch_models(self) -> list[dict[str, Any]]:
         """The whole OpenRouter catalogue (no auth needed).
@@ -648,7 +650,7 @@ class OpenRouterProvider(OpenAIProvider):
             raise SpendError("Managed reasoning effort requires a canonical OpenRouter quote")
         try:
             canonical = await read_canonical_model(model, reasoning_effort=reasoning_effort) if bind_canonical else None
-            catalog = await self.get_model_endpoint_prices(model)
+            catalog = await self.get_model_endpoint_prices(model, endpoint=endpoint)
         except ProviderError as exc:
             raise SpendError(exc.message) from None
         return OpenRouterTextQuote.from_catalog(

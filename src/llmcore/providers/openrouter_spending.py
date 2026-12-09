@@ -18,6 +18,7 @@ from .openrouter_endpoint_prices import (
     OPENROUTER_REASONING_EFFORTS,
     OpenRouterEndpointPrice,
     canonical_model_slug,
+    endpoint_matches_tag,
     exact_model_slug,
 )
 from .openrouter_generation import OpenRouterGenerationUsage, generation_identifier
@@ -193,11 +194,9 @@ class OpenRouterTextQuote(SpendQuote):
             raise SpendError("The endpoint catalog differs from the requested OpenRouter model")
         if not isinstance(endpoint, str) or not 1 <= len(endpoint) <= 160:
             raise SpendError("Select an exact OpenRouter endpoint tag")
-        endpoint_key = endpoint.casefold()
-        # A provider prefix can select descendants. Treat even a catalog tag
-        # with a published row as ambiguous if it could match another row.
-        matches = [row for row in catalog if row.tag.casefold() == endpoint_key
-                   or row.tag.casefold().startswith(endpoint_key + "/")]
+        # A provider prefix can select descendants. A published exact row
+        # is still ambiguous if the same selector matches another row.
+        matches = [row for row in catalog if endpoint_matches_tag(row.tag, endpoint)]
         if len(matches) != 1 or matches[0].tag != endpoint:
             raise SpendError("The OpenRouter endpoint tag must select one exact catalog row")
         row = matches[0]

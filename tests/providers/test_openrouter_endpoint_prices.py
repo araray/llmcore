@@ -73,6 +73,35 @@ async def test_endpoint_catalog_has_exact_anonymous_routes_and_prices(routed_cat
 
 
 @pytest.mark.asyncio
+async def test_pinned_endpoint_scope_ignores_another_tariff_without_hiding_ambiguous_tags(routed_catalog):
+    from llmcore.providers.openrouter_spending import OpenRouterTextQuote
+    from llmcore.routing.reservations import SpendError
+
+    provider, install = routed_catalog
+    payload = catalog()
+    rows = payload["data"]["endpoints"]
+    rows[0]["pricing"]["overrides"] = [{"utc_start": 0, "utc_end": 1400, "prompt": "0.00000001"}]
+    rows[1]["max_completion_tokens"] = 1024
+    install(lambda _: httpx.Response(200, json=payload))
+    try:
+        with pytest.raises(ProviderError, match="Could not verify"):
+            await provider.get_model_endpoint_prices(MODEL)
+        exact = await provider.get_model_endpoint_prices(MODEL, endpoint="vendor/flex")
+        quote = OpenRouterTextQuote.from_catalog(exact, MODEL, "vendor/flex", 256)
+        assert quote.endpoint == "vendor/flex" and quote.input_nusd == 40
+        with pytest.raises(ProviderError, match="Could not verify"):
+            await provider.get_model_endpoint_prices(MODEL, endpoint="vendor/eu")
+
+        rows.append({**rows[1], "tag": "VENDOR/FLEX/replica"})
+        ambiguous = await provider.get_model_endpoint_prices(MODEL, endpoint="vendor/flex")
+        assert len(ambiguous) == 2
+        with pytest.raises(SpendError, match="one exact catalog row"):
+            OpenRouterTextQuote.from_catalog(ambiguous, MODEL, "vendor/flex", 256)
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["redirect", "not_found", "oversize", "wrong_model", "bad_price", "bad_limit"])
 async def test_endpoint_catalog_refuses_unconfirmed_observations(routed_catalog, fault):
     provider, install = routed_catalog

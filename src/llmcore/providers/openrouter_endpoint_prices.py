@@ -58,8 +58,19 @@ def _parse_price(value: object) -> Decimal:
     return amount
 
 
-def parse_endpoint_prices(payload: object, model: str) -> tuple[OpenRouterEndpointPrice, ...]:
-    """Require the selected model and retain each named price dimension."""
+def endpoint_matches_tag(tag: str, selector: str) -> bool:
+    candidate, selected = tag.casefold(), selector.casefold()
+    return candidate == selected or candidate.startswith(selected + "/")
+
+
+def parse_endpoint_prices(
+    payload: object, model: str, *, endpoint: str | None = None,
+) -> tuple[OpenRouterEndpointPrice, ...]:
+    """Retain every matching tag, validating tariffs only within the requested scope."""
+    if endpoint is not None and (
+        not isinstance(endpoint, str) or len(endpoint) > 160 or not _ENDPOINT.fullmatch(endpoint)
+    ):
+        raise ValueError("Select an exact OpenRouter endpoint tag")
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, dict) or data.get("id") != model:
         raise ValueError("OpenRouter endpoint catalog did not confirm the selected model")
@@ -70,9 +81,13 @@ def parse_endpoint_prices(payload: object, model: str) -> tuple[OpenRouterEndpoi
     for row in endpoints:
         if not isinstance(row, dict) or row.get("model_id") != model:
             raise ValueError("OpenRouter endpoint did not confirm the selected model")
-        tag, provider = row.get("tag"), row.get("provider_name")
-        if (not isinstance(tag, str) or len(tag) > 160 or not _ENDPOINT.fullmatch(tag)
-                or not isinstance(provider, str) or not 1 <= len(provider) <= 160 or not provider.isprintable()):
+        tag = row.get("tag")
+        if not isinstance(tag, str) or len(tag) > 160 or not _ENDPOINT.fullmatch(tag):
+            raise ValueError("OpenRouter endpoint is missing its tag")
+        if endpoint is not None and not endpoint_matches_tag(tag, endpoint):
+            continue
+        provider = row.get("provider_name")
+        if not isinstance(provider, str) or not 1 <= len(provider) <= 160 or not provider.isprintable():
             raise ValueError("OpenRouter endpoint is missing its identity")
         context, output = row.get("context_length"), row.get("max_completion_tokens")
         if (type(context) is not int or not 0 < context <= 2**31 - 1
@@ -91,14 +106,14 @@ def parse_endpoint_prices(payload: object, model: str) -> tuple[OpenRouterEndpoi
     return tuple(observed)
 
 
-async def read_endpoint_prices(model: str) -> tuple[OpenRouterEndpointPrice, ...]:
+async def read_endpoint_prices(model: str, *, endpoint: str | None = None) -> tuple[OpenRouterEndpointPrice, ...]:
     """Read public model endpoints without constructing a provider or loading credentials."""
     selected = exact_model_slug(model)
     url = f"{OPENROUTER_MODELS_URL}/{selected}/endpoints"
     message = "Could not verify the public OpenRouter endpoint catalog"
     payload = await _read_public_json(url, message)
     try:
-        return parse_endpoint_prices(payload, selected)
+        return parse_endpoint_prices(payload, selected, endpoint=endpoint)
     except ValueError:
         raise ProviderError("openrouter", message) from None
 
