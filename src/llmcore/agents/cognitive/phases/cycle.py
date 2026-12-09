@@ -65,8 +65,8 @@ if TYPE_CHECKING:
     from ....memory.manager import MemoryManager
     from ....providers.manager import ProviderManager
     from ....storage.manager import StorageManager
-    from ..sandbox import SandboxProvider
-    from ..tools import ToolManager
+    from ...sandbox import SandboxProvider
+    from ...tools import ToolManager
 
 from ...resilience.circuit_breaker import (
     AgentCircuitBreaker,
@@ -941,7 +941,7 @@ class CognitiveCycle:
         # G3 Phase 5: Load Configuration and Initialize Circuit Breaker
         # =================================================================
         if agents_config is None:
-            from ...config.agents_config import AgentsConfig
+            from ....config.agents_config import AgentsConfig
 
             agents_config = AgentsConfig()
 
