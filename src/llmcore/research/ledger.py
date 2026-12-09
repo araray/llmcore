@@ -267,8 +267,9 @@ class ResearchLedger:
     def runnable_count(self, job_id: str) -> int:
         with closing(self._connect()) as db:
             (count,) = db.execute(
-                "SELECT COUNT(*) FROM task WHERE job_id=? AND "
-                "(status='pending' OR (status IN ('leased','running') AND expires_at <= ?))",
+                """SELECT COUNT(*) FROM task JOIN job ON job.id = task.job_id
+                   WHERE task.job_id=? AND job.status='running'
+                   AND (task.status='pending' OR (task.status IN ('leased','running') AND expires_at <= ?))""",
                 (job_id, self._clock()),
             ).fetchone()
             return count

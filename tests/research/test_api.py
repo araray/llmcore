@@ -663,3 +663,103 @@ async def test_cancel_aborts_inflight_fetch_and_prevents_the_next_one(tmp_path, 
     assert transport.stopped.is_set()
     assert transport.requests == ["/robots.txt", "/guide"]
     assert [event.kind for event in client.ledger.events(job)].count("fetch.attempted") == 1
+
+
+@respx.mock
+@pytest.mark.parametrize("stop", ["complete", "pause", "cancel"])
+async def test_research_refills_a_slot_with_discovered_sources_before_slow_fetch_finishes(
+    tmp_path, monkeypatch, stop,
+):
+    slow = "slow.source.example"
+    fast = "fast.source.example"
+    search = respx.get(host="discovery.example", path="/search").mock(
+        return_value=httpx.Response(200, json={"results": [
+            {"url": f"https://{fast}/one"},
+            {"url": f"https://{fast}/two"},
+            {"url": f"https://{fast}/two#duplicate"},
+            {"url": f"https://{fast}/three"},
+        ]}),
+    )
+
+    class SplitOrigin:
+        def __init__(self):
+            self.requests = []
+            self.active = set()
+            self.held = {name: asyncio.Event() for name in ("/slow", "/two")}
+            self.started = {name: asyncio.Event() for name in ("/slow", "/two", "/three")}
+
+        async def resolve(self, hostname, port):
+            assert hostname in {slow, fast} and port == 443
+            return ("93.184.216.34",)
+
+        async def request(self, request):
+            name = request.url.path
+            if name == "/robots.txt":
+                return TransportResponse(404, ())
+            assert name not in self.requests
+            self.requests.append(name)
+            self.active.add(name)
+            try:
+                assert len(self.active) <= 2
+                if name in self.started:
+                    self.started[name].set()
+                if name in self.held:
+                    await self.held[name].wait()
+                return TransportResponse(200, (("Content-Type", "text/markdown"),), BODY)
+            finally:
+                self.active.remove(name)
+
+    transport = SplitOrigin()
+    config = _config()
+    config["research"].update(task_limit=5, parallelism=2)
+    config["research"]["fetch"].update(allowed_hosts=[slow, fast], global_concurrency=2)
+    client = ResearchClient.from_config(tmp_path, config, transport=transport)
+    loop = asyncio.get_running_loop()
+    last_source_settled = asyncio.Event()
+    finish = client.ledger.finish
+
+    def observe_finish(lease, *args, **kwargs):
+        finish(lease, *args, **kwargs)
+        if lease.ordinal == 4:
+            loop.call_soon_threadsafe(last_source_settled.set)
+
+    monkeypatch.setattr(client.ledger, "finish", observe_finish)
+    job = client.create_job((TaskSpec("fetch", f"https://{slow}/slow"), TaskSpec("search", "sources")))
+    run = asyncio.create_task(client.run(job))
+    try:
+        await asyncio.wait_for(transport.started["/slow"].wait(), timeout=10)
+        await asyncio.wait_for(transport.started["/two"].wait(), timeout=10)
+        assert transport.active == {"/slow", "/two"}
+        assert (await client.job_progress(job)).task_counts == {
+            "succeeded": 2, "active_leases": 2, "pending": 1, "expired_leases": 0,
+            "failed": 0, "cancelled": 0,
+        }
+        if stop == "cancel":
+            await client.cancel(job)
+            assert await asyncio.wait_for(run, timeout=10) == "cancelled"
+            assert not transport.active and "/three" not in transport.requests
+        elif stop == "pause":
+            await client.pause(job)
+            for release in transport.held.values():
+                release.set()
+            assert await asyncio.wait_for(run, timeout=10) == "paused"
+            assert "/three" not in transport.requests
+            assert (await client.resume(job)).job_status == "completed"
+        else:
+            transport.held["/two"].set()
+            await asyncio.wait_for(transport.started["/three"].wait(), timeout=10)
+            await asyncio.wait_for(last_source_settled.wait(), timeout=10)
+            assert (await client.job_progress(job)).task_counts["succeeded"] == 4
+            assert "/slow" in transport.active
+            transport.held["/slow"].set()
+            assert await asyncio.wait_for(run, timeout=10) == "completed"
+        assert search.call_count == 1
+        events = [event for event in client.ledger.events(job) if event.kind == "fetch.attempted"]
+        assert sorted(event.payload["ordinal"] for event in events) == ([0, 2, 3] if stop == "cancel" else [0, 2, 3, 4])
+    finally:
+        for release in transport.held.values():
+            release.set()
+        try:
+            await asyncio.wait_for(run, timeout=10)
+        finally:
+            await client.aclose()

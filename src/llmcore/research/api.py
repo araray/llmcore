@@ -234,7 +234,7 @@ class ResearchClient:
         self._store_metered_limit = store_metered_limit
         self._transport = transport
         self._broker = self._make_broker(self.fetch_policy)
-        self._active: dict[str, set[asyncio.Task[bool]]] = {}
+        self._active: dict[str, dict[asyncio.Task[bool], int]] = {}
         self._running_requests = asyncio.Semaphore(self.fetch_policy.global_concurrency)
 
     @classmethod
@@ -734,7 +734,7 @@ class ResearchClient:
         """Run available tasks, including deduplicated sources discovered by search."""
         if job_id in self._active:
             raise JobStateError("This research job already has active workers")
-        workers: set[asyncio.Task[bool]] = set()
+        workers: dict[asyncio.Task[bool], int] = {}
         self._active[job_id] = workers
         try:
             status = await asyncio.to_thread(self.ledger.status, job_id)
@@ -748,18 +748,23 @@ class ResearchClient:
             broker = self._broker if policy == self.fetch_policy else self._make_broker(policy)
             if resume_paused:
                 await asyncio.to_thread(self.ledger.resume, job_id, allow_terminal=True)
-            while await asyncio.to_thread(self.ledger.status, job_id) == "running":
-                workers.clear()
-                runnable = await asyncio.to_thread(self.ledger.runnable_count, job_id)
-                if not runnable:
-                    break
-                async with asyncio.TaskGroup() as group:
-                    for slot in range(min(runnable, self._parallelism, policy.global_concurrency)):
-                        workers.add(
-                            group.create_task(self._worker(job_id, slot, broker, policy, binding))
-                        )
-                if not any(worker.result() for worker in workers if not worker.cancelled()):
-                    break
+            free = set(range(min(self._parallelism, policy.global_concurrency)))
+            async with asyncio.TaskGroup() as group:
+                while True:
+                    if free:
+                        runnable = await asyncio.to_thread(self.ledger.runnable_count, job_id)
+                        for slot in sorted(free)[:runnable]:
+                            task = group.create_task(self._worker(job_id, slot, broker, policy, binding))
+                            workers[task] = slot
+                            free.remove(slot)
+                    if not workers:
+                        break
+                    done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
+                    free.update(workers.pop(task) for task in done)
+                    if not workers and not any(
+                        task.result() for task in done if not task.cancelled() and task.exception() is None
+                    ):
+                        break
             return await asyncio.to_thread(self.ledger.status, job_id)
         finally:
             del self._active[job_id]
