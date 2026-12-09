@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import sys
 from contextlib import closing
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
@@ -556,6 +557,68 @@ async def test_report_pages_reopen_one_verified_source_at_a_time(tmp_path, monke
             await reopened.read_report_page(job, "leads", limit=1)
     finally:
         await reopened.aclose()
+
+
+@pytest.mark.parametrize("change", ["expiry", "profile", "expiry_during_page"])
+async def test_report_revision_tracks_claim_freshness_and_verification_policy(tmp_path, monkeypatch, change):
+    from llmcore.research import api
+
+    config = _config()
+    config["research"]["max_source_age_s"] = 30
+    site = ResearchSite()
+    client = ResearchClient.from_config(tmp_path, config, transport=site)
+    job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+    assert await client.run(job) == "completed"
+    [source] = (await client.report(job))["sources"]
+    fetched = datetime.fromisoformat(source["fetched_at"])
+    now = fetched + timedelta(seconds=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(api, "datetime", Clock)
+    ids = source["snapshot_id"], source["extraction_id"]
+    [quote] = await client.find_in_snapshot(*ids, "The default concurrency is four.")
+    [name] = await client.find_in_snapshot(*ids, "Research fixture")
+    binding = EntityBinding("fixture", (name,))
+    for key in ("first", "second"):
+        _, check = await client.propose_claim(job, ClaimDraft("fixture", key, key, (quote,)), binding)
+        assert check.verified
+    first = await client.read_report_page(job, "claims", limit=1)
+    assert first.next_start == 1 and first.items[0]["status"] == "supported"
+    now = fetched + timedelta(seconds=15)
+    still_fresh = await client.read_report_page(job, "claims", start=1, limit=1, revision=first.revision)
+    assert still_fresh.items[0]["status"] == "supported" and still_fresh.revision == first.revision
+
+    reader = client
+    if change == "profile":
+        config["research"]["max_quote_chars"] = 5
+        reader = ResearchClient.from_config(tmp_path, config, transport=site)
+    elif change == "expiry_during_page":
+        materialize = client._materialize_report_rows
+
+        async def expire(*args, **kwargs):
+            nonlocal now
+            now = fetched + timedelta(seconds=31)
+            return await materialize(*args, **kwargs)
+
+        monkeypatch.setattr(client, "_materialize_report_rows", expire)
+    else:
+        now = fetched + timedelta(seconds=31)
+    try:
+        with pytest.raises(JobStateError, match="Research report changed"):
+            await reader.read_report_page(job, "claims", start=1, limit=1, revision=first.revision)
+        changed = await reader.read_report_page(job, "claims", limit=2)
+        assert changed.revision != first.revision
+        assert [item["status"] for item in changed.items] == ["unverified", "unverified"]
+        assert all(not item["evidence"] for item in changed.items)
+        assert site.requests == ["/robots.txt", "/guide"]
+    finally:
+        await reader.aclose()
+        if reader is not client:
+            await client.aclose()
 
 
 @pytest.mark.parametrize("external", [False, True])

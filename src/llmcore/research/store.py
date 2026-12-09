@@ -79,6 +79,16 @@ def _verify(record: StoredSnapshot) -> None:
         raise ResearchIntegrityError("Snapshot metadata differs from its content address")
 
 
+def _decode_snapshot(snapshot_id: str, serialized: str) -> Snapshot:
+    try:
+        metadata = json.loads(serialized)
+        metadata["fetched_at"] = datetime.fromisoformat(metadata["fetched_at"])
+        metadata["redirect_chain"] = tuple(metadata["redirect_chain"])
+        return Snapshot(snapshot_id=snapshot_id, **metadata)
+    except (TypeError, ValueError, KeyError):
+        raise ResearchIntegrityError("Stored snapshot metadata is invalid") from None
+
+
 class SnapshotStore:
     """Store a single copy of each body and one receipt for every distinct fetch."""
 
@@ -190,6 +200,10 @@ class SnapshotStore:
                 row = connection.execute(query + " AND id = ?", (snapshot_id, revalidation_id)).fetchone()
         if row is None:
             return None
+        return self._decode_revalidation(snapshot_id, row)
+
+    @staticmethod
+    def _decode_revalidation(snapshot_id: str, row: tuple[str, str, str]) -> SourceRevalidation:
         ident, checked_at, metadata = row
         try:
             data = json.loads(metadata)
@@ -203,6 +217,43 @@ class SnapshotStore:
         except (ValueError, AttributeError, TypeError, KeyError):
             raise ResearchIntegrityError("Source revalidation differs from its content address") from None
         return record
+
+    async def report_source_versions(
+        self, snapshot_ids: frozenset[str],
+    ) -> tuple[tuple[str, Snapshot | None, SourceRevalidation | None], ...]:
+        """Read metadata and latest revalidation together, without opening source bodies."""
+        if not snapshot_ids:
+            return ()
+        return await asyncio.to_thread(self._report_source_versions, snapshot_ids)
+
+    def _report_source_versions(
+        self, snapshot_ids: frozenset[str],
+    ) -> tuple[tuple[str, Snapshot | None, SourceRevalidation | None], ...]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT requested.value, source.metadata, observed.id, observed.checked_at, observed.metadata
+                FROM json_each(?) requested
+                LEFT JOIN research_snapshot source ON source.id = requested.value
+                LEFT JOIN research_source_revalidation observed ON observed.id = (
+                    SELECT id FROM research_source_revalidation WHERE snapshot_id = requested.value
+                    ORDER BY checked_at DESC, rowid DESC LIMIT 1
+                )
+                ORDER BY requested.key
+                """,
+                (json.dumps(sorted(snapshot_ids)),),
+            ).fetchall()
+        versions = []
+        for snapshot_id, metadata, observation_id, checked_at, observation in rows:
+            snapshot = _decode_snapshot(snapshot_id, metadata) if metadata is not None else None
+            if snapshot is not None and identify_snapshot(snapshot).snapshot_id != snapshot_id:
+                raise ResearchIntegrityError("Snapshot metadata differs from its content address")
+            checked = (
+                self._decode_revalidation(snapshot_id, (observation_id, checked_at, observation))
+                if observation_id is not None else None
+            )
+            versions.append((snapshot_id, snapshot, checked))
+        return tuple(versions)
 
     async def get_fetch_effect(self, effect_id: str) -> StoredSnapshot | None:
         return await asyncio.to_thread(self._get_fetch_effect, effect_id)
@@ -289,13 +340,7 @@ class SnapshotStore:
         if row is None:
             return None
         serialized, body = row
-        try:
-            metadata = json.loads(serialized)
-            metadata["fetched_at"] = datetime.fromisoformat(metadata["fetched_at"])
-            metadata["redirect_chain"] = tuple(metadata["redirect_chain"])
-            snapshot = Snapshot(snapshot_id=snapshot_id, **metadata)
-        except (TypeError, ValueError, KeyError):
-            raise ResearchIntegrityError("Stored snapshot metadata is invalid") from None
+        snapshot = _decode_snapshot(snapshot_id, serialized)
         if not isinstance(body, bytes):
             raise ResearchIntegrityError("Stored snapshot is missing its body")
         record = StoredSnapshot(snapshot, body)

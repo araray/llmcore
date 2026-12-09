@@ -17,7 +17,14 @@ from llmcore.search.manager import SearchProviderManager
 from llmcore.search.providers.searxng_provider import SearxngSearchProvider
 from llmcore.search.providers.serper_provider import SerperSearchProvider
 
-from .claims import DEFAULT_MAX_QUOTE_CHARS, ClaimCheck, ClaimDraft, EntityBinding, check_claim
+from .claims import (
+    DEFAULT_MAX_QUOTE_CHARS,
+    ClaimCheck,
+    ClaimDraft,
+    EntityBinding,
+    check_claim,
+    source_freshness,
+)
 from .errors import (
     DeadlineExceeded,
     ResearchError,
@@ -611,13 +618,15 @@ class ResearchClient:
         snapshot_ids: frozenset[str],
         draft: ClaimDraft,
         entity: EntityBinding | None,
+        *,
+        now: datetime | None = None,
     ) -> ClaimCheck:
         return await check_claim(
             self.store,
             draft,
             entity,
             admitted_snapshot_ids=snapshot_ids,
-            now=datetime.now(UTC),
+            now=datetime.now(UTC) if now is None else now,
             max_age=self._max_source_age,
             max_quote_chars=self._max_quote_chars,
         )
@@ -627,12 +636,13 @@ class ResearchClient:
         state, events = await asyncio.to_thread(self.ledger.snapshot, job_id)
         sections, usage = _report_projection(events)
         snapshot_ids = frozenset(row["snapshot_id"] for row in sections["sources"])
+        now = datetime.now(UTC)
         return {
             "job_id": job_id,
             "job_status": state,
             "report_status": "draft",
             **{
-                section: await self._materialize_report_rows(section, rows, snapshot_ids)
+                section: await self._materialize_report_rows(section, rows, snapshot_ids, now)
                 for section, rows in sections.items()
             },
             "usage": usage,
@@ -655,30 +665,33 @@ class ResearchClient:
             if start and start >= len(rows):
                 raise ValueError("Report start is outside the section")
             snapshot_ids = frozenset(row["snapshot_id"] for row in sections["sources"])
-            current = await self._report_revision(events[-1].digest, snapshot_ids)
+            now = datetime.now(UTC)
+            current = await self._report_revision(events[-1].digest, snapshot_ids, now)
             if revision is not None and revision != current:
                 raise JobStateError("Research report changed. Start the section again at offset zero")
-            selected = await self._materialize_report_rows(section, rows[start:start + limit], snapshot_ids)
-            if current != await self._report_revision(events[-1].digest, snapshot_ids):
+            selected = await self._materialize_report_rows(section, rows[start:start + limit], snapshot_ids, now)
+            if current != await self._report_revision(events[-1].digest, snapshot_ids, datetime.now(UTC)):
                 raise JobStateError("Research report changed. Start the section again at offset zero")
             return ReportPage(job_id, state, current, section, start, len(rows), tuple(selected))
 
-    async def _report_revision(self, ledger_digest: str, snapshot_ids: frozenset[str]) -> str:
-        revalidated = []
-        for snapshot_id in sorted(snapshot_ids):
-            if checked := await self.store.latest_revalidation(snapshot_id):
-                revalidated.append(checked.revalidation_id)
-        if not revalidated:
-            return ledger_digest
-        return hashlib.sha256(":".join([ledger_digest, *revalidated]).encode()).hexdigest()
+    async def _report_revision(self, ledger_digest: str, snapshot_ids: frozenset[str], now: datetime) -> str:
+        sources = []
+        for snapshot_id, snapshot, checked in await self.store.report_source_versions(snapshot_ids):
+            freshness = (
+                source_freshness(snapshot, checked, now, self._max_source_age)
+                if snapshot is not None else "missing"
+            )
+            sources.append((snapshot_id, checked.revalidation_id if checked else None, freshness))
+        fingerprint = ("report-v2", ledger_digest, self._max_quote_chars, str(self._max_source_age), sources)
+        return hashlib.sha256(json.dumps(fingerprint, separators=(",", ":")).encode()).hexdigest()
 
     async def _materialize_report_rows(
-        self, section: ReportSection, rows: list[dict], snapshot_ids: frozenset[str],
+        self, section: ReportSection, rows: list[dict], snapshot_ids: frozenset[str], now: datetime,
     ) -> list[dict]:
         if section == "sources":
             return [await self._report_source(row) for row in rows]
         if section == "claims":
-            return [await self._report_claim(row, snapshot_ids) for row in rows]
+            return [await self._report_claim(row, snapshot_ids, now) for row in rows]
         return rows
 
     async def _report_source(self, outcome: dict) -> dict:
@@ -696,12 +709,12 @@ class ResearchClient:
                if checked is not None else {}),
         }
 
-    async def _report_claim(self, payload: dict, snapshot_ids: frozenset[str]) -> dict:
+    async def _report_claim(self, payload: dict, snapshot_ids: frozenset[str], now: datetime) -> dict:
         draft = ClaimDraft.from_dict(payload["draft"])
         entity = EntityBinding.from_dict(payload["entity"]) if payload["entity"] else None
         check = payload["check"]
         if check["status"] != "unverified":
-            check = asdict(await self._check_claim(snapshot_ids, draft, entity))
+            check = asdict(await self._check_claim(snapshot_ids, draft, entity, now=now))
         return {
             "claim_id": payload["claim_id"],
             "entity_id": draft.entity_id,

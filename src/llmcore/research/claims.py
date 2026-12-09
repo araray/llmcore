@@ -37,7 +37,7 @@ from typing import Literal
 from .errors import ResearchIntegrityError, UnsupportedContentError
 from .evidence import ExtractedPage, verify_anchor
 from .store import SnapshotStore, StoredSnapshot
-from .types import PassageAnchor, Snapshot
+from .types import PassageAnchor, Snapshot, SourceRevalidation
 
 ClaimStatus = Literal["supported", "unverified", "not_observed"]
 _STATUSES = frozenset({"supported", "unverified", "not_observed"})
@@ -240,19 +240,29 @@ class _Checker:
             verified = await self.store.latest_revalidation(snapshot.snapshot_id)
         except ResearchIntegrityError:
             return IssueCode.INTEGRITY
-        fetched_at = snapshot.fetched_at
-        if verified is not None:
-            if self.now is not None and verified.checked_at > self.now:
-                return IssueCode.FETCHED_IN_FUTURE
-            if verified.outcome not in {"not_modified", "same_representation"}:
-                return IssueCode.STALE_SOURCE
-            fetched_at = max(fetched_at, verified.checked_at)
-        if self.max_age is None or self.now is None:
-            return None
-        age = self.now - fetched_at
-        if age < timedelta(0):
+        return source_freshness(snapshot, verified, self.now, self.max_age)
+
+
+def source_freshness(
+    snapshot: Snapshot,
+    verified: SourceRevalidation | None,
+    now: datetime | None,
+    max_age: timedelta | None,
+) -> IssueCode | None:
+    """Apply the same source-age rule to claims and report revisions."""
+    fetched_at = snapshot.fetched_at
+    if verified is not None:
+        if now is not None and verified.checked_at > now:
             return IssueCode.FETCHED_IN_FUTURE
-        return IssueCode.STALE_SOURCE if age > self.max_age else None
+        if verified.outcome not in {"not_modified", "same_representation"}:
+            return IssueCode.STALE_SOURCE
+        fetched_at = max(fetched_at, verified.checked_at)
+    if max_age is None or now is None:
+        return None
+    age = now - fetched_at
+    if age < timedelta(0):
+        return IssueCode.FETCHED_IN_FUTURE
+    return IssueCode.STALE_SOURCE if age > max_age else None
 
 
 async def check_claim(
