@@ -1,0 +1,136 @@
+"""``import llmcore`` works with the core dependencies alone.
+
+CI installs every extra, so a module that the package imports unconditionally
+but declares only in an extra goes unnoticed there. ``httpx`` was one: 25
+modules import it at the top, the provider manager among them, and after the
+vendor SDKs moved to ``httpx2`` nothing in a plain install brought it in.
+``pip install "llmcore[openai]"`` produced a package whose import failed.
+
+The test starts a fresh interpreter in which every module that belongs only to
+an extra cannot be imported, and imports the package there.
+"""
+
+from __future__ import annotations
+
+import importlib.metadata as metadata
+import pathlib
+import re
+import subprocess
+import sys
+import textwrap
+import tomllib
+
+import pytest
+
+packaging_requirements = pytest.importorskip("packaging.requirements")
+Requirement = packaging_requirements.Requirement
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+
+
+def _name(distribution: str) -> str:
+    return re.sub(r"[-_.]+", "-", distribution).lower()
+
+
+def _core_closure() -> set[str]:
+    """Every installed distribution a plain ``pip install llmcore`` brings in."""
+    seen: set[str] = set()
+    queue = [Requirement(spec) for spec in PROJECT["dependencies"]]
+    while queue:
+        requirement = queue.pop()
+        name = _name(requirement.name)
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            declared = metadata.requires(requirement.name) or []
+        except metadata.PackageNotFoundError:
+            continue
+        wanted = requirement.extras or {""}
+        for spec in declared:
+            child = Requirement(spec)
+            if child.marker is None or any(child.marker.evaluate({"extra": e}) for e in wanted):
+                queue.append(child)
+    return seen
+
+
+def _optional_modules() -> set[str]:
+    """Top-level modules that come only from distributions named in an extra."""
+    core = _core_closure()
+    optional = {
+        _name(Requirement(spec).name)
+        for specs in PROJECT["optional-dependencies"].values()
+        for spec in specs
+    } - core
+    optional.discard(_name(PROJECT["name"]))  # extras such as "all" name the package itself
+    blocked: set[str] = set()
+    for module, distributions in metadata.packages_distributions().items():
+        providers = {_name(d) for d in distributions}
+        if providers and providers <= optional:
+            blocked.add(module)
+    return blocked
+
+
+def _import_without(blocked: set[str]) -> subprocess.CompletedProcess[str]:
+    script = textwrap.dedent(
+        f"""
+        import importlib.abc, sys
+
+        BLOCKED = {sorted(blocked)!r}
+
+        class Refuse(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name.partition(".")[0] in BLOCKED:
+                    raise ModuleNotFoundError(f"No module named {{name!r}}", name=name)
+                return None
+
+        sys.meta_path.insert(0, Refuse())
+
+        # A probe for an absent module answers None; it does not raise.
+        import importlib.util
+        _find_spec = importlib.util.find_spec
+
+        def find_spec(name, package=None):
+            if name.partition(".")[0] in BLOCKED:
+                return None
+            return _find_spec(name, package)
+
+        importlib.util.find_spec = find_spec
+        import llmcore
+        print("IMPORTED", llmcore.__version__)
+        """
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        cwd=str(ROOT),
+        env={"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin", "HOME": str(ROOT)},
+        check=False,
+    )
+
+
+def test_the_blocked_set_is_not_empty():
+    """Otherwise the test below would pass without testing anything."""
+    blocked = _optional_modules()
+    assert {"openai", "anthropic"} & blocked, sorted(blocked)[:20]
+    assert "pydantic" not in blocked and "aiohttp" not in blocked
+
+
+def test_the_package_imports_with_core_dependencies_only():
+    result = _import_without(_optional_modules())
+
+    assert "IMPORTED" in result.stdout, (
+        "import llmcore needs a module that only an extra installs. Declare it in "
+        "[project] dependencies or import it where it is used:\n" + result.stderr[-1500:]
+    )
+
+
+def test_the_check_catches_a_missing_module():
+    """The blocker works: with ``pydantic`` refused the import must fail."""
+    result = _import_without({"pydantic"})
+
+    assert "IMPORTED" not in result.stdout
+    assert "pydantic" in result.stderr

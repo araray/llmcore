@@ -454,8 +454,15 @@ the Colab runtime design spec.
 
 ### Basic Installation
 
+llmcore is installed from GitHub. Do not run `pip install llmcore` in a fresh
+environment: that name on PyPI belongs to a different project, and so do
+`confy` and `grimoire`, two libraries llmcore depends on. Install those two
+first, then llmcore:
+
 ```bash
-pip install llmcore
+pip install "confy @ git+https://github.com/araray/confy.git@v0.4.2"
+pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
+pip install "llmcore @ git+https://github.com/araray/llmcore.git"
 ```
 
 ### Provider extras
@@ -463,6 +470,11 @@ pip install llmcore
 Each provider is its own extra, so you install only what you use. All 37 extras
 are listed in `pyproject.toml`; the extra for each provider is in the
 [providers reference](docs/reference/providers.md).
+
+With llmcore installed as above, the commands below add an extra to it: pip
+sees the installed package and fetches only what the extra needs. To do it in
+one step, put the extras in the GitHub command:
+`pip install "llmcore[openai,anthropic] @ git+https://github.com/araray/llmcore.git"`.
 
 ```bash
 # Chat and reasoning

@@ -52,17 +52,25 @@ awaited; the rest are plain calls.
 
 ## 2. Install
 
-llmcore needs Python 3.11 or later. Each provider is a separate extra, so you
-install only what you use:
+llmcore needs Python 3.11 or later and is installed from GitHub. The names
+`llmcore`, `confy` and `grimoire` on PyPI belong to other projects, so
+`pip install llmcore` in a fresh environment installs something else. Install
+the two libraries llmcore depends on, then llmcore with the extras you use.
+Each provider is a separate extra:
 
 ```bash
-pip install "llmcore[openai]"              # one provider
-pip install "llmcore[openai,anthropic]"    # several
-pip install "llmcore[all]"                 # everything
+pip install "confy @ git+https://github.com/araray/confy.git@v0.4.2"
+pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
+
+pip install "llmcore[openai] @ git+https://github.com/araray/llmcore.git"             # one provider
+pip install "llmcore[openai,anthropic] @ git+https://github.com/araray/llmcore.git"   # several
+pip install "llmcore[all] @ git+https://github.com/araray/llmcore.git"                # everything
 ```
 
 The extra for each provider is in the **Extra** column of the
-[providers reference](reference/providers.md). From a checkout, use
+[providers reference](reference/providers.md). Once llmcore is installed,
+`pip install "llmcore[anthropic]"` adds an extra to it without fetching
+anything else. From a checkout, run the first two commands and then
 `pip install -e ".[dev,all]"`.
 
 ---
