@@ -45,6 +45,16 @@ Model ids already carry the `gpuai/` prefix, so pass them as the vendor
 publishes them. Many models also have an alias (`qwen-flash`), and aliases
 resolve to the same card.
 
+### Native tools and structured output
+
+The Chat Completions route forwards native tools, tool choice,
+parallel-tool settings, and structured response formats. The December
+2026 live checks verified native tool-call responses and JSON Schema
+output on Qwen 3.8 Flash and Qwen4 Max. Discovery uses the catalog's
+explicit capability flags when provided, including models that omit
+the parameter list. The reply to a tool call uses the same native
+assistant and tool messages as other Chat Completions providers.
+
 ## Two things to know before you trust a number
 
 ### `max_tokens` includes reasoning, so a small budget returns nothing
