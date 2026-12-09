@@ -2199,7 +2199,7 @@ async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, 
     events = []
     with pytest.raises(ContextRequestRejected) as stopped:
         await send(target=target, context_recovery=ContextRecovery(), attempt_observer=events.append,
-                   attempt_context=AttemptContextPolicy(capture_native_input=True))
+                   attempt_context=AttemptContextPolicy(key=b"a" * 32, capture_native_input=True))
     proof = stopped.value.receipt
     assert proof.record()["api"] == "anthropic_messages"
     original, = sent
