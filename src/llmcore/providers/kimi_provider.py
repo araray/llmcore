@@ -138,6 +138,7 @@ from ..models import Role as LLMCoreRole
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 from .openai_provider import nearest_effort
+from .retry_scope import retry_aware
 
 logger = logging.getLogger(__name__)
 
@@ -348,7 +349,7 @@ class KimiProvider(BaseProvider):
 
         # --- Clients ---
         try:
-            self._client = AsyncOpenAI(
+            self._client = retry_aware(AsyncOpenAI)(
                 api_key=api_key,
                 base_url=self._base_url,
                 timeout=timeout,

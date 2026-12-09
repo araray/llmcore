@@ -24,6 +24,7 @@ against a different pool, which this module does explicitly and once.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import random
 import time
@@ -37,6 +38,7 @@ from ..exceptions import (
     NoTargetAvailableError,
     PromptBlockedError,
 )
+from ..providers.retry_scope import owns_retries
 from . import events
 from .cards import context_window
 from .classifiers import ClassifierChain, build_classifier
@@ -133,6 +135,9 @@ class RoutingManager:
         get = getattr(config, "get", None) if config is not None else None
         self._settings = settings or RoutingSettings.from_config(get)
         self._state = state or InMemoryRoutingState(self._settings.cooldowns)
+        # Members already reported as impossible to build, so the warning is
+        # logged once and not on every call.
+        self._reported_unconfigured: set[str] = set()
 
         self._pools: dict[str, Pool] = dict(pools) if pools is not None else self._load_pools(get)
         self._lanes: dict[str, Lane] = (
@@ -455,18 +460,30 @@ class RoutingManager:
         #    the first candidate rather than a special case in the loop.
         pinned = self._pinned_target(request, pool_obj, settings)
 
+        # A member that cannot be built (no key, an instance that is not
+        # configured) is never chosen. It stays in the plan as an ineligible
+        # candidate that says what to set.
+        unusable = self._unusable_members(pool_obj, settings)
+
         chosen, candidates = select(
             pool_obj,
             state=self._state,
             strategy=self._strategy_for(pool_obj, settings),
             request=request,
-            exclude=exclude,
+            exclude=frozenset(exclude or ()) | unusable.keys(),
             min_context_tokens=min_context_tokens,
             provider_type_for=self._provider_type_for,
             rng=self._rng,
             cursor=self._round_robin_cursors.get(pool_name, 0),
             now=datetime.now(timezone.utc),
         )
+        if unusable:
+            candidates = tuple(
+                dataclasses.replace(candidate, eligible=False, reason=unusable[candidate.target.key])
+                if candidate.target.key in unusable
+                else candidate
+                for candidate in candidates
+            )
         if pinned is not None:
             still_eligible = next(
                 (
@@ -701,7 +718,9 @@ class RoutingManager:
         constrained_pool: str | None = None
         current_request = request
 
-        for attempt_index in range(1, max(1, settings.max_attempts) + 1):
+        attempt_index = 0
+        while attempt_index < max(1, settings.max_attempts):
+            attempt_index += 1
             plan = await self.plan(
                 current_request,
                 settings=settings,
@@ -780,11 +799,31 @@ class RoutingManager:
             current_request = transformed_request
             params = self._merge_params(chosen, call_params)
 
-            provider = self._providers.resolve_target(
-                chosen,
-                autoprovision=settings.autoprovision,
-                cache=settings.autoprovision_cache,
-            )
+            try:
+                provider = self._providers.resolve_target(
+                    chosen,
+                    autoprovision=settings.autoprovision,
+                    cache=settings.autoprovision_cache,
+                )
+            except ConfigError as exc:
+                if target is not None:
+                    # The caller named this target. There is nothing to move
+                    # on to, and the configuration error says what to set.
+                    raise
+                # A pool or lane member that cannot be built (no key, an
+                # instance that is not configured) is unusable, like one whose
+                # key the vendor rejects. Nothing was sent, so it does not use
+                # up one of max_attempts, which caps paid attempts.
+                tried.add(chosen.key)
+                reasons[chosen.spec()] = f"not_configured: {exc}"
+                last_error = exc
+                attempt_index -= 1
+                if chosen.key not in self._reported_unconfigured:
+                    self._reported_unconfigured.add(chosen.key)
+                    logger.warning(
+                        "routing: skipping %s, which cannot be used: %s", chosen.key, exc
+                    )
+                continue
 
             outcome, value, error = await self._attempt(
                 runner,
@@ -853,6 +892,26 @@ class RoutingManager:
             last_error=last_error,
         )
 
+    def _unusable_members(self, pool: Pool, settings: RoutingSettings) -> dict[str, str]:
+        """Pool members no provider can be built for, with the reason for each."""
+        problem_for = getattr(self._providers, "resolution_problem", None)
+        if not callable(problem_for):
+            return {}
+        unusable: dict[str, str] = {}
+        for member in pool.targets:
+            try:
+                problem = problem_for(member, autoprovision=settings.autoprovision)
+            except Exception as exc:  # a planning aid must not break planning
+                logger.debug("routing: could not check %s: %s", member.key, exc)
+                continue
+            if isinstance(problem, str) and problem:
+                unusable[member.key] = f"not_configured: {problem}"
+                if member.key not in self._reported_unconfigured:
+                    self._reported_unconfigured.add(member.key)
+                    logger.warning("routing: %s cannot be used: %s", member.key, problem)
+        return unusable
+
+    @owns_retries
     async def _attempt(
         self,
         runner: Runner,
@@ -870,6 +929,11 @@ class RoutingManager:
         target: it is usually a single bad node behind a load balancer, and
         moving to a peer would throw away a warm prompt cache for nothing.
         Every other failure moves on immediately.
+
+        The router owns these retries. While it runs a target, the vendor SDK
+        underneath makes one attempt per request (``owns_retries``); otherwise
+        each attempt here would be three requests and a failing target would
+        receive six before its peer was tried.
         """
         retries = settings.retry_same_attempts
         last_error: BaseException | None = None

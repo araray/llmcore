@@ -26,11 +26,11 @@ max_attempts = 3
 Each provider needs its key in the environment (`ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`). A provider needs no `[providers.*]` section to be a target.
 
-Every target must have a key. A pool moves on when a vendor fails at request
-time; it does not skip a target that has no key at all. With no
-`ANTHROPIC_API_KEY` set, the call below raises
-`ConfigError: Provider 'anthropic' is not configured and no credential was found`
-and the second target is never tried.
+A target with no key is skipped. With no `ANTHROPIC_API_KEY` set, the pool
+above goes straight to OpenAI, and llmcore logs once that
+`anthropic:claude-haiku-5-5 cannot be used` with the variable to set. When no
+target in the pool has a key, the call raises `NoTargetAvailableError`, and the
+message lists each target with the variable it needs.
 
 ## 2. Use it
 
@@ -87,13 +87,17 @@ and `llmcore-routing health`.
 | Rate limit (429) | Rested for a short time, or for as long as the vendor's `Retry-After` says | Yes |
 | Out of credit (402) | Rested for a long time (10 minutes by default) | Yes |
 | Key rejected by the vendor (401, 403) | Marked unusable for the rest of the process | Yes |
-| No key at all for the provider | Not tried: `ConfigError` is raised before any request | No |
+| No key at all for the provider | Never chosen; nothing is sent to it | Yes. It does not count towards `max_attempts` |
 | Timeout | Rested briefly | Yes |
 | Server error (5xx), connection failure | Retried once in place first | Yes |
 | Model not found (404) | Rested for a long time | Yes |
 | Prompt too long for the model | Unchanged | Yes: a target with a larger window is tried |
 | A request the vendor rejects as invalid (400) | Unchanged | No: another vendor would reject it too |
 | The model refuses the content | Unchanged | No, unless `on_refusal = "failover"` is set |
+
+"Retried once in place" is two requests to that target and no more. While a
+pool is in charge of a call, the vendor's SDK does not retry on its own, so a
+target that keeps failing is left after the second request.
 
 The complete table, the seven selection strategies, cost ceilings and
 per-conversation pinning are in [Routing_usage.md](../Routing_usage.md#2-pools-failover).

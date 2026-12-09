@@ -123,13 +123,18 @@ embedding_warm_up_models = []
 embedding_warm_up_strict = false
 
 # --- Provider Retry Policy ---
-# What it does: Enables a conservative retry wrapper for transient chat
-#               completion failures surfaced as ProviderError.retryable. The
-#               default performs the initial request plus one retry for common
-#               429/5xx/timeout/connection failures.
-#               Scope: the model calls made by the agent system. A direct
-#               llm.chat() call does not go through this wrapper; what is
-#               retried there is the vendor SDK's own max_retries.
+# What it does: Retries a chat completion that fails with a retryable
+#               ProviderError (429, 5xx, timeout, connection). The default is
+#               the first request plus two retries.
+#               Scope: llm.chat(), llm.chat_with_usage() and the model calls
+#               made by the agent system. While this policy runs, the vendor
+#               SDK makes one attempt per request, so the number of requests
+#               is provider_retry_max_attempts and not a multiple of it.
+#               A call routed through a pool or a lane is not covered: there
+#               the router retries the target ([routing] retry_same_attempts)
+#               and then moves to the next one.
+#               A provider's own max_retries applies only to code that calls
+#               the provider object directly.
 # Possible Options: true, false
 # Default Value: true
 # Environment Variable: LLMCORE_LLMCORE__PROVIDER_RETRY_ENABLED
@@ -137,9 +142,9 @@ provider_retry_enabled = true
 
 # Total attempts including the first request. Set to 1 to disable retries
 # without turning off the structured retry metadata path.
-# Default Value: 2
+# Default Value: 3
 # Environment Variable: LLMCORE_LLMCORE__PROVIDER_RETRY_MAX_ATTEMPTS
-provider_retry_max_attempts = 2
+provider_retry_max_attempts = 3
 
 # Base exponential backoff delay in seconds when Retry-After is unavailable.
 # Default Value: 0.5

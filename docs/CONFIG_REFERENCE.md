@@ -54,8 +54,8 @@ The `[llmcore]` table: which provider, search provider and embedding model are u
 | `llmcore.embedding_warm_up_enabled` | boolean |  | `false` | Resolve and warm embedding models in `EmbeddingManager.initialize()` instead of on first use. |
 | `llmcore.embedding_warm_up_models` | list[string] |  | `[]` | Embedding identifiers to warm, as a list or one comma-separated string. Empty warms `llmcore.default_embedding_model`. |
 | `llmcore.embedding_warm_up_strict` | boolean |  | `false` | Abort initialisation when an embedding warm-up fails. When `false` the failure is logged. |
-| `llmcore.provider_retry_enabled` | boolean |  | `true` | Retry model calls that fail with a retryable `ProviderError` (429, 5xx, timeout, connection). `false` forces a single attempt. Used by the agent system's model calls only; `llm.chat()` does not apply this policy. |
-| `llmcore.provider_retry_max_attempts` | integer |  | `2` | Total attempts including the first request. Minimum 1; `1` disables retries. |
+| `llmcore.provider_retry_enabled` | boolean |  | `true` | Retry a chat completion that fails with a retryable `ProviderError` (429, 5xx, timeout, connection). `false` forces a single attempt. Applies to `llm.chat()`, `llm.chat_with_usage()` and the agent system's model calls; the vendor SDK makes one attempt per request while it runs. A pool or lane call is retried by the router instead (`routing.retry_same_attempts`). |
+| `llmcore.provider_retry_max_attempts` | integer |  | `3` | Total attempts including the first request. Minimum 1; `1` disables retries. |
 | `llmcore.provider_retry_base_delay_seconds` | float |  | `0.5` | Base of the exponential backoff, in seconds, used when the provider sends no `Retry-After`. |
 | `llmcore.provider_retry_max_delay_seconds` | float |  | `30.0` | Upper bound for any retry delay in seconds, including a provider's `Retry-After` value. |
 | `llmcore.admin_api_key` | secret |  | `""` | **Not applied.** No code reads this key, so setting it protects nothing. The bridge is protected at the transport level, by mTLS (`--tls-client-ca`) or `--auth authflow`; see `llmcore-bridge serve --help`. |

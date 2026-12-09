@@ -425,7 +425,7 @@
           "title": "Provider Retry Enabled",
           "type": "boolean",
           "required": false,
-          "description": "Retry model calls that fail with a retryable ProviderError (429, 5xx, timeout, connection). false forces a single attempt. Used by the agent system's model calls only; llm.chat() does not apply this policy.",
+          "description": "Retry a chat completion that fails with a retryable ProviderError (429, 5xx, timeout, connection). false forces a single attempt. Applies to llm.chat(), llm.chat_with_usage() and the agent system's model calls; the vendor SDK makes one attempt per request while it runs. A pool or lane call is retried by the router instead (routing.retry_same_attempts).",
           "default": true
         },
         {
@@ -434,7 +434,7 @@
           "type": "integer",
           "required": false,
           "description": "Total attempts including the first request. Minimum 1; 1 disables retries.",
-          "default": 2,
+          "default": 3,
           "validation": {
             "min": 1,
             "max": 10

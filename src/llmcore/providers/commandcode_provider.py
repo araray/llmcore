@@ -122,6 +122,7 @@ from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..models import Message, ModelDetails, Tool, ToolCall
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload
+from .retry_scope import retry_aware
 
 logger = logging.getLogger(__name__)
 
@@ -1225,7 +1226,7 @@ if _anthropic_lane_available:
             if self._extra_headers:
                 from anthropic import AsyncAnthropic
 
-                self._client = AsyncAnthropic(
+                self._client = retry_aware(AsyncAnthropic)(
                     api_key=self.api_key,
                     base_url=self.base_url,
                     timeout=self.timeout,

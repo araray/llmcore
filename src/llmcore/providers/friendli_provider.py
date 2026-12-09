@@ -153,6 +153,7 @@ from ..models_multimodal import (
 from ..tokens import EstimateCounter as _EstimateCounter
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 from .openai_provider import nearest_effort
+from .retry_scope import retry_aware
 
 logger = logging.getLogger(__name__)
 
@@ -420,7 +421,7 @@ class FriendliProvider(BaseProvider):
 
         try:
             if self._backend == "openai":
-                self._client = AsyncOpenAI(
+                self._client = retry_aware(AsyncOpenAI)(
                     api_key=self._api_key,
                     base_url=self._base_url,
                     timeout=self._timeout,

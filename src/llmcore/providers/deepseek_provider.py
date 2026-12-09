@@ -87,6 +87,7 @@ from ..models import Role as LLMCoreRole
 from ..tokens import EstimateCounter as _EstimateCounter
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
+from .retry_scope import retry_aware
 
 logger = logging.getLogger(__name__)
 
@@ -261,13 +262,13 @@ class DeepSeekProvider(BaseProvider):
         # --- Clients ---
         base_url = config.get("base_url", _BASE_URL_STABLE)
         try:
-            self._client = AsyncOpenAI(
+            self._client = retry_aware(AsyncOpenAI)(
                 api_key=api_key,
                 base_url=base_url,
                 timeout=timeout,
             )
             # Separate client for beta endpoint
-            self._beta_client = AsyncOpenAI(
+            self._beta_client = retry_aware(AsyncOpenAI)(
                 api_key=api_key,
                 base_url=config.get("beta_base_url", _BASE_URL_BETA),
                 timeout=timeout,

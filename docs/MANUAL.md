@@ -157,14 +157,14 @@ Two behaviours to know about:
   take effect. A variable already set in the environment wins over the file.
   If a provider has a key you did not set, look for a `.env` above the
   directory you started from.
-- **Five providers fall back to the OpenAI key.** `xai`, `groq`, `together`,
-  `gpuai` and `deepinfra` are built on the OpenAI client. When their own
-  variable (`XAI_API_KEY`, `GROQ_API_KEY`, `TOGETHER_API_KEY`, `GPUAI_API_KEY`,
-  `DEEPINFRA_API_KEY`) is not set and `OPENAI_API_KEY` is, they load with the
-  OpenAI key, and a call to one of them sends that key to the other vendor's
-  address. This applies to `provider_name=`, to `target="groq:..."` and to a
-  pool that lists one of them. Set the vendor's own key before you name one of
-  these providers.
+- **A provider uses only its own key.** `xai`, `groq`, `together`, `gpuai`,
+  `deepinfra` and any section with `type = "openai"` and its own `base_url`
+  are built on the OpenAI client, but `OPENAI_API_KEY` is not used for them.
+  Without their own key they do not load, and the error names the variable to
+  set. `OPENAI_API_KEY` is read for OpenAI's address and for the section
+  named `openai`, where a `base_url` is your own gateway in front of OpenAI.
+  A section named after itself reads `<SECTION>_API_KEY`: `[providers.fast]`
+  with `type = "groq"` reads `FAST_API_KEY`, then `GROQ_API_KEY`.
 
 ### Environment variables for settings
 
@@ -242,7 +242,7 @@ To see what is available:
 
 ```python
 llm.get_available_providers()
-# ['openai', 'xai', 'groq', 'together', 'ollama', 'gpuai', 'deepinfra']
+# ['openai', 'ollama']
 
 details = await llm.get_provider_model_details("openai")   # from model cards
 len(details["openai"])                                     # 136
@@ -251,11 +251,8 @@ live = await llm.get_provider_model_details("openai", fetch_remote=True)
 
 `get_available_providers()` lists the providers that loaded from configuration.
 The list above is what a machine with only `OPENAI_API_KEY` set shows.
-`anthropic`, `gemini` and the others appear once their key is set. `ollama`
-needs no key. `xai`, `groq`, `together`, `gpuai` and `deepinfra` are listed
-because they loaded with the OpenAI key, as described under
-[Credentials](#credentials); being listed does not mean you have an account
-with them. `fetch_remote=True` asks the vendor what your key can reach instead
+`anthropic`, `gemini`, `xai` and the others appear once their own key is set.
+`ollama` needs no key. `fetch_remote=True` asks the vendor what your key can reach instead
 of reading the shipped cards.
 
 ---
@@ -574,19 +571,21 @@ limits, timeouts, server errors) or never will (bad request, unknown model,
 missing permission). The full hierarchy is under
 [Exceptions in the API reference](reference/api.md#exceptions).
 
-What is retried for you depends on the provider's transport, not on llmcore:
+A retryable failure is retried for you, by one layer only:
 
-| Setup | Requests sent for one `chat()` that gets a 503 |
-|---|---|
-| SDK transport (the default for most providers), `max_retries` unset | 3: the vendor's SDK retries twice |
-| SDK transport, `max_retries = 0` in the provider's section | 1 |
-| Direct transport (`transport = "httpx"`) | 1 |
+| How the call is made | Who retries | Requests to a target that keeps answering 503 |
+|---|---|---|
+| `llm.chat()`, `llm.chat_with_usage()`, the agent system's model calls | The `provider_retry_*` keys in `[llmcore]` | 3 (`provider_retry_max_attempts`) |
+| `llm.chat(pool=...)` or a lane | The router | 2 for each target (`routing.retry_same_attempts` is 1), then the next target |
+| `provider.chat_completion()` on a provider object you fetched | The vendor's SDK | 3 (`max_retries` is 2); 1 on `transport = "httpx"` |
 
-The `provider_retry_*` keys in `[llmcore]` do not change this. They apply to
-the model calls the agent system makes, not to `llm.chat()`. To recover from a
-failure in your own calls, use a [pool](howto/fail_over_between_providers.md),
-or catch `ProviderError` and wait `retry_after_seconds` when `retryable` is
-true.
+The vendor's SDK makes a single attempt while one of the first two is in
+charge, so the numbers do not multiply. The wait between attempts is the
+vendor's `Retry-After` when it sends one, otherwise
+`provider_retry_base_delay_seconds` doubling each time, and never more than
+`provider_retry_max_delay_seconds`. Set `provider_retry_max_attempts = 1` to
+get every failure at once. A failure that is not retryable (a rejected key, an
+unknown model, a bad request) is raised after the first request.
 
 ---
 

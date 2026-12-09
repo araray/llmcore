@@ -1758,7 +1758,11 @@ class LLMCore:
                 tool_schema_tokens=tool_schema_tokens,
             )
         else:
-            response_data = await active_provider.chat_completion(
+            # One layer retries: the [llmcore] provider_retry_* policy, with the
+            # vendor SDK making a single attempt underneath it.
+            response_data = await self._provider_manager.chat_completion_with_retry(
+                active_provider,
+                raise_unexpected=True,
                 context=context_payload,
                 model=actual_model,
                 stream=stream,
