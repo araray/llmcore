@@ -22,6 +22,7 @@ from llmcore.research import (
     ReportApproval,
     ResearchClient,
     TaskSpec,
+    render_report_markdown,
 )
 from llmcore.research.errors import ResearchIntegrityError, SearchRouteNotPermitted
 from llmcore.research.ledger import JobStateError
@@ -465,6 +466,8 @@ async def test_contested_claim_survives_publication_and_downgrades_when_one_sour
         await client.validate_report(job, draft_sha256=digest)
         publication = await client.publish_report(job, approval=ReportApproval(digest, "fixture-operator"))
         assert publication["report"]["claims"][0]["status"] == "contested"
+        markdown = render_report_markdown(publication)
+        assert "> concurrency is four" in markdown and "> concurrency is five" in markdown
 
         site.other_body = BODY.replace(b"four", b"six")
         await client.revalidate_source(right[0])
@@ -472,7 +475,9 @@ async def test_contested_claim_survives_publication_and_downgrades_when_one_sour
         assert live["status"] == "unverified"
         assert any(issue["code"] == "stale_source" for issue in live["issues"])
         assert live["evidence"] == []
-        assert await client.read_published_report(job, digest) == publication
+        saved = await client.read_published_report(job, digest)
+        assert saved == publication
+        assert render_report_markdown(saved) == markdown
     finally:
         await client.aclose()
 

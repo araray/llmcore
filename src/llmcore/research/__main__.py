@@ -17,6 +17,7 @@ from .api import ReportApproval, ResearchClient
 from .claims import ClaimDraft, EntityBinding
 from .errors import ResearchError
 from .ledger import TaskSpec
+from .reporting import render_report_markdown
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -26,6 +27,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", type=Path, help="Additional Confy TOML configuration")
     commands = parser.add_subparsers(dest="command", required=True)
+    report_format = argparse.ArgumentParser(add_help=False)
+    report_format.add_argument("--format", choices=("json", "md"), default="json", help="Report output format")
     start = commands.add_parser("start", help="Create a source collection job")
     start.add_argument("--query", action="append", default=[], help="Search query (repeatable)")
     start.add_argument(
@@ -45,7 +48,7 @@ def _parser() -> argparse.ArgumentParser:
         ("events", "Print verified attempt history"),
         ("report", "Print the draft report with evidence and usage"),
     ):
-        command = commands.add_parser(name, help=help_text)
+        command = commands.add_parser(name, help=help_text, parents=[report_format] if name == "report" else [])
         command.add_argument("job")
         if name == "events":
             command.add_argument("--after", type=int, default=0)
@@ -53,17 +56,21 @@ def _parser() -> argparse.ArgumentParser:
     quote.add_argument("snapshot")
     quote.add_argument("extraction")
     quote.add_argument("text")
-    validate = commands.add_parser("validate-report", help="Check and save the reviewed draft locally")
+    validate = commands.add_parser("validate-report", parents=[report_format],
+                                   help="Check and save the reviewed draft locally")
     validate.add_argument("job")
     validate.add_argument("--draft-sha256", required=True, help="Hash from the reviewed draft report")
-    saved = commands.add_parser("read-validated-report", help="Reopen a saved validation by its report hash")
+    saved = commands.add_parser("read-validated-report", parents=[report_format],
+                                help="Reopen a saved validation by its report hash")
     saved.add_argument("job")
     saved.add_argument("report_sha256")
-    publish = commands.add_parser("publish-report", help="Approve and print a validated report as JSON")
+    publish = commands.add_parser("publish-report", parents=[report_format],
+                                  help="Approve and print a validated report")
     publish.add_argument("job")
     publish.add_argument("--approve-sha256", required=True, help="Exact report hash this operator approves")
     publish.add_argument("--approved-by", required=True, help="Operator name to record on the approval")
-    published = commands.add_parser("read-published-report", help="Print an approved report from its saved receipt")
+    published = commands.add_parser("read-published-report", parents=[report_format],
+                                    help="Print an approved report from its saved receipt")
     published.add_argument("job")
     published.add_argument("report_sha256")
     revalidate = commands.add_parser("revalidate", help="Check whether an archived host-direct source has changed")
@@ -187,7 +194,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.exit(1, f"Research error: {error}\n")
     except KeyboardInterrupt:
         return 130
-    print(json.dumps(payload, ensure_ascii=True, indent=2))
+    if getattr(args, "format", "json") == "md":
+        print(render_report_markdown(payload), end="")
+    else:
+        print(json.dumps(payload, ensure_ascii=True, indent=2))
     return result_code
 
 

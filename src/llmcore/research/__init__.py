@@ -14,6 +14,7 @@ from .claims import ClaimCheck, ClaimDraft, ClaimEvidence, EntityBinding
 from .fetch import FetchBroker
 from .ledger import JobProgress, SearchBinding, TaskSpec
 from .policy import FetchPolicy
+from .reporting import render_report_markdown
 from .store import SnapshotStore, StoredSnapshot
 from .types import (
     Extraction,
@@ -50,4 +51,5 @@ __all__ = [
     "SourceRevalidation",
     "StoredSnapshot",
     "TaskSpec",
+    "render_report_markdown",
 ]
