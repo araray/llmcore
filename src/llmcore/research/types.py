@@ -54,7 +54,7 @@ class Extraction:
     extractor_version: str
     text_sha256: str
     text_len: int
-    byte_mapping: Literal["utf8_identity", "unavailable"]
+    byte_mapping: Literal["utf8_identity", "utf8_segments", "unavailable"]
 
 
 @dataclass(frozen=True, slots=True)

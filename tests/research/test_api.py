@@ -217,6 +217,45 @@ async def test_job_routes_search_and_reopens_verified_citation(tmp_path):
         await reopened.verify_citation(citation)
 
 
+async def test_reopen_html_source_and_verify_persisted_byte_segments(tmp_path):
+    body = "<p>Olá <em>world</em>!</p>".encode()
+
+    class HtmlSite(ResearchSite):
+        async def request(self, request):
+            if request.url.path == "/robots.txt":
+                return await super().request(request)
+            self.requests.append(request.url.path)
+            return TransportResponse(200, (("Content-Type", "text/html"),), body)
+
+    site = HtmlSite()
+    original = ResearchClient.from_config(tmp_path, _config(), transport=site)
+    try:
+        job = original.create_job((TaskSpec("fetch", SITE + "/guide"),))
+        assert await original.run(job) == "completed"
+        [source] = (await original.report(job))["sources"]
+    finally:
+        await original.aclose()
+
+    offline = ResearchSite()
+    reopened = ResearchClient.from_config(tmp_path, _config(), transport=offline)
+    try:
+        ids = source["snapshot_id"], source["extraction_id"]
+        [anchor] = await reopened.find_in_snapshot(*ids, "Olá world!")
+        assert len(anchor.byte_spans) == 3
+        assert b"".join(body[start:end] for start, end in anchor.byte_spans).decode() == "Olá world!"
+        assert await reopened.verify_citation(anchor)
+        page = await reopened.read_verified_passage(*ids, start=0, limit=10)
+        assert page.anchor.byte_spans == anchor.byte_spans
+        assert offline.requests == [] and site.requests == ["/robots.txt", "/guide"]
+
+        with closing(sqlite3.connect(reopened.store.path)) as db, db:
+            db.execute("UPDATE research_extraction_byte_map SET segments='[]' WHERE extraction_id=?", (ids[1],))
+        with pytest.raises(ResearchIntegrityError, match="invalid HTML byte map"):
+            await reopened.verify_citation(anchor)
+    finally:
+        await reopened.aclose()
+
+
 @respx.mock
 async def test_endpoint_change_fails_before_the_query_is_sent(tmp_path):
     client = ResearchClient.from_config(tmp_path, _config(), transport=ResearchSite())

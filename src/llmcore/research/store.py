@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS research_extraction (
     text TEXT NOT NULL,
     limitations TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS research_extraction_byte_map (
+    extraction_id TEXT PRIMARY KEY REFERENCES research_extraction(id),
+    segments TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS research_source_revalidation (
     id TEXT PRIMARY KEY,
     snapshot_id TEXT NOT NULL REFERENCES research_snapshot(id),
@@ -299,6 +303,18 @@ class SnapshotStore:
             ).fetchone()
             if existing != (extraction.snapshot_id, metadata, page.text, limitations):
                 raise ResearchIntegrityError("Stored extraction differs from its verified artifact")
+            if page.byte_segments:
+                segments = json.dumps(page.byte_segments, separators=(",", ":"))
+                connection.execute(
+                    "INSERT INTO research_extraction_byte_map VALUES (?, ?) ON CONFLICT DO NOTHING",
+                    (extraction.extraction_id, segments),
+                )
+                saved = connection.execute(
+                    "SELECT segments FROM research_extraction_byte_map WHERE extraction_id=?",
+                    (extraction.extraction_id,),
+                ).fetchone()
+                if saved != (segments,):
+                    raise ResearchIntegrityError("Stored extraction byte map differs from its verified artifact")
 
     async def get_extraction(self, snapshot_id: str, extraction_id: str) -> ExtractedPage | None:
         return await asyncio.to_thread(self._get_extraction, snapshot_id, extraction_id)
@@ -306,22 +322,25 @@ class SnapshotStore:
     def _get_extraction(self, snapshot_id: str, extraction_id: str) -> ExtractedPage | None:
         with closing(self._connect()) as connection:
             row = connection.execute(
-                "SELECT metadata, text, limitations FROM research_extraction WHERE id=? AND snapshot_id=?",
+                """SELECT metadata, text, limitations, segments FROM research_extraction
+                   LEFT JOIN research_extraction_byte_map ON extraction_id=id
+                   WHERE id=? AND snapshot_id=?""",
                 (extraction_id, snapshot_id),
             ).fetchone()
         if row is None:
             return None
-        metadata, text, limitations = row
+        metadata, text, limitations, segments = row
         try:
             extraction = Extraction(**json.loads(metadata))
             limits = json.loads(limitations)
             if not isinstance(limits, list) or not all(isinstance(value, str) for value in limits):
                 raise TypeError("Invalid extraction limitations")
+            byte_segments = tuple(tuple(item) for item in json.loads(segments)) if segments is not None else ()
         except (TypeError, ValueError):
             raise ResearchIntegrityError("Stored extraction metadata is invalid") from None
         if (extraction.snapshot_id, extraction.extraction_id) != (snapshot_id, extraction_id):
             raise ResearchIntegrityError("Stored extraction has a different identity")
-        page = ExtractedPage(extraction, text, tuple(limits))
+        page = ExtractedPage(extraction, text, tuple(limits), byte_segments)
         verify_extraction(page)
         return page
 
