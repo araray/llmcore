@@ -1,7 +1,20 @@
 # LLMCore Search Providers — Usage
 
-Practical, copy‑pasteable usage for `llmcore.search`. For the design rationale,
-capability matrix, and configuration reference, see **README.md** in this folder.
+Practical, copy‑pasteable usage for `llmcore.search`. Every configuration key
+is listed in [CONFIG_REFERENCE.md](CONFIG_REFERENCE.md), and the generated
+provider table is in
+[reference/providers.md](reference/providers.md#search-providers).
+
+| Provider | `type` | Capabilities | Credential | Section |
+|---|---|---|---|---|
+| Bright Data | `brightdata` | `web_search`, `scrape`, `discover`, `dataset_search` | `BRIGHTDATA_API_TOKEN` | 1–8 |
+| Serper.dev | `serper` | `web_search`, `batch_search`, `scrape` | `SERPER_API_KEY` | 9 |
+| SerpApi | `serpapi` | `web_search`, `batch_search` | `SERPAPI_API_KEY` | 10 |
+| Semantic Scholar | `semanticscholar` | `web_search`, `batch_search` | none (`SEMANTIC_SCHOLAR_API_KEY` optional) | 11 |
+| SearXNG | `searxng` | `web_search` | none (an `endpoint` you run) | 12 |
+
+`type` also accepts `bright_data`, `bright-data`, `serper_dev`, `serperdev`,
+`serp_api`, `serpapi_search`, `semantic_scholar`, `semantic-scholar` and `s2`.
 
 All snippets assume an initialized instance:
 
@@ -27,7 +40,7 @@ Configure zone names once (created in the Bright Data control panel,
 ```toml
 # ~/.config/llmcore/config.toml
 [llmcore]
-# default_search_provider = "brightdata"   # optional; auto-adopted if it's the only one
+# default_search_provider = "brightdata"   # already the packaged default
 
 [search_providers.brightdata]
 serp_zone     = "my_serp_zone"
@@ -175,7 +188,8 @@ provider = llm.get_search_provider()                     # BaseSearchProvider
 snap = await provider.dataset_filter("gd_...", filt, records_limit=500)
 print("snapshot:", snap.snapshot_id, snap.status)        # returns immediately
 # ... do other work ...
-status = await provider.dataset_status(snap.snapshot_id) # "scheduled"|"building"|"ready"|"failed"
+state = await provider.dataset_status(snap.snapshot_id)  # a DatasetSnapshot
+print(state.status)                                      # "scheduled"|"building"|"ready"|"failed"
 ready = await provider.dataset_download(snap.snapshot_id, format="jsonl")
 print(ready.record_count)
 ```
@@ -185,12 +199,37 @@ print(ready.record_count)
 ## 6. Choosing / inspecting providers
 
 ```python
-llm.get_available_search_providers()      # -> ["brightdata"] (or [] if unconfigured)
+llm.get_available_search_providers()      # -> ["brightdata", "semanticscholar"]
 p = llm.get_search_provider()             # default instance
 p = llm.get_search_provider("brightdata") # by name
-sorted(p.get_capabilities())              # {"web_search","scrape","discover","dataset_search"}
+sorted(p.get_capabilities())              # ["dataset_search", "discover", "scrape", "web_search"]
 p.supports("crawl")                        # False
 await p.health_check()                     # True/False (GET /zone/get_active_zones)
+```
+
+`semanticscholar` is in the list because the packaged config enables it and it
+needs no key. With no credential at all the list is `["semanticscholar"]`.
+
+### Which provider is the default
+
+`provider=None` (the default of every `llm.*` search call) resolves like this:
+
+1. `llmcore.default_search_provider`, when that instance loaded. The packaged
+   value is `"brightdata"`.
+2. Otherwise, the only loaded instance, when exactly one loaded.
+3. Otherwise `ConfigError`: `No search provider requested and no default
+   configured. Set llmcore.default_search_provider or configure a
+   [search_providers.<name>] section.`
+
+Because Semantic Scholar loads without a key, rule 2 picks it when nothing
+else is configured, and it stops applying as soon as you add Serper, SerpApi
+or SearXNG without Bright Data: two instances are loaded and neither is the
+default. Then set `default_search_provider`, or pass `provider=` on each
+call:
+
+```toml
+[llmcore]
+default_search_provider = "serper"
 ```
 
 ### Multiple Bright Data instances
@@ -236,6 +275,11 @@ Rules of thumb:
 - **Hard** faults (`401/403`, transport errors after retries, missing `task_id`,
   missing zone, async timeout) → `SearchProviderError`.
 - **Configuration** problems (no provider, ambiguous default) → `ConfigError`.
+- **Unsupported operation** (a call the provider has no capability for, such
+  as `scrape_url` on SerpApi or `discover` on Semantic Scholar) → the built-in
+  `NotImplementedError`, e.g. `Search provider 'serpapi' does not support URL
+  scraping.` It is not a `SearchProviderError`; check `p.supports("scrape")`
+  first if you need to branch.
 
 ---
 
@@ -271,8 +315,9 @@ export SERPER_API_KEY="your-serper-key"
 default_search_type = "search"   # search|news|images|videos|shopping|scholar|patents|maps|places|autocomplete
 ```
 
-If Serper is your only configured search provider it is auto-adopted as the
-default and you can omit `provider="serper"`.
+Serper is not adopted as the default on its own, because Semantic Scholar is
+also loaded (section 6). Pass `provider="serper"`, as the examples below do,
+or set `llmcore.default_search_provider = "serper"`.
 
 ### Web search + verticals
 
@@ -330,12 +375,16 @@ for r in results:
 ### Scrape (markdown / json)
 
 Serper scraping uses the separate `scrape.serper.dev` host and returns
-structured JSON. `response_format="markdown"` (default) requests and extracts
-markdown into `content`; the full payload (text/markdown/metadata/jsonld) is
-always on `raw`.
+structured JSON. `response_format="markdown"` requests and extracts markdown
+into `content`; the full payload (text/markdown/metadata/jsonld) is always on
+`raw`. Ask for markdown explicitly: `llm.scrape_url()` defaults to
+`response_format="raw"`, which Serper answers with the full payload
+(`page.response_format == "json"`, `page.content` a dict). Markdown is the
+default only on the provider's own `serper.scrape()`.
 
 ```python
-page = await llm.scrape_url("https://example.com/article", provider="serper")
+page = await llm.scrape_url("https://example.com/article", provider="serper",
+                            response_format="markdown")
 print(page.response_format, page.content_char_size)   # "markdown", <n>
 md = page.content                                      # extracted markdown
 meta = page.raw.get("metadata", {})                    # full payload preserved
@@ -387,8 +436,9 @@ default_output = "json"       # json | html
 # max_concurrency = 5         # batch_search fan-out width
 ```
 
-If SerpApi is your only configured search provider it is auto-adopted as the
-default and you can omit `provider="serpapi"`.
+SerpApi is not adopted as the default on its own, because Semantic Scholar is
+also loaded (section 6). Pass `provider="serpapi"`, as the examples below do,
+or set `llmcore.default_search_provider = "serpapi"`.
 
 ### Web search across engines
 
@@ -515,9 +565,9 @@ all anonymous clients). Set `SEMANTIC_SCHOLAR_API_KEY` for a dedicated limit.
 # min_request_interval = 0             # optional request spacing (seconds); 1 ≈ 1 RPS
 ```
 
-> The packaged `default_config.toml` ships this block **commented out** so the
-> search subsystem stays empty by default. Uncomment the section header to
-> enable it (no key needed).
+> The packaged `default_config.toml` ships this section **enabled**, so
+> `semanticscholar` is loaded on every `LLMCore.create()` without a key. When
+> no other search provider is configured it is also the default (section 6).
 
 ### Paper search (relevance / bulk / match / snippet)
 
@@ -600,12 +650,190 @@ ok = await s2.health_check()   # tiny autocomplete probe; True ⇒ reachable
 
 ---
 
-## 12. Validation / how to verify it works
+## 12. SearXNG (self-hosted metasearch; **no API key**)
+
+SearXNG is a metasearch engine you host yourself. The provider sends one `GET`
+to your instance's search URL with `format=json` and normalizes the answer. It
+sends no credentials, ignores proxy environment variables, follows no
+redirects and reads the response under a byte cap. Capabilities: `web_search`
+only.
+
+### Setup
+
+```bash
+pip install "llmcore[searxng]"     # pulls httpx; the provider needs nothing else
+```
+
+The instance must have JSON output enabled: `json` listed under
+`search.formats` in SearXNG's own `settings.yml`.
+
+```toml
+# ~/.config/llmcore/config.toml
+[llmcore]
+default_search_provider = "local_search"
+
+[search_providers.local_search]
+type = "searxng"
+endpoint = "http://127.0.0.1:8080/search"   # REQUIRED: the instance's search URL
+# timeout = 20                  # seconds for the whole request
+# max_response_bytes = 1048576  # largest response body accepted
+# retain_raw = false            # true keeps the decoded JSON on res.raw
+```
+
+| Key | Default | Accepted values |
+|---|---|---|
+| `endpoint` | none, required | an absolute `http://` or `https://` URL with no `user:password@`, query string, fragment, whitespace or backslash |
+| `timeout` | `20` | a positive, finite integer or float, in seconds; a string or boolean is rejected |
+| `max_response_bytes` | `1048576` | an integer of 1 or more |
+| `retain_raw` | `false` | `true` or `false` |
+
+There is no API key. The section has to be in a config file or in
+`config_overrides`: environment variables cannot create it, and the endpoint
+cannot be changed per call. A section named `[search_providers.searxng]` needs
+no `type`. A section with an invalid value is skipped with a WARNING, for
+example `Search provider 'local_search' not configured: SearXNG requires an
+HTTP(S) endpoint without credentials, query or fragment.`, and asking for that
+instance raises `ConfigError`.
+
+SearXNG is not adopted as the default on its own (section 6). Keep the
+`default_search_provider` line above, or pass `provider="local_search"`.
+
+### Web search
+
+The output below comes from a mocked endpoint that answered with five rows:
+three distinct pages (the last with `content` set to `null`), a duplicate of
+the first that differed only in its `#fragment`, and an `ftp://` URL.
+
+```python
+res = await llm.web_search("self-hosted metasearch", count=5)
+print(res.provider, res.engine, res.total_results, res.raw)
+for item in res.items:
+    print(item.position, item.title, item.url, "|", item.description or "-")
+```
+
+```text
+local_search searxng 3 None
+1 SearXNG documentation https://docs.searxng.org/ | SearXNG is a free internet metasearch engine.
+2 searxng/searxng https://github.com/searxng/searxng | Privacy-respecting metasearch engine.
+3 SearXNG - Wikipedia https://en.wikipedia.org/wiki/SearXNG | -
+```
+
+What the provider does with the answer:
+
+- `items` come from the response's `results`, in order. Each row's `url`,
+  `title` and `content` become `item.url`, `item.title` and
+  `item.description`, with surrounding whitespace removed; a missing `title`
+  or `content` becomes `""`. A row is dropped when its `url` is not a
+  credential-free `http(s)` URL, or repeats an earlier one once the fragment
+  is ignored. `count` cuts the list on the client.
+- `res.provider` is the instance name. `res.engine` is the `engine=` you
+  passed, else `"searxng"`.
+- `res.total_results` is the response's `number_of_results` when that is an
+  integer not smaller than the number of items, else `None`.
+- `res.raw` is `None` unless `retain_raw = true`.
+- `res.success` is always `True`: this provider raises instead of returning
+  `success=False`.
+
+Options:
+
+```python
+res = await llm.web_search(
+    "llmcore", provider="local_search", count=3,
+    language="pt",                 # sent as language (default "en")
+    engine="duckduckgo,brave",     # sent as engines
+    categories="general", time_range="month", safesearch=1, pageno=2,
+)
+print(res.engine)
+```
+
+```text
+duckduckgo,brave
+```
+
+| Argument | Sent as | Notes |
+|---|---|---|
+| `query` | `q` | stripped; an empty query or a `count` below 1 raises `ValueError` |
+| `language` | `language` | default `"en"` |
+| `engine` | `engines` | optional; passed as given |
+| `categories`, `time_range`, `safesearch`, `pageno` | the same name | each a non-empty string or a non-negative integer |
+| `country`, `device`, `mode` | not supported | anything other than `country=None`, `device="desktop"` and `mode="sync"` raises `SearchProviderError` |
+| any other keyword | not supported | raises `SearchProviderError` |
+
+### What SearXNG does not support
+
+`llm.batch_web_search`, `llm.scrape_url`, `llm.discover`, `llm.list_datasets`,
+`llm.get_dataset_metadata` and `llm.dataset_search` raise
+`NotImplementedError` for this provider, with a message such as `Search
+provider 'searxng' does not support URL scraping.` There is no async mode and
+no geolocation.
+
+`provider.health_check()` always returns `False`, because the provider
+implements no probe. Run a search to test the endpoint.
+
+### Direct provider access
+
+```python
+searx = llm.get_search_provider("local_search")
+print(searx.get_name(), sorted(searx.get_capabilities()), searx.supports("scrape"))
+print(searx.disclosure_origin)             # scheme, host and port of the endpoint
+print(len(searx.endpoint_fingerprint))     # SHA-256 hex digest of the endpoint URL
+```
+
+```text
+searxng ['web_search'] False
+http://127.0.0.1:8080
+64
+```
+
+The research client uses the same instance when `[research] search_provider`
+holds its section name (`"local_search"` here); see
+[Research_usage.md](Research_usage.md).
+
+### Errors
+
+```python
+from llmcore import SearchProviderError
+
+try:
+    res = await llm.web_search("q", country="DE")
+except SearchProviderError as e:
+    print(e)
+    print(e.status_code)
+```
+
+```text
+Error with search provider 'local_search': SearXNG supports synchronous search without a country or device override.
+None
+```
+
+Every failure is a `SearchProviderError` whose text is `Error with search
+provider '<instance>': <message>`. The message never contains the query, the
+endpoint or the response body. `e.status_code` is set only for an HTTP
+rejection, which also appends ` (HTTP <status>)` to the text.
+
+| Message | Cause |
+|---|---|
+| `SearXNG rejected the JSON search request.` | any answer that is not 2xx; `e.status_code` holds the status. A redirect counts, because redirects are not followed |
+| `SearXNG returned invalid JSON. Enable the JSON output format.` | the body is not JSON, for example an HTML page |
+| `SearXNG returned an invalid search result.` | JSON that has no `results` list |
+| `SearXNG returned no items and reported unresponsive engines.` | no usable row and a non-empty `unresponsive_engines`. No rows without that is a normal answer with `items == []` |
+| `SearXNG search transport failed.` | connection refused and other transport faults |
+| `SearXNG search deadline expired.` | `timeout` seconds passed |
+| `SearXNG response exceeds max_response_bytes.` | the body is larger than the cap |
+| `SearXNG returned an unsupported content encoding.` | a compressed answer; the provider asks for `Accept-Encoding: identity` |
+| `SearXNG supports synchronous search without a country or device override.` | `country`, `device` or `mode` was given |
+| `Use SearXNG options categories, pageno, time_range or safesearch.` | an unknown keyword |
+| `SearXNG options must be nonempty strings or non-negative integers.` | a bad option value, such as a list or a boolean |
+| `SearXNG language must be a nonempty string.`, `SearXNG engine must be a nonempty string.` | an empty `language` or `engine` |
+
+---
+
+## 13. Validation / how to verify it works
 
 1. **Offline (no account):** run the unit tests — they intercept all HTTP with
    `respx` and assert exact endpoints/payloads:
    ```bash
-   pip install "llmcore[test,brightdata,serper,serpapi,semanticscholar]"
+   pip install "llmcore[test,brightdata,serper,serpapi,semanticscholar,searxng]"
    pytest tests/search/ -q
    ```
 2. **Credential/connectivity smoke test:**
@@ -613,11 +841,16 @@ ok = await s2.health_check()   # tiny autocomplete probe; True ⇒ reachable
    llm = await LLMCore.create()
    ok = await llm.get_search_provider().health_check()   # True ⇒ token valid & reachable
    ```
+   This does not work for SearXNG, whose `health_check()` always returns
+   `False`; run a search instead.
 3. **End‑to‑end:** run `examples/brightdata_search_example.py` (with
    `BRIGHTDATA_API_TOKEN` + zone env vars), `examples/serper_search_example.py`
    (with `SERPER_API_KEY`), `examples/serpapi_search_example.py` (with
    `SERPAPI_API_KEY`), or `examples/semanticscholar_search_example.py` (which
-   runs **without** a key — `SEMANTIC_SCHOLAR_API_KEY` is optional).
+   runs **without** a key — `SEMANTIC_SCHOLAR_API_KEY` is optional). There is
+   no SearXNG example script; its tests are
+   `tests/search/test_searxng_provider.py`.
 4. **Config wizard:** the confy‑curator schema exposes "Search Provider: Bright
    Data", "Search Provider: Serper.dev", "Search Provider: SerpApi" and "Search
-   Provider: Semantic Scholar" sections for guided setup.
+   Provider: Semantic Scholar" sections for guided setup. It has no SearXNG
+   section.
