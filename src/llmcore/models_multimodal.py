@@ -16,6 +16,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from .media.models import MediaUsage
+
 _AUDIO_MIME_TYPES: dict[str, str] = {
     "mp3": "audio/mpeg",
     "wav": "audio/wav",
@@ -180,6 +182,7 @@ class TranscriptionResult(BaseModel):
         segments: Timed segments (if timestamp_granularities requested).
         model: Model used for transcription.
         metadata: Provider-specific metadata (logprobs, etc.).
+        usage: Provider-reported billing units, when available.
     """
 
     text: str = Field(description="Full transcribed text.")
@@ -200,6 +203,7 @@ class TranscriptionResult(BaseModel):
         default_factory=dict,
         description="Provider-specific metadata.",
     )
+    usage: MediaUsage | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -2184,10 +2184,6 @@ class OpenAIProvider(BaseProvider):
         try:
             response = await self._client.audio.transcriptions.create(**api_kwargs)
 
-            # Close file handle if we opened one
-            if isinstance(audio_data, str) and hasattr(file_obj, "close"):
-                file_obj.close()
-
             # Parse response — structure depends on format
             if hasattr(response, "text"):
                 text = response.text
@@ -2242,6 +2238,7 @@ class OpenAIProvider(BaseProvider):
                 segments=segments,
                 model=stt_model,
                 metadata={},
+                usage=_transcription_usage(_field(response, "usage"), self.get_name(), stt_model),
             )
 
         except OpenAIAPIStatusError as e:
@@ -2257,6 +2254,9 @@ class OpenAIProvider(BaseProvider):
         except Exception as e:
             logger.error(f"Unexpected STT error: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"STT unexpected error: {e}")
+        finally:
+            if isinstance(audio_data, str):
+                file_obj.close()
 
     # ------------------------------------------------------------------
     # Multimodal: Image Generation
@@ -2765,7 +2765,7 @@ class OpenAIProvider(BaseProvider):
             provider=self.get_name(),
             model=transcript.model,
             artifacts=(transcript.to_artifact(),),
-            usage=MediaUsage(
+            usage=transcript.usage or MediaUsage(
                 provider=self.get_name(),
                 model=transcript.model,
                 basis="per_audio_minute",
@@ -2925,6 +2925,36 @@ class OpenAIProvider(BaseProvider):
         except Exception as e:
             logger.error(f"Unexpected image error: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"Image unexpected error: {e}")
+
+
+def _transcription_usage(native: Any, provider: str, model: str):
+    """Normalize the tagged OpenAI ASR billing report."""
+    from ..media.models import MediaUsage
+
+    def field(value: Any, key: str) -> Any:
+        return value.get(key) if isinstance(value, Mapping) else getattr(value, key, None)
+
+    def count(value: Any, key: str) -> int | None:
+        number = field(value, key)
+        return number if type(number) is int and 0 <= number < 2**63 else None
+
+    basis = field(native, "type")
+    if basis == "tokens":
+        details = field(native, "input_token_details")
+        counts = {
+            "input_tokens": count(native, "input_tokens"),
+            "output_tokens": count(native, "output_tokens"),
+            "total_tokens": count(native, "total_tokens"),
+            "input_audio_tokens": count(details, "audio_tokens"),
+            "input_text_tokens": count(details, "text_tokens"),
+        }
+        if any(value is not None for value in counts.values()):
+            return MediaUsage(provider, model, basis="tokens", **counts)
+    if basis == "duration":
+        seconds = field(native, "seconds")
+        if type(seconds) in (int, float) and 0 <= seconds < 2**63 and isfinite(seconds):
+            return MediaUsage(provider, model, basis="per_second", seconds=seconds, audio_minutes=seconds / 60)
+    return None
 
 
 def _audio_filename_for(ref: "MediaRef") -> str:

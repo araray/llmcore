@@ -311,6 +311,46 @@ class TestSpeech:
 
 
 class TestTranscription:
+    async def test_sdk_token_usage_reaches_both_transcription_interfaces(self, provider):
+        from openai.types.audio import Transcription
+
+        reply = Transcription.model_validate({
+            "text": "decoded",
+            "usage": {
+                "type": "tokens",
+                "input_tokens": 58,
+                "output_tokens": 17,
+                "total_tokens": 75,
+                "input_token_details": {"audio_tokens": 58, "text_tokens": 0},
+            },
+        })
+        provider._client.audio.transcriptions.create = AsyncMock(return_value=reply)
+        transcript = await provider.transcribe_audio(b"WAV", model="gpt-4o-mini-transcribe")
+        media = await provider.transcribe_media(audio=MediaRef.from_bytes(b"WAV"), model=transcript.model)
+        assert transcript.usage == media.usage
+        assert transcript.usage.basis == "tokens" and transcript.usage.seconds is None
+        assert transcript.usage.input_tokens == transcript.usage.input_audio_tokens == 58
+        assert transcript.usage.input_text_tokens == 0
+        assert transcript.usage.output_tokens == 17 and transcript.usage.total_tokens == 75
+
+    @pytest.mark.parametrize(("usage", "expected"), [
+        ({"type": "duration", "seconds": 1}, 1),
+        ({"type": "duration", "seconds": 0}, 0),
+        ({"type": "duration", "seconds": float("inf")}, None),
+        ({"type": "tokens", "input_tokens": True, "output_tokens": -1, "total_tokens": "1"}, None),
+        (None, None),
+    ])
+    async def test_billed_duration_is_independent_of_clip_duration(self, provider, usage, expected):
+        reply = MagicMock(text="hi", language=None, segments=[], words=[], duration=0.5, usage=usage)
+        provider._client.audio.transcriptions.create = AsyncMock(return_value=reply)
+        transcript = await provider.transcribe_audio(b"WAV")
+        assert transcript.text == "hi" and transcript.duration_seconds == 0.5
+        if expected is None:
+            assert transcript.usage is None
+        else:
+            assert transcript.usage.basis == "per_second"
+            assert transcript.usage.seconds == expected and transcript.usage.audio_minutes == expected / 60
+
     async def test_delegates_with_bytes(self, provider):
         provider.transcribe_audio = AsyncMock(return_value=_transcript())
         result = await provider.transcribe_media(audio=MediaRef.from_bytes(b"WAV"))
