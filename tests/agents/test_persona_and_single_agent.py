@@ -34,6 +34,7 @@ from llmcore.agents.single_agent import (
     AgentResult,
     SingleAgentMode,
 )
+from llmcore.providers.manager import ProviderManager
 
 # =============================================================================
 # PERSONA MODEL TESTS
@@ -306,14 +307,12 @@ class TestSingleAgentMode:
     @pytest.fixture
     def mock_components(self, bundled_prompt_registry):
         """Create mock components for SingleAgentMode."""
-        provider_manager = Mock()
+        provider_manager = Mock(spec=ProviderManager)
         memory_manager = Mock()
         storage_manager = Mock()
         tool_manager = Mock()
 
-        # Configure provider_manager mock to return valid string for model name
-        # This is needed for capability checker which does string operations
-        provider_manager.get_default_model.return_value = "gpt-4o"
+        provider_manager.get_provider.return_value.default_model = "gpt-4o"
 
         return {
             "provider_manager": provider_manager,

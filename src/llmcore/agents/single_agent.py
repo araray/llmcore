@@ -438,9 +438,7 @@ class SingleAgentMode:
                 if classification:
                     requires_tools = classification.requires_tools
 
-                # Get the target provider/model
-                actual_provider = provider_name or self.provider_manager.get_default_provider_name()
-                actual_model = model_name or self.provider_manager.get_default_model()
+                actual_model = model_name or self.provider_manager.get_provider(provider_name).default_model
 
                 # Check compatibility
                 compat_result = self.capability_checker.check_compatibility(
@@ -478,7 +476,7 @@ class SingleAgentMode:
                         )
                         use_activity_execution = True
                 else:
-                    logger.info(f"Capability check passed for {actual_provider}/{actual_model}")
+                    logger.info("Capability check passed for %s", actual_model)
 
             # CRITICAL FIX: Ensure tools are loaded before running
             # The ToolManager may have been initialized with empty tool lists.
@@ -874,7 +872,7 @@ class SingleAgentMode:
                 if classification:
                     requires_tools = classification.requires_tools
 
-                actual_model = model_name or self.provider_manager.get_default_model()
+                actual_model = model_name or self.provider_manager.get_provider(provider_name).default_model
 
                 compat_result = self.capability_checker.check_compatibility(
                     model=actual_model,
