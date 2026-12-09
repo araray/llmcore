@@ -128,11 +128,10 @@ class GpuAiProvider(OpenAIProvider):
         super().__init__(cfg, log_raw_payloads=log_raw_payloads)
 
         try:
-            self._default_context_length = int(
-                config.get("default_context_length", DEFAULT_GPUAI_CONTEXT_LENGTH)
-            )
+            window = int(config.get("default_context_length", DEFAULT_GPUAI_CONTEXT_LENGTH))
         except (TypeError, ValueError):
-            self._default_context_length = DEFAULT_GPUAI_CONTEXT_LENGTH
+            window = 0
+        self._default_context_length = window if window > 0 else DEFAULT_GPUAI_CONTEXT_LENGTH
 
         #: model id (and alias) -> context window, from the catalogue.
         self._catalogue_context: dict[str, int] = {}
@@ -245,18 +244,17 @@ class GpuAiProvider(OpenAIProvider):
     def get_max_context_length(self, model: str | None = None) -> int:
         """Context window for *model*, preferring what the catalogue said.
 
-        Order: the live catalogue (if discovery has run), then the parent's
-        card-registry lookup, then the configured default. The catalogue is
-        preferred because it is the vendor describing its own endpoint.
+        After live discovery, use the instance or shared GPU.ai card and then
+        the configured default when the model has no known window.
         """
         target = model or self.default_model
         if cached := self._catalogue_context.get(str(target)):
             return cached
-        try:
-            inherited = super().get_max_context_length(target)
-        except Exception:  # pragma: no cover - defensive
-            inherited = 0
-        return inherited or self._default_context_length
+        from ..model_cards import get_model_card_registry
+
+        cards = get_model_card_registry()
+        card = cards.get(self.get_name(), target) or cards.get(self.shared_token_tariff_namespace, target)
+        return (card.get_context_length() if card is not None else 0) or self._default_context_length
 
     # ------------------------------------------------------------------
     # Chat payload
