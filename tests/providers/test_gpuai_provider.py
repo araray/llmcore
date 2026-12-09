@@ -101,6 +101,44 @@ class TestIdentityAndDefaults:
         assert provider.base_url == DEFAULT_GPUAI_BASE_URL
         assert provider.default_model == DEFAULT_GPUAI_MODEL
 
+    async def test_named_instance_inherits_only_its_own_shared_token_tariff(self, tmp_path, monkeypatch):
+        from llmcore import LLMCore
+        from llmcore.model_cards import ModelCardRegistry
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("GPUAI_API_KEY", "test-key")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+        options = {"base_url": "http://127.0.0.1:1/v1", "transport": "httpx", "api_key": "test-key"}
+        config = {
+            "llmcore": {"default_provider": "gpuai-review"},
+            "providers": {
+                "gpuai-review": {"type": "gpuai", **options},
+                "unrelated": {"type": "openai", **options},
+            },
+            "embedding": {"enabled": False},
+            "storage": {"vector": {"type": ""}, "session": {"type": "json", "path": str(tmp_path / "sessions")}},
+        }
+        model = "gpuai/qwen3.8-flash"
+        async with await LLMCore.create(config_overrides=config, env_prefix=None) as client:
+            ordinary = client.estimate_cost("gpuai", model, 1200, 600)
+            alias = client.estimate_cost("gpuai-review", model, 1200, 600)
+            assert ordinary.total_cost > 0
+            assert alias.total_cost == pytest.approx(ordinary.total_cost)
+            assert alias.provider == client.get_provider("gpuai-review").get_name() == "gpuai-review"
+            for name, identifier in (("unrelated", model), ("missing", model), ("gpuai-review", model + ":unknown")):
+                assert client.estimate_cost(name, identifier, 1200, 600).pricing_source == "unavailable"
+
+            get_card = ModelCardRegistry.get
+
+            def lookup(registry, name, identifier):
+                if (name, identifier) == ("gpuai-review", model):
+                    return get_card(registry, "gpuai", model).model_copy(update={"pricing": None})
+                return get_card(registry, name, identifier)
+
+            monkeypatch.setattr(ModelCardRegistry, "get", lookup)
+            assert client.estimate_cost("gpuai-review", model, 1200, 600).pricing_source == "unavailable"
+
     def test_the_key_is_read_from_the_environment(self, monkeypatch):
         monkeypatch.delenv("GPUAI_API_KEY", raising=False)
         monkeypatch.setenv("GPU_AI_API_KEY", "alternate")

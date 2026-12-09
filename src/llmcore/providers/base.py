@@ -107,6 +107,8 @@ class BaseProvider(abc.ABC):
     # Default denomination of the adapter's documented usage.cost field.
     usage_cost_currency: ClassVar[str | None] = None
     log_raw_payloads_enabled: bool
+    # Card namespace for token estimates when an instance has no card of its own.
+    shared_token_tariff_namespace: str | None = None
 
     @abc.abstractmethod
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):

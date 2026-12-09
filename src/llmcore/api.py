@@ -4093,9 +4093,9 @@ class LLMCore:
         """
         Estimate cost for given token counts.
 
-        Uses the model card library for pricing data. If pricing is not
-        available (e.g., local Ollama models), returns an estimate with
-        pricing_source="unavailable".
+        Uses the model card library for pricing data. A configured instance
+        can inherit its adapter's shared tariff when it has no card of its
+        own. If pricing is unavailable, returns pricing_source="unavailable".
 
         Args:
             provider_name: Provider name (e.g., "anthropic", "openai").
@@ -4128,6 +4128,11 @@ class LLMCore:
         """
         registry = self._bound_model_cards()
         card = registry.get(provider_name, model_name)
+        if card is None and provider_name.lower() in self._provider_manager.get_available_providers():
+            provider = self._provider_manager.get_provider(provider_name)
+            namespace = provider.shared_token_tariff_namespace
+            if namespace and namespace != provider_name.lower():
+                card = registry.get(namespace, model_name)
 
         # Initialize result with token counts
         result = CostEstimate(
