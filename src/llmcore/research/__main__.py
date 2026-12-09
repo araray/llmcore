@@ -53,6 +53,12 @@ def _parser() -> argparse.ArgumentParser:
     quote.add_argument("snapshot")
     quote.add_argument("extraction")
     quote.add_argument("text")
+    validate = commands.add_parser("validate-report", help="Check and save the reviewed draft locally")
+    validate.add_argument("job")
+    validate.add_argument("--draft-sha256", required=True, help="Hash from the reviewed draft report")
+    saved = commands.add_parser("read-validated-report", help="Reopen a saved validation by its report hash")
+    saved.add_argument("job")
+    saved.add_argument("report_sha256")
     revalidate = commands.add_parser("revalidate", help="Check whether an archived host-direct source has changed")
     revalidate.add_argument("snapshot")
     recheck = commands.add_parser("recheck-citation", help="Compare one quote with a retained source revalidation")
@@ -123,6 +129,10 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
             return asdict(await client.job_progress(job_id)), 0
         if command == "report":
             return await client.report(job_id), 0
+        if command == "validate-report":
+            return await client.validate_report(job_id, draft_sha256=args.draft_sha256), 0
+        if command == "read-validated-report":
+            return await client.read_validated_report(job_id, args.report_sha256), 0
         if command == "claim":
             try:
                 data = json.loads(args.draft.read_text(encoding="utf-8"))

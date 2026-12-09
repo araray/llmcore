@@ -19,9 +19,11 @@ from llmcore.search.providers.serper_provider import SerperSearchProvider
 
 from .claims import (
     DEFAULT_MAX_QUOTE_CHARS,
+    HOST_DIRECT,
     ClaimCheck,
     ClaimDraft,
     EntityBinding,
+    IssueCode,
     check_claim,
     source_freshness,
 )
@@ -53,6 +55,7 @@ from .ledger import (
     SearchBinding,
     TaskLease,
     TaskSpec,
+    report_digest,
 )
 from .policy import FetchPolicy, public_url
 from .store import SnapshotStore, StoredSnapshot
@@ -637,20 +640,68 @@ class ResearchClient:
 
     async def report(self, job_id: str) -> dict:
         """Project the verified ledger into a local draft with provenance and usage."""
+        report, _ = await self._draft_report(job_id)
+        return {**report, "report_sha256": report_digest(report)}
+
+    async def validate_report(self, job_id: str, *, draft_sha256: str) -> dict:
+        """Recheck and retain the exact reviewed draft locally."""
+        if not re.fullmatch(r"[0-9a-f]{64}", draft_sha256):
+            raise ValueError("Supply the report_sha256 from the research draft")
+        report, ledger_digest = await self._draft_report(job_id)
+        if report_digest(report) != draft_sha256:
+            raise JobStateError("Research report changed. Review the latest draft before validating it")
+        if report["job_status"] != "completed":
+            raise JobStateError("Only a completed research job can have a validated report")
+        if any(
+            source["tier"] != "T1_host_bytes" or source["fetcher_id"] != HOST_DIRECT
+            for source in report["sources"]
+        ):
+            raise JobStateError("A validated report requires admitted public host-direct sources")
+        if any(
+            issue["code"] == IssueCode.INTEGRITY
+            for claim in report["claims"] for issue in claim["issues"]
+        ):
+            raise ResearchIntegrityError("A claim references a damaged evidence record")
+        return await asyncio.to_thread(self.ledger.save_report_validation, job_id, ledger_digest, report)
+
+    async def read_validated_report(self, job_id: str, digest: str) -> dict:
+        """Read the exact locally retained report and check its content digest."""
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Supply the saved research report's SHA-256 digest")
+        return await asyncio.to_thread(self.ledger.read_report_validation, job_id, digest)
+
+    async def _draft_report(self, job_id: str) -> tuple[dict, str]:
         state, events = await asyncio.to_thread(self.ledger.snapshot, job_id)
         sections, usage = _report_projection(events)
         snapshot_ids = frozenset(row["snapshot_id"] for row in sections["sources"])
         now = datetime.now(UTC)
+        ledger_digest = events[-1].digest
+        current = await self._report_revision(ledger_digest, snapshot_ids, now)
+        materialized = {
+            section: await self._materialize_report_rows(section, rows, snapshot_ids, now)
+            for section, rows in sections.items()
+        }
+        if current != await self._report_revision(ledger_digest, snapshot_ids, datetime.now(UTC)):
+            raise JobStateError("Research report changed while reading. Reopen the draft")
         return {
             "job_id": job_id,
             "job_status": state,
             "report_status": "draft",
-            **{
-                section: await self._materialize_report_rows(section, rows, snapshot_ids, now)
-                for section, rows in sections.items()
-            },
+            "revision": current,
+            **materialized,
             "usage": usage,
-        }
+            "disclosure_summary": {
+                "search_providers": sorted({row["provider"] for row in sections["disclosures"]}),
+                "source_fetchers": sorted({row["fetcher_id"] for row in materialized["sources"]}),
+                "unresolved_entities": sorted({
+                    claim["entity_id"] for claim in materialized["claims"]
+                    if any(
+                        issue["subject"] == "binding" or issue["code"] == "entity_unbound"
+                        for issue in claim["issues"]
+                    )
+                }),
+            },
+        }, ledger_digest
 
     async def read_report_page(
         self, job_id: str, section: ReportSection, *, limit: int, start: int = 0, revision: str | None = None,
@@ -686,7 +737,7 @@ class ResearchClient:
                 if snapshot is not None else "missing"
             )
             sources.append((snapshot_id, checked.revalidation_id if checked else None, freshness))
-        fingerprint = ("report-v2", ledger_digest, self._max_quote_chars, str(self._max_source_age), sources)
+        fingerprint = ("report-v3", ledger_digest, self._max_quote_chars, str(self._max_source_age), sources)
         return hashlib.sha256(json.dumps(fingerprint, separators=(",", ":")).encode()).hexdigest()
 
     async def _materialize_report_rows(
@@ -709,6 +760,7 @@ class ResearchClient:
             "fetched_at": snapshot.fetched_at.isoformat(),
             "body_sha256": snapshot.body_sha256,
             "tier": snapshot.tier,
+            "fetcher_id": snapshot.fetcher_id,
             **({"revalidation": asdict(checked) | {"checked_at": checked.checked_at.isoformat()}}
                if checked is not None else {}),
         }
@@ -717,13 +769,14 @@ class ResearchClient:
         draft = ClaimDraft.from_dict(payload["draft"])
         entity = EntityBinding.from_dict(payload["entity"]) if payload["entity"] else None
         check = payload["check"]
-        if check["status"] != "unverified":
+        if draft.status != "unverified":
             check = asdict(await self._check_claim(snapshot_ids, draft, entity, now=now))
         return {
             "claim_id": payload["claim_id"],
             "entity_id": draft.entity_id,
             "feature_key": draft.feature_key,
             "statement": draft.statement,
+            "requested_status": draft.status,
             "evidence": [asdict(anchor) for anchor in draft.evidence] if check["status"] == "supported" else [],
             **check,
         }

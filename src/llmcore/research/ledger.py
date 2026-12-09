@@ -52,6 +52,13 @@ CREATE TABLE IF NOT EXISTS event (
     digest TEXT NOT NULL,
     PRIMARY KEY (job_id, sequence)
 );
+CREATE TABLE IF NOT EXISTS report_validation (
+    job_id TEXT NOT NULL REFERENCES job(id),
+    digest TEXT NOT NULL,
+    recorded_at REAL NOT NULL,
+    report TEXT NOT NULL,
+    PRIMARY KEY (job_id, digest)
+);
 CREATE INDEX IF NOT EXISTS task_pending ON task(job_id, status, ordinal);
 CREATE INDEX IF NOT EXISTS event_kind ON event(kind);
 """
@@ -132,6 +139,10 @@ def _json(value: object) -> str:
 
 def _digest(job_id: str, seq: int, at: float, kind: str, payload: str, previous: str) -> str:
     return hashlib.sha256(_json([job_id, seq, at, kind, payload, previous]).encode()).hexdigest()
+
+
+def report_digest(report: dict) -> str:
+    return hashlib.sha256(_json(report).encode()).hexdigest()
 
 
 class ResearchLedger:
@@ -596,6 +607,47 @@ class ResearchLedger:
                 )
             previous = digest
         return status, tuple(chain)
+
+    def save_report_validation(self, job_id: str, ledger_digest: str, report: dict) -> dict:
+        """Save the checked report only while the job still has the checked ledger tail."""
+        serialized = _json(report)
+        digest = hashlib.sha256(serialized.encode()).hexdigest()
+        with self._write() as db:
+            job = self._job(db, job_id)
+            tail = db.execute(
+                "SELECT digest FROM event WHERE job_id=? ORDER BY sequence DESC LIMIT 1", (job_id,),
+            ).fetchone()
+            if job["status"] != "completed" or tail is None or tail["digest"] != ledger_digest:
+                raise JobStateError("Research report changed. Review the latest draft before validating it")
+            db.execute(
+                "INSERT INTO report_validation VALUES (?, ?, ?, ?) ON CONFLICT(job_id, digest) DO NOTHING",
+                (job_id, digest, float(self._clock()), serialized),
+            )
+            return self._read_report_validation(db, job_id, digest)
+
+    def read_report_validation(self, job_id: str, digest: str) -> dict:
+        with closing(self._connect()) as db:
+            return self._read_report_validation(db, job_id, digest)
+
+    @staticmethod
+    def _read_report_validation(db: sqlite3.Connection, job_id: str, digest: str) -> dict:
+        row = db.execute(
+            "SELECT recorded_at, report FROM report_validation WHERE job_id=? AND digest=?",
+            (job_id, digest),
+        ).fetchone()
+        if row is None:
+            raise JobStateError("Validated research report does not exist for this job")
+        if hashlib.sha256(row["report"].encode()).hexdigest() != digest:
+            raise ResearchIntegrityError("Saved research report does not match its validation digest")
+        report = json.loads(row["report"])
+        if report["job_id"] != job_id:
+            raise ResearchIntegrityError("Saved research report belongs to a different job")
+        return {
+            "report_status": "validated",
+            "report_sha256": digest,
+            "validated_at_unix": row["recorded_at"],
+            "report": report,
+        }
 
     def record_claim(self, job_id: str, claim: dict) -> str:
         claim_id = hashlib.sha256(_json(claim).encode()).hexdigest()

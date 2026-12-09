@@ -1,6 +1,7 @@
 """Exercise discovery, retrieval, and citation receipts as a single research job."""
 
 import asyncio
+import json
 import sqlite3
 import sys
 from contextlib import closing
@@ -419,6 +420,90 @@ async def test_draft_reports_revalidate_evidence_from_this_job(tmp_path):
     (downgraded,) = (await client.report(job))["claims"]
     assert downgraded["status"] == "unverified"
     assert downgraded["evidence"] == []
+    damaged = await client.report(job)
+    with pytest.raises(ResearchIntegrityError, match="damaged evidence"):
+        await client.validate_report(job, draft_sha256=damaged["report_sha256"])
+
+
+async def test_validate_report_retains_the_reviewed_draft_across_reopen(tmp_path):
+    transport = ResearchSite()
+    client = ResearchClient.from_config(tmp_path, _config(), transport=transport)
+    reader = ResearchClient.from_config(tmp_path, _config(), transport=transport)
+    job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+    try:
+        assert await client.run(job) == "completed"
+        [source] = (await client.report(job))["sources"]
+        sid = source["snapshot_id"]
+        [quote] = await client.find_in_snapshot(sid, source["extraction_id"], "concurrency is four")
+        [name] = await client.find_in_snapshot(sid, source["extraction_id"], "Research fixture")
+        binding = EntityBinding("fixture", (name,))
+        await client.propose_claim(job, ClaimDraft("fixture", "concurrency", "Four", (quote,)), binding)
+        await client.propose_claim(job, ClaimDraft("fixture", "retry", "Retry limit unknown", (), "unverified"), None)
+        await client.propose_claim(
+            job, ClaimDraft("fixture", "streaming", "Streaming unseen", (), "not_observed", (sid,)), None,
+        )
+
+        draft = await client.report(job)
+        digest = draft.pop("report_sha256")
+        receipt, retried = await asyncio.gather(
+            client.validate_report(job, draft_sha256=digest), reader.validate_report(job, draft_sha256=digest),
+        )
+        assert receipt == retried
+        assert receipt["report_status"] == "validated"
+        assert receipt["report_sha256"] == digest
+        assert receipt["report"] == json.loads(json.dumps(draft))
+        support, uncertain, scoped = receipt["report"]["claims"]
+        assert support["evidence"][0]["exact"] == "concurrency is four"
+        assert uncertain["status"] == "unverified" and uncertain["evidence"] == []
+        assert scoped["status"] == "not_observed" and scoped["examined_source_ids"] == [sid]
+        assert receipt["report"]["disclosure_summary"]["source_fetchers"] == ["host_direct"]
+        assert receipt["report"]["usage"]["metered_attempts"] == 0
+
+        await client.propose_claim(job, ClaimDraft("fixture", "more", "Unknown", (), "unverified"), None)
+        with pytest.raises(JobStateError, match="Review the latest draft"):
+            await reader.validate_report(job, draft_sha256=digest)
+        other = client.create_job((TaskSpec("fetch", SITE + "/guide2"),))
+        with pytest.raises(JobStateError, match="does not exist for this job"):
+            await reader.read_validated_report(other, digest)
+        assert await reader.read_validated_report(job, digest) == receipt
+        assert transport.requests == ["/robots.txt", "/guide"]
+        with closing(sqlite3.connect(client.ledger.path)) as db, db:
+            db.execute("UPDATE report_validation SET report='{}' WHERE job_id=?", (job,))
+        with pytest.raises(ResearchIntegrityError, match="does not match"):
+            await reader.read_validated_report(job, digest)
+    finally:
+        await client.aclose()
+        await reader.aclose()
+
+
+async def test_validate_report_fences_cancelled_jobs_and_concurrent_claims(tmp_path, monkeypatch):
+    client = ResearchClient.from_config(tmp_path, _config(), transport=ResearchSite())
+    try:
+        cancelled = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+        await client.cancel(cancelled)
+        draft = await client.report(cancelled)
+        with pytest.raises(JobStateError, match="Only a completed research job"):
+            await client.validate_report(cancelled, draft_sha256=draft["report_sha256"])
+
+        job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+        assert await client.run(job) == "completed"
+        draft = await client.report(job)
+        materialize = client._materialize_report_rows
+
+        async def add_claim(section, *args):
+            if section == "claims":
+                await client.propose_claim(
+                    job, ClaimDraft("fixture", "added", "Unknown", (), "unverified"), None,
+                )
+            return await materialize(section, *args)
+
+        monkeypatch.setattr(client, "_materialize_report_rows", add_claim)
+        with pytest.raises(JobStateError, match="Review the latest draft"):
+            await client.validate_report(job, draft_sha256=draft["report_sha256"])
+        with pytest.raises(JobStateError, match="does not exist for this job"):
+            await client.read_validated_report(job, draft["report_sha256"])
+    finally:
+        await client.aclose()
 
 
 async def test_source_change_downgrades_live_report_but_preserves_archived_quote(tmp_path):
