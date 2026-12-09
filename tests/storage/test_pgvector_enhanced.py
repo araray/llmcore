@@ -22,6 +22,7 @@ Configure via environment variables:
     LLMCORE_TEST_PG_DATABASE: PostgreSQL database
 """
 
+import asyncio
 import random
 import sys
 from dataclasses import dataclass, field
@@ -513,6 +514,22 @@ class TestPgVectorIntegration:
         assert info.name == "test_new_collection"
         assert info.vector_dimension == 384
         assert info.description == "Test collection"
+
+    async def test_ensure_collection_is_concurrent_and_uses_configured_dimension(self, storage):
+        from llmcore.exceptions import VectorStorageError
+
+        name = "protocol_collection"
+        await asyncio.gather(
+            storage.ensure_collection(name, metadata={"first": True}),
+            storage.ensure_collection(name, metadata={"second": True}),
+        )
+        info = await storage.get_collection_info(name)
+        assert info is not None
+        assert info.vector_dimension == 384
+        assert info.metadata == {"first": True, "second": True}
+        assert (await storage.list_collections()).count(name) == 1
+        with pytest.raises(VectorStorageError, match="already exists"):
+            await storage.create_collection(name, dimension=384)
 
     async def test_list_collections(self, storage):
         """Test listing collections."""
