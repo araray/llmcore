@@ -806,6 +806,42 @@ class GoalManager:
             self._prompt_registry = bundled_prompt_registry()
         return self._prompt_registry
 
+    def decomposition_messages(self, description: str, context: dict[str, Any] | None = None) -> list[dict[str, str]]:
+        """Render the goal decomposition request for a caller-owned transport."""
+        return self._ensure_prompt_registry().render_messages(
+            "goal_decomposition",
+            {"goal_description": description, "context_json": json.dumps(context, indent=2) if context else "None"},
+        )
+
+    def parse_decomposition(self, response: str) -> list[Goal]:
+        """Parse a completed response using the configured sub-goal limit."""
+        content = response.strip()
+        if content.startswith("```"):
+            content = content.split("```")[1].removeprefix("json").strip()
+        sub_goal_data = json.loads(content)
+        if not isinstance(sub_goal_data, list):
+            raise ValueError("Goal decomposition expected a JSON array")
+
+        priorities = {priority.name.lower(): priority for priority in GoalPriority}
+        sub_goals = []
+        for item in sub_goal_data[: self._max_sub_goals]:
+            if not isinstance(item, dict) or not isinstance(description := item.get("description"), str):
+                raise ValueError("Goal decomposition expected a description for every sub-goal")
+            description = description.strip()
+            if not description:
+                raise ValueError("Goal decomposition received an empty sub-goal")
+            goal = Goal.create(
+                description=description,
+                priority=priorities.get(str(item.get("priority", "normal")).lower(), GoalPriority.NORMAL),
+                context={
+                    "criteria_text": item.get("success_criteria", ""),
+                    "difficulty": item.get("difficulty", "medium"),
+                },
+            )
+            goal.status = GoalStatus.PENDING
+            sub_goals.append(goal)
+        return sub_goals
+
     async def _decompose_goal(self, goal: Goal) -> list[Goal]:
         """
         Use LLM to decompose a high-level goal into sub-goals.
@@ -830,57 +866,23 @@ class GoalManager:
             # except below. Fixed together with the registry migration.
             from llmcore.models import Message, Role
 
-            rendered = self._ensure_prompt_registry().render_messages(
-                "goal_decomposition",
-                {
-                    "goal_description": goal.description,
-                    "context_json": json.dumps(goal.context, indent=2)
-                    if goal.context
-                    else "None",
-                },
-            )
-            response = await self.llm_provider.complete(
-                messages=[
-                    Message(role=Role(m["role"]), content=m["content"]) for m in rendered
-                ],
-                model=self.decomposition_model,
-                temperature=0.3,
-            )
-
-            # Parse JSON response
-            content = response.content.strip()
-            if content.startswith("```"):
-                content = content.split("```")[1]
-                if content.startswith("json"):
-                    content = content[4:]
-                content = content.strip()
-
-            sub_goal_data = json.loads(content)
-
-            _prio_map = {
-                "critical": GoalPriority.CRITICAL,
-                "high": GoalPriority.HIGH,
-                "normal": GoalPriority.NORMAL,
-                "low": GoalPriority.LOW,
-            }
-
-            sub_goals = []
-            for sg_data in sub_goal_data:
-                sub_goal = Goal.create(
-                    description=sg_data["description"],
-                    priority=_prio_map.get(
-                        sg_data.get("priority", "normal").lower(),
-                        GoalPriority.NORMAL,
-                    ),
-                    context={
-                        "criteria_text": sg_data.get("success_criteria", ""),
-                        "difficulty": sg_data.get("difficulty", "medium"),
-                    },
+            rendered = self.decomposition_messages(goal.description, goal.context)
+            complete = getattr(self.llm_provider, "complete", None)
+            if callable(complete):
+                response = await complete(
+                    messages=[Message(role=Role(m["role"]), content=m["content"]) for m in rendered],
+                    model=self.decomposition_model, temperature=0.3,
                 )
-                sub_goal.status = GoalStatus.PENDING
-                sub_goals.append(sub_goal)
+                return self.parse_decomposition(response.content)
 
-            return sub_goals
+            system, user = rendered
+            if (system["role"], user["role"]) != ("system", "user"):
+                raise ValueError("Goal decomposition requires system and user messages")
+            text = await self.llm_provider.chat(
+                message=user["content"], system_message=system["content"], model_name=self.decomposition_model,
+                temperature=0.3, enable_rag=False, save_session=False,
+            )
+            return self.parse_decomposition(text)
 
         except Exception as e:
             logger.error("Goal decomposition failed: %s", e)
