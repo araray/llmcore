@@ -20,13 +20,21 @@
     "currency": "USD",
     "per_million_tokens": {
       "input": 1.73,
-      "cached_input": 0.08625,
-      "output": 5.18
+      "output": 5.18,
+      "cached_input": 0.09
     }
   },
   "provider_metadata": {
     "tier": "serverless",
     "author": "Qwen",
     "pricing_caveat": "Published rate card from GPU.ai /v1/models observed 2026-12-08."
+  },
+  "x_pricewatch": {
+    "feed": "gpuai",
+    "method": "api",
+    "url": "https://api.gpu.ai/v1/models",
+    "matched_key": "gpuai/gpuai/qwen4-max",
+    "match": "exact key match",
+    "fetched_at": "2026-12-09T03:17:04+00:00"
   }
 }
