@@ -13,7 +13,7 @@ from confy.loader import Config
 from llmcore import LLMCore
 from llmcore.exceptions import ConfigError
 
-from .api import ResearchClient
+from .api import ReportApproval, ResearchClient
 from .claims import ClaimDraft, EntityBinding
 from .errors import ResearchError
 from .ledger import TaskSpec
@@ -59,6 +59,13 @@ def _parser() -> argparse.ArgumentParser:
     saved = commands.add_parser("read-validated-report", help="Reopen a saved validation by its report hash")
     saved.add_argument("job")
     saved.add_argument("report_sha256")
+    publish = commands.add_parser("publish-report", help="Approve and print a validated report as JSON")
+    publish.add_argument("job")
+    publish.add_argument("--approve-sha256", required=True, help="Exact report hash this operator approves")
+    publish.add_argument("--approved-by", required=True, help="Operator name to record on the approval")
+    published = commands.add_parser("read-published-report", help="Print an approved report from its saved receipt")
+    published.add_argument("job")
+    published.add_argument("report_sha256")
     revalidate = commands.add_parser("revalidate", help="Check whether an archived host-direct source has changed")
     revalidate.add_argument("snapshot")
     recheck = commands.add_parser("recheck-citation", help="Compare one quote with a retained source revalidation")
@@ -133,6 +140,12 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
             return await client.validate_report(job_id, draft_sha256=args.draft_sha256), 0
         if command == "read-validated-report":
             return await client.read_validated_report(job_id, args.report_sha256), 0
+        if command == "publish-report":
+            return await client.publish_report(
+                job_id, approval=ReportApproval(args.approve_sha256, args.approved_by),
+            ), 0
+        if command == "read-published-report":
+            return await client.read_published_report(job_id, args.report_sha256), 0
         if command == "claim":
             try:
                 data = json.loads(args.draft.read_text(encoding="utf-8"))

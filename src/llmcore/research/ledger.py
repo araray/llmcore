@@ -59,6 +59,14 @@ CREATE TABLE IF NOT EXISTS report_validation (
     report TEXT NOT NULL,
     PRIMARY KEY (job_id, digest)
 );
+CREATE TABLE IF NOT EXISTS report_publication (
+    job_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    approval TEXT NOT NULL,
+    approval_sha256 TEXT NOT NULL,
+    PRIMARY KEY (job_id, digest),
+    FOREIGN KEY (job_id, digest) REFERENCES report_validation(job_id, digest)
+);
 CREATE INDEX IF NOT EXISTS task_pending ON task(job_id, status, ordinal);
 CREATE INDEX IF NOT EXISTS event_kind ON event(kind);
 """
@@ -613,12 +621,7 @@ class ResearchLedger:
         serialized = _json(report)
         digest = hashlib.sha256(serialized.encode()).hexdigest()
         with self._write() as db:
-            job = self._job(db, job_id)
-            tail = db.execute(
-                "SELECT digest FROM event WHERE job_id=? ORDER BY sequence DESC LIMIT 1", (job_id,),
-            ).fetchone()
-            if job["status"] != "completed" or tail is None or tail["digest"] != ledger_digest:
-                raise JobStateError("Research report changed. Review the latest draft before validating it")
+            self._check_report_tail(db, job_id, ledger_digest)
             db.execute(
                 "INSERT INTO report_validation VALUES (?, ?, ?, ?) ON CONFLICT(job_id, digest) DO NOTHING",
                 (job_id, digest, float(self._clock()), serialized),
@@ -648,6 +651,59 @@ class ResearchLedger:
             "validated_at_unix": row["recorded_at"],
             "report": report,
         }
+
+    def save_report_publication(
+        self, job_id: str, ledger_digest: str, digest: str, approved_by: str,
+    ) -> dict:
+        """Bind explicit approval to a validated digest in one local transaction."""
+        with self._write() as db:
+            existing = self._read_report_publication(db, job_id, digest)
+            if existing is not None:
+                return existing
+            self._check_report_tail(db, job_id, ledger_digest)
+            validation = self._read_report_validation(db, job_id, digest)
+            approval = {
+                "job_id": job_id,
+                "report_sha256": digest,
+                "approved_by": approved_by,
+                "approved_at_unix": float(self._clock()),
+            }
+            approval_sha256 = report_digest(approval)
+            db.execute(
+                "INSERT INTO report_publication VALUES (?, ?, ?, ?)",
+                (job_id, digest, _json(approval), approval_sha256),
+            )
+            return {**validation, "report_status": "published", "approval": approval,
+                    "approval_sha256": approval_sha256}
+
+    def find_report_publication(self, job_id: str, digest: str) -> dict | None:
+        with closing(self._connect()) as db:
+            return self._read_report_publication(db, job_id, digest)
+
+    @classmethod
+    def _read_report_publication(cls, db: sqlite3.Connection, job_id: str, digest: str) -> dict | None:
+        row = db.execute(
+            "SELECT approval, approval_sha256 FROM report_publication WHERE job_id=? AND digest=?",
+            (job_id, digest),
+        ).fetchone()
+        if row is None:
+            return None
+        if hashlib.sha256(row["approval"].encode()).hexdigest() != row["approval_sha256"]:
+            raise ResearchIntegrityError("Saved publication approval does not match its digest")
+        approval = json.loads(row["approval"])
+        if (approval["job_id"], approval["report_sha256"]) != (job_id, digest):
+            raise ResearchIntegrityError("Saved publication approval belongs to a different report")
+        validation = cls._read_report_validation(db, job_id, digest)
+        return {**validation, "report_status": "published", "approval": approval,
+                "approval_sha256": row["approval_sha256"]}
+
+    def _check_report_tail(self, db: sqlite3.Connection, job_id: str, ledger_digest: str) -> None:
+        job = self._job(db, job_id)
+        tail = db.execute(
+            "SELECT digest FROM event WHERE job_id=? ORDER BY sequence DESC LIMIT 1", (job_id,),
+        ).fetchone()
+        if job["status"] != "completed" or tail is None or tail["digest"] != ledger_digest:
+            raise JobStateError("Research report changed. Review the latest draft")
 
     def record_claim(self, job_id: str, claim: dict) -> str:
         claim_id = hashlib.sha256(_json(claim).encode()).hexdigest()

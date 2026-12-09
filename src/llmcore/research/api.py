@@ -123,6 +123,22 @@ class ReportPage:
         return end if end < self.total else None
 
 
+@dataclass(frozen=True, slots=True)
+class ReportApproval:
+    """An operator's explicit approval of the exact validated report digest."""
+
+    report_sha256: str
+    approved_by: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.report_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", self.report_sha256):
+            raise ValueError("Supply the saved research report's SHA-256 digest")
+        name = self.approved_by.strip() if isinstance(self.approved_by, str) else ""
+        if not name or not name.isprintable():
+            raise ValueError("Supply a printable operator name")
+        object.__setattr__(self, "approved_by", name)
+
+
 def _admitted_source(event: LedgerEvent) -> dict | None:
     if event.kind == "fetch.result" and event.payload["status"] == "succeeded":
         return event.payload["outcome"]
@@ -670,6 +686,31 @@ class ResearchClient:
             raise ValueError("Supply the saved research report's SHA-256 digest")
         return await asyncio.to_thread(self.ledger.read_report_validation, job_id, digest)
 
+    async def publish_report(self, job_id: str, *, approval: ReportApproval) -> dict:
+        """Record approval and return the published artifact from local state."""
+        if not isinstance(approval, ReportApproval):
+            raise TypeError("Publishing a research report requires an explicit ReportApproval")
+        digest = approval.report_sha256
+        existing = await asyncio.to_thread(self.ledger.find_report_publication, job_id, digest)
+        if existing is not None:
+            return existing
+        await self.read_validated_report(job_id, digest)
+        report, ledger_digest = await self._draft_report(job_id)
+        if report_digest(report) != digest:
+            raise JobStateError("Research report changed. Review and validate the latest draft before publishing")
+        return await asyncio.to_thread(
+            self.ledger.save_report_publication, job_id, ledger_digest, digest, approval.approved_by,
+        )
+
+    async def read_published_report(self, job_id: str, digest: str) -> dict:
+        """Retrieve an approved artifact and verify the report and approval digests."""
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Supply the published research report's SHA-256 digest")
+        publication = await asyncio.to_thread(self.ledger.find_report_publication, job_id, digest)
+        if publication is None:
+            raise JobStateError("Published research report does not exist for this job")
+        return publication
+
     async def _draft_report(self, job_id: str) -> tuple[dict, str]:
         state, events = await asyncio.to_thread(self.ledger.snapshot, job_id)
         sections, usage = _report_projection(events)
@@ -777,9 +818,24 @@ class ResearchClient:
             "feature_key": draft.feature_key,
             "statement": draft.statement,
             "requested_status": draft.status,
-            "evidence": [asdict(anchor) for anchor in draft.evidence] if check["status"] == "supported" else [],
+            "evidence": (
+                [asdict(self._report_anchor(anchor)) for anchor in draft.evidence]
+                if check["status"] == "supported" else []
+            ),
             **check,
         }
+
+    def _report_anchor(self, anchor: PassageAnchor) -> PassageAnchor:
+        """Keep the exact quote and fit adjoining text in the report's quote cap."""
+        room = self._max_quote_chars - len(anchor.exact)
+        prefix_chars = min(len(anchor.prefix), room // 2)
+        suffix_chars = min(len(anchor.suffix), room - prefix_chars)
+        prefix_chars = min(len(anchor.prefix), room - suffix_chars)
+        return replace(
+            anchor,
+            prefix=anchor.prefix[len(anchor.prefix) - prefix_chars:],
+            suffix=anchor.suffix[:suffix_chars],
+        )
 
     async def _page(self, snapshot_id: str, extraction_id: str) -> ExtractedPage:
         page = await self.store.get_extraction(snapshot_id, extraction_id)

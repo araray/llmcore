@@ -18,6 +18,7 @@ from llmcore.research import (
     EntityBinding,
     FetchBroker,
     FetchRequest,
+    ReportApproval,
     ResearchClient,
     TaskSpec,
 )
@@ -506,6 +507,95 @@ async def test_validate_report_fences_cancelled_jobs_and_concurrent_claims(tmp_p
         await client.aclose()
 
 
+async def test_publish_report_requires_validation_and_retains_the_first_approval(tmp_path):
+    transport = ResearchSite()
+    config = _config()
+    config["research"]["max_quote_chars"] = 12
+    client = ResearchClient.from_config(tmp_path, config, transport=transport)
+    reader = ResearchClient.from_config(tmp_path, config, transport=transport)
+    try:
+        job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+        assert await client.run(job) == "completed"
+        [source] = (await client.report(job))["sources"]
+        ids = source["snapshot_id"], source["extraction_id"]
+        [quote] = await client.find_in_snapshot(*ids, "four")
+        [name] = await client.find_in_snapshot(*ids, "Research fixture")
+        _, claim_check = await client.propose_claim(
+            job, ClaimDraft("fixture", "concurrency", "Defaults to four", (quote,)),
+            EntityBinding("fixture", (name,)),
+        )
+        assert claim_check.verified
+        draft = await client.report(job)
+        digest = draft["report_sha256"]
+        approval = ReportApproval(digest, "operator")
+        with pytest.raises(ValueError, match="operator name"):
+            ReportApproval(digest, " ")
+        with pytest.raises(JobStateError, match="Validated research report does not exist"):
+            await client.publish_report(job, approval=approval)
+        validation = await client.validate_report(job, draft_sha256=digest)
+        with pytest.raises(JobStateError, match="Published research report does not exist"):
+            await reader.read_published_report(job, digest)
+        publication, concurrent = await asyncio.gather(
+            client.publish_report(job, approval=approval),
+            reader.publish_report(job, approval=ReportApproval(digest, "reviewer")),
+        )
+        assert publication == concurrent
+        assert publication["report_status"] == "published"
+        assert publication["approval"]["approved_by"] in {"operator", "reviewer"}
+        assert publication["approval"]["report_sha256"] == digest
+        assert publication["report"] == validation["report"]
+        assert (await client.report(job))["report_sha256"] == digest
+        [exported_quote] = publication["report"]["claims"][0]["evidence"]
+        assert exported_quote["exact"] == quote.exact
+        assert exported_quote["quote_sha256"] == quote.quote_sha256
+        assert len(quote.prefix) > len(exported_quote["prefix"])
+        assert len(exported_quote["prefix"] + exported_quote["exact"] + exported_quote["suffix"]) == 12
+        assert "The default concurrency is four." not in json.dumps(publication)
+
+        await client.propose_claim(job, ClaimDraft("fixture", "more", "Unknown", (), "unverified"), None)
+        assert await reader.read_published_report(job, digest) == publication
+        assert await reader.publish_report(job, approval=approval) == publication
+        assert transport.requests == ["/robots.txt", "/guide"]
+        with closing(sqlite3.connect(client.ledger.path)) as db, db:
+            db.execute("UPDATE report_publication SET approval='{}' WHERE job_id=?", (job,))
+        with pytest.raises(ResearchIntegrityError, match="approval does not match"):
+            await reader.read_published_report(job, digest)
+    finally:
+        await client.aclose()
+        await reader.aclose()
+
+
+async def test_publish_report_fences_superseded_drafts_and_concurrent_claims(tmp_path, monkeypatch):
+    client = ResearchClient.from_config(tmp_path, _config(), transport=ResearchSite())
+    try:
+        job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+        assert await client.run(job) == "completed"
+        digest = (await client.report(job))["report_sha256"]
+        await client.validate_report(job, draft_sha256=digest)
+        await client.propose_claim(job, ClaimDraft("fixture", "added", "Unknown", (), "unverified"), None)
+        with pytest.raises(JobStateError, match="before publishing"):
+            await client.publish_report(job, approval=ReportApproval(digest, "operator"))
+
+        digest = (await client.report(job))["report_sha256"]
+        await client.validate_report(job, draft_sha256=digest)
+        materialize = client._materialize_report_rows
+
+        async def add_claim(section, *args):
+            if section == "claims":
+                await client.propose_claim(
+                    job, ClaimDraft("fixture", "concurrent", "Unknown", (), "unverified"), None,
+                )
+            return await materialize(section, *args)
+
+        monkeypatch.setattr(client, "_materialize_report_rows", add_claim)
+        with pytest.raises(JobStateError, match="Review the latest draft"):
+            await client.publish_report(job, approval=ReportApproval(digest, "operator"))
+        with pytest.raises(JobStateError, match="Published research report does not exist"):
+            await client.read_published_report(job, digest)
+    finally:
+        await client.aclose()
+
+
 async def test_source_change_downgrades_live_report_but_preserves_archived_quote(tmp_path):
     class Changed(ResearchSite):
         async def request(self, request):
@@ -717,6 +807,9 @@ async def test_report_revision_tracks_claim_freshness_and_verification_policy(tm
     assert still_fresh.items[0]["status"] == "supported" and still_fresh.revision == first.revision
 
     reader = client
+    if change == "expiry":
+        approved_digest = (await client.report(job))["report_sha256"]
+        await client.validate_report(job, draft_sha256=approved_digest)
     if change == "profile":
         config["research"]["max_quote_chars"] = 5
         reader = ResearchClient.from_config(tmp_path, config, transport=site)
@@ -734,6 +827,9 @@ async def test_report_revision_tracks_claim_freshness_and_verification_policy(tm
     try:
         with pytest.raises(JobStateError, match="Research report changed"):
             await reader.read_report_page(job, "claims", start=1, limit=1, revision=first.revision)
+        if change == "expiry":
+            with pytest.raises(JobStateError, match="before publishing"):
+                await reader.publish_report(job, approval=ReportApproval(approved_digest, "operator"))
         changed = await reader.read_report_page(job, "claims", limit=2)
         assert changed.revision != first.revision
         assert [item["status"] for item in changed.items] == ["unverified", "unverified"]
