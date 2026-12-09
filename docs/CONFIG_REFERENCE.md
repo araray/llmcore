@@ -1474,6 +1474,8 @@ Prompt assembly, truncation strategy, RAG retrieval, and templates.
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
 | `context_management.inclusion_priority` | string |  | `system_history,explicitly_staged,user_items_active,history_chat,final_user_query` | A comma-separated list defining the order in which context components are added  |
+| `context_management.model_catalog_ttl_ms` | integer |  | `15000` | Reuse generic context-window discovery per provider instance for this many milliseconds. Zero disables reuse. |
+| `context_management.model_catalog_timeout_ms` | integer |  | `1500` | Fall back to the adapter's context limit after this many milliseconds of generic model catalog discovery. |
 | `context_management.truncation_priority` | string |  | `history_chat,user_items_active,rag_in_query,explicitly_staged` | A comma-separated list defining the order in which context types are removed to  |
 | `context_management.default_prompt_template` | string |  | `You are an AI assistant specialized in answering questions about codebases
   based on provided context.
