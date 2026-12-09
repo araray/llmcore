@@ -148,6 +148,16 @@ def _admitted_source(event: LedgerEvent) -> dict | None:
     return None
 
 
+def _claim_source_ids(payload: dict) -> frozenset[str]:
+    draft = payload["draft"]
+    evidence = [item.get("anchor", item) for item in draft["evidence"]]
+    binding = (payload["entity"] or {}).get("anchors", ())
+    return frozenset(draft.get("examined_source_ids", ())) | frozenset(
+        anchor["snapshot_id"] for anchor in (*evidence, *binding)
+        if isinstance(anchor["snapshot_id"], str)
+    )
+
+
 def _report_projection(events: tuple[LedgerEvent, ...]) -> tuple[dict[ReportSection, list[dict]], dict]:
     """Group the verified ledger before loading any stored bodies or claims."""
     sections: dict[ReportSection, list[dict]] = {section: [] for section in REPORT_SECTIONS}
@@ -786,6 +796,28 @@ class ResearchClient:
             if current != await self._report_revision(events[-1].digest, snapshot_ids, datetime.now(UTC)):
                 raise JobStateError("Research report changed. Start the section again at offset zero")
             return ReportPage(job_id, state, current, section, start, len(rows), tuple(selected))
+
+    async def read_claim(self, job_id: str, claim_id: str) -> dict:
+        """Reopen one recorded finding and recheck its cited evidence offline."""
+        if not isinstance(claim_id, str) or not re.fullmatch(r"[0-9a-f]{64}", claim_id):
+            raise ValueError("Supply the recorded research claim id")
+        async with self._running_requests:
+            state, events = await asyncio.to_thread(self.ledger.snapshot, job_id)
+            payload = next(
+                (event.payload for event in events
+                 if event.kind == "claim.checked" and event.payload["claim_id"] == claim_id),
+                None,
+            )
+            if payload is None:
+                raise JobStateError("Research claim does not exist for this job")
+            admitted = self._admitted_sources(events)
+            referenced = admitted & _claim_source_ids(payload)
+            now = datetime.now(UTC)
+            revision = await self._report_revision(claim_id, referenced, now)
+            claim = await self._report_claim(payload, admitted, now)
+            if revision != await self._report_revision(claim_id, referenced, datetime.now(UTC)):
+                raise JobStateError("Research claim evidence changed while reading. Reopen the claim")
+        return {"job_id": job_id, "job_status": state, "claim": claim}
 
     async def _report_revision(self, ledger_digest: str, snapshot_ids: frozenset[str], now: datetime) -> str:
         sources = []

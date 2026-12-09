@@ -89,6 +89,9 @@ def _parser() -> argparse.ArgumentParser:
     claim = commands.add_parser("claim", help="Check a JSON claim draft against collected sources")
     claim.add_argument("job")
     claim.add_argument("draft", type=Path)
+    read_claim = commands.add_parser("read-claim", help="Recheck one recorded research claim")
+    read_claim.add_argument("job")
+    read_claim.add_argument("claim_id")
     return parser
 
 
@@ -153,6 +156,8 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
             ), 0
         if command == "read-published-report":
             return await client.read_published_report(job_id, args.report_sha256), 0
+        if command == "read-claim":
+            return await client.read_claim(job_id, args.claim_id), 0
         if command == "claim":
             try:
                 data = json.loads(args.draft.read_text(encoding="utf-8"))

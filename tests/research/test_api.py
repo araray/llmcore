@@ -456,12 +456,18 @@ async def test_contested_claim_survives_publication_and_downgrades_when_one_sour
             (ClaimEvidence(affirmative, "supports"), ClaimEvidence(opposition, "contradicts")),
             status="contested",
         )
-        _, check = await client.propose_claim(job, draft, entity)
+        claim_id, check = await client.propose_claim(job, draft, entity)
         assert check.status == "contested" and check.issues == ()
         page = await client.read_report_page(job, "claims", limit=1)
         [claim] = page.items
         assert [row["stance"] for row in claim["evidence"]] == ["supports", "contradicts"]
         assert [row["anchor"]["snapshot_id"] for row in claim["evidence"]] == [left[0], right[0]]
+        assert (await client.read_claim(job, claim_id)) == {
+            "job_id": job, "job_status": "completed", "claim": claim,
+        }
+        different_job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+        with pytest.raises(JobStateError, match="claim does not exist for this job"):
+            await client.read_claim(different_job, claim_id)
         digest = (await client.report(job))["report_sha256"]
         await client.validate_report(job, draft_sha256=digest)
         publication = await client.publish_report(job, approval=ReportApproval(digest, "fixture-operator"))
@@ -469,9 +475,12 @@ async def test_contested_claim_survives_publication_and_downgrades_when_one_sour
         markdown = render_report_markdown(publication)
         assert "> concurrency is four" in markdown and "> concurrency is five" in markdown
 
+        await client.propose_claim(job, ClaimDraft("fixture", "other", "Unverified finding", (), "unverified"), None)
+        assert (await client.read_claim(job, claim_id))["claim"] == claim
+
         site.other_body = BODY.replace(b"four", b"six")
         await client.revalidate_source(right[0])
-        [live] = (await client.report(job))["claims"]
+        live = (await client.read_claim(job, claim_id))["claim"]
         assert live["status"] == "unverified"
         assert any(issue["code"] == "stale_source" for issue in live["issues"])
         assert live["evidence"] == []
@@ -884,6 +893,19 @@ async def test_report_revision_tracks_claim_freshness_and_verification_policy(tm
     try:
         with pytest.raises(JobStateError, match="Research report changed"):
             await reader.read_report_page(job, "claims", start=1, limit=1, revision=first.revision)
+        if change == "expiry_during_page":
+            now = fetched + timedelta(seconds=15)
+            render_claim = reader._report_claim
+
+            async def expire_claim(*args):
+                nonlocal now
+                claim = await render_claim(*args)
+                now = fetched + timedelta(seconds=31)
+                return claim
+
+            monkeypatch.setattr(reader, "_report_claim", expire_claim)
+            with pytest.raises(JobStateError, match="claim evidence changed while reading"):
+                await reader.read_claim(job, first.items[0]["claim_id"])
         if change == "expiry":
             with pytest.raises(JobStateError, match="before publishing"):
                 await reader.publish_report(job, approval=ReportApproval(approved_digest, "operator"))
