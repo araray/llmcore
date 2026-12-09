@@ -75,6 +75,10 @@ existing program does.
 - `LLMCore.create(load_dotenv_file=False)` turns off the search for a `.env`
   file in the working directory and its parents;
   `llm.get_dotenv_file_path()` returns the file that was loaded, or `None`.
+  The switch also holds with confy 0.4.2, which on its own loads the file
+  again for every nested table of a configuration
+  (`llmcore/config/dotenv_guard.py`; not needed from confy 0.4.3). A
+  configuration that the host builds for itself still loads its file.
 - `llm.get_model_context_length_info(model, provider)` returns the context
   window together with its source: `model_card`, `provider` or `default`. A
   window that is only an assumption (4,096 tokens for an unknown model) is

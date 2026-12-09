@@ -116,3 +116,41 @@ async def test_settings_in_the_environment_still_apply_without_the_file(project,
         config_overrides=_overrides(project), load_dotenv_file=False
     ) as llm:
         assert int(llm.config.get("llmcore.provider_retry_max_attempts")) == 7
+
+
+# confy before 0.4.3 builds a new Config, which searches for a .env file, for
+# every nested table: at construction, and later when a section is read or a
+# value is set. The switch has to hold through all of them. CI installs such a
+# release, so these run against the real thing there.
+
+
+@pytest.mark.asyncio
+async def test_reading_a_section_later_does_not_load_the_file(project):
+    async with await LLMCore.create(
+        config_overrides=_overrides(project), load_dotenv_file=False
+    ) as llm:
+        llm.config.get("providers")
+        llm.config.get("no.such.section")
+        llm.config.as_dict()
+        assert MARKER not in os.environ
+
+
+@pytest.mark.asyncio
+async def test_changing_a_setting_at_run_time_does_not_load_the_file(project):
+    async with await LLMCore.create(
+        config_overrides=_overrides(project), load_dotenv_file=False
+    ) as llm:
+        llm.set_runtime_config("llmcore.log_level", "DEBUG")
+        assert llm.config.get("llmcore.log_level") == "DEBUG"
+        assert MARKER not in os.environ
+
+
+@pytest.mark.asyncio
+async def test_a_configuration_of_the_host_still_loads_its_file(project):
+    """Turning the file off for llmcore must not turn it off for the process."""
+    from confy.loader import Config
+
+    async with await LLMCore.create(config_overrides=_overrides(project), load_dotenv_file=False):
+        assert MARKER not in os.environ
+        Config(defaults={"app": {"name": "host"}})
+        assert os.environ[MARKER] == "from-the-file"

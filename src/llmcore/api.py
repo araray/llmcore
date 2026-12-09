@@ -675,6 +675,12 @@ class LLMCore:
             if self._dotenv_file_path:
                 # The path only. What the file holds is never logged.
                 logger.info("Loading environment variables from %s", self._dotenv_file_path)
+            if not self._load_dotenv_file:
+                # confy before 0.4.3 loads the file again for every nested
+                # table, whatever is passed below. See config/dotenv_guard.py.
+                from .config.dotenv_guard import keep_dotenv_out_of_nested_tables
+
+                keep_dotenv_out_of_nested_tables()
             self.config = ActualConfyConfig(
                 defaults=default_config_dict,
                 file_paths=effective_file_paths if effective_file_paths else None,
@@ -6038,6 +6044,8 @@ class LLMCore:
                 file_path=None,  # Don't reload from file
                 prefix=None,  # Don't re-apply env vars
                 overrides_dict=None,
+                # A rebuild must not load a .env file the caller turned off.
+                load_dotenv_file=self._load_dotenv_file,
             )
 
             # Mark config as dirty (modified since last file sync)
