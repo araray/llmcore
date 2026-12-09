@@ -4362,34 +4362,39 @@ affinity = "session"
         audit_log_path = "~/.llmcore/logs/hitl_audit.jsonl"
 
         # ==============================================================================
-        # [agents.routing] - Model Routing (G3 Phase 5)
+        # [agents.routing] - NOT APPLIED
         # ==============================================================================
-        # Configures intelligent model routing based on task requirements.
-        # Routes goals to optimal models based on complexity, cost, and capability.
+        # Nothing reads this table. No agent loop chooses its model from it, and
+        # llmcore.agents.routing.ModelRouter, the class it was written for, is
+        # not called by any loop and does not read it either.
         #
-        # Reference: LLMCORE_AGENTIC_SYSTEM_MASTER_PLAN_G3.md Section 8
+        # The model for chat() and for an agent's model calls is chosen by the
+        # top-level [routing] section: pools, lanes and failover. Configure
+        # routing there. The keys below are kept so that existing files still
+        # load. The tier lists are empty because a list of model names that
+        # nothing uses only goes stale.
 
         [agents.routing]
 
-        # Enable model routing
+        # Not applied.
         # Default Value: true
         # Environment Variable: LLMCORE_AGENTS__ROUTING__ENABLED
         enabled = true
 
-        # Routing optimization strategy
+        # Not applied.
         # Possible Values: "cost_optimized", "quality_optimized", "latency_optimized"
         # Default Value: "cost_optimized"
         strategy = "cost_optimized"
 
-        # Enable fallback to alternative models on failure
+        # Not applied.
         # Default Value: true
         fallback_enabled = true
 
-        # Model tiers for routing (fastest/cheapest to most capable)
+        # Not applied.
         [agents.routing.tiers]
-        fast = ["gpt-4o-mini", "claude-3-haiku-20240307", "gemma3:1b"]
-        balanced = ["gpt-4o", "claude-3-5-sonnet-20241022", "llama3.3:70b"]
-        capable = ["gpt-4-turbo", "claude-3-opus-20240229", "o1-preview"]
+        fast = []
+        balanced = []
+        capable = []
 
 # Host-native research. Select a named SearXNG instance explicitly to enable
 # discovery, or a Serper instance with max_retries=1, max_response_bytes and trust_env=false

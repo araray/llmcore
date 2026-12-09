@@ -1918,20 +1918,20 @@ Policy when approval times out
 
 ## 🔀 Agents: Model Routing
 
-Intelligent routing based on task complexity, cost, and capability.
+This table is not applied. No agent loop chooses its model from it, and `llmcore.agents.routing.ModelRouter`, the class it was written for, is not called by any loop and does not read it. The model for `chat()` and for an agent's model calls is chosen by the top-level [`[routing]`](#routing) section: pools, lanes and failover. The keys remain so that a configuration file that has them still loads.
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `agents.routing.enabled` | boolean |  | `True` | Enable model routing |
-| `agents.routing.strategy` | enum |  | `cost_optimized` | Routing optimization strategy *(when `agents.routing.enabled == true`)* |
-| `agents.routing.fallback_enabled` | boolean |  | `True` | Enable fallback to alternative models on failure *(when `agents.routing.enabled == true`)* |
-| `agents.routing.tiers.fast` | list |  | `['gpt-4o-mini', 'claude-3-haiku-20240307', 'gemma3:1b']` |  *(when `agents.routing.enabled == true`)* |
-| `agents.routing.tiers.balanced` | list |  | `['gpt-4o', 'claude-3-5-sonnet-20241022', 'llama3.3:70b']` |  *(when `agents.routing.enabled == true`)* |
-| `agents.routing.tiers.capable` | list |  | `['gpt-4-turbo', 'claude-3-opus-20240229', 'o1-preview']` |  *(when `agents.routing.enabled == true`)* |
+| `agents.routing.enabled` | boolean |  | `True` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.strategy` | enum |  | `cost_optimized` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.fallback_enabled` | boolean |  | `True` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.tiers.fast` | list |  | `[]` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.tiers.balanced` | list |  | `[]` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.tiers.capable` | list |  | `[]` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
 
 ### `agents.routing.strategy`
 
-Routing optimization strategy
+Not applied. The accepted values are listed so that a file that sets the key still validates.
 
 **Options:**
 

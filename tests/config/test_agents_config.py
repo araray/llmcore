@@ -142,15 +142,15 @@ class TestAgentsConfigDefaults:
         assert config.audit_logging_enabled is True
 
     def test_routing_config_defaults(self):
-        """Routing config should have sensible defaults."""
+        """The table is not applied; its tier lists name no model."""
         config = RoutingConfig()
 
         assert config.enabled is True
         assert config.strategy == RoutingStrategy.COST_OPTIMIZED
         assert config.fallback_enabled is True
-        assert "gpt-4o-mini" in config.tiers.fast
-        assert "gpt-4o" in config.tiers.balanced
-        assert "gpt-4-turbo" in config.tiers.capable
+        assert config.tiers.fast == []
+        assert config.tiers.balanced == []
+        assert config.tiers.capable == []
 
     def test_nested_configs_in_root(self):
         """Root config should contain all nested configs."""
