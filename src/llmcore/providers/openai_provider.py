@@ -86,6 +86,7 @@ from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
+from ..tokens import cached_model_encoding
 from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
@@ -788,28 +789,9 @@ class OpenAIProvider(BaseProvider):
             raise ProviderError(self.get_name(), f"Connection error: {e}") from e
 
     def _load_tokenizer(self, model_name: str):
-        if not tiktoken:
-            self._encoding = None
-            return
         # Gateways prefix the vendor ("openai/gpt-5.4-mini"); tiktoken knows
         # the bare name.
-        model_name = model_name.rsplit("/", 1)[-1]
-        try:
-            self._encoding = tiktoken.encoding_for_model(model_name)
-        except KeyError:
-            fallback = (
-                "o200k_base"
-                if any(s in model_name for s in ("4o", "gpt-5", "gpt-6", "gpt-7", "gpt-4.1", "o1", "o3", "o4"))
-                else "cl100k_base"
-            )
-            logger.warning(f"No tiktoken encoding for '{model_name}'. Using '{fallback}'.")
-            try:
-                self._encoding = tiktoken.get_encoding(fallback)
-            except Exception:
-                self._encoding = tiktoken.get_encoding("cl100k_base")
-        except Exception as e:
-            logger.error(f"Failed to load tiktoken: {e}", exc_info=True)
-            self._encoding = None
+        self._encoding = cached_model_encoding(model_name.rsplit("/", 1)[-1])
 
     def get_name(self) -> str:
         return self._provider_instance_name or "openai"

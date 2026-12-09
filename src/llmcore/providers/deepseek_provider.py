@@ -84,6 +84,7 @@ from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
+from .._tiktoken_cache import cached_encoding
 from ..tokens import EstimateCounter as _EstimateCounter
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
@@ -284,12 +285,7 @@ class DeepSeekProvider(BaseProvider):
             raise ConfigError(f"DeepSeek client initialization failed: {e}")
 
         # --- Tokenizer ---
-        self._encoding = None
-        if tiktoken_available:
-            try:
-                self._encoding = tiktoken.get_encoding("cl100k_base")
-            except Exception as e:
-                logger.warning("Failed to load tiktoken for DeepSeek: %s", e)
+        self._encoding = cached_encoding("cl100k_base") if tiktoken_available else None
 
     # =========================================================================
     # BaseProvider interface

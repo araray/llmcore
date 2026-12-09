@@ -1471,6 +1471,21 @@ Hours before cached embeddings expire (0 = never expire). Ensure cache freshness
 
 Prompt assembly, truncation strategy, RAG retrieval, and templates.
 
+### Local tokenizer cache
+
+Automatic token counting uses an already loaded tiktoken encoding or reads a
+verified built-in vocabulary from disk. A missing or corrupt cache entry
+falls back to the available estimator. Token counting during startup and
+prompt preparation leaves vocabulary downloads to an explicit warmup.
+
+Set `TIKTOKEN_CACHE_DIR` to choose a persistent cache directory.
+`DATA_GYM_CACHE_DIR` is the fallback when that variable is unset. With
+neither set, llmcore uses tiktoken's default cache directory under the
+system temporary directory. An empty value disables reading from disk.
+For explicit warmup, run `python -c 'import tiktoken; tiktoken.get_encoding("cl100k_base")'`
+with the same cache directory. Models associated with `o200k_base` can warm
+that vocabulary in the same way.
+
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
 | `context_management.inclusion_priority` | string |  | `system_history,explicitly_staged,user_items_active,history_chat,final_user_query` | A comma-separated list defining the order in which context components are added  |
