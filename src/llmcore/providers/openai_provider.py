@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover
     httpx_available = False
     httpx = None  # type: ignore
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar
 
 try:
@@ -1687,14 +1687,17 @@ class OpenAIProvider(BaseProvider):
 
                 async def stream_wrapper():
                     try:
-                        async for chunk in resp:  # type: ignore
-                            if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
-                                logger.debug(
-                                    "RAW STREAM CHUNK (%s): %s",
-                                    self.get_name(),
-                                    chunk.model_dump_json(),
-                                )
-                            yield chunk.model_dump(exclude_none=True)
+                        # The SDK closes on exhaustion, but a caller can stop
+                        # before an additional read advances the SDK iterator.
+                        async with resp if isinstance(resp, openai.AsyncStream) else nullcontext():
+                            async for chunk in resp:  # type: ignore
+                                if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
+                                    logger.debug(
+                                        "RAW STREAM CHUNK (%s): %s",
+                                        self.get_name(),
+                                        chunk.model_dump_json(),
+                                    )
+                                yield chunk.model_dump(exclude_none=True)
                     except OpenAIError as e:
                         # The SDK raises from inside iteration; without this a
                         # raw openai exception reached the caller mid-stream.
