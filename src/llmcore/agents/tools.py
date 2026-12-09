@@ -10,24 +10,35 @@ UPDATED: Now supports dynamic registration of sandbox tools for isolated
 code execution. Sandbox tools run inside Docker/VM containers.
 
 Security Model:
-    - Only functions in _IMPLEMENTATION_REGISTRY can be executed
+    - Only registered functions can be executed: the built-in ones in
+      _IMPLEMENTATION_REGISTRY, shared by the process, and the ones a host
+      gave to one ToolManager with register_runtime_tool, which only that
+      manager can run
     - Tool definitions are loaded from database per-tenant
     - Implementation keys map tool names to actual functions
     - Sandbox tools execute in isolated environments (when sandbox is active)
+
+Failures:
+    - A tool that cannot do its work raises ToolExecutionError or returns a
+      ToolFailure. execute_tool reports either, and any other exception, as a
+      ToolResult with is_error=True and an error_type.
 """
 
+import ast
 import asyncio
+import inspect
 import logging
 import math
+import operator
 from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..exceptions import LLMCoreError
+from ..exceptions import LLMCoreError, ToolExecutionError
 from ..memory.manager import MemoryManager
-from ..models import Tool, ToolCall, ToolResult
+from ..models import Tool, ToolCall, ToolFailure, ToolResult
 from ..storage.manager import StorageManager
 
 logger = logging.getLogger(__name__)
@@ -52,6 +63,9 @@ async def semantic_search(
 
     Returns:
         Formatted search results as a string
+
+    Raises:
+        ToolExecutionError: If the search could not be run.
     """
     logger.debug(f"Semantic search: {query}")
 
@@ -73,7 +87,7 @@ async def semantic_search(
 
     except Exception as e:
         logger.error(f"Semantic search failed: {e}")
-        return f"Search error: {e!s}"
+        raise ToolExecutionError(f"Search error: {e!s}", tool_name="semantic_search") from e
 
 
 async def episodic_search(
@@ -90,6 +104,9 @@ async def episodic_search(
 
     Returns:
         Formatted episodic memories as a string
+
+    Raises:
+        ToolExecutionError: If the search could not be run.
     """
     logger.debug(f"Episodic search: {query}")
 
@@ -111,47 +128,146 @@ async def episodic_search(
 
     except Exception as e:
         logger.error(f"Episodic search failed: {e}")
-        return f"Search error: {e!s}"
+        raise ToolExecutionError(f"Search error: {e!s}", tool_name="episodic_search") from e
+
+
+# The calculator reads the expression as a syntax tree and computes only the
+# node types listed here. Nothing is handed to eval(), so an expression cannot
+# reach an attribute, a subscript, a comprehension or a name outside the tables.
+_CALC_FUNCTIONS: dict[str, Callable[..., Any]] = {
+    "abs": abs,
+    "round": round,
+    "min": min,
+    "max": max,
+    "sum": sum,
+    "sqrt": math.sqrt,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "log": math.log,
+    "log10": math.log10,
+    "exp": math.exp,
+}
+_CALC_CONSTANTS: dict[str, float] = {"pi": math.pi, "e": math.e}
+_CALC_BINARY: dict[type, Callable[[Any, Any], Any]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+}
+_CALC_UNARY: dict[type, Callable[[Any], Any]] = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_CALC_COMPARE: dict[type, Callable[[Any, Any], bool]] = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+}
+_CALC_MAX_CHARS = 1000
+# Integers are exact in Python, so 9**9**9 would be computed in full. A power
+# whose result would need more bits than this is refused before it is computed.
+_CALC_MAX_POWER_BITS = 10_000
+
+
+class _CalculatorInputError(ValueError):
+    """The expression uses something the calculator does not compute."""
+
+
+def _calc_power(base: Any, exponent: Any) -> Any:
+    if isinstance(base, int) and isinstance(exponent, int) and exponent > 0 and abs(base) > 1:
+        if base.bit_length() * exponent > _CALC_MAX_POWER_BITS:
+            raise _CalculatorInputError("the result of the power is too large")
+    return base**exponent
+
+
+def _calc_node(node: ast.AST) -> Any:
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        raise _CalculatorInputError(f"unsupported value {node.value!r}")
+    if isinstance(node, ast.Name):
+        if node.id in _CALC_CONSTANTS:
+            return _CALC_CONSTANTS[node.id]
+        raise _CalculatorInputError(f"unknown name '{node.id}'")
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _CALC_UNARY:
+        return _CALC_UNARY[type(node.op)](_calc_node(node.operand))
+    if isinstance(node, ast.BinOp):
+        left, right = _calc_node(node.left), _calc_node(node.right)
+        if isinstance(node.op, ast.Pow):
+            return _calc_power(left, right)
+        if type(node.op) in _CALC_BINARY:
+            return _CALC_BINARY[type(node.op)](left, right)
+        raise _CalculatorInputError(f"unsupported operator {type(node.op).__name__}")
+    if isinstance(node, ast.Compare):
+        left = _calc_node(node.left)
+        for op, comparator in zip(node.ops, node.comparators, strict=True):
+            if type(op) not in _CALC_COMPARE:
+                raise _CalculatorInputError(f"unsupported comparison {type(op).__name__}")
+            right = _calc_node(comparator)
+            if not _CALC_COMPARE[type(op)](left, right):
+                return False
+            left = right
+        return True
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return [_calc_node(item) for item in node.elts]
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise _CalculatorInputError("only calls such as sqrt(2) are supported")
+        arguments = [_calc_node(argument) for argument in node.args]
+        if node.func.id == "pow":
+            if len(arguments) != 2:
+                raise _CalculatorInputError("pow takes two arguments")
+            return _calc_power(*arguments)
+        if node.func.id in _CALC_FUNCTIONS:
+            return _CALC_FUNCTIONS[node.func.id](*arguments)
+        raise _CalculatorInputError(f"unknown function '{node.func.id}'")
+    raise _CalculatorInputError(f"unsupported expression ({type(node).__name__})")
 
 
 def calculator(expression: str) -> str:
     """
-    Perform mathematical calculations safely.
+    Evaluate an arithmetic expression.
+
+    Supported: numbers, ``+ - * / // % **``, parentheses, comparisons, the
+    constants ``pi`` and ``e``, and the functions ``abs round min max sum pow
+    sqrt sin cos tan log log10 exp``. ``min``, ``max`` and ``sum`` also take a
+    bracketed list. Anything else is refused: the expression is parsed and
+    walked, never executed as Python.
 
     Args:
         expression: Mathematical expression to evaluate
 
     Returns:
         Result of the calculation as a string
+
+    Raises:
+        ToolExecutionError: If the expression is not supported
+            (``kind="invalid_arguments"``) or the arithmetic fails, for
+            example a division by zero (``kind="execution_failed"``).
     """
     logger.debug(f"Calculator: {expression}")
 
-    # Safe math functions
-    safe_dict = {
-        "abs": abs,
-        "round": round,
-        "min": min,
-        "max": max,
-        "sum": sum,
-        "pow": pow,
-        "sqrt": math.sqrt,
-        "sin": math.sin,
-        "cos": math.cos,
-        "tan": math.tan,
-        "log": math.log,
-        "log10": math.log10,
-        "exp": math.exp,
-        "pi": math.pi,
-        "e": math.e,
-    }
+    def failure(reason: object, kind: str) -> ToolExecutionError:
+        return ToolExecutionError(f"Calculation error: {reason}", tool_name="calculator", kind=kind)
+
+    if not isinstance(expression, str):
+        raise failure("the expression must be text", "invalid_arguments")
+    if len(expression) > _CALC_MAX_CHARS:
+        raise failure(
+            f"the expression is longer than {_CALC_MAX_CHARS} characters", "invalid_arguments"
+        )
 
     try:
-        # Remove any potentially dangerous characters
-        clean_expr = expression.replace("__", "").replace("import", "")
-        result = eval(clean_expr, {"__builtins__": {}}, safe_dict)
-        return str(result)
-    except Exception as e:
-        return f"Calculation error: {e!s}"
+        tree = ast.parse(expression.strip(), mode="eval")
+        return str(_calc_node(tree.body))
+    except (SyntaxError, _CalculatorInputError, RecursionError, MemoryError) as e:
+        reason = "the expression is nested too deeply" if isinstance(e, RecursionError) else e
+        raise failure(reason, "invalid_arguments") from e
+    except (ArithmeticError, TypeError, ValueError) as e:
+        raise failure(e, "execution_failed") from e
 
 
 def finish(answer: str) -> str:
@@ -308,6 +424,9 @@ class ToolManager:
         self._tool_definitions: list[Tool] = []
         self._implementation_map: dict[str, str] = {}  # tool_name -> implementation_key
         self._tool_metadata: dict[str, dict[str, Any]] = {}
+        # Callables a host registered with this manager. They stay here: a
+        # second manager in the same process must not run, or replace, them.
+        self._runtime_implementations: dict[str, Callable] = {}
 
         logger.info("ToolManager initialized for dynamic tool loading")
 
@@ -320,12 +439,17 @@ class ToolManager:
         replace: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        """Register an in-memory tool implementation for the current process.
+        """Register an in-memory tool implementation with this manager.
 
         Runtime tools are useful for host applications that already own a
         callable tool registry, such as Wairu plugins. They do not require
         database-backed toolkit rows, but they still use ToolManager's normal
-        execution path and the secure implementation registry.
+        execution path.
+
+        The callable belongs to this manager only. It is not added to the
+        registry the process shares, so two managers can use the same key for
+        different callables, and neither can run the other's. When the key is
+        also a built-in one, this manager runs the callable given here.
 
         Args:
             tool: Provider-agnostic tool schema exposed to the agent.
@@ -338,12 +462,12 @@ class ToolManager:
         Raises:
             ValueError: If a duplicate key or tool exists and replace is False.
         """
-        if not replace and implementation_key in _IMPLEMENTATION_REGISTRY:
+        if not replace and self._resolve_implementation(implementation_key) is not None:
             raise ValueError(f"Implementation key '{implementation_key}' already registered")
         if not replace and tool.name in self._implementation_map:
             raise ValueError(f"Tool '{tool.name}' already registered")
 
-        _IMPLEMENTATION_REGISTRY[implementation_key] = implementation
+        self._runtime_implementations[implementation_key] = implementation
 
         for index, existing in enumerate(self._tool_definitions):
             if existing.name == tool.name:
@@ -358,6 +482,13 @@ class ToolManager:
         else:
             self._tool_metadata.pop(tool.name, None)
         logger.debug("Registered runtime tool: %s -> %s", tool.name, implementation_key)
+
+    def _resolve_implementation(self, implementation_key: str) -> Callable | None:
+        """Return the callable for a key: this manager's own first, then the built-in ones."""
+        implementation = self._runtime_implementations.get(implementation_key)
+        if implementation is not None:
+            return implementation
+        return _IMPLEMENTATION_REGISTRY.get(implementation_key)
 
     async def load_tools_for_run(
         self, db_session: AsyncSession, enabled_toolkits: list[str] | None = None
@@ -415,7 +546,7 @@ class ToolManager:
                 implementation_key = row.implementation_key
 
                 # Security check: ensure implementation key exists in secure registry
-                if implementation_key not in _IMPLEMENTATION_REGISTRY:
+                if self._resolve_implementation(implementation_key) is None:
                     logger.error(
                         f"Invalid implementation key '{implementation_key}' for tool '{tool_name}'"
                     )
@@ -610,17 +741,34 @@ class ToolManager:
         """
         Execute a tool call and return the result.
 
+        This method does not raise for a failed tool. A failure comes back as a
+        ``ToolResult`` with ``is_error=True``, ``content`` starting with
+        ``ERROR:`` and ``error_type`` set to one of:
+
+        - ``"unknown_tool"``: the tool is not loaded for this run, or its
+          implementation is not registered.
+        - ``"invalid_arguments"``: the arguments do not fit the tool.
+        - ``"execution_failed"``: the tool raised.
+        - ``"tool_reported"``: the tool returned a ``ToolFailure``.
+
+        A tool that raises ``ToolExecutionError`` chooses the type itself.
+
         Args:
             tool_call: The ToolCall object containing the tool name and arguments.
             session_id: Optional session ID for tools that need session context.
 
         Returns:
             ToolResult containing the execution result.
-
-        Raises:
-            LLMCoreError: If the tool is not found or execution fails.
         """
         tool_name = tool_call.name
+
+        def failed(message: str, error_type: str) -> ToolResult:
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                content=f"ERROR: {message}",
+                is_error=True,
+                error_type=error_type,
+            )
 
         if tool_name not in self._implementation_map:
             available_tools = list(self._implementation_map.keys())
@@ -628,18 +776,21 @@ class ToolManager:
                 f"Tool '{tool_name}' not loaded for this run. Available tools: {available_tools}"
             )
             logger.error(error_msg)
-            return ToolResult(tool_call_id=tool_call.id, content=f"ERROR: {error_msg}")
+            return failed(error_msg, "unknown_tool")
+
+        implementation_key = self._implementation_map[tool_name]
+        tool_func = self._resolve_implementation(implementation_key)
+        if tool_func is None:
+            error_msg = (
+                f"Tool '{tool_name}' has no registered implementation (key: {implementation_key})"
+            )
+            logger.error(error_msg)
+            return failed(error_msg, "unknown_tool")
 
         try:
-            # Get the implementation key and function
-            implementation_key = self._implementation_map[tool_name]
-            tool_func = _IMPLEMENTATION_REGISTRY[implementation_key]
-
             arguments = tool_call.arguments.copy()
 
             # Inject dependencies based on tool function signature
-            import inspect
-
             sig = inspect.signature(tool_func)
 
             # Inject memory_manager if the tool needs it
@@ -654,6 +805,16 @@ class ToolManager:
             if "session_id" in sig.parameters and session_id:
                 arguments["session_id"] = session_id
 
+            # Arguments that do not fit the signature are the caller's mistake.
+            # Checking before the call keeps them apart from a TypeError that
+            # the tool raises while it runs.
+            try:
+                sig.bind(**arguments)
+            except TypeError as e:
+                error_msg = f"Invalid arguments for tool '{tool_name}': {e!s}"
+                logger.error(error_msg)
+                return failed(error_msg, "invalid_arguments")
+
             logger.debug(
                 f"Executing tool '{tool_name}' (key: {implementation_key}) with arguments: {list(arguments.keys())}"
             )
@@ -664,18 +825,22 @@ class ToolManager:
             else:
                 result = tool_func(**arguments)
 
+            if isinstance(result, ToolFailure):
+                logger.warning(f"Tool '{tool_name}' reported a failure: {result}")
+                reported = str(result)
+                return failed(reported.removeprefix("ERROR:").lstrip(), result.kind)
+
             logger.debug(f"Tool '{tool_name}' executed successfully")
 
             return ToolResult(tool_call_id=tool_call.id, content=str(result))
 
-        except TypeError as e:
-            error_msg = f"Invalid arguments for tool '{tool_name}': {e!s}"
-            logger.error(error_msg, exc_info=True)
-            return ToolResult(tool_call_id=tool_call.id, content=f"ERROR: {error_msg}")
+        except ToolExecutionError as e:
+            logger.error(f"Tool '{tool_name}' failed: {e!s}")
+            return failed(str(e), e.kind)
         except Exception as e:
             error_msg = f"Error executing tool '{tool_name}': {e!s}"
             logger.error(error_msg, exc_info=True)
-            return ToolResult(tool_call_id=tool_call.id, content=f"ERROR: {error_msg}")
+            return failed(error_msg, "execution_failed")
 
     def get_tool_names(self) -> list[str]:
         """Get a list of all loaded tool names for the current run."""

@@ -269,6 +269,54 @@ class SearchProviderError(LLMCoreError):
 
 
 # =============================================================================
+# AGENT EXCEPTIONS
+# =============================================================================
+
+
+class ToolExecutionError(LLMCoreError):
+    """Raised by an agent tool that could not do what it was asked.
+
+    ``ToolManager.execute_tool`` catches it and returns a ``ToolResult`` with
+    ``is_error=True`` and ``error_type`` set to :attr:`kind`, so the agent loop
+    sees a failure and not text that only reads like one.
+
+    Attributes:
+        tool_name: Name of the tool that failed, when known.
+        kind: ``"invalid_arguments"`` when the input could not be used,
+            ``"execution_failed"`` when the work itself failed.
+    """
+
+    def __init__(
+        self,
+        message: str = "Tool execution failed.",
+        *,
+        tool_name: str | None = None,
+        kind: str = "execution_failed",
+    ):
+        self.tool_name = tool_name
+        self.kind = kind
+        super().__init__(message)
+
+
+class AgentModeNotAvailableError(LLMCoreError, NotImplementedError):
+    """Raised when an agent mode that this release does not implement is requested.
+
+    It is also a ``NotImplementedError``, which is what earlier releases raised
+    from ``EnhancedAgentManager.run``.
+
+    Attributes:
+        mode: The requested mode's value, for example ``"multi"``.
+        available: The modes that can be run.
+    """
+
+    def __init__(self, mode: str, available: list[str] | None = None):
+        self.mode = mode
+        self.available = list(available or [])
+        choices = f" Use one of: {', '.join(self.available)}." if self.available else ""
+        super().__init__(f"Agent mode '{mode}' is not implemented in this release.{choices}")
+
+
+# =============================================================================
 # MEDIA SUBSYSTEM EXCEPTIONS
 # =============================================================================
 

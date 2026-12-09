@@ -14,7 +14,7 @@ to eliminate deprecation warnings.
 import uuid
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Self
 
 from pydantic import (
     BaseModel,
@@ -867,6 +867,29 @@ class ToolCall(BaseModel):
     )
 
 
+class ToolFailure(str):
+    """Text a tool returns to say that it failed.
+
+    A tool that returns a plain string has succeeded, whatever the string says:
+    the output of a command may itself begin with ``ERROR:``. A tool that could
+    not do its work returns a ``ToolFailure`` (or raises
+    :class:`~llmcore.exceptions.ToolExecutionError`), and
+    ``ToolManager.execute_tool`` turns either into a ``ToolResult`` with
+    ``is_error=True``. It is still a ``str``, so code that reads the text keeps
+    working.
+
+    Attributes:
+        kind: The failure kind copied to ``ToolResult.error_type``.
+    """
+
+    kind: str
+
+    def __new__(cls, text: str = "", kind: str = "tool_reported") -> Self:
+        instance = super().__new__(cls, text)
+        instance.kind = kind
+        return instance
+
+
 class ToolResult(BaseModel):
     """
     Represents the output from the execution of a tool, to be sent back to the LLM.
@@ -875,12 +898,21 @@ class ToolResult(BaseModel):
         tool_call_id: The ID of the ToolCall this result corresponds to.
         content: The string representation of the tool's output.
         is_error: Whether the tool execution resulted in an error.
+        error_type: The kind of failure when ``is_error`` is true (see the field).
     """
 
     tool_call_id: str = Field(description="The ID of the ToolCall this result corresponds to.")
     content: str = Field(description="The string representation of the tool's output.")
     is_error: bool = Field(
         default=False, description="Whether the tool execution resulted in an error."
+    )
+    error_type: str | None = Field(
+        default=None,
+        description=(
+            "Why the tool failed, when is_error is true: 'unknown_tool', "
+            "'invalid_arguments', 'execution_failed' or 'tool_reported'. "
+            "None for a success and for results built by a host that does not say."
+        ),
     )
 
 

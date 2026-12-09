@@ -185,6 +185,7 @@ from .embedding import (
 # EXCEPTIONS
 # =============================================================================
 from .exceptions import (
+    AgentModeNotAvailableError,
     ConfigError,
     ContextError,
     ContextLengthError,
@@ -195,6 +196,7 @@ from .exceptions import (
     SessionNotFoundError,
     SessionStorageError,
     StorageError,
+    ToolExecutionError,
     VectorStorageError,
 )
 
@@ -280,6 +282,7 @@ from .models import (
     SessionTokenStats,
     Tool,
     ToolCall,
+    ToolFailure,
     ToolResult,
 )
 
@@ -416,6 +419,7 @@ __all__ = [  # noqa: RUF022 - grouped by domain.
     "PullResult",
     "Tool",
     "ToolCall",
+    "ToolFailure",
     "ToolResult",
     "ContextPreparationDetails",
     "ChatUsage",
@@ -426,6 +430,8 @@ __all__ = [  # noqa: RUF022 - grouped by domain.
     "ConfigError",
     "ProviderError",
     "SearchProviderError",
+    "ToolExecutionError",
+    "AgentModeNotAvailableError",
     "StorageError",
     "SessionStorageError",
     "VectorStorageError",

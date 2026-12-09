@@ -1114,6 +1114,7 @@ Fields as declared in the source. A default of *(required)* means the field must
 | `tool_call_id` | `str` | *(required)* | The ID of the ToolCall this result corresponds to. |
 | `content` | `str` | *(required)* | The string representation of the tool's output. |
 | `is_error` | `bool` | `False` | Whether the tool execution resulted in an error. |
+| `error_type` | `str \| None` | `None` | Why the tool failed, when is_error is true: 'unknown_tool', 'invalid_arguments', 'execution_failed' or 'tool_reported'. None for a success and for results built by a host that does not say. |
 
 ### `ChatSession`
 
@@ -1289,6 +1290,8 @@ All in `src/llmcore/exceptions.py`; every one derives from `LLMCoreError`. Catch
   - `ConfigError`: Raised for errors related to configuration loading or validation.
   - `ProviderError`: Raised for errors originating from an LLM provider.
   - `SearchProviderError`: Raised for errors originating from a web/data **search** provider.
+  - `ToolExecutionError`: Raised by an agent tool that could not do what it was asked.
+  - `AgentModeNotAvailableError`: Raised when an agent mode that this release does not implement is requested.
   - `MediaError`: Base class for errors raised by the media subsystem.
     - `MediaCapabilityError`: Raised when no configured provider can satisfy a media capability.
     - `MediaJobError`: Raised when a long-running media job fails or is unrecoverable.
@@ -1338,6 +1341,13 @@ SearchProviderError(
     message: str = "Search provider error.",
     status_code: int | None = None,
 )
+ToolExecutionError(
+    message: str = "Tool execution failed.",
+    *,
+    tool_name: str | None = None,
+    kind: str = "execution_failed",
+)
+AgentModeNotAvailableError(mode: str, available: list[str] | None = None)
 MediaError(
     message: str = "Media error.",
     *,
@@ -1480,16 +1490,16 @@ SandboxCleanupError(
 
 ## Everything `from llmcore import ...` offers
 
-203 names, grouped by the subpackage they come from. A name not listed here is imported from its subpackage, for example `from llmcore.media import MediaRef`.
+206 names, grouped by the subpackage they come from. A name not listed here is imported from its subpackage, for example `from llmcore.media import MediaRef`.
 
 | Area | Defined in | Names |
 |---|---|---|
 | Agents | `llmcore.agents` | `AgentCircuitBreaker`, `AgentManager`, `AgentMode`, `AgentPersona`, `AgentResult`, `audit_dangerous_patterns`, `CapabilityChecker`, `clear_active_sandbox`, `CognitiveCycle`, `CognitiveMemoryIntegrator`, `CognitivePhase`, `create_registry_config`, `DockerSandboxProvider`, `EnhancedAgentManager`, `EnhancedAgentState`, `EphemeralResourceManager`, `ExecutionResult`, `FileInfo`, `get_active_sandbox`, `get_sandbox_tool_definitions`, `HITLConfig`, `HITLManager`, `load_sandbox_config`, `OutputTracker`, `PersonaManager`, `PromptComposer`, `PromptRegistry`, `PromptTemplate`, `RAGContextFilter`, `register_sandbox_tools`, `RiskAssessor`, `RiskLevel`, `SANDBOX_TOOL_IMPLEMENTATIONS`, `SANDBOX_TOOL_SCHEMAS`, `SandboxAccessDenied`, `SandboxAccessLevel`, `SandboxAgentMixin`, `SandboxCleanupError`, `SandboxConfig`, `SandboxConnectionError`, `SandboxContext`, `SandboxError`, `SandboxExecutionError`, `SandboxInitializationError`, `SandboxIntegration`, `SandboxMode`, `SandboxProvider`, `SandboxRegistry`, `SandboxRegistryConfig`, `SandboxResourceError`, `SandboxStatus`, `SandboxTimeoutError`, `set_active_sandbox`, `SingleAgentMode`, `ToolManager`, `VMSandboxProvider` |
 | Autonomous operation | `llmcore.autonomous` | `AutonomousScheduler`, `AutonomousState`, `ConstraintViolation`, `Escalation`, `EscalationLevel`, `EscalationManager`, `EscalationReason`, `Goal`, `GoalManager`, `GoalPriority`, `GoalStatus`, `GoalStore`, `heartbeat_task`, `HeartbeatManager`, `HeartbeatTask`, `ResourceConstraints`, `ResourceMonitor`, `ResourceStatus`, `Skill`, `SkillLoader`, `SkillMetadata`, `StateManager`, `SuccessCriterion`, `TaskPriority` |
 | Context | `llmcore.context` | `ContentPrioritizer`, `ContextChunk`, `ContextCompressor`, `ContextSource`, `ContextSynthesizer`, `EstimateCounter`, `SynthesizedContext`, `TiktokenCounter`, `TokenCounter` |
-| Data models | `llmcore.models` | `AgentState`, `AgentTask`, `ChatSession`, `ContextDocument`, `ContextItem`, `ContextItemType`, `ContextPreparationDetails`, `ContextPreset`, `ContextPresetItem`, `CostEstimate`, `Episode`, `EpisodeType`, `Message`, `ModelDetails`, `ModelValidationResult`, `PullProgress`, `PullResult`, `Role`, `SessionTokenStats`, `Tool`, `ToolCall`, `ToolResult` |
+| Data models | `llmcore.models` | `AgentState`, `AgentTask`, `ChatSession`, `ContextDocument`, `ContextItem`, `ContextItemType`, `ContextPreparationDetails`, `ContextPreset`, `ContextPresetItem`, `CostEstimate`, `Episode`, `EpisodeType`, `Message`, `ModelDetails`, `ModelValidationResult`, `PullProgress`, `PullResult`, `Role`, `SessionTokenStats`, `Tool`, `ToolCall`, `ToolFailure`, `ToolResult` |
 | Embedding | `llmcore.embedding` | `BaseEmbeddingModel`, `create_embedding_cache`, `EmbeddingCache`, `EmbeddingCacheConfig`, `EmbeddingManager`, `SentenceTransformerEmbedding` |
-| Exceptions | `llmcore.exceptions` | `ConfigError`, `ContextError`, `ContextLengthError`, `EmbeddingError`, `LLMCoreError`, `ProviderError`, `SearchProviderError`, `SessionNotFoundError`, `SessionStorageError`, `StorageError`, `VectorStorageError` |
+| Exceptions | `llmcore.exceptions` | `AgentModeNotAvailableError`, `ConfigError`, `ContextError`, `ContextLengthError`, `EmbeddingError`, `LLMCoreError`, `ProviderError`, `SearchProviderError`, `SessionNotFoundError`, `SessionStorageError`, `StorageError`, `ToolExecutionError`, `VectorStorageError` |
 | Facade | `llmcore.api` | `LLMCore` |
 | Ingestion and chunking | `llmcore.ingestion` | `Chunk`, `ChunkingConfig`, `ChunkingStrategy`, `FixedSizeChunker`, `RecursiveTextChunker`, `SentenceChunker` |
 | Integration | `llmcore.integration` | `LLMCoreVectorClient`, `LLMCoreVectorClientConfig`, `VectorClientProtocol` |

@@ -35,6 +35,8 @@ import json
 import logging
 from typing import TYPE_CHECKING, Optional
 
+from ...models import ToolFailure
+
 if TYPE_CHECKING:
     from .base import SandboxProvider
     from .ephemeral import EphemeralResourceManager
@@ -153,7 +155,7 @@ async def execute_shell(
     """
     error = _check_tool_access("execute_shell")
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     result = await _active_sandbox.execute_shell(command, timeout, working_dir)
     return result.to_tool_output()
@@ -188,7 +190,7 @@ async def execute_python(code: str, timeout: int | None = None) -> str:
     """
     error = _check_tool_access("execute_python")
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     result = await _active_sandbox.execute_python(code, timeout)
     return result.to_tool_output()
@@ -223,7 +225,7 @@ async def save_file(path: str, content: str, description: str | None = None) -> 
     """
     error = _check_tool_access("save_file")
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     success = await _active_sandbox.write_file(path, content)
 
@@ -235,7 +237,7 @@ async def save_file(path: str, content: str, description: str | None = None) -> 
             )
         return f"Successfully saved file: {path}"
 
-    return f"ERROR: Failed to save file: {path}"
+    return ToolFailure(f"ERROR: Failed to save file: {path}")
 
 
 async def load_file(path: str) -> str:
@@ -257,14 +259,14 @@ async def load_file(path: str) -> str:
     """
     error = _check_tool_access("load_file")
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     content = await _active_sandbox.read_file(path)
 
     if content is not None:
         return content
 
-    return f"ERROR: File not found or could not be read: {path}"
+    return ToolFailure(f"ERROR: File not found or could not be read: {path}")
 
 
 async def replace_in_file(path: str, old_value: str, new_value: str) -> str:
@@ -290,15 +292,15 @@ async def replace_in_file(path: str, old_value: str, new_value: str) -> str:
     """
     error = _check_tool_access("replace_in_file")
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     content = await _active_sandbox.read_file(path)
 
     if content is None:
-        return f"ERROR: File not found: {path}"
+        return ToolFailure(f"ERROR: File not found: {path}")
 
     if old_value not in content:
-        return f"ERROR: '{old_value}' not found in file"
+        return ToolFailure(f"ERROR: '{old_value}' not found in file")
 
     new_content = content.replace(old_value, new_value)
     success = await _active_sandbox.write_file(path, new_content)
@@ -306,7 +308,7 @@ async def replace_in_file(path: str, old_value: str, new_value: str) -> str:
     if success:
         return f"Successfully replaced '{old_value}' with '{new_value}' in {path}"
 
-    return f"ERROR: Failed to write updated file: {path}"
+    return ToolFailure(f"ERROR: Failed to write updated file: {path}")
 
 
 async def append_to_file(path: str, content: str) -> str:
@@ -324,14 +326,14 @@ async def append_to_file(path: str, content: str) -> str:
     """
     error = _check_tool_access("save_file")  # Same permission as save
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     success = await _active_sandbox.write_file(path, content, mode="a")
 
     if success:
         return f"Successfully appended to file: {path}"
 
-    return f"ERROR: Failed to append to file: {path}"
+    return ToolFailure(f"ERROR: Failed to append to file: {path}")
 
 
 async def list_files(path: str = ".", recursive: bool = False) -> str:
@@ -354,7 +356,7 @@ async def list_files(path: str = ".", recursive: bool = False) -> str:
     """
     error = _check_tool_access("list_files")
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     files = await _active_sandbox.list_files(path, recursive)
 
@@ -383,7 +385,7 @@ async def file_exists(path: str) -> str:
     """
     error = _check_tool_access("file_exists")
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     exists = await _active_sandbox.file_exists(path)
     return "true" if exists else "false"
@@ -401,14 +403,14 @@ async def delete_file(path: str) -> str:
     """
     error = _check_tool_access("delete_file")
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     success = await _active_sandbox.delete_file(path)
 
     if success:
         return f"Successfully deleted: {path}"
 
-    return f"ERROR: Failed to delete file: {path}"
+    return ToolFailure(f"ERROR: Failed to delete file: {path}")
 
 
 async def create_directory(path: str) -> str:
@@ -425,14 +427,14 @@ async def create_directory(path: str) -> str:
     """
     error = _check_tool_access("create_directory")
     if error:
-        return f"ERROR: {error}"
+        return ToolFailure(f"ERROR: {error}")
 
     success = await _active_sandbox.create_directory(path)
 
     if success:
         return f"Successfully created directory: {path}"
 
-    return f"ERROR: Failed to create directory: {path}"
+    return ToolFailure(f"ERROR: Failed to create directory: {path}")
 
 
 # =============================================================================
@@ -454,7 +456,7 @@ async def get_state(key: str) -> str:
         The value as a string, or "(not set)" if key doesn't exist
     """
     if not _ephemeral_manager:
-        return "ERROR: State management not available"
+        return ToolFailure("ERROR: State management not available")
 
     value = await _ephemeral_manager.get_state(key)
 
@@ -481,7 +483,7 @@ async def set_state(key: str, value: str) -> str:
         Success message or error
     """
     if not _ephemeral_manager:
-        return "ERROR: State management not available"
+        return ToolFailure("ERROR: State management not available")
 
     # Try to parse as JSON for complex values
     try:
@@ -493,7 +495,7 @@ async def set_state(key: str, value: str) -> str:
     if success:
         return f"State '{key}' updated"
 
-    return f"ERROR: Failed to update state '{key}'"
+    return ToolFailure(f"ERROR: Failed to update state '{key}'")
 
 
 async def list_state() -> str:
@@ -504,7 +506,7 @@ async def list_state() -> str:
         Newline-separated list of keys
     """
     if not _ephemeral_manager:
-        return "ERROR: State management not available"
+        return ToolFailure("ERROR: State management not available")
 
     keys = await _ephemeral_manager.list_state_keys()
 
@@ -575,7 +577,7 @@ async def get_recorded_files() -> str:
         Formatted list of recorded files
     """
     if not _ephemeral_manager:
-        return "ERROR: File tracking not available"
+        return ToolFailure("ERROR: File tracking not available")
 
     files = await _ephemeral_manager.list_recorded_files()
 
