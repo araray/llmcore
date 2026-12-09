@@ -20,10 +20,9 @@ actually gpu.ai-specific:
 * filtering that catalogue by ``modality``, because two thirds of it is
   image and video models this provider cannot serve;
 * ``/v1/embeddings``, which the parent does not implement;
-* what the chat endpoint refuses (live, 2026-11-16): ``tools``,
-  ``response_format`` and array message content are 400s ("not supported in
-  v1.1"), and there is no ``/v1/responses``. Tools and multimodal content
-  raise before the request; text content parts are joined into a string.
+* chat supports native tools and structured output on compatible models.
+  Array message content and ``/v1/responses`` remain unavailable. Text
+  content parts are joined into a string.
 
 Two behaviours worth knowing before relying on cost numbers, both found by
 calling the API rather than reading about it:
@@ -202,6 +201,8 @@ class GpuAiProvider(OpenAIProvider):
                     self._catalogue_context[str(alias)] = window
 
             params = set(item.get("supported_parameters") or [])
+            tools = item.get("supports_tools")
+            structured = item.get("supports_structured_outputs")
             if item.get("status") and str(item["status"]).lower() not in ("active",):
                 # coming_soon / deprecated: listed, but not something to route to.
                 continue
@@ -215,9 +216,9 @@ class GpuAiProvider(OpenAIProvider):
                     # yet stream (live 2026-11-16), so only a non-empty list
                     # without "stream" counts as a negative.
                     supports_streaming=("stream" in params) or not params,
-                    # Rejected by the endpoint: "tools" and array content
-                    # are 400s ("not supported in v1.1").
-                    supports_tools=False,
+                    supports_tools=modality in CHAT_MODALITIES and (
+                        tools if isinstance(tools, bool) else "tools" in params
+                    ),
                     supports_vision=False,
                     model_type="embedding" if modality in EMBEDDING_MODALITIES else "chat",
                     metadata={
@@ -228,6 +229,9 @@ class GpuAiProvider(OpenAIProvider):
                         "author": item.get("author"),
                         "aliases": list(item.get("aliases") or []),
                         "supported_parameters": sorted(params),
+                        "supports_structured_output": modality in CHAT_MODALITIES and (
+                            structured if isinstance(structured, bool) else "response_format" in params
+                        ),
                         "pricing_raw": item.get("pricing"),
                     },
                 )
@@ -253,30 +257,8 @@ class GpuAiProvider(OpenAIProvider):
         return inherited or self._default_context_length
 
     # ------------------------------------------------------------------
-    # Embeddings
+    # Chat payload
     # ------------------------------------------------------------------
-
-    def get_supported_parameters(self, model: str | None = None) -> dict[str, Any]:
-        """OpenAI's set minus what gpu.ai answers 400 to."""
-        params = super().get_supported_parameters(model)
-        for name in ("response_format", "tools", "tool_choice", "parallel_tool_calls"):
-            params.pop(name, None)
-        return params
-
-    async def chat_completion(  # type: ignore[override]
-        self, context: Any, model: str | None = None, stream: bool = False,
-        tools: Any = None, tool_choice: Any = None, **kwargs: Any,
-    ) -> Any:
-        """Chat, refusing up front what the endpoint would 400."""
-        if tools:
-            raise ProviderError(
-                self.get_name(),
-                'gpu.ai does not support tool calling ("Parameter \"tools\" is not '
-                'supported in v1.1").',
-                model_name=model or self.default_model,
-                retryable=False,
-            )
-        return await super().chat_completion(context, model, stream, None, None, **kwargs)
 
     def _build_message_payload(self, msg: Any, model_name: str) -> dict[str, Any]:
         """Messages as plain strings: gpu.ai's ``content`` is a string field."""

@@ -37,6 +37,7 @@ CATALOGUE = {"data": [
      "category": "chat", "tier": "serverless", "status": "active",
      "context_length": 262144, "aliases": ["qwen-flash"],
      "supported_parameters": ["messages", "temperature", "max_tokens", "stream"],
+     "supports_tools": True, "supports_structured_outputs": True,
      "pricing": {"currency": "usd", "input_per_1m_tokens_cents": 15,
                  "output_per_1m_tokens_cents": 47}},
     {"id": "gpuai/no-stream-model", "object": "model", "owned_by": "gpuai",
@@ -136,6 +137,8 @@ class TestCatalogue:
         models = await self._models(provider, monkeypatch)
         flash = next(m for m in models if m.id == "gpuai/qwen3.8-flash")
         assert flash.context_length == 262144
+        assert flash.supports_tools is True
+        assert flash.metadata["supports_structured_output"] is True
 
     @pytest.mark.asyncio
     async def test_streaming_absence_is_a_real_negative(self, provider, monkeypatch):
@@ -249,17 +252,31 @@ class TestReasoningBudget:
         assert CHAT_MODALITIES == frozenset({"chat"})
 
 
-class TestRefusedSurface:
-    """Live 2026-11-16: tools and array content are 400s on gpu.ai chat."""
+class TestChatSurface:
 
     @pytest.mark.asyncio
-    async def test_tools_raise_before_any_request(self, provider):
-        from llmcore.exceptions import ProviderError
+    async def test_native_tools_and_structured_output_reach_chat_completions(self, provider, monkeypatch):
         from llmcore.models import Message, Role, Tool
 
-        tool = Tool(name="f", description="d", parameters={"type": "object", "properties": {}})
-        with pytest.raises(ProviderError, match="tool calling"):
-            await provider.chat_completion([Message(role=Role.USER, content="hi")], tools=[tool])
+        messages = [Message(role=Role.USER, content="Record the verdict.")]
+        schema = {"type": "object", "properties": {"accepted": {"type": "boolean"}}, "required": ["accepted"]}
+        tool = Tool(name="record_verdict", description="Record a verdict.", parameters=schema)
+        choice = {"message": {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "verdict", "type": "function",
+            "function": {"name": tool.name, "arguments": '{"accepted":true}'},
+        }]}, "finish_reason": "tool_calls", "index": 0}
+        http = _Http(post_payload={"choices": [choice]})
+        monkeypatch.setattr(provider, "_get_http", lambda: http)
+        await provider.chat_completion(messages, tools=[tool], tool_choice="required", parallel_tool_calls=False)
+        path, request = http.posted[-1]
+        assert path == "/chat/completions"
+        assert request["tools"][0]["function"]["parameters"] == schema
+        assert request["tool_choice"] == "required" and request["parallel_tool_calls"] is False
+
+        response_format = {"type": "json_schema", "json_schema": {"name": "verdict", "schema": schema}}
+        await provider.chat_completion(messages, response_format=response_format)
+        assert http.posted[-1][1]["response_format"] == response_format
+        assert "tools" not in http.posted[-1][1]
 
     def test_text_parts_become_a_string_and_images_raise(self, provider):
         from llmcore.exceptions import ProviderError

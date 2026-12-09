@@ -8,6 +8,11 @@
   "lifecycle": {
     "status": "active"
   },
+  "capabilities": {
+    "supports_tools": true,
+    "supports_streaming": true,
+    "supports_structured_output": true
+  },
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {

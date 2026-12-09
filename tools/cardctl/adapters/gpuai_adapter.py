@@ -159,6 +159,11 @@ class GpuAiAdapter(BaseAdapter):
             for param in params:
                 for flag in PARAM_CAPABILITIES.get(str(param), ()):
                     setattr(model, flag, True)
+        if model_type == "chat":
+            if isinstance(tools := row.get("supports_tools"), bool):
+                model.supports_tools = tools
+            if isinstance(structured := row.get("supports_structured_outputs"), bool):
+                model.supports_structured_output = structured
         if model_type == "chat" and not params:
             # 12 of 15 chat models list no parameters at all (null or []) yet
             # stream fine (live 2026-11-16): an empty list says nothing.
