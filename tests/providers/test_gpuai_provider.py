@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
 
 from llmcore.providers.gpuai_provider import (
@@ -219,6 +220,62 @@ class TestCatalogue:
             lambda: _Http(get_payload={"error": "nope"}, status=500))
         with pytest.raises(LLMCoreError):
             await provider.get_models_details()
+
+
+class TestAccountBalance:
+    @pytest.mark.parametrize(
+        ("payload", "balance_usd", "burn"),
+        [
+            ({"balance_cents": 464, "balance_dollars": 5, "burn_cents_per_hour": 0}, 4.64, 0.0),
+            ({"balance_dollars": -0.25, "burn_cents_per_hour": None}, -0.25, None),
+            ({"balance_cents": "NaN", "burn_cents_per_hour": True}, None, None),
+        ],
+    )
+    async def test_balance_uses_the_native_route_and_preserves_unknowns(self, monkeypatch, payload, balance_usd, burn):
+        requests = []
+
+        async def respond(_transport, request):
+            requests.append(request)
+            return httpx.Response(200, json={**payload, "auto_pay_enabled": False, "secret": "private-fixture"})
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+        provider = GpuAiProvider({
+            "_instance_name": "gpuai-review", "api_key": "fixture-wallet-key",
+            "base_url": "https://gpu-fixture.example/staging/v1",
+        })
+        try:
+            view = await provider.get_balance()
+            assert view.balance_usd == balance_usd
+            assert view.burn_usd_per_hour == burn
+            assert view.auto_pay is False
+            assert "private-fixture" not in str(view)
+            [request] = requests
+            assert request.method == "GET"
+            assert str(request.url) == "https://gpu-fixture.example/staging/v1/billing/balance"
+            assert request.headers["Authorization"] == "Bearer fixture-wallet-key"
+            assert request.content == b""
+        finally:
+            await provider.close()
+
+    @pytest.mark.parametrize("status", [302, 403])
+    async def test_wallet_errors_preserve_status_and_hide_the_body(self, provider, monkeypatch, status):
+        from llmcore.exceptions import ProviderError
+
+        requests = []
+
+        async def respond(_transport, request):
+            requests.append(request)
+            return httpx.Response(status, text="private-body", headers={"Location": "https://fixture.example/"})
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+        try:
+            with pytest.raises(ProviderError) as err:
+                await provider.get_balance()
+            assert err.value.status_code == status
+            assert "private-body" not in str(err.value)
+            assert len(requests) == 1
+        finally:
+            await provider.close()
 
 
 class TestContextLookup:
