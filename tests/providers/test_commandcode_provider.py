@@ -492,10 +492,16 @@ class TestMessagesLane:
         messages = gateway.post(f"{V1}/messages").mock(
             return_value=httpx.Response(200, json=_messages_body("ok"))
         )
-        resp = await provider.chat_completion(CTX, "claude-haiku-5-5")
+        events = []
+        capture = HttpCapture("request", "attempt", monotonic_ns(), b"x" * 32, events.append)
+        resp = await provider.chat_completion(CTX, "claude-haiku-5-5", http_capture=capture)
         assert provider.extract_response_content(resp) == "ok"
         assert resp["commandcode"]["route"] == "messages"
         assert messages.call_count == 1
+        assert [(row.exchange, row.endpoint) for row in events if row.phase == "request"] == [
+            (1, "chat_completions"), (2, "messages"),
+        ]
+        assert [(row.exchange, row.status_code) for row in events if row.phase == "headers"] == [(1, 400), (2, 200)]
 
 
 # ---------------------------------------------------------------------------
