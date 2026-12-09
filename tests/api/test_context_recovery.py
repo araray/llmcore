@@ -1233,12 +1233,15 @@ async def test_managed_native_tool_stream_saves_only_a_settled_proposal(native, 
     }
     stream = await llm.chat("complete", **options)
     assert not sent and await llm.get_saved_chat_completion(pin, key) is None
+    first = await anext(stream)
+    guard.bind_openrouter_generation.assert_awaited_once_with(key, generation)
+    provider.get_generation_usage.assert_not_awaited()
     if fail_charge:
         with pytest.raises(SpendUnconfirmed):
             _ = [delta async for delta in stream]
         assert await llm.get_saved_chat_completion(pin, key) is None
     else:
-        assert "".join([delta async for delta in stream]) == "Two reads."
+        assert first + "".join([delta async for delta in stream]) == "Two reads."
         saved = await llm.get_saved_chat_completion(pin, key)
         assert saved.spend_attempt_id == key and saved.stream_finish_reason == "tool_calls"
         assert [entry["id"] for entry in saved.assistant.tool_calls] == ["first", "second"]
@@ -1256,6 +1259,7 @@ async def test_managed_native_tool_stream_saves_only_a_settled_proposal(native, 
     assert any(row.get("tool_call_id") == "reused" and row["content"] == feedback.content
                for row in native_request["messages"])
     guard.require_settled.assert_awaited_once()
+    guard.bind_openrouter_generation.assert_awaited_once()
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

@@ -77,7 +77,7 @@ async def test_managed_stream_opens_on_pull_and_closes_an_unconfirmed_attempt(en
     provider = OpenRouterProvider.__new__(OpenRouterProvider)
     quote = OpenRouterTextQuote.from_catalog([endpoint], endpoint.model, endpoint.tag, 64,
                                              configured_instance="router-fixture")
-    guard = SimpleNamespace(admit=AsyncMock(), finish=AsyncMock())
+    guard = SimpleNamespace(admit=AsyncMock(), finish=AsyncMock(), bind_openrouter_generation=AsyncMock())
     attempt = GuardedAttempt(guard, quote, completion_key="original")
 
     async def lines():
@@ -104,6 +104,7 @@ async def test_managed_stream_opens_on_pull_and_closes_an_unconfirmed_attempt(en
     prefix = await anext(live)
     assert prefix["choices"][0]["delta"]["content"] == "An unconfirmed prefix."
     guard.admit.assert_awaited_once_with("original", quote)
+    guard.bind_openrouter_generation.assert_awaited_once_with("original", "gen-fixture")
     await live.aclose()
     closed.assert_awaited_once()
     guard.finish.assert_awaited_once_with("original", usage=None, model=None)

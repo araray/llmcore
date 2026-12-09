@@ -215,10 +215,13 @@ def managed_spend_proof(record: dict) -> dict[str, str]:
     return {key: record[key] for key in _SPEND_PROOF_FIELDS if key in record}
 
 
-def managed_charge_receipt(quote: dict, generation: str, charge: OpenRouterGenerationUsage) -> tuple[dict, int]:
+def managed_charge_receipt(
+    quote: dict, generation: str, charge: OpenRouterGenerationUsage, *, allow_cancelled=False,
+) -> tuple[dict, int]:
     """Verify a generation lookup against its pinned charge target and return the conservative debit."""
     canonical = quote.get("canonical_model")
-    if (not isinstance(charge, OpenRouterGenerationUsage) or charge.is_byok is not False or charge.cancelled is not False
+    if (not isinstance(charge, OpenRouterGenerationUsage) or charge.is_byok is not False
+            or (charge.cancelled is not False and not (allow_cancelled and charge.cancelled is True))
             or quote.get("charge_basis") != OPENROUTER_MANAGED_BILLING or quote.get("provider") != "openrouter"
             or charge.model != (canonical or quote["model"]) or charge.provider_name != quote["serving_provider"]
             or generation_fingerprint(charge.generation_id) != generation or not _valid_amount(charge.total_cost_usd)):
@@ -235,4 +238,6 @@ def managed_charge_receipt(quote: dict, generation: str, charge: OpenRouterGener
     record = {"usage": usage, "model": quote["model"], "openrouter_generation_sha256": generation,
               **({"billed_model": charge.model} if canonical is not None else {}),
               "reported_fee_usd": fee if amount else "0", "charge_basis": OPENROUTER_MANAGED_BILLING}
+    if charge.cancelled:
+        record["openrouter_cancelled"] = True
     return record, amount

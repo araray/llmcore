@@ -727,6 +727,7 @@ class OpenRouterProvider(OpenAIProvider):
         pieces = []
         trailer_seen = False
         reservation = await attempt._admit()
+        generation = None
         response = None
         try:
             with http_scope(http_capture) if http_capture is not None else nullcontext():
@@ -757,6 +758,10 @@ class OpenRouterProvider(OpenAIProvider):
                     evidence.observe(frame, delta, reported_usage=counts is not None)
                     if evidence.invalid or (frame.get("usage") is not None and (counts is None or not evidence.finish_reason)):
                         raise SpendUnconfirmed("OpenRouter stream did not supply a valid terminal text receipt")
+                    if generation is None:
+                        generation_id = generation_identifier(evidence.response_id)
+                        # A charge can arrive even if the rest of the stream never reaches this process.
+                        generation = await attempt.guard.bind_openrouter_generation(reservation, generation_id)
                     trailer_seen = counts is not None
                     if attempt.completion_key:
                         if not (was_finished and trailer_seen):
@@ -796,7 +801,7 @@ class OpenRouterProvider(OpenAIProvider):
             yield terminal
         managed = await self._settle_managed_text(
             attempt, reservation, generation_id, "".join(pieces), evidence.reported_model, native_staged=terminal.staged,
-            finish_reason=evidence.finish_reason,
+            finish_reason=evidence.finish_reason, bound_generation=generation,
         )
         if attempt.observation is not None:
             attempt.observation.received({"model": evidence.reported_model, "usage": managed["usage"]}, sdk=True)
@@ -808,7 +813,7 @@ class OpenRouterProvider(OpenAIProvider):
 
     async def _settle_managed_text(
         self, attempt: GuardedAttempt, reservation, generation_id, response, reported_model, *, native_staged=False,
-        finish_reason: str | None = None,
+        finish_reason: str | None = None, bound_generation: str | None = None,
     ) -> dict:
         quote, guard = attempt.quote, attempt.guard
         try:
@@ -819,7 +824,7 @@ class OpenRouterProvider(OpenAIProvider):
                     **({"finish_reason": finish_reason} if "finish_reason" in inspect.signature(stage).parameters else {}),
                 )
             else:
-                generation = await guard.bind_openrouter_generation(reservation, generation_id)
+                generation = bound_generation or await guard.bind_openrouter_generation(reservation, generation_id)
                 staged = False
             defer = getattr(guard, "defer_openrouter_accounting", None)
             host_recovery = (staged or native_staged) and callable(defer) and defer(reservation) is True

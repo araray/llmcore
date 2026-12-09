@@ -4606,6 +4606,8 @@ class LLMCore:
                 ) from None
             receipt, _ = managed_charge_receipt(quote.record(), generation, charge)
             await spend_guard.finish(completion_key, usage=None, model=None, charge=charge)
+        if "openrouter_cancelled" in receipt:
+            raise SpendUnconfirmed("A cancelled OpenRouter generation cannot confirm a saved reply")
         await spend_guard.require_settled(
             attempt=completion_key, model=quote.model, quote=quote.record(), generation_sha256=generation,
             reported_fee_usd=receipt["reported_fee_usd"], **receipt["usage"],
