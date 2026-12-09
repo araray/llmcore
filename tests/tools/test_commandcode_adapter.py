@@ -6,7 +6,9 @@ Covers:
 * normalization of the thin ``/models`` rows: routes, decision models, the
   ``created`` stamp that is not a release date,
 * capability inheritance from vendor cards, and the refusal to copy a
-  placeholder (all-false) capability block,
+  placeholder (all-false) capability block or an input kind the gateway's
+  schema rejects (audio, video),
+* the default wire recorded for a model that answers on more than one,
 * the ``commandcode.toml`` overlay: peak / list pricing policy, cache writes
   reaching the card, and exact entries guarding against prefix leaks,
 * ``fetch_models`` against a mocked catalog, including Jev's curated entries.
@@ -32,6 +34,7 @@ from tools.cardctl.adapters import get_adapter, list_providers  # noqa: E402
 from tools.cardctl.adapters.commandcode_adapter import (  # noqa: E402
     MODELS_URL,
     CommandCodeAdapter,
+    default_route,
     sibling_candidates,
     states_capabilities,
 )
@@ -135,6 +138,45 @@ class TestNormalize:
         assert m.max_output_tokens == 128000
         assert m.raw_api_data["_extension"]["capabilities_from"] == "family-defaults"
 
+    def test_audio_and_video_input_are_never_inherited(self):
+        """The gateway takes text and images only, whatever the model takes elsewhere."""
+        reg = FakeRegistry({("kimi", "kimi-k3"): _card("kimi", "kimi-k3", _caps(
+            tool_use=True, vision=True, audio_input=True, video_input=True))})
+        m = CommandCodeAdapter().normalize(ROWS[1], reg)
+        assert m.supports_vision
+        assert not m.supports_audio_input and not m.supports_video_input
+        card = _build(m)
+        assert card.capabilities.vision
+        assert not card.capabilities.audio_input and not card.capabilities.video_input
+
+    @pytest.mark.parametrize(
+        ("model_id", "endpoints", "route"),
+        [
+            ("claude-opus-5-5", ["/messages"], "/messages"),
+            ("moonshotai/Kimi-K3", ["/chat/completions", "/responses"], "/chat/completions"),
+            # A second wire for an open model does not move its home.
+            ("moonshotai/Kimi-K3", ["/chat/completions", "/messages", "/responses"],
+             "/chat/completions"),
+            ("gpt-6.2-sol", ["/chat/completions", "/responses"], "/responses"),
+            ("x/responses-only", ["/responses"], "/responses"),
+            ("typesafe/jev", ["/systemone"], "/systemone"),
+        ],
+    )
+    def test_default_route_matches_the_provider(self, model_id, endpoints, route):
+        from llmcore.providers.commandcode_provider import _ROUTE_ENDPOINTS, route_for_endpoints
+
+        assert default_route(model_id, endpoints) == route
+        lane = route_for_endpoints(model_id, endpoints)
+        assert _ROUTE_ENDPOINTS.get(lane, "/systemone") == route
+
+    def test_card_records_every_wire_and_the_default_one(self):
+        row = {"id": "moonshotai/Kimi-K3", "name": "Kimi K3", "context_length": 1000000,
+               "supported_endpoints": ["/chat/completions", "/messages", "/responses"]}
+        card = _build(CommandCodeAdapter().normalize(row, FakeRegistry({})))
+        assert card.provider_extension["routes"] == ["/chat/completions", "/messages", "/responses"]
+        assert card.provider_extension["route"] == "/chat/completions"
+        assert "(/chat/completions)" in card.description
+
     def test_created_is_not_a_release_date(self):
         card = _build(CommandCodeAdapter().normalize(ROWS[0], FakeRegistry({})))
         assert card.lifecycle.release_date is None
@@ -171,6 +213,26 @@ class TestEnrichment:
         assert card.pricing.per_million_tokens.input == 0.0
         assert card.provider_extension["daily_request_cap"] == 1000
         assert "free" in card.tags
+
+    def test_free_and_paid_rows_of_one_model_stay_apart(self):
+        """Prices match exactly, so a ``:free`` id never takes its paid sibling's."""
+        store = EnrichmentStore.load("commandcode")
+        assert store.get("meta/muse-ember-1.1:free").pricing["input"] == 0.0
+        assert store.get("meta/muse-ember-1.1").pricing["input"] == 0.07
+        assert store.get("meta/muse-ember-1.1:free").provider_extension["free_until"] == "2026-12-15"
+        assert "daily_request_cap" not in store.get("meta/muse-ember-1.1").provider_extension
+        # Retired rows are gone, so nothing prices a model the gateway dropped.
+        assert store.get("thinkingmachines/inkling-2-small:free").pricing is None
+        assert store.get("thinkingmachines/inkling-2-small").pricing["input"] == 0.30
+
+    def test_shipped_cards_never_claim_audio_or_video_input(self):
+        cards_dir = _REPO_ROOT / "src" / "llmcore" / "model_cards" / "default_cards" / "commandcode"
+        claims = []
+        for path in cards_dir.glob("*.json"):
+            card = ModelCard.model_validate_json(path.read_text())
+            if card.capabilities.audio_input or card.capabilities.video_input:
+                claims.append(card.model_id)
+        assert claims == []
 
     def test_every_shipped_card_is_priced(self):
         cards_dir = _REPO_ROOT / "src" / "llmcore" / "model_cards" / "default_cards" / "commandcode"

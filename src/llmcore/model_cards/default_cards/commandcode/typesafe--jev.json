@@ -50,6 +50,7 @@
     "routes": [
       "/systemone"
     ],
+    "route": "/systemone",
     "upstream_org": "typesafe"
   }
 }

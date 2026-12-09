@@ -14,8 +14,8 @@
     "streaming": true,
     "function_calling": true,
     "tool_use": true,
-    "json_mode": false,
-    "structured_output": false,
+    "json_mode": true,
+    "structured_output": true,
     "vision": true,
     "audio_input": false,
     "audio_output": false,
@@ -54,7 +54,8 @@
     "routes": [
       "/messages"
     ],
+    "route": "/messages",
     "inherits_from": "anthropic/claude-fable-5-1",
-    "capabilities_from": "family-defaults"
+    "capabilities_from": "anthropic/claude-fable-5-1"
   }
 }

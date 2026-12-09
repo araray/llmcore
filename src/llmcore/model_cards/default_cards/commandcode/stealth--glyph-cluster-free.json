@@ -53,6 +53,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "stealth",
     "capabilities_from": "family-defaults",
     "daily_request_cap": 1000,

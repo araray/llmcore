@@ -54,6 +54,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "MiniMaxAI",
     "inherits_from": "friendli/MiniMaxAI/MiniMax-M2.5",
     "capabilities_from": "friendli/MiniMaxAI/MiniMax-M2.5"

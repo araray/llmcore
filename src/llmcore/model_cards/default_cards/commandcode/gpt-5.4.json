@@ -46,7 +46,7 @@
   "license": null,
   "open_weights": false,
   "aliases": [],
-  "description": "GPT-5.4 via Command Code's Provider API (/chat/completions).",
+  "description": "GPT-5.4 via Command Code's Provider API (/responses).",
   "tags": [],
   "source": "generated",
   "provider_extension": {
@@ -54,6 +54,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/responses",
     "inherits_from": "openai/gpt-5.4",
     "capabilities_from": "openai/gpt-5.4"
   }

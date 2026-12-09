@@ -16,7 +16,7 @@
     "vision": true,
     "audio_input": false,
     "audio_output": false,
-    "video_input": true,
+    "video_input": false,
     "reasoning": true,
     "image_generation": false,
     "image_edit": false,
@@ -51,6 +51,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "Qwen",
     "inherits_from": "deepinfra/Qwen/Qwen3.8-27B",
     "capabilities_from": "deepinfra/Qwen/Qwen3.8-27B"

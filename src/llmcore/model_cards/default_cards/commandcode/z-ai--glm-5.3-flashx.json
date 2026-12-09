@@ -15,7 +15,7 @@
     "tool_use": true,
     "json_mode": true,
     "structured_output": false,
-    "vision": false,
+    "vision": true,
     "audio_input": false,
     "audio_output": false,
     "video_input": false,
@@ -53,6 +53,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "z-ai",
     "inherits_from": "zai/glm-5.3-flashx",
     "capabilities_from": "zai/glm-5.3-flashx"

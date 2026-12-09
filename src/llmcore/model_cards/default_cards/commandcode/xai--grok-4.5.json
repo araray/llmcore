@@ -51,7 +51,9 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "xai",
-    "capabilities_from": "family-defaults"
+    "capabilities_from": "family-defaults",
+    "plans": "every plan, including Go"
   }
 }

@@ -51,6 +51,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "deepseek",
     "capabilities_from": "family-defaults",
     "off_peak": {

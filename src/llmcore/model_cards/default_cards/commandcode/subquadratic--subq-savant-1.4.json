@@ -1,11 +1,11 @@
 {
-  "model_id": "stepfun/Step-5-Preview",
-  "display_name": "Step 5 Preview",
+  "model_id": "subquadratic/subq-savant-1.4",
+  "display_name": "SubQ Savant 1.4",
   "provider": "commandcode",
   "model_type": "chat",
   "architecture": null,
   "context": {
-    "max_input_tokens": 1000000
+    "max_input_tokens": 4194304
   },
   "capabilities": {
     "streaming": true,
@@ -32,9 +32,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 1.0,
-      "output": 2.7,
-      "cached_input": 0.05
+      "input": 0.1,
+      "output": 0.5,
+      "cached_input": 0.01
     }
   },
   "lifecycle": {
@@ -43,7 +43,7 @@
   "license": null,
   "open_weights": false,
   "aliases": [],
-  "description": "Step 5 Preview via Command Code's Provider API (/chat/completions).",
+  "description": "SubQ Savant 1.4 via Command Code's Provider API (/chat/completions).",
   "tags": [],
   "source": "generated",
   "provider_extension": {
@@ -51,7 +51,8 @@
       "/chat/completions",
       "/responses"
     ],
-    "upstream_org": "stepfun",
+    "route": "/chat/completions",
+    "upstream_org": "subquadratic",
     "capabilities_from": "family-defaults"
   }
 }

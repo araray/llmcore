@@ -51,6 +51,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "meta",
     "capabilities_from": "family-defaults",
     "plans": "Max and above"

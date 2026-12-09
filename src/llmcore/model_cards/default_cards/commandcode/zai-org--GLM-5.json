@@ -53,6 +53,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "zai-org",
     "inherits_from": "zai/glm-5",
     "capabilities_from": "zai/glm-5"
