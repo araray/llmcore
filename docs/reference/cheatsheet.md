@@ -87,6 +87,7 @@ await llm.get_provider_model_details("openai", fetch_remote=True) # from the ven
 llm.get_provider("openai").get_supported_parameters("gpt-5.4-mini")
 llm.get_model_card("openai", "gpt-5.4-mini")
 llm.get_model_context_length("openai", "gpt-5.4-mini")
+llm.get_model_context_length_info("openai", "gpt-5.4-mini")       # .tokens .source .is_known
 llm.get_model_pricing("openai", "gpt-5.4-mini")                   # USD per million tokens
 llm.list_model_cards(provider_name="anthropic")
 ```

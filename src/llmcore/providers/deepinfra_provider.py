@@ -574,7 +574,7 @@ class DeepInfraProvider(OpenAIProvider):
         if cached:
             return cached
 
-        return self._default_context_length
+        return self._assume_context_length(self._default_context_length)
 
     # ------------------------------------------------------------------
     # Text-to-Speech (TTS) — POST /v1/audio/speech

@@ -94,6 +94,7 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
             "get_model_card_registry_stats",
             "save_model_card",
             "get_model_context_length",
+            "get_model_context_length_info",
             "get_model_pricing",
             "estimate_model_cost",
             "estimate_cost",

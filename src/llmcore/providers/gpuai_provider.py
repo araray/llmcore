@@ -254,7 +254,7 @@ class GpuAiProvider(OpenAIProvider):
             inherited = super().get_max_context_length(target)
         except Exception:  # pragma: no cover - defensive
             inherited = 0
-        return inherited or self._default_context_length
+        return inherited or self._assume_context_length(self._default_context_length)
 
     # ------------------------------------------------------------------
     # Chat payload

@@ -41,6 +41,7 @@ from .models import (
     ContextDocument,
     ContextItem,
     ContextItemType,
+    ContextLengthInfo,
     ContextPreparationDetails,
     ContextPreset,
     CostEstimate,
@@ -102,6 +103,10 @@ except ImportError:
     DeepDiff = None  # type: ignore [assignment]
 
 logger = logging.getLogger(__name__)
+
+# What a model's context window is taken to be when no model card and no
+# provider can say. An assumption: see get_model_context_length_info().
+_ASSUMED_CONTEXT_LENGTH = 4096
 
 
 # ==============================================================================
@@ -246,6 +251,12 @@ class LLMCore:
         # the one that was found.
         self._load_dotenv_file = True
         self._dotenv_file_path: str | None = None
+        # Models whose context window nobody knew, so the warning is logged once.
+        self._unknown_context_reported: set[tuple[str, str]] = set()
+        # (provider, model, window) -> where chat() found the window it sized a
+        # prompt against. Keyed by the window too, so a provider that learns a
+        # model's real limit later is asked again.
+        self._context_window_sources: dict[tuple[Any, str, int], str] = {}
         self._observability = None
         self._media_manager: Any | None = None
         self._runtime_manager: Any | None = None
@@ -1695,6 +1706,9 @@ class LLMCore:
             context_details.max_tokens_for_model
             or active_provider.get_max_context_length(actual_model)
         )
+        context_details.max_context_length_source = self._context_window_source(
+            active_provider, actual_model, context_details.max_context_length
+        )
         context_details.tool_schema_tokens = tool_schema_tokens
         context_details.prompt_tokens = context_details.final_token_count + tool_schema_tokens
 
@@ -2094,6 +2108,9 @@ class LLMCore:
             context_details.max_context_length = (
                 getattr(details, "max_tokens_for_model", None)
                 or final_provider.get_max_context_length(final_model)
+            )
+            context_details.max_context_length_source = self._context_window_source(
+                final_provider, final_model, context_details.max_context_length
             )
         return result.value, final_provider, final_model
 
@@ -3950,7 +3967,7 @@ class LLMCore:
         model_id: str,
         *,
         fallback_to_provider: bool = True,
-    ) -> int:
+    ) -> int | None:
         """
         Get context length for a model.
 
@@ -3959,32 +3976,146 @@ class LLMCore:
         2. Provider's get_max_context_length() (if fallback_to_provider=True)
         3. Default (4096)
 
+        A provider asked about a model nothing describes answers with its own
+        default, and step 3 is a default too. Those are assumptions, not
+        limits read from anywhere, and this method cannot tell you that you
+        got one. :meth:`get_model_context_length_info` returns the number with
+        its source. A warning is logged the first time an assumed number is
+        returned for a model.
+
         Args:
             provider_name: Provider name
             model_id: Model identifier
             fallback_to_provider: Query provider if not in card
 
         Returns:
-            Maximum input context length in tokens
+            Maximum input context length in tokens. ``None`` for a model whose
+            card says it has no token window (image, audio and video models).
 
         Example:
             >>> context_len = llm.get_model_context_length("openai", "gpt-4o")
             >>> print(f"Max context: {context_len:,} tokens")
         """
-        # Try model card first
+        return self._context_length_info(
+            provider_name, model_id, fallback_to_provider=fallback_to_provider
+        ).tokens
+
+    def get_model_context_length_info(
+        self,
+        provider_name: str,
+        model_id: str,
+        *,
+        fallback_to_provider: bool = True,
+    ) -> ContextLengthInfo:
+        """
+        Get a model's context window together with where the number came from.
+
+        The lookup is the one :meth:`get_model_context_length` does. ``source``
+        on the result is ``"model_card"``, ``"provider"`` or ``"default"``.
+        With ``"default"`` nothing describes the model: ``tokens`` is the
+        number the provider assumes for a model it does not know (4096 when no
+        provider could be asked), ``is_known`` is false and ``detail`` says
+        what was tried. Check it before you size a prompt against the number.
+
+        Args:
+            provider_name: Provider name
+            model_id: Model identifier
+            fallback_to_provider: Query provider if not in card
+
+        Returns:
+            A ``ContextLengthInfo`` with ``tokens``, ``source`` and ``detail``.
+
+        Example:
+            >>> info = llm.get_model_context_length_info("openai", "gpt-5.4-mini")
+            >>> info.tokens, info.source, info.is_known
+            (272000, 'model_card', True)
+        """
+        return self._context_length_info(
+            provider_name, model_id, fallback_to_provider=fallback_to_provider
+        )
+
+    def _context_length_info(
+        self,
+        provider_name: str,
+        model_id: str,
+        *,
+        fallback_to_provider: bool = True,
+        warn: bool = True,
+    ) -> ContextLengthInfo:
+        """The lookup behind the two public methods; ``warn=False`` for listings."""
         card = self.get_model_card(provider_name, model_id)
         if card:
-            return card.get_context_length()
+            return ContextLengthInfo(tokens=card.get_context_length(), source="model_card")
 
-        # Fallback to provider
+        tokens = _ASSUMED_CONTEXT_LENGTH
+        detail = "no model card"
         if fallback_to_provider:
             try:
                 provider = self._provider_manager.get_provider(provider_name)
-                return provider.get_max_context_length(model_id)
-            except Exception:
-                pass
+                describe = getattr(provider, "describe_max_context_length", None)
+                if callable(describe):
+                    answer, known = describe(model_id)
+                else:
+                    answer, known = provider.get_max_context_length(model_id), True
+            except Exception as exc:
+                detail = f"no model card, and provider '{provider_name}' could not say: {exc}"
+            else:
+                if known:
+                    return ContextLengthInfo(tokens=answer, source="provider")
+                tokens = answer
+                detail = f"no model card, and provider '{provider_name}' does not know the model"
 
-        return 4096  # Default
+        if warn:
+            self._report_assumed_context(provider_name, model_id, tokens, detail)
+        return ContextLengthInfo(tokens=tokens, source="default", detail=detail)
+
+    def _report_assumed_context(
+        self, provider_name: str, model_id: str, tokens: int, detail: str
+    ) -> None:
+        """Log, once for each model, that its context window is an assumption."""
+        if (provider_name, model_id) in self._unknown_context_reported:
+            return
+        self._unknown_context_reported.add((provider_name, model_id))
+        logger.warning(
+            "The context window of %s:%s is not known (%s). Assuming %d tokens; "
+            "add a model card to state the real limit.",
+            provider_name,
+            model_id,
+            detail,
+            tokens,
+        )
+
+    def _context_window_source(self, provider: Any, model: str, window: int) -> str | None:
+        """Where the window a prompt was sized against came from.
+
+        ``"model_card"``, ``"provider"`` or ``"default"``; ``None`` when it
+        cannot be worked out. Introspection only: it never fails a call.
+        """
+        try:
+            name = provider.get_name()
+            key = (name, model, window)
+            source = self._context_window_sources.get(key)
+            if source is not None:
+                return source
+            card = self.get_model_card(name, model)
+            if card is not None and card.get_context_length() == window:
+                source = "model_card"
+            else:
+                describe = getattr(provider, "describe_max_context_length", None)
+                answer, known = describe(model) if callable(describe) else (window, True)
+                assumed = known is False and answer == window
+                source = "default" if assumed else "provider"
+            self._context_window_sources[key] = source
+            if source == "default":
+                self._report_assumed_context(
+                    name,
+                    model,
+                    window,
+                    f"no model card, and provider '{name}' does not know the model",
+                )
+            return source
+        except Exception:
+            return None
 
     def get_model_pricing(
         self,
@@ -4228,12 +4359,16 @@ class LLMCore:
                 for model_id in config_models:
                     if model_id not in existing_ids:
                         # Create basic ModelDetails for config-only models
+                        window = self._context_length_info(prov_name, model_id, warn=False)
                         models.append(
                             ModelDetails(
                                 id=model_id,
                                 provider_name=prov_name,
-                                context_length=self.get_model_context_length(prov_name, model_id),
-                                metadata={"source": "config"},
+                                context_length=window.tokens,
+                                metadata={
+                                    "source": "config",
+                                    "context_length_source": window.source,
+                                },
                             )
                         )
             except Exception as e:
@@ -4340,7 +4475,8 @@ class LLMCore:
                 continue
 
             # Try to get context length from model cards first
-            context_length = self.get_model_context_length(provider_name, name)
+            window = self._context_length_info(provider_name, name, warn=False)
+            context_length = window.tokens
 
             model = ModelDetails(
                 id=name,
@@ -4358,6 +4494,7 @@ class LLMCore:
                     "modified_at": str(modified_at) if modified_at else None,
                     "format": format_str,
                     "source": "ollama_api",
+                    "context_length_source": window.source,
                 },
             )
             models.append(model)

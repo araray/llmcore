@@ -432,7 +432,7 @@ class HuggingFaceProvider(BaseProvider):
             return DEFAULT_HF_TOKEN_LIMITS[model_name]
 
         # 4. Default
-        return 8192
+        return self._assume_context_length(8192)
 
     # ------------------------------------------------------------------
     # Message preparation (OpenAI-compatible format)

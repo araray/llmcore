@@ -197,6 +197,7 @@ Model cards hold context windows, capabilities and prices. These methods read th
 | `get_model_card_registry_stats` | sync | Get statistics about the model card registry. |
 | `save_model_card` | sync | Save a model card to disk. |
 | `get_model_context_length` | sync | Get context length for a model. |
+| `get_model_context_length_info` | sync | Get a model's context window together with where the number came from. |
 | `get_model_pricing` | sync | Get pricing information for a model. |
 | `estimate_model_cost` | sync | Estimate cost for a given token usage. |
 | `estimate_cost` | sync | Estimate cost for given token counts. |
@@ -221,7 +222,13 @@ get_model_context_length(
     model_id: str,
     *,
     fallback_to_provider: bool = True,
-) -> int
+) -> int | None
+get_model_context_length_info(
+    provider_name: str,
+    model_id: str,
+    *,
+    fallback_to_provider: bool = True,
+) -> ContextLengthInfo
 get_model_pricing(provider_name: str, model_id: str) -> dict[str, Any] | None
 estimate_model_cost(
     provider_name: str,
@@ -975,6 +982,7 @@ What `llm.get_provider(name)` returns. Every provider implements this interface;
 | `get_models_details` | async | Asynchronously discover and return detailed information about available models. |
 | `get_supported_parameters` | sync | Return a schema describing the supported inference parameters for a model. |
 | `get_max_context_length` | sync | Return the maximum context length (in tokens) for a specific model. |
+| `describe_max_context_length` | sync | Return `get_max_context_length(model)` and whether the provider knows the model. |
 | `chat_completion` | async | Perform a chat completion request to the provider's API. |
 | `count_tokens` | async | Asynchronously count the number of tokens for a given text string. |
 | `count_message_tokens` | async | Asynchronously count the total tokens for a list of messages. |
@@ -995,6 +1003,7 @@ supports_native_search(model: str | None = None) -> bool
 async get_models_details() -> list[ModelDetails]
 get_supported_parameters(model: str | None = None) -> dict[str, Any]
 get_max_context_length(model: str | None = None) -> int
+describe_max_context_length(model: str | None = None) -> tuple[int, bool]
 async chat_completion(
     context: ContextPayload,
     model: str | None = None,
@@ -1494,14 +1503,14 @@ SandboxCleanupError(
 
 ## Everything `from llmcore import ...` offers
 
-206 names, grouped by the subpackage they come from. A name not listed here is imported from its subpackage, for example `from llmcore.media import MediaRef`.
+207 names, grouped by the subpackage they come from. A name not listed here is imported from its subpackage, for example `from llmcore.media import MediaRef`.
 
 | Area | Defined in | Names |
 |---|---|---|
 | Agents | `llmcore.agents` | `AgentCircuitBreaker`, `AgentManager`, `AgentMode`, `AgentPersona`, `AgentResult`, `audit_dangerous_patterns`, `CapabilityChecker`, `clear_active_sandbox`, `CognitiveCycle`, `CognitiveMemoryIntegrator`, `CognitivePhase`, `create_registry_config`, `DockerSandboxProvider`, `EnhancedAgentManager`, `EnhancedAgentState`, `EphemeralResourceManager`, `ExecutionResult`, `FileInfo`, `get_active_sandbox`, `get_sandbox_tool_definitions`, `HITLConfig`, `HITLManager`, `load_sandbox_config`, `OutputTracker`, `PersonaManager`, `PromptComposer`, `PromptRegistry`, `PromptTemplate`, `RAGContextFilter`, `register_sandbox_tools`, `RiskAssessor`, `RiskLevel`, `SANDBOX_TOOL_IMPLEMENTATIONS`, `SANDBOX_TOOL_SCHEMAS`, `SandboxAccessDenied`, `SandboxAccessLevel`, `SandboxAgentMixin`, `SandboxCleanupError`, `SandboxConfig`, `SandboxConnectionError`, `SandboxContext`, `SandboxError`, `SandboxExecutionError`, `SandboxInitializationError`, `SandboxIntegration`, `SandboxMode`, `SandboxProvider`, `SandboxRegistry`, `SandboxRegistryConfig`, `SandboxResourceError`, `SandboxStatus`, `SandboxTimeoutError`, `set_active_sandbox`, `SingleAgentMode`, `ToolManager`, `VMSandboxProvider` |
 | Autonomous operation | `llmcore.autonomous` | `AutonomousScheduler`, `AutonomousState`, `ConstraintViolation`, `Escalation`, `EscalationLevel`, `EscalationManager`, `EscalationReason`, `Goal`, `GoalManager`, `GoalPriority`, `GoalStatus`, `GoalStore`, `heartbeat_task`, `HeartbeatManager`, `HeartbeatTask`, `ResourceConstraints`, `ResourceMonitor`, `ResourceStatus`, `Skill`, `SkillLoader`, `SkillMetadata`, `StateManager`, `SuccessCriterion`, `TaskPriority` |
 | Context | `llmcore.context` | `ContentPrioritizer`, `ContextChunk`, `ContextCompressor`, `ContextSource`, `ContextSynthesizer`, `EstimateCounter`, `SynthesizedContext`, `TiktokenCounter`, `TokenCounter` |
-| Data models | `llmcore.models` | `AgentState`, `AgentTask`, `ChatSession`, `ContextDocument`, `ContextItem`, `ContextItemType`, `ContextPreparationDetails`, `ContextPreset`, `ContextPresetItem`, `CostEstimate`, `Episode`, `EpisodeType`, `Message`, `ModelDetails`, `ModelValidationResult`, `PullProgress`, `PullResult`, `Role`, `SessionTokenStats`, `Tool`, `ToolCall`, `ToolFailure`, `ToolResult` |
+| Data models | `llmcore.models` | `AgentState`, `AgentTask`, `ChatSession`, `ContextDocument`, `ContextItem`, `ContextItemType`, `ContextLengthInfo`, `ContextPreparationDetails`, `ContextPreset`, `ContextPresetItem`, `CostEstimate`, `Episode`, `EpisodeType`, `Message`, `ModelDetails`, `ModelValidationResult`, `PullProgress`, `PullResult`, `Role`, `SessionTokenStats`, `Tool`, `ToolCall`, `ToolFailure`, `ToolResult` |
 | Embedding | `llmcore.embedding` | `BaseEmbeddingModel`, `create_embedding_cache`, `EmbeddingCache`, `EmbeddingCacheConfig`, `EmbeddingManager`, `SentenceTransformerEmbedding` |
 | Exceptions | `llmcore.exceptions` | `AgentModeNotAvailableError`, `ConfigError`, `ContextError`, `ContextLengthError`, `EmbeddingError`, `LLMCoreError`, `ProviderError`, `SearchProviderError`, `SessionNotFoundError`, `SessionStorageError`, `StorageError`, `ToolExecutionError`, `VectorStorageError` |
 | Facade | `llmcore.api` | `LLMCore` |

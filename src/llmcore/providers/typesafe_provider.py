@@ -993,7 +993,7 @@ class TypeSafeProvider(BaseProvider):
                 return max(window, _LONG_CONTEXT_TOKENS) if self.long_context else window
         except Exception as exc:  # best-effort
             logger.debug("TypeSafe context-length lookup failed for %s: %s", target, exc)
-        return self.fallback_context_length
+        return self._assume_context_length(self.fallback_context_length)
 
     # ------------------------------------------------------------------
     # Transport

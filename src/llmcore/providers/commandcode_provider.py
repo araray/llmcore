@@ -1586,7 +1586,9 @@ class CommandCodeProvider(BaseProvider):
                     return int(ctx)
             except Exception:
                 pass
-        return _FALLBACK_CLAUDE_CONTEXT if guess_route(model_id) == ROUTE_MESSAGES else _FALLBACK_CONTEXT
+        return self._assume_context_length(
+            _FALLBACK_CLAUDE_CONTEXT if guess_route(model_id) == ROUTE_MESSAGES else _FALLBACK_CONTEXT
+        )
 
     # -- lanes -------------------------------------------------------------
 

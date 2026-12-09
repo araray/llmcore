@@ -74,6 +74,9 @@ class BaseProvider(abc.ABC):
 
     log_raw_payloads_enabled: bool
 
+    #: Set while ``get_max_context_length`` runs, by ``_assume_context_length``.
+    _context_length_assumed: bool = False
+
     @abc.abstractmethod
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         """
@@ -197,6 +200,43 @@ class BaseProvider(abc.ABC):
             The maximum number of tokens allowed in the context window.
         """
         pass
+
+    def _assume_context_length(self, tokens: int) -> int:
+        """Return ``tokens`` as this provider's assumption for a model it does not know.
+
+        ``get_max_context_length`` promises a number, because callers size a
+        prompt with it. When no card, catalogue or vendor answer states the
+        model's window, the provider returns a default. Passing that default
+        through this method is what lets ``describe_max_context_length`` tell
+        the caller the number is an assumption.
+
+        Args:
+            tokens: The default the provider falls back to.
+
+        Returns:
+            ``tokens``, unchanged.
+        """
+        self._context_length_assumed = True
+        return tokens
+
+    def describe_max_context_length(self, model: str | None = None) -> tuple[int, bool]:
+        """Return ``get_max_context_length(model)`` and whether the provider knows the model.
+
+        Args:
+            model: The model name; the provider's default model when ``None``.
+
+        Returns:
+            ``(tokens, known)``. ``known`` is false when ``tokens`` is the
+            provider's default for a model nothing describes, and true when it
+            was read from a model card, the vendor's catalogue, the server or
+            the provider's own table.
+        """
+        self._context_length_assumed = False
+        try:
+            tokens = self.get_max_context_length(model)
+            return tokens, not self._context_length_assumed
+        finally:
+            self._context_length_assumed = False
 
     @abc.abstractmethod
     async def chat_completion(

@@ -536,6 +536,27 @@ llm.get_model_pricing("openai", "gpt-5.4-mini")
 llm.list_model_cards(provider_name="anthropic")      # summaries, filterable
 ```
 
+A model that has no card still gets a context length, because a prompt has to
+be sized against something: the provider's default for a model it does not
+know. `get_model_context_length_info` returns the number with its source, so
+you can tell that default from a stated limit:
+
+```python
+info = llm.get_model_context_length_info("openai", "gpt-5.4-mini")
+info.tokens, info.source, info.is_known              # (272000, 'model_card', True)
+
+info = llm.get_model_context_length_info("openai", "my-finetune-v3")
+info.tokens, info.source, info.is_known              # (4096, 'default', False)
+info.detail      # "no model card, and provider 'openai' does not know the model"
+```
+
+`source` is `'model_card'`, `'provider'` (the vendor's catalogue, the server,
+or the provider's own table) or `'default'`. The first time a default is used
+for a model a warning is logged. After a `chat()`,
+`llm.get_last_interaction_context_info(session_id).max_context_length_source`
+holds the same three values for the window that prompt was sized against. To
+state the real limit, [add a model card](howto/add_a_custom_model_card.md).
+
 Prices are in US dollars per million tokens. Your own cards go in
 `~/.config/llmcore/model_cards/<provider>/<model>.json` and take precedence over
 the shipped ones. The schema, the lookup rules and the tool that refreshes the

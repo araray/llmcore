@@ -588,7 +588,7 @@ class ZaiProvider(ZaiVideoJobs, LegacyMediaBridge, BaseProvider):
             "Unknown context length for Z.ai model '%s'. Falling back to 131072.",
             model_name,
         )
-        return 131_072
+        return self._assume_context_length(131_072)
 
     # =========================================================================
     # Chat completion

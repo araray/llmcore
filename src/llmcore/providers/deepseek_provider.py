@@ -425,7 +425,7 @@ class DeepSeekProvider(BaseProvider):
             "Unknown context length for DeepSeek model '%s'. Falling back to 131072.",
             model_name,
         )
-        return 131_072
+        return self._assume_context_length(131_072)
 
     # =========================================================================
     # Chat completion

@@ -1047,14 +1047,14 @@ class OpenAIProvider(BaseProvider):
                                 limit = ctx
                                 break
                         if limit is None:
-                            limit = 4096
+                            limit = self._assume_context_length(4096)
                             if model_name not in _warned_unknown_models:
                                 _warned_unknown_models.add(model_name)
                                 logger.warning(
                                     "Unknown context for '%s'. Fallback: %d.", model_name, limit
                                 )
                 except Exception as e:
-                    limit = 4096
+                    limit = self._assume_context_length(4096)
                     if model_name not in _warned_unknown_models:
                         _warned_unknown_models.add(model_name)
                         logger.warning(

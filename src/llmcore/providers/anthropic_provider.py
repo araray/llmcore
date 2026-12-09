@@ -937,7 +937,7 @@ class AnthropicProvider(BaseProvider):
             model_name,
             fallback,
         )
-        return fallback
+        return self._assume_context_length(fallback)
 
     # ------------------------------------------------------------------
     # Message Conversion

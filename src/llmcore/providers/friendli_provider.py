@@ -850,7 +850,7 @@ class FriendliProvider(BaseProvider):
             model_name,
             self._fallback_context_length,
         )
-        return self._fallback_context_length
+        return self._assume_context_length(self._fallback_context_length)
 
     # =========================================================================
     # Request construction
