@@ -37,6 +37,7 @@ from ..providers.manager import ProviderManager
 from ..storage.manager import StorageManager
 from ..tokens import LocalMessageCounter
 from . import context_builder, rag_utils
+from .context_catalog import ContextCatalog
 
 if TYPE_CHECKING:
     try:
@@ -89,6 +90,7 @@ class MemoryManager:
 
         # Load and cache context management configurations
         self._cm_config = self._load_and_parse_cm_config()
+        self._context_catalog = ContextCatalog(self._config.get("context_management", {}))
 
         logger.debug("MemoryManager initialized as orchestrator.")
         logger.debug(f"Inclusion priority: {self._cm_config['inclusion_priority_order']}")
@@ -161,27 +163,26 @@ class MemoryManager:
         self, provider, model: str, *, observe: Callable[[ContextWindowEvidence], None] | None = None,
     ) -> int:
         """Resolve the budget once, optionally reporting the same selection to the caller."""
-        try:
-            discover = getattr(type(provider), "discover_context_window", None)
-            if discover is not None:
+        discovery = "unavailable"
+        evidence = None
+        if (discover := getattr(type(provider), "discover_context_window", None)) is not None:
+            try:
                 evidence = await discover(provider, model)
-            else:
-                models_details = await provider.get_models_details()
-                detail = next((row for row in models_details if row.id == model), None)
-                window = detail.context_length if detail is not None else None
-                evidence = (ContextWindowEvidence(window, "provider_catalog", "advertised")
-                            if type(window) is int and window > 0 else None)
-                discovery = "missing_model" if detail is None else "missing_window"
-        except Exception as e:
-            logger.warning(
-                f"Dynamic model introspection failed for {model}: {e}. Using provider fallback."
-            )
-            discovery = "unavailable"
+            except Exception as exc:
+                logger.debug("Adapter context discovery unavailable (%s)", type(exc).__name__)
         else:
-            if evidence is not None:
-                if observe is not None:
-                    observe(evidence)
-                return evidence.tokens
+            catalog, reused = await self._context_catalog.windows(provider)
+            if catalog is not None:
+                if (window := catalog.get(model)) is not None:
+                    evidence = ContextWindowEvidence(
+                        window, "provider_cache" if reused else "provider_catalog", "advertised",
+                    )
+                else:
+                    discovery = "missing_window" if model in catalog else "missing_model"
+        if evidence is not None:
+            if observe is not None:
+                observe(evidence)
+            return evidence.tokens
         if observe is None:
             return provider.get_max_context_length(model)
         evidence = replace(adapter_context_window(provider, model), discovery=discovery)
