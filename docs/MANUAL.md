@@ -155,8 +155,10 @@ Two behaviours to know about:
   named `.env` in the current directory, then in each parent directory, and
   loads the first one it finds. Vendor keys and `LLMCORE_*` settings in it both
   take effect. A variable already set in the environment wins over the file.
-  If a provider has a key you did not set, look for a `.env` above the
-  directory you started from.
+  `llm.get_dotenv_file_path()` returns the file that was loaded, or `None`.
+  If a provider has a key you did not set, that is where to look.
+  `await LLMCore.create(load_dotenv_file=False)` skips the search and uses
+  only the environment the process was started with.
 - **A provider uses only its own key.** `xai`, `groq`, `together`, `gpuai`,
   `deepinfra` and any section with `type = "openai"` and its own `base_url`
   are built on the OpenAI client, but `OPENAI_API_KEY` is not used for them.

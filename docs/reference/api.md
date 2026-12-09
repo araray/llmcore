@@ -26,6 +26,7 @@ Create one instance per application and close it when done. Runtime configuratio
 | `is_config_dirty` | sync | Check if runtime configuration has unsaved changes. |
 | `sync_config_to_file` | sync | Write current runtime configuration to a TOML file. |
 | `get_config_file_path` | sync | Get the path to the currently loaded configuration file. |
+| `get_dotenv_file_path` | sync | Return the `.env` file that was loaded when this instance was configured. |
 | `get_default_config_path` | sync | Get the default user configuration file path. |
 | `set_log_level` | sync | Set the log level for the llmcore library at runtime. |
 | `set_raw_payload_logging` | sync | Enable or disable raw payload logging for all providers at runtime. |
@@ -37,6 +38,8 @@ async create(
     env_prefix: str | None = "LLMCORE",
     observability: Any | None = None,
     grimoire_instance: Any | None = None,
+    *,
+    load_dotenv_file: bool = True,
 ) -> "LLMCore"
 async close() -> None
 async reload_config() -> None
@@ -47,6 +50,7 @@ diff_config() -> dict[str, Any]
 is_config_dirty() -> bool
 sync_config_to_file(path: str | None = None) -> str
 get_config_file_path() -> str | None
+get_dotenv_file_path() -> str | None
 get_default_config_path() -> str
 set_log_level(level: str) -> None
 set_raw_payload_logging(enable: bool) -> None

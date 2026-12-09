@@ -663,7 +663,8 @@ export LLMCORE_LLMCORE__LOG_RAW_PAYLOADS="true"
 
 A `.env` file in the working directory or a parent directory is loaded
 automatically when `LLMCore.create()` runs; variables already set in the
-environment win over it.
+environment win over it. `LLMCore.create(load_dotenv_file=False)` turns that
+off, and `llm.get_dotenv_file_path()` returns the file that was loaded.
 
 The `LLMCORE_<SECTION>__<KEY>` form reaches keys that have a value in the
 packaged defaults. A key that is absent there, such as a provider's `api_key`,

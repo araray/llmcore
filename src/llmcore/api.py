@@ -242,6 +242,10 @@ class LLMCore:
         self._config_file_path = None
         self._runtime_config_dirty = False
         self._original_config_dict = {}
+        # Whether a .env file is looked for when configuration is loaded, and
+        # the one that was found.
+        self._load_dotenv_file = True
+        self._dotenv_file_path: str | None = None
         self._observability = None
         self._media_manager: Any | None = None
         self._runtime_manager: Any | None = None
@@ -366,6 +370,8 @@ class LLMCore:
         env_prefix: str | None = "LLMCORE",
         observability: Any | None = None,
         grimoire_instance: Any | None = None,
+        *,
+        load_dotenv_file: bool = True,
     ) -> "LLMCore":
         """
         Asynchronously creates and initializes an LLMCore instance.
@@ -387,6 +393,12 @@ class LLMCore:
                 be one of its layers — and no separate grimoire is constructed.
                 When omitted, llmcore composes its own from ``[grimoire]``
                 config (bundled pack as the base layer; zero config works).
+            load_dotenv_file: Whether to look for a file named ``.env`` in the
+                current directory and then in each parent directory, and load
+                the first one found into the process environment (a variable
+                that is already set wins). Pass ``False`` to use only the
+                environment the process was started with.
+                ``get_dotenv_file_path()`` reports the file that was loaded.
 
         Returns:
             Fully initialized LLMCore instance
@@ -398,6 +410,7 @@ class LLMCore:
             StorageError: If storage backends cannot be initialized
         """
         instance = cls()
+        instance._load_dotenv_file = load_dotenv_file
         await instance._initialize_from_config(
             config_overrides,
             config_file_path,
@@ -644,11 +657,16 @@ class LLMCore:
             #   file_paths  (multi-file list, Phase 1)
             #   prefix      (env var prefix)
             #   overrides_dict (highest-precedence overrides)
+            self._dotenv_file_path = self._find_dotenv_file() if self._load_dotenv_file else None
+            if self._dotenv_file_path:
+                # The path only. What the file holds is never logged.
+                logger.info("Loading environment variables from %s", self._dotenv_file_path)
             self.config = ActualConfyConfig(
                 defaults=default_config_dict,
                 file_paths=effective_file_paths if effective_file_paths else None,
                 prefix=env_prefix,
                 overrides_dict=config_overrides,
+                load_dotenv_file=self._load_dotenv_file,
                 app_defaults=app_defaults if app_defaults else None,
                 app_prefixes=app_prefixes if app_prefixes else None,
             )
@@ -6000,6 +6018,33 @@ class LLMCore:
         except Exception as e:
             logger.error(f"Error reloading config from file: {e}", exc_info=True)
             raise ConfigError(f"Failed to reload configuration: {e}")
+
+    @staticmethod
+    def _find_dotenv_file() -> str | None:
+        """The ``.env`` file the configuration loader will pick up, if any.
+
+        The same search the loader runs: the current directory, then each
+        parent, first match wins.
+        """
+        try:
+            from dotenv import find_dotenv
+        except ImportError:  # pragma: no cover - confy depends on python-dotenv
+            return None
+        return find_dotenv(usecwd=True) or None
+
+    def get_dotenv_file_path(self) -> str | None:
+        """Return the ``.env`` file that was loaded when this instance was configured.
+
+        ``None`` when no such file was found, or when the instance was created
+        with ``load_dotenv_file=False``. A provider that has a key you did not
+        set usually got it from this file.
+
+        Example:
+            >>> llm = await LLMCore.create()
+            >>> llm.get_dotenv_file_path()
+            '/home/me/projects/app/.env'
+        """
+        return self._dotenv_file_path
 
     def get_config_file_path(self) -> str | None:
         """

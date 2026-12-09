@@ -143,7 +143,8 @@ llm.set_log_level("DEBUG"); llm.set_raw_payload_logging(True)
 Order of precedence, lowest first: packaged defaults, `~/.config/llmcore/config.toml`,
 `config_file_path`, environment, `config_overrides`. A `.env` file in the
 current directory or a parent is loaded at `create()`; variables already in
-the environment win over it.
+the environment win over it. `llm.get_dotenv_file_path()` names the file;
+`LLMCore.create(load_dotenv_file=False)` skips it.
 
 ## Errors
 
