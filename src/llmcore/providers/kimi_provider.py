@@ -123,14 +123,6 @@ except ImportError:
     OpenAIAPIConnectionError = Exception  # type: ignore
     OpenAIAPITimeoutError = Exception  # type: ignore
 
-try:
-    import tiktoken
-
-    tiktoken_available = True
-except ImportError:
-    tiktoken_available = False
-    tiktoken = None  # type: ignore
-
 from ..context.recovery import ContextRecoveryDispatch, ContextRequestRejected, ContextRetryRefused
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
@@ -140,6 +132,7 @@ from . import openai_responses as rsp
 from llmcore.routing.destination import native_chat_revision
 from llmcore.routing.http_observation import HttpCapture, http_scope, native_chat_http_client
 from llmcore.routing.reservations import GuardedAttempt, SpendError
+from .._tiktoken_cache import cached_encoding
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 from .openai_provider import nearest_effort
 
@@ -385,12 +378,7 @@ class KimiProvider(BaseProvider):
             raise ConfigError(f"Kimi client initialization failed: {e}")
 
         # --- Tokenizer fallback (approximate; estimate endpoint is preferred) ---
-        self._encoding = None
-        if tiktoken_available:
-            try:
-                self._encoding = tiktoken.get_encoding("cl100k_base")
-            except Exception as e:
-                logger.warning("Failed to load tiktoken for Kimi: %s", e)
+        self._encoding = cached_encoding("cl100k_base")
 
     def _origin(self) -> str:
         """Return the scheme+host origin (base_url with a trailing ``/v1``

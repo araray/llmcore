@@ -65,6 +65,7 @@ except ImportError:
 
 from ..exceptions import ConfigError, ProviderError
 from ..models import Message, ModelDetails, Tool, ToolCall
+from .._tiktoken_cache import cached_encoding
 from ..tokens import EstimateCounter as _EstimateCounter
 from .base import BaseProvider, ContextPayload
 
@@ -228,19 +229,11 @@ class OllamaProvider(BaseProvider):
         self.tokenizer_name = config.get("tokenizer", "tiktoken_cl100k_base")
         self._encoding = None
         if self.tokenizer_name.startswith("tiktoken_"):
-            if tiktoken_available and tiktoken:
-                try:
-                    encoding_name = self.tokenizer_name.split("tiktoken_")[1]
-                    self._encoding = tiktoken.get_encoding(encoding_name)
-                    logger.info(f"OllamaProvider using tiktoken encoding: {encoding_name}.")
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to load tiktoken encoding '{self.tokenizer_name}'. "
-                        f"Falling back to approximation. Error: {e}"
-                    )
-                    self.tokenizer_name = "char_div_4"
-            else:
-                logger.warning("tiktoken not available. Falling back to character approximation.")
+            encoding_name = self.tokenizer_name.removeprefix("tiktoken_")
+            if tiktoken_available:
+                self._encoding = cached_encoding(encoding_name)
+            if self._encoding is None:
+                logger.warning("No cached vocabulary for %r. Falling back to character approximation.", encoding_name)
                 self.tokenizer_name = "char_div_4"
         elif self.tokenizer_name != "char_div_4":
             logger.warning(
