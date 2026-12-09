@@ -15,6 +15,7 @@ exercised end to end without a network.
 from __future__ import annotations
 
 import json
+from time import monotonic_ns
 from typing import Any
 
 import httpx
@@ -33,6 +34,7 @@ from llmcore.providers.commandcode_provider import (
     route_for_endpoints,
 )
 from llmcore.providers.typesafe_provider import Noul
+from llmcore.routing.http_observation import HttpCapture
 
 ROOT = "https://api.commandcode.ai/provider"
 V1 = f"{ROOT}/v1"
@@ -722,6 +724,57 @@ def _responses_body(text: str = "No", **extra: Any) -> dict[str, Any]:
     return body
 
 
+@pytest.mark.parametrize("transport", ["httpx", "sdk"])
+@pytest.mark.parametrize(("model", "path", "endpoint", "body"), [
+    ("thinkingmachines/inkling-2-small:free", "chat/completions", "chat_completions", _chat_body),
+    ("gpt-6-luna", "responses", "responses", _responses_body),
+    ("claude-haiku-5-5", "messages", "messages", _messages_body),
+])
+async def test_native_chat_http_capture_is_bound_to_the_selected_lane(
+    gateway, monkeypatch, transport, model, path, endpoint, body,
+):
+    wire = []
+    if transport == "sdk":
+        import anthropic
+        import httpx2
+        import openai
+
+        def respond(request):
+            assert str(request.url) == f"{V1}/{path}"
+            wire.append(request.content)
+            return httpx2.Response(200, json=body(), headers=TRACE)
+
+        def client(**kwargs):
+            return httpx2.AsyncClient(**kwargs, transport=httpx2.MockTransport(respond))
+
+        monkeypatch.setattr(anthropic, "DefaultAsyncHttpxClient", client)
+        monkeypatch.setattr(openai, "DefaultAsyncHttpxClient", client)
+    else:
+        def respond(request):
+            wire.append(request.content)
+            return httpx.Response(200, json=body(), headers=TRACE)
+
+        gateway.post(f"{V1}/{path}").mock(side_effect=respond)
+    provider = CommandCodeProvider({"api_key": KEY, "transport": transport})
+    events = []
+    capture = HttpCapture("request", "attempt", monotonic_ns(), b"x" * 32, events.append)
+    try:
+        assert provider.supports_chat_http_observation
+        observed = await provider.chat_completion(CTX, model, http_capture=capture)
+        unobserved = await provider.chat_completion(CTX, model)
+        assert provider.extract_response_content(observed) == provider.extract_response_content(unobserved)
+        assert len(wire) == 2
+        [request] = [event for event in events if event.phase == "request"]
+        [headers] = [event for event in events if event.phase == "headers"]
+        [end] = [event for event in events if event.phase == "end"]
+        assert request.endpoint == endpoint and request.byte_count == len(wire[0])
+        assert headers.status_code == 200 and end.outcome == "eof"
+        assert request.attempt_id == headers.attempt_id == end.attempt_id == "attempt"
+        assert KEY not in repr(events) and "Be terse." not in repr(events)
+    finally:
+        await provider.close()
+
+
 class TestResponsesLane:
     async def test_gpt_goes_to_responses_by_default(self, provider, gateway):
         route = gateway.post(f"{V1}/responses").mock(
@@ -772,10 +825,13 @@ class TestResponsesLane:
         sse = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
         gateway.post(f"{V1}/responses").mock(return_value=httpx.Response(
             200, content=sse, headers={"content-type": "text/event-stream"}))
-        stream = await provider.chat_completion(CTX, "gpt-6-luna", stream=True)
+        events = []
+        capture = HttpCapture("request", "attempt", monotonic_ns(), b"x" * 32, events.append)
+        stream = await provider.chat_completion(CTX, "gpt-6-luna", stream=True, http_capture=capture)
         chunks = [c async for c in stream]
         assert "".join(provider.extract_delta_content(c) for c in chunks) == "No"
         assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+        assert events[0].endpoint == "responses" and events[-1].outcome == "eof"
 
     async def test_tool_loop_round_trip(self, provider, gateway):
         route = gateway.post(f"{V1}/responses").mock(
