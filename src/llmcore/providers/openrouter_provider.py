@@ -681,6 +681,29 @@ class OpenRouterProvider(OpenAIProvider):
             attempt.tool_result_capture.observe(body["messages"])
         return body, attempt._sdk_sender(self._client)
 
+    async def _finish_unconfirmed_managed_attempt(self, attempt, reservation, rejection=None):
+        """Retain one official POST rejection's lookup identity for accounting only."""
+        try:
+            bind = getattr(attempt.guard, "bind_openrouter_rejection", None)
+            if rejection is None or not callable(bind) or not 400 <= rejection.status_code <= 599:
+                return
+            response = rejection.response
+            if response.request.method != "POST" or str(response.request.url) != f"{OPENROUTER_BASE_URL}/chat/completions":
+                return
+            candidates = response.headers.get_list("X-Generation-Id")
+            if len(candidates) != 1:
+                return
+            try:
+                identifier = generation_identifier(candidates[0])
+            except ValueError:
+                return
+            try:
+                await bind(reservation, identifier, rejection.status_code)
+            except ValueError:
+                raise SpendUnconfirmed("OpenRouter rejection accounting could not be bound to the dispatched attempt") from None
+        finally:
+            await attempt._finish(reservation, usage=None, model=None)
+
     async def _managed_text_completion(
         self, context, model, attempt: GuardedAttempt, http_capture, *, response_format=None,
     ) -> dict:
@@ -708,7 +731,9 @@ class OpenRouterProvider(OpenAIProvider):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            await attempt._finish(reservation, usage=None, model=None)
+            await self._finish_unconfirmed_managed_attempt(
+                attempt, reservation, exc if isinstance(exc, APIStatusError) else None,
+            )
             throttle = self._sdk_rate_limit_error(exc, model) if isinstance(exc, APIStatusError) and exc.status_code == 429 else None
             raise SpendUnconfirmed(
                 "The dispatched OpenRouter generation has no verified managed settlement", provider_error=throttle,
@@ -793,7 +818,9 @@ class OpenRouterProvider(OpenAIProvider):
             await attempt._finish(reservation, usage=None, model=None)
             raise
         except Exception as exc:
-            await attempt._finish(reservation, usage=None, model=None)
+            await self._finish_unconfirmed_managed_attempt(
+                attempt, reservation, exc if response is None and isinstance(exc, APIStatusError) else None,
+            )
             if response is None and context_evidence is not None and self._is_context_input_rejection(exc):
                 raise ContextRequestRejected(context_evidence) from None
             if isinstance(exc, SpendUnconfirmed):

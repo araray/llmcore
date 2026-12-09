@@ -141,6 +141,53 @@ async def test_managed_stream_opens_on_pull_and_closes_an_unconfirmed_attempt(en
     settle.assert_not_awaited()
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("status", "headers", "request_path", "expected"), [
+    (429, [("X-Generation-Id", "gen-rejected")], "/api/v1/chat/completions", True),
+    (400, [("X-Generation-Id", "gen-rejected")], "/api/v1/chat/completions", True),
+    (503, [("X-Generation-Id", "gen-rejected")], "/api/v1/chat/completions", True),
+    (302, [("X-Generation-Id", "gen-rejected")], "/api/v1/chat/completions", False),
+    (429, [], "/api/v1/chat/completions", False),
+    (429, [("X-Generation-Id", "gen-one"), ("X-Generation-Id", "gen-two")], "/api/v1/chat/completions", False),
+    (429, [("X-Generation-Id", "gen-one, gen-two")], "/api/v1/chat/completions", False),
+    (429, [("X-Generation-Id", "gen-rejected")], "/api/v1/generation", False),
+])
+async def test_managed_http_rejection_binds_only_one_official_post_id(
+    endpoint, monkeypatch, stream, status, headers, request_path, expected,
+):
+    openai = pytest.importorskip("openai")
+    import httpx
+
+    from llmcore.providers.openrouter_provider import OpenRouterProvider
+    from llmcore.routing.reservations import SpendUnconfirmed
+
+    provider = OpenRouterProvider.__new__(OpenRouterProvider)
+    provider._provider_instance_name = "router-fixture"
+    quote = OpenRouterTextQuote.from_catalog([endpoint], endpoint.model, endpoint.tag, 64)
+    guard = SimpleNamespace(admit=AsyncMock(), finish=AsyncMock(), bind_openrouter_rejection=AsyncMock())
+    attempt = GuardedAttempt(guard, quote, completion_key="original")
+    request = httpx.Request("POST", "https://openrouter.ai" + request_path)
+    response = httpx.Response(status, headers=headers, request=request)
+    send = AsyncMock(side_effect=openai.APIStatusError("fixture rejection", response=response, body={}))
+    monkeypatch.setattr(provider, "_prepare_managed_text", AsyncMock(return_value=({}, send)))
+    settle = AsyncMock()
+    monkeypatch.setattr(provider, "_settle_managed_text", settle)
+
+    with pytest.raises(SpendUnconfirmed) as failure:
+        result = await provider.chat_completion([], quote.model, stream=stream, guarded_attempt=attempt)
+        if stream:
+            await anext(result)
+    assert "gen-rejected" not in str(failure.value)
+    assert failure.value.rejected_before_response == (stream and status == 429)
+    if expected:
+        guard.bind_openrouter_rejection.assert_awaited_once_with("original", "gen-rejected", status)
+    else:
+        guard.bind_openrouter_rejection.assert_not_awaited()
+    guard.finish.assert_awaited_once_with("original", usage=None, model=None)
+    send.assert_awaited_once()
+    settle.assert_not_awaited()
+
+
 
 @pytest.mark.parametrize(("local_tools", "error_frame", "status"), [
     (False, {"error": {"code": 502, "message": "private error body"}}, 502),
