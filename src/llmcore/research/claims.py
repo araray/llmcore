@@ -189,6 +189,18 @@ class ClaimCheck:
     examined_source_ids: tuple[str, ...] = ()
     entailment: Literal["not_checked"] = "not_checked"
 
+    @classmethod
+    def from_dict(cls, value: dict) -> "ClaimCheck":
+        return cls(
+            status=value["status"],
+            issues=tuple(
+                ClaimIssue(IssueCode(row["code"]), row["subject"], row.get("snapshot_id"))
+                for row in value["issues"]
+            ),
+            examined_source_ids=tuple(value["examined_source_ids"]),
+            entailment=value["entailment"],
+        )
+
     @property
     def verified(self) -> bool:
         """Whether the claim cleared the checks as an affirmative supported finding."""

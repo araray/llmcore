@@ -148,6 +148,12 @@ def _admitted_source(event: LedgerEvent) -> dict | None:
     return None
 
 
+def _request_digest(request_id: str) -> str:
+    if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", request_id):
+        raise ValueError("Use a research request id of 1 to 128 letters, digits, dots, underscores or hyphens")
+    return hashlib.sha256(request_id.encode()).hexdigest()
+
+
 def _claim_source_ids(payload: dict) -> frozenset[str]:
     draft = payload["draft"]
     evidence = [item.get("anchor", item) for item in draft["evidence"]]
@@ -156,6 +162,28 @@ def _claim_source_ids(payload: dict) -> frozenset[str]:
         anchor["snapshot_id"] for anchor in (*evidence, *binding)
         if isinstance(anchor["snapshot_id"], str)
     )
+
+
+def _submitted_claim(
+    events: tuple[LedgerEvent, ...], key: str, intent: str | None = None,
+) -> tuple[str, ClaimCheck] | None:
+    receipt = next(
+        (event.payload for event in events
+         if event.kind == "claim.submitted" and event.payload["key_sha256"] == key),
+        None,
+    )
+    if receipt is None:
+        return None
+    if intent is not None and receipt["input_sha256"] != intent:
+        raise JobStateError("This claim request id is already bound to different inputs")
+    claim_id = receipt["claim_id"]
+    claim = next(
+        (event.payload for event in events if event.kind == "claim.checked" and event.payload["claim_id"] == claim_id),
+        None,
+    )
+    if claim is None or report_digest({key: claim[key] for key in ("draft", "entity")}) != receipt["input_sha256"]:
+        raise ResearchIntegrityError("The claim submission does not match its saved evidence check")
+    return claim_id, ClaimCheck.from_dict(claim["check"])
 
 
 def _report_projection(events: tuple[LedgerEvent, ...]) -> tuple[dict[ReportSection, list[dict]], dict]:
@@ -368,14 +396,12 @@ class ResearchClient:
         """Create a durable job. Search tasks can admit validated source URLs."""
         submission = None
         if request_id is not None:
-            if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", request_id):
-                raise ValueError("Use a research request id of 1 to 128 letters, digits, dots, underscores or hyphens")
             intent = json.dumps(
                 [1, [[task.kind, task.input] for task in tasks], task_limit, search_result_limit],
                 separators=(",", ":"), allow_nan=False,
             )
             submission = (
-                hashlib.sha256(request_id.encode()).hexdigest(),
+                _request_digest(request_id),
                 hashlib.sha256(intent.encode()).hexdigest(),
             )
             existing = self.ledger.submitted_job(*submission)
@@ -606,20 +632,36 @@ class ResearchClient:
         job_id: str,
         draft: ClaimDraft,
         entity: EntityBinding | None,
+        *,
+        request_id: str | None = None,
     ) -> tuple[str, ClaimCheck]:
         """Check a proposed claim against sources that this job actually collected."""
         events = await asyncio.to_thread(self.ledger.events, job_id)
+        intent = {"draft": asdict(draft), "entity": asdict(entity) if entity else None}
+        submission = None
+        if request_id is not None:
+            submission = (_request_digest(request_id), report_digest(intent))
+            if saved := _submitted_claim(events, *submission):
+                return saved
         check = await self._check_claim(self._admitted_sources(events), draft, entity)
         claim_id = await asyncio.to_thread(
             self.ledger.record_claim,
             job_id,
-            {
-                "draft": asdict(draft),
-                "entity": asdict(entity) if entity else None,
-                "check": asdict(check),
-            },
+            {**intent, "check": asdict(check)},
+            submission=submission,
         )
+        if request_id is not None:
+            saved = await self.claim_submission(job_id, request_id)
+            if saved is None or saved[0] != claim_id:
+                raise ResearchIntegrityError("The saved claim submission is unavailable")
+            return saved
         return claim_id, check
+
+    async def claim_submission(self, job_id: str, request_id: str) -> tuple[str, ClaimCheck] | None:
+        """Read the original verdict for an admitted claim request."""
+        key = _request_digest(request_id)
+        events = await asyncio.to_thread(self.ledger.events, job_id)
+        return _submitted_claim(events, key)
 
     async def admit_revalidated_source(self, job_id: str, snapshot_id: str, revalidation_id: str) -> dict:
         """Explicitly add a changed source to a job's evidence without revising existing claims."""

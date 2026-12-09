@@ -89,6 +89,7 @@ def _parser() -> argparse.ArgumentParser:
     claim = commands.add_parser("claim", help="Check a JSON claim draft against collected sources")
     claim.add_argument("job")
     claim.add_argument("draft", type=Path)
+    claim.add_argument("--request-id", help="Recover the original verdict for the same claim and request id")
     read_claim = commands.add_parser("read-claim", help="Recheck one recorded research claim")
     read_claim.add_argument("job")
     read_claim.add_argument("claim_id")
@@ -167,7 +168,7 @@ async def _run(client: ResearchClient, args: argparse.Namespace) -> tuple[object
                 raise ValueError(
                     "Read a JSON document containing a claim draft and optional entity binding"
                 ) from None
-            claim_id, check = await client.propose_claim(job_id, draft, entity)
+            claim_id, check = await client.propose_claim(job_id, draft, entity, request_id=args.request_id)
             return {"claim_id": claim_id, **asdict(check)}, int(bool(check.issues))
         if command == "events":
             return [asdict(event) for event in ledger.events(job_id, after=args.after)], 0

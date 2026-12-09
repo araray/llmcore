@@ -428,6 +428,54 @@ async def test_draft_reports_revalidate_evidence_from_this_job(tmp_path):
         await client.validate_report(job, draft_sha256=damaged["report_sha256"])
 
 
+async def test_keyed_claim_reuses_the_original_verdict_after_evidence_expires(tmp_path, monkeypatch):
+    from llmcore.research import api
+
+    config = _config()
+    config["research"]["max_source_age_s"] = 30
+    client = ResearchClient.from_config(tmp_path, config, transport=ResearchSite())
+    second = ResearchClient.from_config(tmp_path, config, transport=ResearchSite())
+    try:
+        job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+        assert await client.run(job) == "completed"
+        [source] = (await client.report(job))["sources"]
+        fetched = datetime.fromisoformat(source["fetched_at"])
+        now = fetched + timedelta(seconds=1)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz):
+                return now.astimezone(tz)
+
+        monkeypatch.setattr(api, "datetime", Clock)
+        ids = source["snapshot_id"], source["extraction_id"]
+        [quote] = await client.find_in_snapshot(*ids, "The default concurrency is four.")
+        [name] = await client.find_in_snapshot(*ids, "Research fixture")
+        draft = ClaimDraft("fixture", "concurrency", "Defaults to four", (quote,))
+        binding = EntityBinding(draft.entity_id, (name,))
+        request = "claim-operator-1"
+        left, right = await asyncio.gather(
+            client.propose_claim(job, draft, binding, request_id=request),
+            second.propose_claim(job, draft, binding, request_id=request),
+        )
+        assert left == right and left[1].verified
+        saved = client.ledger.events(job)
+        assert [event.kind for event in saved].count("claim.checked") == 1
+        assert [event.kind for event in saved].count("claim.submitted") == 1
+
+        now = fetched + timedelta(seconds=31)
+        assert (await second.read_claim(job, left[0]))["claim"]["status"] == "unverified"
+        assert await second.claim_submission(job, request) == left
+        assert await second.propose_claim(job, draft, binding, request_id=request) == left
+        changed = ClaimDraft(draft.entity_id, draft.feature_key, "Defaults to five", draft.evidence)
+        with pytest.raises(JobStateError, match="different inputs"):
+            await second.propose_claim(job, changed, binding, request_id=request)
+        assert client.ledger.events(job) == saved
+    finally:
+        await client.aclose()
+        await second.aclose()
+
+
 async def test_contested_claim_survives_publication_and_downgrades_when_one_source_changes(tmp_path):
     class OpposingSources(ResearchSite):
         other_body = BODY.replace(b"four", b"five")

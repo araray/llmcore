@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS report_publication (
 );
 CREATE INDEX IF NOT EXISTS task_pending ON task(job_id, status, ordinal);
 CREATE INDEX IF NOT EXISTS event_kind ON event(kind);
+CREATE UNIQUE INDEX IF NOT EXISTS claim_submission_key ON event(job_id, json_extract(payload, '$.key_sha256'))
+    WHERE kind='claim.submitted';
 """
 _GENESIS = "0" * 64
 _ACTIVE_STATES = {"running", "paused"}
@@ -713,17 +715,33 @@ class ResearchLedger:
         if job["status"] != "completed" or tail is None or tail["digest"] != ledger_digest:
             raise JobStateError("Research report changed. Review the latest draft")
 
-    def record_claim(self, job_id: str, claim: dict) -> str:
+    def record_claim(self, job_id: str, claim: dict, *, submission: tuple[str, str] | None = None) -> str:
         claim_id = hashlib.sha256(_json(claim).encode()).hexdigest()
         payload = {"claim_id": claim_id, **claim}
         with self._write() as db:
             self._job(db, job_id)
+            if submission is not None:
+                key, intent = submission
+                prior = db.execute(
+                    "SELECT payload FROM event WHERE job_id=? AND kind='claim.submitted' "
+                    "AND json_extract(payload, '$.key_sha256')=?",
+                    (job_id, key),
+                ).fetchone()
+                if prior is not None:
+                    receipt = json.loads(prior["payload"])
+                    if receipt["input_sha256"] != intent:
+                        raise JobStateError("This claim request id is already bound to different inputs")
+                    return receipt["claim_id"]
             exists = db.execute(
                 "SELECT 1 FROM event WHERE job_id=? AND kind='claim.checked' AND payload=?",
                 (job_id, _json(payload)),
             ).fetchone()
             if exists is None:
                 self._append(db, job_id, "claim.checked", payload)
+            if submission is not None:
+                self._append(db, job_id, "claim.submitted", {
+                    "key_sha256": key, "input_sha256": intent, "claim_id": claim_id,
+                })
         return claim_id
 
     def record_source_admission(self, job_id: str, source: dict) -> None:
