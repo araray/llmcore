@@ -484,6 +484,7 @@ class TestTerminationReasonPlumbing:
             "human_approval_required",
             "circuit_breaker",
             "max_iterations",
+            "tool_attempt_limit",
             "error",
         }
 
