@@ -50,6 +50,7 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
             "sync_config_to_file",
             "get_config_file_path",
             "get_dotenv_file_path",
+            "get_ignored_environment_variables",
             "get_default_config_path",
             "set_log_level",
             "set_raw_payload_logging",

@@ -136,6 +136,10 @@ export LLMCORE_PROVIDERS__OPENAI__DEFAULT_MODEL="gpt-5.4-mini"
 ```
 
 ```python
+llm.get_ignored_environment_variables()   # LLMCORE_* names that are set and changed nothing
+```
+
+```python
 llm.get_runtime_config("providers")
 llm.set_runtime_config("providers.openai.timeout", 30)
 llm.sync_config_to_file()

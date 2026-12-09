@@ -12,6 +12,7 @@ accepting pre-constructed context via explicitly_staged_items parameter.
 import importlib.resources
 import inspect
 import logging
+import os
 import pathlib
 import time
 import uuid
@@ -251,6 +252,8 @@ class LLMCore:
         # the one that was found.
         self._load_dotenv_file = True
         self._dotenv_file_path: str | None = None
+        # LLMCORE_* variables that were accepted and changed no setting.
+        self._ignored_environment_variables: list[Any] = []
         # Models whose context window nobody knew, so the warning is logged once.
         self._unknown_context_reported: set[tuple[str, str]] = set()
         # (provider, model, window) -> where chat() found the window it sized a
@@ -681,6 +684,16 @@ class LLMCore:
                 app_defaults=app_defaults if app_defaults else None,
                 app_prefixes=app_prefixes if app_prefixes else None,
             )
+            self._ignored_environment_variables = self._find_ignored_environment_variables(
+                ActualConfyConfig,
+                env_prefix,
+                defaults=default_config_dict,
+                file_paths=effective_file_paths if effective_file_paths else None,
+                app_defaults=app_defaults if app_defaults else None,
+                app_prefixes=app_prefixes if app_prefixes else None,
+            )
+            for ignored in self._ignored_environment_variables:
+                logger.warning("%s", ignored.describe())
 
             # Phase 7: Track configuration state for diff/sync operations
             self._config_file_path = config_file_path
@@ -6339,6 +6352,62 @@ class LLMCore:
         except ImportError:  # pragma: no cover - confy depends on python-dotenv
             return None
         return find_dotenv(usecwd=True) or None
+
+    @staticmethod
+    def _find_ignored_environment_variables(
+        config_class: Any, env_prefix: str | None, **sources: Any
+    ) -> list[Any]:
+        """Variables carrying ``env_prefix`` that were stored under a key nothing reads.
+
+        The configuration is built twice more, with and without the
+        environment, and only when such variables exist. A failure here is
+        logged and reported as "none found": it must not stop startup.
+        """
+        if not env_prefix:
+            return []
+        from .config.environment import find_ignored_variables, is_read_directly
+
+        marker = env_prefix.rstrip("_").upper() + "_"
+        names = [
+            name
+            for name in os.environ
+            if name.upper().startswith(marker) and not is_read_directly(name)
+        ]
+        if not names:
+            return []
+        try:
+            # The .env file, if any, is already in the environment.
+            loaded = config_class(prefix=env_prefix, load_dotenv_file=False, **sources)
+            bare = config_class(prefix=None, load_dotenv_file=False, **sources)
+            return find_ignored_variables(
+                loaded.as_dict(), bare.as_dict(), names, prefix=env_prefix
+            )
+        except Exception:
+            logger.debug("Could not check environment variables", exc_info=True)
+            return []
+
+    def get_ignored_environment_variables(self) -> list[str]:
+        """Return the ``LLMCORE_*`` variables that are set and changed no setting.
+
+        The loader maps a variable onto a key by its name, and a name that
+        maps onto nothing is not an error: the value is stored under a key
+        nothing reads. ``LLMCORE_LOG_LEVEL`` is one (the setting is
+        ``llmcore.log_level``, spelled ``LLMCORE_LLMCORE__LOG_LEVEL``). Each
+        variable returned here was also reported in a warning when the
+        instance was configured, with the spelling that works when there is
+        exactly one setting it resembles.
+
+        A variable is not listed when it set a real key, when it repeats a
+        value already in effect, or when it is one the code reads itself.
+
+        Returns:
+            The variable names, sorted. Names only, never values.
+
+        Example:
+            >>> llm.get_ignored_environment_variables()
+            ['LLMCORE_LOG_LEVEL']
+        """
+        return [ignored.name for ignored in self._ignored_environment_variables]
 
     def get_dotenv_file_path(self) -> str | None:
         """Return the ``.env`` file that was loaded when this instance was configured.

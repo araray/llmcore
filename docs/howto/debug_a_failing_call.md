@@ -52,9 +52,12 @@ loads the first one it finds in the current directory or a parent.
 [Credentials in the manual](../MANUAL.md#credentials).
 
 A setting you put in the environment and do not see here was not applied.
-The variable must be `LLMCORE_<SECTION>__<KEY>` with two underscores between
-levels, and it only reaches keys that have a value in the packaged defaults;
-see [Configuration in the manual](../MANUAL.md#4-configuration).
+`llm.get_ignored_environment_variables()` lists the `LLMCORE_*` variables that
+are set and changed nothing, and each one was logged as a warning at
+`create()`. The variable must be `LLMCORE_<SECTION>__<KEY>` with two
+underscores between levels, and it only reaches keys that have a value in the
+packaged defaults; see
+[Configuration in the manual](../MANUAL.md#4-configuration).
 
 ## 3. See exactly what would be sent
 

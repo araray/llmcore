@@ -64,6 +64,8 @@ The `[llmcore]` table: which provider, search provider and embedding model are u
 
 Environment variables override values from config files. A key that is set in the default config or in a loaded config file can be overridden as `LLMCORE_<SECTION>__<KEY>`, with two underscores between levels: `LLMCORE_LLMCORE__DEFAULT_PROVIDER` sets `llmcore.default_provider`, and `LLMCORE_PROVIDERS__OPENAI__DEFAULT_MODEL` sets `providers.openai.default_model`. `LLMCORE_DEFAULT_PROVIDER` does not set `llmcore.default_provider`.
 
+A variable whose name matches no setting is not an error. Its value is stored under a key nothing reads, a warning names the variable (never its value) when the instance is created, and `llm.get_ignored_environment_variables()` returns the names. `LLMCORE_LOG_LEVEL` does not set `llmcore.log_level`; the variable for it is `LLMCORE_LLMCORE__LOG_LEVEL`.
+
 A key that no file sets is not picked up in that form. That includes every key the default config only shows commented out, such as `providers.openai.api_key`: `LLMCORE_PROVIDERS__OPENAI__API_KEY` does not set it unless a config file already sets `api_key`. Set such a key in a config file or through `config_overrides`, or use the vendor variable named in its row, for example `OPENAI_API_KEY`.
 
 ## 📋 Unified Logging

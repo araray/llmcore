@@ -191,6 +191,23 @@ Two rules that are easy to get wrong:
   not set by it. Use the vendor's variable for credentials, and a config file or
   `config_overrides` for the rest.
 
+A variable that sets nothing is reported when the instance is created, by name
+and never by value, with the spelling that works when exactly one setting
+matches:
+
+```text
+WARNING llmcore.api: Environment variable LLMCORE_LOG_LEVEL is set but changes no setting: it was read as 'log_level', which nothing uses. To set llmcore.log_level, use LLMCORE_LLMCORE__LOG_LEVEL.
+WARNING llmcore.api: Environment variable LLMCORE_PROVIDERS__OPENAI__API_KEY is set but changes no setting: it was read as 'providers_openai_api_key', which nothing uses. To set providers.openai.api_key, use LLMCORE_PROVIDERS_OPENAI_API_KEY.
+```
+
+```python
+llm.get_ignored_environment_variables()   # ['LLMCORE_LOG_LEVEL', 'LLMCORE_PROVIDERS__OPENAI__API_KEY']
+```
+
+The check covers names that land on no setting. A misspelled key inside a
+section that takes any key, such as `LLMCORE_PROVIDERS_OPENAI_TIMEOUTT`, is
+stored in that section and is not reported.
+
 ### Overrides from code
 
 `config_overrides` takes a nested dictionary shaped like the TOML:
