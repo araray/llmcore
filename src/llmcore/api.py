@@ -2098,7 +2098,7 @@ class LLMCore:
         native_scheduled_request = scheduled_result_proof or (
             scheduled_destination and expected_destinations is not None
         )
-        if native_scheduled_request and not self._can_observe_scheduled_stream_results(active_provider):
+        if native_scheduled_request and not self._can_observe_scheduled_stream_results(active_provider, actual_model):
             raise ConfigError("The selected adapter cannot confirm tool results on a scheduled stream")
         if effort_provider is not None and (not stream_receipt or active_provider is not effort_provider):
             raise ValueError("The original pinned effort route cannot save a stream receipt")
@@ -2142,7 +2142,7 @@ class LLMCore:
         destination_revision = None
         if expected_destinations is not None or native_scheduled_request:
             resolved = Target(provider=adapter_name(active_provider), instance=active_instance, model=actual_model)
-            destination_revision = active_provider.chat_destination_revision()
+            destination_revision = active_provider.chat_destination_for_model(actual_model)
             if not destination_revision or (
                 expected_destinations is not None and expected_destinations != {resolved.spec(): destination_revision}
             ):
@@ -2772,7 +2772,7 @@ class LLMCore:
         """Resolve the configured native chat destination without transport or ledger use."""
         selected = self.preview_chat_target(target)
         provider = self._provider_manager.resolve_target(selected, autoprovision=False)
-        revision = provider.chat_destination_revision()
+        revision = provider.chat_destination_for_model(selected.model)
         return ChatDestination(
             provider=selected.provider, instance=selected.instance, model=selected.model,
             status="resolved" if revision is not None else "unsupported", revision=revision,
@@ -2879,18 +2879,18 @@ class LLMCore:
         )
 
     @classmethod
-    def _can_observe_scheduled_stream_results(cls, provider: BaseProvider) -> bool:
-        destination = getattr(provider, "chat_destination_revision", None)
+    def _can_observe_scheduled_stream_results(cls, provider: BaseProvider, model: str) -> bool:
+        destination = getattr(provider, "chat_destination_for_model", None)
         return (
-            cls._can_seal_native_stream(provider)
+            cls._can_seal_native_stream(provider, model)
             and getattr(provider, "supports_chat_http_observation", False) is True
-            and callable(destination) and bool(destination())
+            and callable(destination) and bool(destination(model))
         )
 
     def can_observe_scheduled_stream_results(self, target: str) -> bool:
         """Check for terminal receipts and a pinned native request boundary."""
         provider = self._pinned_chat_provider(target, None, None)
-        return provider is not None and self._can_observe_scheduled_stream_results(provider)
+        return provider is not None and self._can_observe_scheduled_stream_results(provider, Target.parse(target).model)
 
     def can_record_context_stream(
         self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,

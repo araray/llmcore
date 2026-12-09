@@ -241,11 +241,12 @@ class ScheduledChatRequest:
             _scheduled_request.reset(token)
 
     def check(self, url, endpoint, data):
-        api = {"chat_completions": CHAT_COMPLETIONS_API, "messages": ANTHROPIC_MESSAGES_API}.get(endpoint)
+        api = {"chat_completions": CHAT_COMPLETIONS_API, "messages": ANTHROPIC_MESSAGES_API,
+               "responses": RESPONSES_API}.get(endpoint)
         if self.seen or api is None or self.revision != native_chat_request_revision(url, api=api):
             raise StreamCompletionUnconfirmed("The stream requires a single request at its pinned native destination")
         self.seen = True
-        if self.tool_results is None:
+        if self.tool_results is None and api != RESPONSES_API:
             return
         if not isinstance(data, bytes) or len(data) > MAX_FINGERPRINT_BYTES:
             raise StreamCompletionUnconfirmed("The native request body could not be checked for tool-result evidence")
@@ -253,11 +254,18 @@ class ScheduledChatRequest:
             body = json.loads(data)
         except (ValueError, RecursionError) as exc:
             raise StreamCompletionUnconfirmed("The native request body is not valid JSON") from exc
-        messages = body.get("messages") if isinstance(body, dict) else None
+        messages = body.get("input" if api == RESPONSES_API else "messages") if isinstance(body, dict) else None
         if (not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages)
                 or body.get("stream") is not True):
             raise StreamCompletionUnconfirmed("Tool-result evidence requires a native streaming message list")
-        if api == ANTHROPIC_MESSAGES_API:
+        if api == RESPONSES_API:
+            if (body.get("store") is not False or body.get("truncation") not in (None, "disabled")
+                    or any(body.get(field) is not None for field in ("previous_response_id", "conversation", "prompt"))
+                    or body.get("background")):
+                raise StreamCompletionUnconfirmed("Scheduled Responses requires stateless, untruncated input")
+            if self.tool_results is not None:
+                self.tool_results.observe_openai_responses(body)
+        elif api == ANTHROPIC_MESSAGES_API:
             self.tool_results.observe_anthropic_messages(messages)
         else:
             self.tool_results.observe(messages)

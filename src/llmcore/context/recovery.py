@@ -346,23 +346,30 @@ class ContextRecoveryDispatch:
     async def send_responses(
         self, client: Any, body: dict, *, stream: bool = False, input_indices: tuple[int, ...] = (),
     ) -> Any:
-        from openai import APIStatusError, AsyncStream
-        from openai.types.responses import Response, ResponseStreamEvent
+        from openai import APIStatusError
 
         evidence = self.check(body, api=RESPONSES_API, input_indices=input_indices)
         try:
-            return await client.with_options(max_retries=0).post(
-                "/responses",
-                cast_to=Response,
-                body=body,
-                options={"follow_redirects": False},
-                stream=stream,
-                stream_cls=AsyncStream[ResponseStreamEvent] if stream else None,
-            )
+            return await send_pinned_responses(client, body, stream=stream)
         except APIStatusError as exc:
             if is_native_context_rejection(exc):
                 raise ContextRequestRejected(evidence) from None
             raise
+
+
+async def send_pinned_responses(client: Any, body: dict, *, stream: bool) -> Any:
+    """Use one SDK request without a retry or redirect at the native Responses boundary."""
+    from openai import AsyncStream
+    from openai.types.responses import Response, ResponseStreamEvent
+
+    return await client.with_options(max_retries=0).post(
+        "/responses",
+        cast_to=Response,
+        body=body,
+        options={"follow_redirects": False},
+        stream=stream,
+        stream_cls=AsyncStream[ResponseStreamEvent] if stream else None,
+    )
 
 
 def _wire_images(messages, sources, *, image_type="image_url"):

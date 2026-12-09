@@ -83,18 +83,23 @@ except ImportError:
     tiktoken_available = False
     tiktoken = None  # type: ignore
 
+from ..context.native_input import RESPONSES_API
 from ..context.recovery import (
     ChatInputRejection,
     ContextRecoveryDispatch,
     ContextRequestRejected,
     ContextRetryRefused,
     is_native_context_rejection,
+    send_pinned_responses,
 )
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
-from ..routing.http_observation import HttpCapture, chat_http_hooks, http_scope, native_chat_http_client
+from ..routing.destination import native_chat_revision
+from ..routing.http_observation import (
+    HttpCapture, chat_http_hooks, has_scheduled_chat_request, http_scope, native_chat_http_client,
+)
 from ..tokens import cached_model_encoding
 from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
@@ -533,6 +538,17 @@ class OpenAIProvider(BaseProvider):
     @property
     def supports_chat_http_observation(self) -> bool:
         return type(self) is OpenAIProvider
+
+    def chat_destination_for_model(self, model: str) -> str | None:
+        if type(self) is not OpenAIProvider:
+            return super().chat_destination_for_model(model)
+        if (
+            self._transport == "sdk" and self._responses_policy in ("auto", "always")
+            and str(getattr(self._client, "base_url", "")).rstrip("/") == _OPENAI_DEFAULT_BASE_URL
+            and self._use_responses(model, {}, [], None)
+        ):
+            return native_chat_revision(self._client, api=RESPONSES_API)
+        return None
 
     @property
     def supports_stream_completion_receipts(self) -> bool:
@@ -1254,6 +1270,7 @@ class OpenAIProvider(BaseProvider):
             elif (profile := self._profile()) is not None and profile.search_route == "responses":
                 prefer = True  # xAI: search exists only on /responses
         native_recovery = context_recovery
+        scheduled_responses = type(self) is OpenAIProvider and has_scheduled_chat_request()
         supported = self.get_supported_parameters(model_name)
         unknown = [key for key in kwargs if key not in supported]
         if unknown:
@@ -1269,7 +1286,7 @@ class OpenAIProvider(BaseProvider):
             kwargs.get("effort") is not None or kwargs.get("reasoning_effort") is not None
             or (isinstance(reasoning, Mapping) and reasoning.get("effort") is not None)
         )
-        attempts = 3 if self._adaptive_params and not exact_effort else 1
+        attempts = 3 if self._adaptive_params and not (exact_effort or scheduled_responses) else 1
         if http_read_timeout is not None:
             if (getattr(self, "supports_chat_read_timeout", False) is not True or _http_dispatch is not None
                     or type(http_read_timeout) is not int or not 0 < http_read_timeout <= 2**31 - 1):
@@ -1304,6 +1321,8 @@ class OpenAIProvider(BaseProvider):
         for _attempt in range(attempts):
             call_kwargs = dict(kwargs) if exact_effort else self._apply_model_rules(model_name, dict(kwargs))
             use_responses = self._use_responses(model_name, call_kwargs, context, prefer)
+            if scheduled_responses and not use_responses:
+                raise ConfigError("The scheduled OpenAI worker requires its pinned Responses route")
             if _http_dispatch is not None and use_responses:
                 raise ValueError("This dispatch requires Chat Completions")
             if http_read_timeout is not None and use_responses:
@@ -1337,8 +1356,9 @@ class OpenAIProvider(BaseProvider):
                 raise
             except ProviderError as exc:
                 last_error = exc
-                if _http_dispatch is not None or native_recovery is not None or exact_effort or not self._learn_from_error(
-                    model_name, exc, call_kwargs, use_responses,
+                if (
+                    _http_dispatch is not None or native_recovery is not None or exact_effort or scheduled_responses
+                    or not self._learn_from_error(model_name, exc, call_kwargs, use_responses)
                 ):
                     raise
         assert last_error is not None
@@ -1735,6 +1755,8 @@ class OpenAIProvider(BaseProvider):
                 result = await context_recovery.send_responses(
                     self._client, body, stream=stream, input_indices=input_indices,
                 )
+            elif type(self) is OpenAIProvider and has_scheduled_chat_request():
+                result = await send_pinned_responses(self._client, body, stream=stream)
             else:
                 sdk_kwargs = {k: v for k, v in body.items() if k in self._SDK_RESPONSES_KWARGS}
                 extra = {k: v for k, v in body.items() if k not in self._SDK_RESPONSES_KWARGS}

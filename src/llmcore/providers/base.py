@@ -159,6 +159,10 @@ class BaseProvider(abc.ABC):
         """Return the default native guarded chat destination identity, if supported."""
         return None
 
+    def chat_destination_for_model(self, model: str) -> str | None:
+        """Return the native destination revision for an exact configured model."""
+        return self.chat_destination_revision()
+
     def assistant_replay_metadata(self, response: dict[str, Any]) -> dict[str, Any]:
         """Metadata to attach to the next assistant ``Message`` built from ``response``.
 

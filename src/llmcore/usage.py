@@ -69,6 +69,17 @@ class NativeToolResultCapture:
     def observe(self, wire_messages: list[dict]) -> None:
         self.results = observed_tool_results(self.details, self.requested, wire_messages=wire_messages)
 
+    def observe_openai_responses(self, body: dict) -> None:
+        """Verify the stateless Responses projection, including opaque reasoning items."""
+        from .providers.openai_responses import messages_to_input
+
+        instructions, items = messages_to_input(self.details.prepared_messages)
+        if (body.get("instructions") == instructions
+                and json.dumps(body["input"], sort_keys=True) == json.dumps(items, sort_keys=True)):
+            self.results = observed_tool_results(self.details, self.requested)
+        else:
+            self.results = ()
+
     def observe_anthropic_messages(self, wire_messages: list[dict]) -> None:
         """Match local text results to unique, adjacent native Messages pairs."""
         uses = Counter()

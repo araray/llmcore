@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit
 
-from llmcore.context.native_input import ANTHROPIC_MESSAGES_API, CHAT_COMPLETIONS_API
+from llmcore.context.native_input import ANTHROPIC_MESSAGES_API, CHAT_COMPLETIONS_API, RESPONSES_API
 
 # These query parameters carry authentication rather than a deployment selection.
 # A provider URL with any other query parameter has no supported revision.
@@ -16,6 +16,7 @@ _AUTH_QUERY_KEYS = frozenset({"api-key", "api_key", "access_token", "token", "ke
 _NATIVE_ENDPOINTS = {
     CHAT_COMPLETIONS_API: ("native-chat-completions-v1", "chat/completions"),
     ANTHROPIC_MESSAGES_API: ("native-anthropic-messages-v1", "v1/messages"),
+    RESPONSES_API: ("native-openai-responses-v1", "responses"),
 }
 
 

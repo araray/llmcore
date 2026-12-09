@@ -648,6 +648,86 @@ def test_anthropic_tool_result_proof_requires_one_exact_native_pair(change):
         assert receipt.results == ()
 
 
+@pytest.mark.parametrize("change", [None, "reasoning", "arguments", "duplicate", "output", "order", "instructions"])
+def test_responses_proof_requires_the_exact_stateless_projection(change):
+    from copy import deepcopy
+
+    from llmcore.providers.openai_responses import messages_to_input
+    from llmcore.usage import NativeToolResultCapture
+
+    assistant = Message(
+        role="assistant", content="", tool_calls=[
+            {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"page":1}'}},
+        ], metadata={"reasoning_items": [{"type": "reasoning", "id": "rs_1", "encrypted_content": "fixture"}]},
+    )
+    result = Message(role="tool", content="Page one.", tool_call_id="call_1")
+    prepared = [Message(role="system", content="Check evidence."), assistant, result]
+    capture = NativeToolResultCapture(ContextPreparationDetails(prepared_messages=prepared), frozenset({result.id}))
+    instructions, items = messages_to_input(prepared)
+    wire = {"instructions": instructions, "input": deepcopy(items)}
+    if change == "reasoning":
+        wire["input"][0]["encrypted_content"] = "changed"
+    if change == "arguments":
+        wire["input"][1]["arguments"] = '{"page":2}'
+    if change == "duplicate":
+        wire["input"].append(wire["input"][-1])
+    if change == "output":
+        wire["input"][-1]["output"] = "Different."
+    if change == "order":
+        wire["input"].reverse()
+    if change == "instructions":
+        wire["instructions"] = "Changed."
+
+    capture.observe_openai_responses(wire)
+    if change is None:
+        [proof] = capture.results
+        assert (proof.request_id, proof.message_id, proof.call_id) == (assistant.id, result.id, result.tool_call_id)
+    else:
+        assert capture.results == ()
+
+
+@pytest.mark.parametrize("extra", [
+    {"store": True}, {"previous_response_id": "resp_old"}, {"conversation": "conv_old"},
+    {"prompt": {"id": "pmpt_old"}}, {"background": True}, {"truncation": "auto"},
+])
+def test_scheduled_responses_refuses_server_state_even_without_observed_results(extra):
+    import json
+    from types import SimpleNamespace
+
+    from llmcore.context.native_input import RESPONSES_API
+    from llmcore.exceptions import StreamCompletionUnconfirmed
+    from llmcore.routing.destination import native_chat_revision
+    from llmcore.routing.http_observation import ScheduledChatRequest
+
+    revision = native_chat_revision(SimpleNamespace(base_url="https://api.openai.com/v1/"), api=RESPONSES_API)
+    scheduled = ScheduledChatRequest(revision)
+    body = {"input": [{"role": "user", "content": "Read the file."}], "store": False, "stream": True, **extra}
+    with pytest.raises(StreamCompletionUnconfirmed, match="stateless"):
+        scheduled.check("https://api.openai.com/v1/responses", "responses", json.dumps(body).encode())
+
+
+def test_openai_scheduled_destination_selects_the_exact_model_protocol():
+    from types import SimpleNamespace
+
+    from llmcore.context.native_input import RESPONSES_API
+    from llmcore.providers.openai_provider import OpenAIProvider
+    from llmcore.routing.destination import native_chat_request_revision
+
+    provider = OpenAIProvider.__new__(OpenAIProvider)
+    provider._client = SimpleNamespace(base_url="https://api.openai.com/v1/")
+    provider._transport = "sdk"
+    provider._responses_policy = "auto"
+    revision = provider.chat_destination_for_model("gpt-6-luna")
+    assert revision == native_chat_request_revision("https://api.openai.com/v1/responses", api=RESPONSES_API)
+    assert revision != native_chat_request_revision("https://api.openai.com/v1/chat/completions")
+    assert provider.chat_destination_for_model("gpt-4.1-mini") is None
+    provider._transport = "httpx"
+    assert provider.chat_destination_for_model("gpt-6-luna") is None
+    provider._transport = "sdk"
+    provider._client.base_url = "https://other.example/v1/"
+    assert provider.chat_destination_for_model("gpt-6-luna") is None
+
+
 def test_stream_activity_reports_cumulative_payload_counts_and_flushes_before_finish(monkeypatch):
     from llmcore.routing import observations
     from llmcore.routing.context_manifest import AttemptContextPolicy
