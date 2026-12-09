@@ -5,10 +5,10 @@ from __future__ import annotations
 import inspect
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, NoReturn
 
-from llmcore.context.native_input import measure_native_input
+from llmcore.context.native_input import CHAT_COMPLETIONS_API, RESPONSES_API, measure_native_input
 from llmcore.exceptions import ConfigError, ContextLengthError
 from llmcore.models import Message
 
@@ -23,7 +23,7 @@ def supports_recovery_dispatch(adapter: Any) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class ChatInputRejection:
-    """One definitive rejection of the native chat completions input."""
+    """One definitive rejection of serialized model input."""
 
     provider: str
     instance: str
@@ -32,6 +32,7 @@ class ChatInputRejection:
     input_bytes: int
     context_window: int
     reserved_tokens: int
+    api: str = field(default=CHAT_COMPLETIONS_API, kw_only=True)
 
     def __post_init__(self) -> None:
         if (
@@ -45,8 +46,17 @@ class ChatInputRejection:
             )
             or type(self.reserved_tokens) is not int
             or self.reserved_tokens < 0
+            or self.api not in (CHAT_COMPLETIONS_API, RESPONSES_API)
+            or (self.api == RESPONSES_API and self.provider != "openai")
         ):
             raise ValueError("Invalid native context rejection receipt")
+
+    def record(self) -> dict[str, Any]:
+        """Serialize with the established Chat Completions receipt shape."""
+        values = asdict(self)
+        if self.api == CHAT_COMPLETIONS_API:
+            del values["api"]
+        return values
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,20 +203,32 @@ class ContextRecoveryDispatch:
             raise ContextRetryRefused(reason)
         raise ConfigError(reason)
 
-    def check(self, body: dict) -> ChatInputRejection:
+    def check(self, body: dict, *, api: str = CHAT_COMPLETIONS_API) -> ChatInputRejection:
         """Check and measure the final native body before any spend admission."""
-        messages = body["messages"]
+        prior = self.policy.retry_after
+        if prior is not None and prior.api != api:
+            self.refuse_configuration("The context retry's native API changed")
+        if api == RESPONSES_API:
+            if self.policy.image_limits or (self.policy.target and self.prepared_media):
+                self.refuse_configuration("Responses recovery requires a verified native media projection")
+            if (
+                any(body.get(key) is not None for key in ("previous_response_id", "conversation"))
+                or body.get("background")
+                or body.get("truncation") not in (None, "disabled")
+                or any(item.get("type") == "item_reference" for item in body["input"])
+            ):
+                self.refuse_configuration("Responses recovery requires complete local input without server-side truncation")
+        messages = body.get("messages", ())
         measurement = (
             self.provider,
             self.instance,
             self.model,
-            *measure_native_input(body),
+            *measure_native_input(body, api=api),
             self.context_window,
             self.reserved_tokens,
         )
-        evidence = ChatInputRejection(*measurement)
+        evidence = ChatInputRejection(*measurement, api=api)
         route = f"{self.provider}:{self.model}#{self.instance}"
-        prior = self.policy.retry_after
         if limits := self.policy.image_limits:
             images = _wire_images(messages, self.prepared_sources)
             count, size = len(images), sum(length for _, length in images)
@@ -267,7 +289,7 @@ class ContextRecoveryDispatch:
             if isinstance(prior, LocalInputLimitRejection) and prior.input_limit != limit:
                 raise ContextRetryRefused("The estimated native input limit changed")
             if evidence.input_tokens > limit:
-                raise ContextRequestRejected(LocalInputLimitRejection(*measurement, input_limit=limit))
+                raise ContextRequestRejected(LocalInputLimitRejection(*measurement, input_limit=limit, api=api))
         return evidence
 
     async def send(
@@ -292,6 +314,25 @@ class ContextRecoveryDispatch:
             )
         except APIStatusError as exc:
             if classify_rejection(exc):
+                raise ContextRequestRejected(evidence) from None
+            raise
+
+    async def send_responses(self, client: Any, body: dict, *, stream: bool = False) -> Any:
+        from openai import APIStatusError, AsyncStream
+        from openai.types.responses import Response, ResponseStreamEvent
+
+        evidence = self.check(body, api=RESPONSES_API)
+        try:
+            return await client.with_options(max_retries=0).post(
+                "/responses",
+                cast_to=Response,
+                body=body,
+                options={"follow_redirects": False},
+                stream=stream,
+                stream_cls=AsyncStream[ResponseStreamEvent] if stream else None,
+            )
+        except APIStatusError as exc:
+            if is_native_context_rejection(exc):
                 raise ContextRequestRejected(evidence) from None
             raise
 

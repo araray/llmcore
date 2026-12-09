@@ -545,8 +545,10 @@ class OpenAIProvider(BaseProvider):
         return (
             type(self) is OpenAIProvider
             and self._transport == "sdk"
-            and self._responses_policy == "never"
-            and str(getattr(self, "config", {}).get("responses_api", "")).lower() == "never"
+            and (
+                self._responses_policy in ("auto", "always")
+                or str(getattr(self, "config", {}).get("responses_api", "")).lower() == "never"
+            )
         )
 
     @property
@@ -1279,15 +1281,23 @@ class OpenAIProvider(BaseProvider):
                 raise ValueError("This dispatch requires direct Chat Completions over HTTP")
             attempts = 1
         if native_recovery is not None:
-            if not self.supports_native_context_recovery or self._use_responses(
+            responses_recovery = self._use_responses(
                 model_name, self._apply_model_rules(model_name, kwargs.copy()), context, prefer,
-            ):
+            )
+            if not self.supports_native_context_recovery:
+                native_recovery.refuse_configuration("Context recovery requires a supported native model transport")
+            if responses_recovery and self._responses_policy == "never":
                 native_recovery.refuse_configuration("Context recovery requires a compatible native Chat Completions route")
             extensions = kwargs.get("extra_body")
-            if isinstance(extensions, Mapping) and (
-                {"model", "messages", "stream", "tools", "tool_choice", "response_format"} & extensions.keys()
-            ):
-                native_recovery.refuse_configuration("Context recovery requires the prepared Chat Completions fields")
+            if isinstance(extensions, Mapping):
+                protected = {"model", "stream", "tools", "tool_choice", "messages", "response_format"}
+                if responses_recovery:
+                    protected.update(("input", "instructions", "text"))
+                if protected & extensions.keys():
+                    api = "Responses" if responses_recovery else "Chat Completions"
+                    native_recovery.refuse_configuration(f"Context recovery requires the prepared {api} fields")
+            if responses_recovery and "instructions" in kwargs:
+                native_recovery.refuse_configuration("Responses recovery requires the prepared system instructions")
             kwargs["_context_recovery"] = native_recovery
             attempts = 1
         last_error: ProviderError | None = None
@@ -1612,6 +1622,7 @@ class OpenAIProvider(BaseProvider):
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One call to ``POST /responses``, normalized to the Chat shape."""
+        native_recovery = kwargs.pop("_context_recovery", None)
         if not (isinstance(context, list) and all(isinstance(m, Message) for m in context)):
             raise ProviderError(self.get_name(), "Unsupported context type.")
         extra_tools = list(kwargs.pop("extra_tools", None) or [])
@@ -1643,7 +1654,7 @@ class OpenAIProvider(BaseProvider):
             return await self._responses_httpx(body, model_name)
         return await self._responses_sdk(
             body, model_name, stream, verify_stream_terminal=verify_stream_terminal,
-            disable_sdk_retries=disable_sdk_retries,
+            disable_sdk_retries=disable_sdk_retries, context_recovery=native_recovery,
         )
 
     async def _responses_httpx(self, body: dict[str, Any], model_name: str) -> dict[str, Any]:
@@ -1710,14 +1721,18 @@ class OpenAIProvider(BaseProvider):
     async def _responses_sdk(
         self, body: dict[str, Any], model_name: str, stream: bool, *, verify_stream_terminal: bool = False,
         disable_sdk_retries: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
-        sdk_kwargs = {k: v for k, v in body.items() if k in self._SDK_RESPONSES_KWARGS}
-        extra = {k: v for k, v in body.items() if k not in self._SDK_RESPONSES_KWARGS}
-        if extra:
-            sdk_kwargs["extra_body"] = extra
         try:
-            client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
-            result = await client.responses.create(**sdk_kwargs)  # type: ignore[union-attr]
+            if context_recovery is not None:
+                result = await context_recovery.send_responses(self._client, body, stream=stream)
+            else:
+                sdk_kwargs = {k: v for k, v in body.items() if k in self._SDK_RESPONSES_KWARGS}
+                extra = {k: v for k, v in body.items() if k not in self._SDK_RESPONSES_KWARGS}
+                if extra:
+                    sdk_kwargs["extra_body"] = extra
+                client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+                result = await client.responses.create(**sdk_kwargs)  # type: ignore[union-attr]
         except OpenAIAPIStatusError as e:
             if e.status_code == 429 and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None:
                 raise throttle from None

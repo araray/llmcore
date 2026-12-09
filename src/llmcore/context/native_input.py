@@ -1,9 +1,16 @@
-"""Size the final Chat Completions input without retaining its content."""
+"""Size serialized model input without retaining its content."""
 
 import json
 from dataclasses import dataclass
 
 from llmcore.tokens import EstimateCounter
+
+CHAT_COMPLETIONS_API = "chat_completions"
+RESPONSES_API = "responses"
+_INPUT_FIELDS = {
+    CHAT_COMPLETIONS_API: ("messages", "tools", "response_format"),
+    RESPONSES_API: ("input", "instructions", "tools", "text"),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,10 +23,10 @@ class PreparedNativeInput:
     version: int = 1
 
 
-def measure_native_input(body: dict) -> tuple[int, int]:
+def measure_native_input(body: dict, *, api: str = CHAT_COMPLETIONS_API) -> tuple[int, int]:
     """Return the character-ratio estimate and canonical input bytes."""
     encoded = json.dumps(
-        {key: body[key] for key in ("messages", "tools", "response_format") if key in body},
+        {key: body[key] for key in _INPUT_FIELDS[api] if key in body},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

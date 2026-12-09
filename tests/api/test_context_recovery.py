@@ -111,7 +111,7 @@ async def native(tmp_path, monkeypatch, request):
     transports = {httpx.Request: (httpx.AsyncByteStream, httpx.RemoteProtocolError)}
 
     async def transport(_client, request):
-        assert request.url.path == "/v1/chat/completions"
+        assert request.url.path in ("/v1/chat/completions", "/v1/responses")
         payload = json.loads(await request.aread())
         requests.append(payload)
         response = responses[type(request)]
@@ -124,6 +124,8 @@ async def native(tmp_path, monkeypatch, request):
                 status, json={"error": {"message": "maximum context length", **error}},
                 headers={"Retry-After": "17"} if status == 429 else None,
             )
+        if request.url.path == "/v1/responses":
+            return _responses_fixture_reply(response, payload)
         if payload.get("stream"):
             scenario = payload["messages"][-1]["content"]
             terminal = {"index": 0, "delta": {}, "finish_reason": "length" if scenario == "cap" else "stop"}
@@ -270,6 +272,134 @@ async def native(tmp_path, monkeypatch, request):
         yield core, requests, failures
     finally:
         await core.close()
+
+
+def _responses_fixture_reply(response, payload):
+    text = "Saved Responses reply."
+    result = {
+        "id": "resp_fixture", "object": "response", "status": "completed",
+        "created_at": 1, "model": payload["model"],
+        "output": [{"id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}]}],
+        "usage": {"input_tokens": 20, "output_tokens": 4, "total_tokens": 24},
+    }
+    if not payload["stream"]:
+        return response(200, json=result)
+    events = [
+        {"type": "response.created", "response": {**result, "status": "in_progress", "output": [], "usage": None}},
+        {"type": "response.output_text.delta", "item_id": "msg_fixture", "output_index": 0,
+         "content_index": 0, "delta": text},
+    ]
+    if payload["input"][-1]["content"] == "late rejection":
+        events.append({"type": "response.failed", "response": {
+            **result, "status": "failed", "error": {"code": "context_length_exceeded", "message": "late failure"},
+        }})
+    else:
+        events.append({"type": "response.completed", "response": result})
+    frames = "".join(
+        f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': index})}\n\n"
+        for index, event in enumerate(events)
+    )
+    return response(200, content=frames, headers={"Content-Type": "text/event-stream"})
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "recorded-stream"])
+async def test_responses_recovery_pins_the_api_and_preserves_native_exchange(native, monkeypatch, stream):
+    llm, sent, failures = native
+    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
+    assert llm.can_record_context_stream(target=OPENAI_TARGET)
+    old = [Message(role="user", content="Prior request"), Message(role="assistant", content="Old detail. " * 800)]
+    call = Message(role="assistant", content="")
+    call.tool_calls = [{"id": "keep-call", "type": "function",
+                        "function": {"name": "read", "arguments": '{"file":"fixture.txt"}'}}]
+    call.metadata = {"reasoning_items": [{"id": "rs_fixture", "type": "reasoning", "summary": [],
+                                         "encrypted_content": "fixture-reasoning"}]}
+    result = Message(role="tool", content="Verified tool result.", tool_call_id="keep-call")
+    await llm._session_manager.save_session(ChatSession(id="responses-retry", messages=[
+        Message(role="system", content="Keep the system instruction."), *old,
+        Message(role="user", content="Read the file."), call,
+    ]))
+    pin = await llm.get_session_input_pin("responses-retry")
+    completion = "f" * 32
+    options = {"session_id": pin.session_id, "extra_messages": [result], "required_tool_result_ids": (result.id,),
+               "retain_tool_requests": True,
+               "tools": [Tool(name="read", description="Read a file.", parameters={"type": "object"})]}
+
+    async def send(**kwargs):
+        if not stream:
+            return await llm.chat("Continue.", **options, **kwargs)
+        parts = await llm.chat("Continue.", stream=True, session_input_pin=pin, completion_key=completion,
+                               **options, **kwargs)
+        return "".join([part async for part in parts])
+
+    failures.append((400, "context_length_exceeded"))
+    with pytest.raises(ContextRequestRejected) as rejected:
+        await send(target=OPENAI_TARGET, context_recovery=ContextRecovery())
+    proof = rejected.value.receipt
+    assert proof.api == "responses" and proof.record()["api"] == "responses"
+    canonical = json.dumps(
+        {name: sent[0][name] for name in ("input", "instructions", "tools")},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    assert proof.input_bytes == len(canonical.encode()) and len(sent) == 1
+    if stream:
+        assert await llm.get_saved_chat_completion(pin, completion) is None
+    retry = ContextRecovery(retry_after=type(proof)(**proof.record()))
+    with pytest.raises(ContextRetryRefused, match="did not shrink"):
+        await send(context_recovery=retry)
+    cut = HistoryHandoff(tuple(message.id for message in old), history_handoff_digest(old), "Prior work summarized.")
+    with pytest.raises(ContextRetryRefused, match="native API changed"):
+        await send(context_recovery=retry, history_handoff=cut, responses=False)
+    assert len(sent) == 1
+    assert await send(context_recovery=retry, history_handoff=cut) == "Saved Responses reply."
+    rejected_wire, retried_wire = sent
+    assert rejected_wire["input"][-5:] == retried_wire["input"][-5:]
+    assert rejected_wire["instructions"] == retried_wire["instructions"]
+    assert rejected_wire["tools"] == retried_wire["tools"]
+    assert [item.get("type") for item in retried_wire["input"][-4:-1]] == [
+        "reasoning", "function_call", "function_call_output",
+    ]
+    if stream:
+        saved = await llm.get_saved_chat_completion(pin, completion)
+        assert saved.assistant.content == "Saved Responses reply." and saved.stream_finish_reason == "stop"
+
+
+async def test_responses_state_and_late_failure_cannot_authorize_context_retry(native, monkeypatch):
+    llm, sent, _ = native
+    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
+    for options in (
+        {"previous_response_id": "prior"},
+        {"truncation": "auto"},
+        {"extra_body": {"conversation": "prior"}},
+        {"extra_body": {"input": ["replacement"]}},
+    ):
+        with pytest.raises(ConfigError, match="Responses recovery requires|requires the prepared Responses fields"):
+            await llm.chat("Check.", target=OPENAI_TARGET, context_recovery=ContextRecovery(), **options)
+    assert not sent
+    pin = await llm.get_session_input_pin("responses-late-error")
+    completion = "c" * 32
+    stream = await llm.chat(
+        "late rejection", target=OPENAI_TARGET, stream=True, session_id=pin.session_id,
+        session_input_pin=pin, completion_key=completion, context_recovery=ContextRecovery(),
+    )
+    assert await anext(stream) == "Saved Responses reply."
+    with pytest.raises(LLMCoreError) as failed:
+        await anext(stream)
+    assert not isinstance(failed.value, ContextRequestRejected)
+    assert len(sent) == 1 and await llm.get_saved_chat_completion(pin, completion) is None
+
+
+async def test_responses_local_input_limit_reports_no_send(native, monkeypatch):
+    from llmcore.context.recovery import LocalInputLimitRejection
+
+    llm, sent, _ = native
+    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
+    with pytest.raises(ContextRequestRejected) as failed:
+        await llm.chat("Check.", target=OPENAI_TARGET, context_recovery=ContextRecovery(max_input_tokens=1))
+    assert isinstance(failed.value.receipt, LocalInputLimitRejection)
+    assert failed.value.receipt.record()["api"] == "responses"
+    assert failed.value.request_not_sent and failed.value.receipt.input_limit == 1
+    assert not sent
 
 
 async def test_local_preview_matches_prepared_chat_without_provider_io(native, monkeypatch):
