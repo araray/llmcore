@@ -56,10 +56,10 @@ measured on 2026-12-08.
 | **Coverage** | **72%** statement+branch, measured on that profile |
 | **Source** | ~188k lines across 375 modules |
 
-> Coverage is reported as measured. `pyproject.toml` sets a `fail_under` of 85%,
-> which the suite does not currently meet — that gate is a target, not a
-> description of today. CI runs the suite without the coverage gate, so this
-> number is informational rather than enforced.
+> Coverage is reported as measured, and it is enforced. CI measures it on
+> every run and fails below the floor in `pyproject.toml` (`fail_under = 72`).
+> The floor is the measured number rounded down, not a target; it rises when
+> the measured number has risen.
 
 ### What the model cards cover
 

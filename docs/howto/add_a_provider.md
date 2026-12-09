@@ -153,7 +153,7 @@ python -m tools.docgen
 
 ```bash
 python -m pytest tests/docs tests/providers/test_acme_provider.py tests/tools -q
-ruff check src/ tests/ --select E9,F63,F7
+ruff check src/ tests/ --select E9,F63,F7,C901
 python -m tools.cardctl doctor
 python -m tools.docgen --check
 ```

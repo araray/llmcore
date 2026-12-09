@@ -64,8 +64,8 @@ python -m pytest tests \
 # One area while you work
 python -m pytest tests/providers/test_openai_provider.py -q
 
-# The lint gate CI enforces
-ruff check src/ tests/ --select E9,F63,F7
+# The lint gate CI enforces (C901 is the complexity ceiling in pyproject.toml)
+ruff check src/ tests/ --select E9,F63,F7,C901
 
 # Documentation: regenerate, then check
 python -m tools.docgen
@@ -132,7 +132,7 @@ dependency goes in its own extra in `pyproject.toml`.
 ## Before you say the work is done
 
 ```bash
-ruff check src/ tests/ --select E9,F63,F7
+ruff check src/ tests/ --select E9,F63,F7,C901
 python -m tools.docgen --check
 python -m pytest tests/docs -q
 python -m pytest <the tests for what you changed> -q

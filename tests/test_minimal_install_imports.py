@@ -1,10 +1,11 @@
 """``import llmcore`` works with the core dependencies alone.
 
 CI installs every extra, so a module that the package imports unconditionally
-but declares only in an extra goes unnoticed there. ``httpx`` was one: 25
-modules import it at the top, the provider manager among them, and after the
-vendor SDKs moved to ``httpx2`` nothing in a plain install brought it in.
-``pip install "llmcore[openai]"`` produced a package whose import failed.
+but declares only in an extra goes unnoticed there. ``httpx`` was one: three
+provider modules that the provider manager always loads (OpenRouter, Poe,
+vLLM) import it unconditionally, and after the vendor SDKs moved to ``httpx2``
+nothing in a plain install brought it in. ``pip install "llmcore[openai]"``
+produced a package whose import failed.
 
 The test starts a fresh interpreter in which every module that belongs only to
 an extra cannot be imported, and imports the package there.
