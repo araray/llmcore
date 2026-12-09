@@ -1,0 +1,32 @@
+{
+  "model_id": "gpuai/qwen4-max",
+  "display_name": "Qwen4 Max",
+  "provider": "gpuai",
+  "model_type": "chat",
+  "source": "generated",
+  "lifecycle": {
+    "status": "active"
+  },
+  "context": {
+    "max_input_tokens": 1000000
+  },
+  "capabilities": {
+    "function_calling": true,
+    "tool_use": true,
+    "streaming": true,
+    "structured_output": true
+  },
+  "pricing": {
+    "currency": "USD",
+    "per_million_tokens": {
+      "input": 1.73,
+      "cached_input": 0.08625,
+      "output": 5.18
+    }
+  },
+  "provider_metadata": {
+    "tier": "serverless",
+    "author": "Qwen",
+    "pricing_caveat": "Published rate card from GPU.ai /v1/models observed 2026-12-08."
+  }
+}
