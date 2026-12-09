@@ -447,7 +447,7 @@ class TestChatLane:
             await provider.chat_completion(CTX, "kimi-k3", stream=True)
         assert info.value.failure_kind == "rate_limit"
 
-    @pytest.mark.parametrize("mode", ["complete", "missing-done", "malformed-event", "changed-route"])
+    @pytest.mark.parametrize("mode", ["complete", "missing-done", "malformed-event", "changed-route", "duplicate-id"])
     async def test_recorded_chat_stream_binds_model_and_preserves_feedback(self, tmp_path, gateway, mode):
         model = "deepseek/deepseek-v4-flash"
         target = f"commandcode:{model}#commandcode"
@@ -466,11 +466,17 @@ class TestChatLane:
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
         tool_delta = {"index": 0, "id": "fixture-read", "type": "function",
-                      "function": {"name": "read", "arguments": '{"key":'}}
+                      "function": {"name": "read"}}
+        joined_arguments = [
+            {"index": 0, "function": {"arguments": '{"key":'}},
+            {"index": 0, "function": {"arguments": ' "sample"}'}},
+        ]
+        if mode == "duplicate-id":
+            joined_arguments[-1]["id"] = "different"
         chunks = [
             chunk({"content": "Reading.", "reasoning": "Check fixture value.", "reasoning_details": details}),
             chunk({"tool_calls": [tool_delta]}),
-            chunk({"tool_calls": [{"index": 0, "function": {"arguments": ' "sample"}'}}]}),
+            chunk({"tool_calls": joined_arguments}),
             chunk({}, "tool_calls"),
             {"id": "gen-1", "model": model, "choices": [], "usage": usage},
         ]

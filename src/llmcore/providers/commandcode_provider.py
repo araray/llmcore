@@ -86,6 +86,7 @@ import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any
 
 try:
@@ -713,6 +714,38 @@ def _inband_error(response: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _argument_fragment_index(fragment: object) -> int | None:
+    if not isinstance(fragment, dict) or fragment.keys() != {"index", "function"}:
+        return None
+    index, function = fragment["index"], fragment["function"]
+    if (type(index) is int and index >= 0 and isinstance(function, dict)
+            and function.keys() == {"arguments"} and isinstance(function["arguments"], str)):
+        return index
+    return None
+
+
+def _join_adjacent_argument_fragments(chunk: dict[str, Any]) -> dict[str, Any]:
+    """Command Code can batch two argument continuations into one event."""
+    if not isinstance(chunk, dict) or not isinstance(choices := chunk.get("choices"), list) or len(choices) != 1:
+        return chunk
+    [choice] = choices
+    if (not isinstance(choice, dict) or choice.get("finish_reason") is not None
+            or not isinstance(delta := choice.get("delta"), dict)
+            or not isinstance(fragments := delta.get("tool_calls"), list) or len(fragments) < 2):
+        return chunk
+    joined = []
+    for index, group in groupby(fragments, key=_argument_fragment_index):
+        parts = list(group)
+        if index is None or len(parts) == 1:
+            joined.extend(parts)
+        else:
+            arguments = "".join(part["function"]["arguments"] for part in parts)
+            joined.append({"index": index, "function": {"arguments": arguments}})
+    if len(joined) == len(fragments):
+        return chunk
+    return {**chunk, "choices": [{**choice, "delta": {**delta, "tool_calls": joined}}]}
+
+
 def build_inband_error(
     provider_name: str,
     err: Mapping[str, Any],
@@ -1030,7 +1063,7 @@ if _openai_lane_available:
                         resp, verify_stream_terminal=verify_stream_terminal, require_done=verify_stream_terminal,
                     )) as chunks:
                         async for chunk in chunks:
-                            yield chunk
+                            yield _join_adjacent_argument_fragments(chunk) if verify_stream_terminal else chunk
             except ProviderError:
                 raise
             except httpx.TimeoutException as e:
