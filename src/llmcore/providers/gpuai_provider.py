@@ -87,6 +87,8 @@ MIN_REASONING_MAX_TOKENS = 256
 class GpuAiProvider(OpenAIProvider):
     """gpu.ai serverless text inference (chat + embeddings)."""
 
+    shared_token_tariff_namespace = "gpuai"
+
     #: Image and video generation live on gpu.ai but are not served here;
     #: they need media adapters and the non-token pricing the schema only
     #: just gained.
