@@ -125,19 +125,24 @@ class TestIdentityAndDefaults:
             alias = client.estimate_cost("gpuai-review", model, 1200, 600)
             assert ordinary.total_cost > 0
             assert alias.total_cost == pytest.approx(ordinary.total_cost)
-            assert alias.provider == client.get_provider("gpuai-review").get_name() == "gpuai-review"
+            selected = client.get_provider("gpuai-review")
+            assert alias.provider == selected.get_name() == "gpuai-review"
             for name, identifier in (("unrelated", model), ("missing", model), ("gpuai-review", model + ":unknown")):
                 assert client.estimate_cost(name, identifier, 1200, 600).pricing_source == "unavailable"
 
             get_card = ModelCardRegistry.get
+            vendor_card = get_card(ModelCardRegistry(), "gpuai", model)
+            assert selected.get_max_context_length(model) == vendor_card.get_context_length() > 4096
 
             def lookup(registry, name, identifier):
                 if (name, identifier) == ("gpuai-review", model):
-                    return get_card(registry, "gpuai", model).model_copy(update={"pricing": None})
+                    context = vendor_card.context.model_copy(update={"max_input_tokens": 8192})
+                    return vendor_card.model_copy(update={"pricing": None, "context": context})
                 return get_card(registry, name, identifier)
 
             monkeypatch.setattr(ModelCardRegistry, "get", lookup)
             assert client.estimate_cost("gpuai-review", model, 1200, 600).pricing_source == "unavailable"
+            assert selected.get_max_context_length(model) == 8192
 
     def test_the_key_is_read_from_the_environment(self, monkeypatch):
         monkeypatch.delenv("GPUAI_API_KEY", raising=False)
@@ -228,8 +233,8 @@ class TestContextLookup:
 
     def test_an_unknown_model_falls_back_to_the_configured_default(self, monkeypatch):
         monkeypatch.setenv("GPUAI_API_KEY", "k")
-        p = GpuAiProvider({"default_context_length": 4096})
-        assert p.get_max_context_length("gpuai/never-seen") == 4096
+        p = GpuAiProvider({"default_context_length": 16000})
+        assert p.get_max_context_length("gpuai/never-seen") == 16000
 
     def test_a_bad_configured_default_does_not_raise(self, monkeypatch):
         monkeypatch.setenv("GPUAI_API_KEY", "k")
