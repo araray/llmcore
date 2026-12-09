@@ -665,6 +665,72 @@ async def test_cancel_aborts_inflight_fetch_and_prevents_the_next_one(tmp_path, 
     assert [event.kind for event in client.ledger.events(job)].count("fetch.attempted") == 1
 
 
+@pytest.mark.parametrize("cancel_initiator", [False, True])
+async def test_concurrent_research_jobs_share_a_fetch_and_keep_separate_effects(tmp_path, monkeypatch, cancel_initiator):
+    class SharedSource(ResearchSite):
+        def __init__(self):
+            super().__init__()
+            self.started, self.release = asyncio.Event(), asyncio.Event()
+            self.interrupted = 0
+
+        async def request(self, request):
+            if request.url.path == "/guide":
+                self.started.set()
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    self.interrupted += 1
+                    raise
+            return await super().request(request)
+
+    site = SharedSource()
+    config = _config()
+    client = ResearchClient.from_config(tmp_path, config, transport=site)
+    job_a = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+    job_b = client.create_job((TaskSpec("fetch", SITE + "/guide#section"),))
+    joined = asyncio.Event()
+    original_lookup = client.store.get_fetch_effect
+
+    async def observe_lookup(effect_id):
+        record = await original_lookup(effect_id)
+        if effect_id == f"{job_b}:0":
+            joined.set()
+        return record
+
+    monkeypatch.setattr(client.store, "get_fetch_effect", observe_lookup)
+    left = asyncio.create_task(client.run(job_a))
+    right = None
+    try:
+        await asyncio.wait_for(site.started.wait(), 10)
+        right = asyncio.create_task(client.run(job_b))
+        await asyncio.wait_for(joined.wait(), 10)
+        if cancel_initiator:
+            await client.cancel(job_a)
+            assert await asyncio.wait_for(left, 10) == "cancelled"
+        site.release.set()
+        assert await asyncio.wait_for(right, 10) == "completed"
+        assert site.requests == ["/robots.txt", "/guide"] and site.interrupted == 0
+
+        [right_source] = (await client.report(job_b))["sources"]
+        right_effect = await client.store.get_fetch_effect(f"{job_b}:0")
+        assert right_effect.snapshot.snapshot_id == right_source["snapshot_id"]
+        left_effect = await client.store.get_fetch_effect(f"{job_a}:0")
+        if cancel_initiator:
+            assert left_effect is None and (await client.report(job_a))["sources"] == []
+        else:
+            assert await asyncio.wait_for(left, 10) == "completed"
+            [left_source] = (await client.report(job_a))["sources"]
+            assert left_effect == right_effect and left_source == right_source
+
+        later = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+        assert await client.run(later) == "completed"
+        assert site.requests == ["/robots.txt", "/guide", "/guide"]
+    finally:
+        site.release.set()
+        await asyncio.gather(left, *((right,) if right is not None else ()), return_exceptions=True)
+        await client.aclose()
+
+
 @respx.mock
 @pytest.mark.parametrize("stop", ["complete", "pause", "cancel"])
 async def test_research_refills_a_slot_with_discovered_sources_before_slow_fetch_finishes(

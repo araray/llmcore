@@ -62,6 +62,12 @@ class _Origin:
     rules: dict[str, tuple[float, RobotsRules | None]] = field(default_factory=dict)
 
 
+@dataclass
+class _SharedFetch:
+    task: asyncio.Task[StoredSnapshot]
+    waiters: int = 0
+
+
 class FetchBroker:
     """Retrieve evidence through one operator policy and shared concurrency limit."""
 
@@ -72,13 +78,18 @@ class FetchBroker:
         transport: Transport | None = None,
         store: SnapshotStore | None = None,
         clock: Callable[[], datetime] | None = None,
+        coalesce_fetches: bool = True,
     ):
+        if type(coalesce_fetches) is not bool:
+            raise ValueError("coalesce_fetches must be a boolean")
         self._policy = policy if policy is not None else FetchPolicy()
         self._transport = transport if transport is not None else AiohttpTransport(self._policy)
         self._store = store
         self._clock = clock if clock is not None else lambda: datetime.now(UTC)
         self._slots = asyncio.Semaphore(self._policy.global_concurrency)
         self._origins: dict[str, _Origin] = {}
+        self._coalesce_fetches = coalesce_fetches
+        self._inflight: dict[tuple[str, int], _SharedFetch] = {}
 
     async def fetch(self, request: FetchRequest, *, effect_id: str | None = None) -> StoredSnapshot:
         policy = self._policy
@@ -97,7 +108,10 @@ class FetchBroker:
                 return self._check_effect(previous, url, max_bytes)
         try:
             async with asyncio.timeout(deadline):
-                record = await self._fetch(url, max_bytes)
+                record = (
+                    await self._shared_fetch(url, max_bytes)
+                    if self._coalesce_fetches else await self._fetch(url, max_bytes)
+                )
         except TimeoutError:
             raise DeadlineExceeded("Public fetch reached its deadline") from None
         if self._store is not None:
@@ -105,6 +119,25 @@ class FetchBroker:
             if effect_id is not None:
                 self._check_effect(record, url, max_bytes)
         return record
+
+    async def _shared_fetch(self, url: URL, max_bytes: int) -> StoredSnapshot:
+        """Share only a live transfer. Each waiter keeps its own deadline and store effect."""
+        key = str(url), max_bytes
+        shared = self._inflight.get(key)
+        if shared is None or shared.task.done():
+            shared = _SharedFetch(asyncio.create_task(self._fetch(url, max_bytes)))
+            self._inflight[key] = shared
+        shared.waiters += 1
+        try:
+            return await asyncio.shield(shared.task)
+        finally:
+            shared.waiters -= 1
+            if not shared.waiters:
+                if self._inflight.get(key) is shared:
+                    del self._inflight[key]
+                if not shared.task.done():
+                    shared.task.cancel()
+                await asyncio.gather(shared.task, return_exceptions=True)
 
     def _check_effect(self, record: StoredSnapshot, url: URL, max_bytes: int) -> StoredSnapshot:
         if record.snapshot.requested_url != str(url):

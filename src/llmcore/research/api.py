@@ -208,6 +208,7 @@ class ResearchClient:
         max_source_age_s: float = 0.0,
         store_metered_limit: int | None = None,
         sqlite_timeout_s: float = 10.0,
+        coalesce_fetches: bool = True,
     ):
         limits = task_limit, parallelism, passage_limit, max_quote_chars
         if any(type(value) is not int or value < 1 for value in limits):
@@ -233,6 +234,7 @@ class ResearchClient:
         self._max_source_age = timedelta(seconds=max_source_age_s) if max_source_age_s else None
         self._store_metered_limit = store_metered_limit
         self._transport = transport
+        self._coalesce_fetches = coalesce_fetches
         self._broker = self._make_broker(self.fetch_policy)
         self._active: dict[str, dict[asyncio.Task[bool], int]] = {}
         self._running_requests = asyncio.Semaphore(self.fetch_policy.global_concurrency)
@@ -265,7 +267,9 @@ class ResearchClient:
         )
 
     def _make_broker(self, policy: FetchPolicy) -> FetchBroker:
-        return FetchBroker(policy, transport=self._transport, store=self.store)
+        return FetchBroker(
+            policy, transport=self._transport, store=self.store, coalesce_fetches=self._coalesce_fetches,
+        )
 
     def admission_fingerprint(self) -> str:
         """Bind a consumer's tool grant to this store, policy and disclosure route."""

@@ -61,6 +61,58 @@ class FixtureTransport:
         return response
 
 
+@pytest.mark.parametrize("mode", ["deadline", "byte_limit", "disabled"])
+async def test_concurrent_fetches_keep_caller_limits_and_allow_independent_transfers(mode):
+    target = _SITE + "/guide"
+    started, released, joining = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class HeldTransport(FixtureTransport):
+        async def request(self, request):
+            if str(request.url) == target:
+                started.set()
+                await released.wait()
+            return await super().request(request)
+
+    transport = HeldTransport({
+        _SITE + "/robots.txt": TransportResponse(404, ()),
+        target: TransportResponse(200, (), b"original body"),
+    })
+    broker = FetchBroker(
+        FetchPolicy(min_origin_interval_s=0), transport=transport, coalesce_fetches=mode != "disabled",
+    )
+
+    async def follow():
+        joining.set()
+        return await broker.fetch(FetchRequest(target))
+
+    first = asyncio.create_task(broker.fetch(FetchRequest(
+        target, max_bytes=4 if mode == "byte_limit" else None,
+        deadline_s=0.15 if mode == "deadline" else None,
+    )))
+    second = None
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        second = asyncio.create_task(follow())
+        await asyncio.wait_for(joining.wait(), 5)
+        if mode == "deadline":
+            with pytest.raises(DeadlineExceeded):
+                await asyncio.wait_for(first, 5)
+            assert not second.done()
+        released.set()
+        assert (await asyncio.wait_for(second, 5)).body == b"original body"
+        requests = [request for request in transport.requests if str(request.url) == target]
+        if mode == "deadline":
+            assert len(requests) == 1
+        else:
+            retained = await asyncio.wait_for(first, 5)
+            assert len(requests) == 2
+            assert retained.body == (b"orig" if mode == "byte_limit" else b"original body")
+            assert retained.snapshot.truncated is (mode == "byte_limit")
+    finally:
+        released.set()
+        await asyncio.gather(first, *((second,) if second is not None else ()), return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_revalidation_scopes_validator_to_the_archived_final_url(tmp_path):
     start, target, moved = (_SITE + path for path in ("/guide", "/current", "/moved"))
