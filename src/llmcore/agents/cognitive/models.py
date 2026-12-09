@@ -276,8 +276,12 @@ class PhaseUsage(BaseModel):
     cache_write_tokens: int = Field(
         default=0,
         ge=0,
-        description="Tokens written to the prompt cache (additional to prompt_tokens)",
+        description="Tokens written to the prompt cache.",
     )
+    cache_write_in_prompt: bool | None = Field(
+        default=False, description="Whether prompt_tokens includes cache writes. None means unknown."
+    )
+    cache_write_12h_tokens: int | None = Field(default=None, ge=0, description="Cache writes with 12-hour retention.")
     cost: float | None = Field(
         default=None,
         description="Cost from model-card pricing (None when pricing is unknown)",

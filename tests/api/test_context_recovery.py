@@ -281,7 +281,10 @@ def _responses_fixture_reply(response, payload):
         "created_at": 1, "model": payload["model"],
         "output": [{"id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": text, "annotations": []}]}],
-        "usage": {"input_tokens": 20, "output_tokens": 4, "total_tokens": 24},
+        "usage": {"input_tokens": 20, "output_tokens": 4, "total_tokens": 24, "input_tokens_details": {
+            "cached_tokens": 10, "cache_write_tokens": 6,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 4, "ttl_12h_tokens": 2},
+        }},
     }
     if not payload["stream"]:
         return response(200, json=result)
@@ -324,10 +327,14 @@ async def test_responses_recovery_pins_the_api_and_preserves_native_exchange(nat
     options = {"session_id": pin.session_id, "extra_messages": [result], "required_tool_result_ids": (result.id,),
                "retain_tool_requests": True,
                "tools": [Tool(name="read", description="Read a file.", parameters={"type": "object"})]}
+    observed = {"version": 1, "prompt_tokens": 20, "completion_tokens": 4, "cached_tokens": 10,
+                "cache_write_tokens": 6, "cache_write_in_prompt": True, "cache_write_12h_tokens": 2}
 
     async def send(**kwargs):
         if not stream:
-            return await llm.chat("Continue.", **options, **kwargs)
+            reply, usage = await llm.chat_with_usage("Continue.", **options, **kwargs)
+            assert usage.provider_usage == observed
+            return reply
         parts = await llm.chat("Continue.", stream=True, session_input_pin=pin, completion_key=completion,
                                **options, **kwargs)
         return "".join([part async for part in parts])
@@ -362,6 +369,11 @@ async def test_responses_recovery_pins_the_api_and_preserves_native_exchange(nat
     if stream:
         saved = await llm.get_saved_chat_completion(pin, completion)
         assert saved.assistant.content == "Saved Responses reply." and saved.stream_finish_reason == "stop"
+        assert saved.usage.provider_usage == observed
+
+    estimate = llm.estimate_cost("openai", "gpt-6.2-sol", 14, 4, cached_tokens=10,
+                                 cache_write_tokens=6, cache_write_12h_tokens=2)
+    assert estimate.total_cost == pytest.approx(0.000069)
 
 
 async def test_responses_state_and_late_failure_cannot_authorize_context_retry(native, monkeypatch):

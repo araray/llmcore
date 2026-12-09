@@ -59,9 +59,14 @@ def observed_provider_usage(response, adapter: str, *, default_currency: str | N
         result["cached_tokens"] = cached
     if written is not None:
         result["cache_write_tokens"] = written
-        # The Kimi adapter documents that both reads and writes are included.
-        if (messages_usage or adapter == "kimi") and written + (cached or 0) <= prompt:
+        # Messages usage is normalized above. Kimi and normalized Responses
+        # report writes as a subset of the prompt.
+        writes_included = messages_usage or adapter == "kimi" or details.get("cache_write_in_prompt") is True
+        if writes_included and written + (cached or 0) <= prompt:
             result["cache_write_in_prompt"] = True
+            extended = _count(details.get("cache_write_12h_tokens"))
+            if extended is not None and extended <= written:
+                result["cache_write_12h_tokens"] = extended
     output_details = usage.get("completion_tokens_details")
     output_details = output_details if isinstance(output_details, dict) else {}
     reasoning = _count(output_details.get("reasoning_tokens", usage.get("reasoning_tokens")))

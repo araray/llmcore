@@ -344,6 +344,24 @@ def build_responses_request(
 # ---------------------------------------------------------------------------
 
 
+def _cache_write_details(details: Mapping[str, Any], remaining_input: int) -> dict[str, Any]:
+    written = details.get("cache_write_tokens")
+    breakdown = details.get("cache_write_tokens_details")
+    short = breakdown.get("ttl_30m_tokens") if isinstance(breakdown, Mapping) else None
+    extended = breakdown.get("ttl_12h_tokens") if isinstance(breakdown, Mapping) else None
+    complete = all(type(value) is int and value >= 0 for value in (short, extended))
+    if written is None and complete:
+        written = short + extended
+    if type(written) is not int or written < 0:
+        return {}
+    result: dict[str, Any] = {"cache_write_tokens": written}
+    if written <= remaining_input and (breakdown is None or (complete and short + extended == written)):
+        result["cache_write_in_prompt"] = True
+        if complete:
+            result["cache_write_12h_tokens"] = extended
+    return result
+
+
 def normalize_usage(usage: Mapping[str, Any] | None) -> dict[str, Any]:
     """Responses usage, with the Chat Completions keys llmcore reads added."""
     if not usage:
@@ -353,18 +371,11 @@ def normalize_usage(usage: Mapping[str, Any] | None) -> dict[str, Any]:
     outp = int(usage.get("output_tokens") or 0)
     in_details = usage.get("input_tokens_details") or {}
     out_details = usage.get("output_tokens_details") or {}
-    cache_write = in_details.get("cache_write_tokens")
-    if cache_write is None and isinstance(in_details.get("cache_write_tokens_details"), Mapping):
-        cache_write = sum(
-            int(v or 0) for v in in_details["cache_write_tokens_details"].values()
-        )
     out["prompt_tokens"] = inp
     out["completion_tokens"] = outp
     out["total_tokens"] = int(usage.get("total_tokens") or inp + outp)
-    prompt_details: dict[str, Any] = {"cached_tokens": int(in_details.get("cached_tokens") or 0)}
-    if cache_write is not None:
-        prompt_details["cache_write_tokens"] = int(cache_write)
-    out["prompt_tokens_details"] = prompt_details
+    cached = int(in_details.get("cached_tokens") or 0)
+    out["prompt_tokens_details"] = {"cached_tokens": cached, **_cache_write_details(in_details, inp - cached)}
     reasoning = out_details.get("reasoning_tokens")
     if type(reasoning) is int and reasoning >= 0:
         out["completion_tokens_details"] = {"reasoning_tokens": reasoning}

@@ -812,6 +812,7 @@ class CostEstimate(BaseModel):
         default=0,
         description="Tokens written to the prompt cache (additional to prompt).",
     )
+    cache_write_12h_tokens: int = Field(default=0, description="Cache writes with 12-hour retention.")
     reasoning_tokens: int = Field(default=0, description="Reasoning tokens used.")
 
     # Pricing rates used
@@ -830,6 +831,9 @@ class CostEstimate(BaseModel):
     )
     cache_write_price_per_million: float | None = Field(
         default=None, description="Cache-write price per 1M tokens used."
+    )
+    cache_write_12h_price_per_million: float | None = Field(
+        default=None, description="12-hour cache-write price per 1M tokens used."
     )
     cached_price_per_million: float | None = Field(
         default=None, description="Cached input price per 1M tokens."

@@ -44,6 +44,22 @@ def _response(prompt: int, completion: int, total: int | None = None) -> dict:
 
 
 class TestExtractUsage:
+    def test_responses_phase_meter_prices_both_cache_lifetimes(self):
+        from llmcore.providers.openai_responses import normalize_response
+
+        response = normalize_response({"id": "resp_cache", "usage": {
+            "input_tokens": 12_000, "output_tokens": 60,
+            "input_tokens_details": {
+                "cached_tokens": 4_000, "cache_write_tokens": 7_000,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000},
+            },
+        }})
+        phase = extract_usage(response, "openai", "gpt-6.2-sol")
+        assert (phase.prompt_tokens, phase.total_tokens) == (12_000, 12_060)
+        assert (phase.cached_tokens, phase.cache_write_tokens, phase.cache_write_12h_tokens) == (4_000, 7_000, 4_000)
+        assert phase.cache_write_in_prompt is True
+        assert phase.cost == pytest.approx(0.0305)
+
     def test_reads_usage_block(self):
         usage = extract_usage(_response(100, 50, 150), "test_provider", "test_model")
 

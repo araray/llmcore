@@ -3959,6 +3959,8 @@ class LLMCore:
             # of letting it inflate the cache-hit ratio past 100%.
             cached_tokens = min(_tokens(record.get("cached_tokens")), prompt_tokens)
             cache_write_tokens = _tokens(record.get("cache_write_tokens"))
+            retention = record.get("cache_write_12h_tokens")
+            write_scope = record.get("cache_write_in_prompt")
             raw_cost = record.get("cost")
             try:
                 cost = float(raw_cost) if raw_cost is not None else None
@@ -3975,6 +3977,10 @@ class LLMCore:
                     "total_tokens": total_tokens,
                     "cached_tokens": cached_tokens,
                     "cache_write_tokens": cache_write_tokens,
+                    **({"cache_write_in_prompt": write_scope}
+                       if "cache_write_in_prompt" in record and (write_scope is None or type(write_scope) is bool) else {}),
+                    **({"cache_write_12h_tokens": retention}
+                       if type(retention) is int and 0 <= retention <= cache_write_tokens else {}),
                     "cost": cost,
                     **({"reported_cost_usd": fee} if fee is not None else {}),
                     "source": "darwin",
@@ -4107,6 +4113,7 @@ class LLMCore:
         *,
         cached_tokens: int = 0,
         cache_write_tokens: int = 0,
+        cache_write_12h_tokens: int = 0,
         reasoning_tokens: int = 0,
     ) -> CostEstimate:
         """
@@ -4129,6 +4136,7 @@ class LLMCore:
                 real agent traffic cache reads and writes are ~97% of all
                 input tokens, so omitting this term does not approximate
                 the cost, it answers a different question.
+            cache_write_12h_tokens: Subset of cache writes with 12-hour retention.
             reasoning_tokens: Reasoning/thinking tokens (special pricing).
 
         Returns:
@@ -4161,6 +4169,7 @@ class LLMCore:
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
             cache_write_tokens=cache_write_tokens,
+            cache_write_12h_tokens=cache_write_12h_tokens,
             reasoning_tokens=reasoning_tokens,
             provider=provider_name,
             model_id=model_name,
@@ -4177,6 +4186,14 @@ class LLMCore:
         # bracket first: the rates used below depend on it, and reading the
         # flat rates instead understates a long prompt by ~2x.
         pricing = card.pricing.rates_for(prompt_tokens + cache_write_tokens)
+        if pricing is None:
+            result.pricing_source = "unavailable"
+            return result
+        try:
+            result.cache_write_cost = pricing.cache_write_cost(cache_write_tokens, cache_write_12h_tokens)
+        except ValueError:
+            result.pricing_source = "unavailable"
+            return result
         applied_tier = card.pricing.tier_for(prompt_tokens + cache_write_tokens)
         if applied_tier is not None:
             result.context_tier_threshold = applied_tier.threshold_tokens
@@ -4188,6 +4205,7 @@ class LLMCore:
         result.output_price_per_million = pricing.output
         result.cached_price_per_million = pricing.cached_input
         result.cache_write_price_per_million = pricing.cache_write
+        result.cache_write_12h_price_per_million = pricing.cache_write_12h
 
         # Calculate input cost
         regular_input_tokens = max(0, prompt_tokens - cached_tokens)
@@ -4208,15 +4226,6 @@ class LLMCore:
                 result.cached_discount = full_input_cost - (
                     (cached_tokens / 1_000_000) * pricing.cached_input
                 )
-
-        # Cache writes are billed at their own premium rate. Without a
-        # stated rate, fall back to plain input: that understates the true
-        # cost, but inventing a multiplier would be worse.
-        if cache_write_tokens > 0:
-            write_rate = (
-                pricing.cache_write if pricing.cache_write is not None else pricing.input
-            )
-            result.cache_write_cost = (cache_write_tokens / 1_000_000) * write_rate
 
         # Calculate output cost
         regular_output_tokens = max(0, completion_tokens - reasoning_tokens)

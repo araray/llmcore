@@ -119,8 +119,29 @@ class TestResponse:
         assert out["choices"][0]["finish_reason"] == "stop"
         usage = out["usage"]
         assert (usage["prompt_tokens"], usage["completion_tokens"]) == (20, 26)
-        assert usage["prompt_tokens_details"] == {"cached_tokens": 4, "cache_write_tokens": 5}
+        assert usage["prompt_tokens_details"] == {
+            "cached_tokens": 4, "cache_write_tokens": 5,
+            "cache_write_in_prompt": True, "cache_write_12h_tokens": 2,
+        }
         assert usage["completion_tokens_details"] == {"reasoning_tokens": 19}
+
+    @pytest.mark.parametrize("breakdown", [
+        {"ttl_12h_tokens": 1, "ttl_30m_tokens": 3},
+        {"ttl_12h_tokens": True, "ttl_30m_tokens": 4},
+        {"ttl_30m_tokens": 5},
+    ])
+    def test_conflicting_retention_evidence_keeps_only_the_reported_write_count(self, breakdown):
+        from llmcore.sessions.usage_observation import observed_provider_usage
+
+        usage = rsp.normalize_usage({
+            "input_tokens": 10, "output_tokens": 2,
+            "input_tokens_details": {
+                "cached_tokens": 4, "cache_write_tokens": 5, "cache_write_tokens_details": breakdown,
+            },
+        })
+        observed = observed_provider_usage({"usage": usage}, "openai")
+        assert observed["cache_write_tokens"] == 5
+        assert "cache_write_in_prompt" not in observed and "cache_write_12h_tokens" not in observed
 
     def test_function_calls(self):
         out = rsp.normalize_response({"status": "completed", "output": [
