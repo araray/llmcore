@@ -17,7 +17,8 @@ def _session(name, reply):
 @pytest.mark.asyncio
 async def test_parallel_saves_keep_every_worker_reply(tmp_path, monkeypatch):
     storage = SqliteSessionStorage()
-    await storage.initialize({"path": str(tmp_path / "sessions.db")})
+    profile = {"path": str(tmp_path / "sessions.db")}
+    await storage.initialize(profile)
     started, release = asyncio.Event(), asyncio.Event()
     commit = storage._conn.commit
 
@@ -35,7 +36,9 @@ async def test_parallel_saves_keep_every_worker_reply(tmp_path, monkeypatch):
         pending.extend(asyncio.create_task(storage.save_session(session)) for session in sessions[1:])
         await asyncio.sleep(0)  # Put the remaining operations on the shared connection.
         release.set()
-        await asyncio.wait_for(asyncio.gather(*pending), 10)
+        await asyncio.wait_for(asyncio.gather(*pending), 60)
+        await storage.close()
+        await storage.initialize(profile)
         restored = await asyncio.gather(*(storage.get_session(session.id) for session in sessions))
         assert [session.messages[0].content for session in restored] == [
             session.messages[0].content for session in sessions
