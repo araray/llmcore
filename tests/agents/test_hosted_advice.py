@@ -51,6 +51,32 @@ async def test_darwin_uses_real_plan_and_think_with_isolated_advice_context():
 
 
 @pytest.mark.asyncio
+async def test_replayable_advice_preserves_exact_phase_prompts():
+    registry = AdvicePrompts()
+    original = describe_hosted_darwin_advice(registry)
+    replayable = describe_hosted_darwin_advice(registry, replayable=True)
+    assert original["recovery"] == "terminal_only" and replayable["recovery"] == "phase_prefix"
+    assert original["prompt_hashes"] == replayable["prompt_hashes"]
+    requests = []
+
+    async def run_once():
+        phases = []
+
+        async def host(request):
+            phases.append((request.operation, [(row.role, row.content) for row in request.messages]))
+            if request.operation == "cognitive.plan":
+                return AdviceModelReply("Plan:\n1. Verify the original bytes.", 25, 8)
+            return AdviceModelReply("Final Answer: Verify the original bytes.", 31, 12)
+
+        requests.append(phases)
+        return await run(registry, host, descriptor=replayable)
+
+    first, replay = await run_once(), await run_once()
+    assert first == replay and replay.status == "returned"
+    assert requests[0] == requests[1]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["budget_denied", "model_attempt_limit", "engine_changed", "host_dispatch_failed"])
 async def test_refusal_attempt_limit_and_prompt_change_stop_further_phases(failure):
     registry = AdvicePrompts()
