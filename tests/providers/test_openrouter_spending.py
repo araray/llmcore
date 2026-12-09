@@ -139,3 +139,54 @@ async def test_managed_stream_opens_on_pull_and_closes_an_unconfirmed_attempt(en
     closed.assert_awaited_once()
     guard.finish.assert_awaited_once_with("original", usage=None, model=None)
     settle.assert_not_awaited()
+
+
+
+@pytest.mark.parametrize(("local_tools", "error_frame", "status"), [
+    (False, {"error": {"code": 502, "message": "private error body"}}, 502),
+    (True, {"error": {"code": 429, "message": "private error body"}}, 429),
+    (True, {"choices": [{"finish_reason": "error", "error": {"code": 503, "message": "private error body"}}]}, 503),
+    (False, {"error": {"code": 200, "message": "private error body"}}, None),
+])
+async def test_managed_stream_retains_error_status_without_confirming_receipt(
+    endpoint, monkeypatch, local_tools, error_frame, status,
+):
+    pytest.importorskip("openai")
+    from llmcore.providers.openrouter_provider import OpenRouterProvider
+    from llmcore.routing.reservations import SpendUnconfirmed, pooled_fallback_error
+
+    provider = OpenRouterProvider.__new__(OpenRouterProvider)
+    provider._provider_instance_name = "router-fixture"
+    provider._native_openai = False
+    provider._vendor = None
+    endpoint = replace(endpoint, supported_parameters=(*endpoint.supported_parameters, "tools"))
+    quote = OpenRouterTextQuote.from_catalog([endpoint], endpoint.model, endpoint.tag, 64, local_tools=local_tools)
+    guard = SimpleNamespace(admit=AsyncMock(), finish=AsyncMock(), bind_openrouter_generation=AsyncMock())
+    attempt = GuardedAttempt(guard, quote, completion_key="original")
+    prefix = {"id": "gen-fixture", "model": quote.model, "provider": quote.serving_provider,
+              "choices": [{"index": 0, "delta": {"content": "A partial reply."}, "finish_reason": None}]}
+
+    async def lines():
+        for frame in (prefix, error_frame):
+            yield "data: " + json.dumps(frame)
+            yield ""
+        pytest.fail("The managed stream must stop at the error event")
+
+    response = SimpleNamespace(headers={"content-type": "text/event-stream"}, iter_lines=lines, close=AsyncMock())
+    send = AsyncMock(return_value=response)
+    settle = AsyncMock()
+    monkeypatch.setattr(provider, "_prepare_managed_text", AsyncMock(return_value=({}, send)))
+    monkeypatch.setattr(provider, "_settle_managed_text", settle)
+    stream = await provider.chat_completion([], quote.model, stream=True, guarded_attempt=attempt)
+    assert (await anext(stream))["choices"][0]["delta"]["content"] == "A partial reply."
+    with pytest.raises(SpendUnconfirmed) as result:
+        await anext(stream)
+    error = result.value
+    assert error.in_band and error.provider_error.status_code == status
+    assert "private error body" not in str(error.provider_error)
+    assert not error.rejected_before_response and pooled_fallback_error(error) is None
+    send.assert_awaited_once()
+    response.close.assert_awaited_once()
+    guard.bind_openrouter_generation.assert_awaited_once_with("original", "gen-fixture")
+    guard.finish.assert_awaited_once_with("original", usage=None, model=None)
+    settle.assert_not_awaited()

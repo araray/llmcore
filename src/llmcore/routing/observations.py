@@ -80,6 +80,7 @@ class AttemptObservation:
     native_input: PreparedNativeInput | None = None
     transport_failure: TransportFailure | None = None
     reasoning_tokens: int | None = None
+    status_source: Literal["stream"] | None = None
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
@@ -328,6 +329,8 @@ class ResolvedObservation:
         self.emit(
             "finished", outcome=outcome, reservation_id=self.reservation_id,
             status_code=status, transport_failure=diagnosis,
+            status_source=("stream" if isinstance(error, SpendUnconfirmed) and error.in_band and status is not None
+                           and status >= 400 and outcome == "unconfirmed" else None),
             chunks=self.chunks if self.streaming else None,
             **self._response_fields(),
         )

@@ -749,7 +749,9 @@ class OpenRouterProvider(OpenAIProvider):
                 if media_type != "text/event-stream":
                     raise SpendUnconfirmed("OpenRouter did not return a server-sent event stream")
                 header_generation = response.headers.get("x-generation-id")
-                frames = guarded_chat_frames(response.iter_lines())
+                frames = guarded_chat_frames(
+                    response.iter_lines(), on_error=lambda error: self._managed_stream_error(error, model),
+                )
                 if quote.local_tools:
                     frames = self._compat_stream(frames, model, verify_stream_terminal=True)
                 async for frame in frames:
@@ -933,6 +935,19 @@ class OpenRouterProvider(OpenAIProvider):
         return await super().chat_completion(
             context, model, stream, tools, tool_choice,
             **({"disable_sdk_retries": True} if disable_sdk_retries else {}), **kwargs,
+        )
+
+    def _managed_stream_error(self, payload: object, model_name: str) -> SpendUnconfirmed:
+        code = payload.get("code") if isinstance(payload, Mapping) else None
+        status = code if type(code) is int and 400 <= code <= 599 else None
+        provider_error = (
+            self._in_band_error(payload, model_name) if status == 429
+            else ProviderError(self.get_name(), "OpenRouter reported a stream error",
+                               model_name=model_name, status_code=status, retryable=False)
+        )
+        return SpendUnconfirmed(
+            "OpenRouter reported an error before the stream finished",
+            provider_error=provider_error, in_band=True,
         )
 
     def _sdk_rate_limit_error(self, error, model_name: str) -> ProviderError:

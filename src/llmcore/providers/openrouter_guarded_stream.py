@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 
 from ..routing.reservations import SpendUnconfirmed
 
 _MAX_STREAM_CHARS = 8 * 1024 * 1024
 
 
-async def guarded_chat_frames(lines: AsyncIterator[str]) -> AsyncGenerator[dict, None]:
+async def guarded_chat_frames(
+    lines: AsyncIterator[str], *, on_error: Callable[[object], SpendUnconfirmed],
+) -> AsyncGenerator[dict, None]:
     """Decode complete SSE events, requiring the provider's explicit end marker."""
     fields: list[str] = []
     seen = 0
@@ -31,5 +33,11 @@ async def guarded_chat_frames(lines: AsyncIterator[str]) -> AsyncGenerator[dict,
                 raise SpendUnconfirmed("OpenRouter sent an invalid stream event") from None
             if not isinstance(frame, dict):
                 raise SpendUnconfirmed("OpenRouter sent an invalid stream event")
+            if frame.get("error") is not None:
+                raise on_error(frame["error"])
+            if isinstance(choices := frame.get("choices"), list):
+                for choice in choices:
+                    if isinstance(choice, dict) and choice.get("finish_reason") == "error":
+                        raise on_error(choice.get("error"))
             yield frame
     raise SpendUnconfirmed("OpenRouter stream ended without its terminal marker")

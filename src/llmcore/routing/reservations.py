@@ -43,10 +43,12 @@ class SpendUnconfirmed(SpendError):
     def __init__(
         self, message: str = "Dispatched attempt could not be confirmed.",
         *, provider_error: ProviderError | None = None, rejected_before_response: bool = False,
+        in_band: bool = False,
     ):
         super().__init__(message)
         self.provider_error = provider_error
         self.rejected_before_response = rejected_before_response
+        self.in_band = in_band
 
 
 def pooled_fallback_error(error: BaseException | None) -> ProviderError | None:
