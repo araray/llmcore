@@ -9,9 +9,10 @@
     "status": "active"
   },
   "capabilities": {
-    "supports_tools": true,
-    "supports_streaming": true,
-    "supports_structured_output": true
+    "function_calling": true,
+    "tool_use": true,
+    "streaming": true,
+    "structured_output": true
   },
   "pricing": {
     "currency": "USD",
