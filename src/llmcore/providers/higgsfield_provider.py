@@ -730,7 +730,8 @@ class HiggsfieldProvider(BaseProvider):
         """Guess a MIME type from a URI extension, or ``None``."""
         import mimetypes
 
-        guessed, _ = mimetypes.guess_type(uri.split("?")[0])
+        # strict=False: ".webp" is not in the standard table before Python 3.13.
+        guessed, _ = mimetypes.guess_type(uri.split("?")[0], strict=False)
         return guessed
 
     async def _ref_to_url(self, ref: "MediaRef | None") -> str | None:
