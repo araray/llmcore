@@ -95,7 +95,7 @@ from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import AsyncIterator
 
-    from ..media.models import MediaCapability, MediaExecution, MediaRef, MediaResult
+    from ..media.models import MediaCapability, MediaExecution, MediaRef, MediaResult, MediaUsage
 
 logger = logging.getLogger(__name__)
 
@@ -2927,7 +2927,7 @@ class OpenAIProvider(BaseProvider):
             raise ProviderError(self.get_name(), f"Image unexpected error: {e}")
 
 
-def _transcription_usage(native: Any, provider: str, model: str):
+def _transcription_usage(native: Any, provider: str, model: str) -> "MediaUsage | None":
     """Normalize the tagged OpenAI ASR billing report."""
     from ..media.models import MediaUsage
 
@@ -2952,7 +2952,7 @@ def _transcription_usage(native: Any, provider: str, model: str):
             return MediaUsage(provider, model, basis="tokens", **counts)
     if basis == "duration":
         seconds = field(native, "seconds")
-        if type(seconds) in (int, float) and 0 <= seconds < 2**63 and isfinite(seconds):
+        if type(seconds) in (int, float) and 0 <= seconds < 2**63:
             return MediaUsage(provider, model, basis="per_second", seconds=seconds, audio_minutes=seconds / 60)
     return None
 
