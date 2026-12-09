@@ -717,6 +717,7 @@ higher. Guide: [CommandCode_provider_usage.md](CommandCode_provider_usage.md).
 | `providers.commandcode.transport` | enum |  | `httpx` | `httpx` (direct) or `sdk` (official OpenAI / Anthropic SDKs) |
 | `providers.commandcode.zdr` | boolean |  | *(unset)* | Send `x-cmd-zdr: 1` on every request. When unset, `CMD_ZDR=1` decides; an explicit `false` overrides it. Per call: `zdr=True` |
 | `providers.commandcode.responses_api` | enum |  | `openai` | Models on both routes: `openai` (GPT → `/responses`), `all`, or `never`; per call `responses=` |
+| `providers.commandcode.messages_api` | enum |  | `exclusive` | Use `/messages` for models with no OpenAI wire. Set `all` to prefer `/messages` whenever available. |
 | `providers.commandcode.catalog_ttl` | integer |  | `3600` | Seconds the live `/models` catalog is trusted |
 | `providers.commandcode.timeout` | integer |  | `120` | Request timeout in seconds |
 | `providers.commandcode.max_retries` | integer |  | `2` | Retries on the SDK transport and for System One |

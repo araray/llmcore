@@ -46,12 +46,12 @@ CATALOG = [
      "name": "Claude Haiku 5.5", "context_length": 1000000, "supported_endpoints": ["/messages"]},
     {"id": "moonshotai/Kimi-K3", "object": "model", "created": 1, "owned_by": "command-code",
      "name": "Kimi K3", "context_length": 1000000,
-     "supported_endpoints": ["/chat/completions", "/responses"]},
+     "supported_endpoints": ["/chat/completions", "/responses", "/messages"]},
     {"id": "thinkingmachines/inkling-2-small:free", "object": "model", "created": 1,
      "owned_by": "command-code", "name": "Inkling 2 Small", "context_length": 1048576,
      "supported_endpoints": ["/chat/completions"]},
     {"id": "deepseek/deepseek-v4-flash", "name": "DeepSeek V4 Flash", "context_length": 1000000,
-     "supported_endpoints": ["/chat/completions", "/responses"]},
+     "supported_endpoints": ["/chat/completions", "/responses", "/messages"]},
     {"id": "deepseek/deepseek-v4-flash-fast", "name": "DeepSeek V4 Flash Fast",
      "context_length": 1000000, "supported_endpoints": ["/chat/completions"]},
     {"id": "gpt-6-luna", "name": "GPT-6 Luna", "context_length": 1050000,
@@ -181,6 +181,14 @@ class TestRouting:
         assert p.route_for("gpt-6-luna") == "chat"
         assert p.route_for("gpt-6-luna", responses=True) == "responses"
         assert CommandCodeProvider({"api_key": KEY, "responses_api": "bogus"}).responses_policy == "openai"
+
+    def test_open_models_on_multiple_wires_follow_the_configured_policy(self):
+        p = CommandCodeProvider({"api_key": KEY, "messages_api": "all"})
+        p.catalog.load_rows(CATALOG)
+        assert p.route_for("deepseek-v4-flash") == "messages"
+        assert p.supports_recorded_stream("deepseek-v4-flash") is False
+        assert p.route_for("deepseek-v4-flash", responses=False) == "chat"
+        assert p.route_for("claude-haiku-5-5", responses=False) == "messages"
 
     async def test_catalog_outage_falls_back_to_cards_then_families(self, provider):
         with respx.mock() as mock:

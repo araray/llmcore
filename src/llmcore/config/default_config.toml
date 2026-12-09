@@ -1826,6 +1826,10 @@ max_retries = 2
   # Per call: llm.chat(..., responses=True|False).
   responses_api = "openai"
 
+  # Prefer the OpenAI wire for models that also list /messages.
+  # Use "all" to prefer /messages whenever the model offers it.
+  messages_api = "exclusive"
+
   # --- Catalog ---
   # Seconds the live /models catalog (routes, context windows) is trusted
   # before re-reading. If it cannot be read, routing falls back to the bundled

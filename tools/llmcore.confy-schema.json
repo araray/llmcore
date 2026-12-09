@@ -2529,6 +2529,24 @@
           ]
         },
         {
+          "key": "providers.commandcode.messages_api",
+          "title": "Messages API",
+          "type": "enum",
+          "required": false,
+          "description": "Use /messages for models with no OpenAI wire, or prefer /messages whenever available.",
+          "default": "exclusive",
+          "options": [
+            {
+              "value": "exclusive",
+              "label": "Prefer the OpenAI wire"
+            },
+            {
+              "value": "all",
+              "label": "Prefer Messages"
+            }
+          ]
+        },
+        {
           "key": "providers.commandcode.catalog_ttl",
           "title": "Catalog TTL",
           "type": "integer",

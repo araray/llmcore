@@ -147,6 +147,8 @@ ROUTE_SYSTEM_ONE = "system_one"
 #: models get OpenAI's native API, everything else stays on Chat Completions.
 RESPONSES_POLICIES: tuple[str, ...] = ("openai", "all", "never")
 DEFAULT_RESPONSES_POLICY = "openai"
+MESSAGES_POLICIES = ("exclusive", "all")
+DEFAULT_MESSAGES_POLICY = "exclusive"
 
 _OPENAI_FAMILY = re.compile(r"^(gpt-|openai/|o\d)", re.IGNORECASE)
 
@@ -239,22 +241,24 @@ def route_for_endpoints(
     model_id: str,
     endpoints: tuple[str, ...] | list[str],
     policy: str = DEFAULT_RESPONSES_POLICY,
+    messages_policy: str = DEFAULT_MESSAGES_POLICY,
 ) -> str | None:
     """Pick the lane for a model from its ``supported_endpoints``.
 
-    ``/messages`` and ``/systemone`` are exclusive. A model on both
+    ``/systemone`` is exclusive. Prefer the OpenAI wire for models that
+    also list ``/messages``, unless ``messages_policy="all"``. A model on both
     ``/responses`` and ``/chat/completions`` goes to Responses when ``policy``
     says so (``openai``: GPT models only; ``all``; ``never``). A model listed
     only on one of the two goes there whatever the policy. ``None`` means no
     endpoint llmcore can drive.
     """
     eps = set(endpoints)
-    if "/messages" in eps:
+    has_responses = "/responses" in eps
+    has_chat = "/chat/completions" in eps
+    if "/messages" in eps and (messages_policy == "all" or not (has_chat or has_responses)):
         return ROUTE_MESSAGES
     if "/systemone" in eps:
         return ROUTE_SYSTEM_ONE
-    has_responses = "/responses" in eps
-    has_chat = "/chat/completions" in eps
     if has_responses and has_chat:
         if policy == "all" or (policy == "openai" and _OPENAI_FAMILY.search(model_id)):
             return ROUTE_RESPONSES
@@ -1305,6 +1309,11 @@ class CommandCodeProvider(BaseProvider):
             )
             policy = DEFAULT_RESPONSES_POLICY
         self.responses_policy: str = policy
+        messages_policy = str(config.get("messages_api") or DEFAULT_MESSAGES_POLICY).lower()
+        if messages_policy not in MESSAGES_POLICIES:
+            logger.warning("Unknown Command Code messages_api '%s'; using %s.", messages_policy, DEFAULT_MESSAGES_POLICY)
+            messages_policy = DEFAULT_MESSAGES_POLICY
+        self.messages_policy = messages_policy
 
         self.catalog = CommandCodeCatalog(
             base_url=self.base_url,
@@ -1378,10 +1387,11 @@ class CommandCodeProvider(BaseProvider):
         policy = (
             self.responses_policy if responses is None else ("all" if responses else "never")
         )
+        messages_policy = self.messages_policy if responses is None else DEFAULT_MESSAGES_POLICY
         model_id = self.resolve_model(model)
         entry = self.catalog.get(model_id)
         if entry is not None:
-            route = route_for_endpoints(model_id, entry.endpoints, policy)
+            route = route_for_endpoints(model_id, entry.endpoints, policy, messages_policy)
             if route is None:
                 raise ProviderError(
                     self.get_name(),
@@ -1393,7 +1403,7 @@ class CommandCodeProvider(BaseProvider):
         card = self._card(model_id)
         if card is not None:
             routes = (card.provider_extension or {}).get("routes") or []
-            route = route_for_endpoints(model_id, tuple(routes), policy)
+            route = route_for_endpoints(model_id, tuple(routes), policy, messages_policy)
             if route is not None:
                 return route
         return guess_route(model_id)

@@ -46,6 +46,7 @@ both.
 # api_key_env_var = "CMD_API_KEY"
 default_model = "claude-sonnet-5-5"
 transport = "httpx"          # direct HTTP (default) | "sdk": the OpenAI / Anthropic SDKs
+messages_api = "exclusive"   # models served only on /messages | "all": prefer Messages
 # zdr = true                 # zero data retention on every request (or env CMD_ZDR=1;
                              # setting zdr = false here would override that variable)
 responses_api = "openai"     # GPT -> /responses | "all" | "never"
@@ -141,6 +142,8 @@ caching through `metadata["cache_control"]`. Request bodies are capped at
 ### Recorded Chat Completions streams
 
 Use `transport = "httpx"` with a model routed to `/chat/completions`.
+Open models that list both the OpenAI wire and `/messages` use their
+OpenAI wire by default. Set `messages_api = "all"` to prefer Messages.
 `LLMCore.can_record_tool_stream(target=...)` checks the selected model.
 For a saved stream, pass the session input pin and completion key to
 `chat`. Retain native tool requests for tool-enabled calls. The saved
