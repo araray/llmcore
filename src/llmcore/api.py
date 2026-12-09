@@ -1851,7 +1851,7 @@ class LLMCore:
                     or (target is None and (not provider_name or not model_name))):
                 raise ValueError("A read-timeout override requires one explicit unguarded provider instance and model")
             pinned = target or Target(provider_name, model_name, instance=provider_name).spec()
-            provider_for_timeout = self._recorded_stream_provider(pinned, provider_name, model_name)
+            provider_for_timeout = self._pinned_chat_provider(pinned, provider_name, model_name)
             if getattr(provider_for_timeout, "supports_chat_read_timeout", False) is not True:
                 raise ConfigError("The selected route does not support a per-request HTTP read timeout")
             timeout_target = Target.parse(pinned)
@@ -1896,10 +1896,12 @@ class LLMCore:
                 for message in images
             ):
                 raise ValueError("Required inline images need local base64 data and an image media type")
-            if any(value is not None for value in (pool, lane, profile, complexity, effort, routing)) or (
+            if any(value is not None for value in (pool, lane, profile, complexity, routing)) or (
                 target is None and self._uses_default_routing(self._routing_manager.settings)
             ):
                 raise ValueError("Required inline images need a direct vision route")
+            if effort is not None and self._pinned_chat_provider(target, provider_name, model_name) is None:
+                raise ValueError("Reasoning effort with required inline images needs one pinned provider and model")
         scheduled_destination = bool(
             spend_guard is None and stream and request_schedule is not None and completion_key and target
             and all(value is None for value in (pool, lane, profile, complexity, routing))
@@ -1987,7 +1989,7 @@ class LLMCore:
         if stream and completion_key is not None and not guarded_stream and (
             effort is not None or provider_kwargs.get("reasoning_effort") is not None
         ):
-            effort_provider = self._recorded_stream_provider(target, provider_name, model_name)
+            effort_provider = self._pinned_chat_provider(target, provider_name, model_name)
             if effort_provider is None or any(
                 value is not None for value in (pool, lane, profile, complexity, routing)
             ):
@@ -2845,7 +2847,7 @@ class LLMCore:
     def _uses_default_routing(settings: RoutingSettings) -> bool:
         return bool(settings.enabled and (settings.default_pool or settings.default_lane or settings.classifier_chain))
 
-    def _recorded_stream_provider(
+    def _pinned_chat_provider(
         self, target: str | None, provider_name: str | None, model_name: str | None,
     ) -> BaseProvider | None:
         if target is None:
@@ -2869,7 +2871,7 @@ class LLMCore:
     ) -> bool:
         """Check direct stream receipts without planning, dispatching or provisioning a target."""
         if target is not None:
-            provider = self._recorded_stream_provider(target, provider_name, model_name)
+            provider = self._pinned_chat_provider(target, provider_name, model_name)
             return provider is not None and self._can_seal_native_stream(provider, Target.parse(target).model)
         return (
             not self._uses_default_routing(self._routing_manager.settings)
@@ -2887,7 +2889,7 @@ class LLMCore:
 
     def can_observe_scheduled_stream_results(self, target: str) -> bool:
         """Check for terminal receipts and a native Chat Completions request boundary."""
-        provider = self._recorded_stream_provider(target, None, None)
+        provider = self._pinned_chat_provider(target, None, None)
         return provider is not None and self._can_observe_scheduled_stream_results(provider)
 
     def can_record_context_stream(

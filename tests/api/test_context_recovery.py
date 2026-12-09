@@ -2134,6 +2134,30 @@ async def test_required_local_image_reaches_native_wire_or_refuses_before_send(n
     assert media == [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2UtZml4dHVyZQ=="}}]
 
 
+async def test_required_responses_image_admits_effort_on_one_pinned_route(native, monkeypatch):
+    llm, sent, _ = native
+    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "auto")
+    model = "gpt-6.2-sol"
+    image = Message(role="user", content="Diagram", metadata={
+        "inline_images": [{"data": "aW1hZ2U=", "media_type": "image/png"}],
+    })
+    options = {"effort": "low", "extra_messages": [image], "require_inline_images": True}
+    target = f"openai:{model}#openai"
+    with pytest.raises(ValueError, match="one pinned provider and model"):
+        await llm.chat("Describe the diagram.", target=f"openai:{model}", **options)
+    with pytest.raises(ValueError, match="direct vision route"):
+        await llm.chat("Describe the diagram.", target=target, pool="fallback", **options)
+    assert sent == []
+
+    assert await llm.chat("Describe the diagram.", target=target, **options) == "Saved Responses reply."
+    [wire] = sent
+    assert wire["model"] == model and wire["reasoning"]["effort"] == "low"
+    assert wire["input"][-2]["content"] == [
+        {"type": "input_text", "text": "Diagram"},
+        {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="},
+    ]
+
+
 @pytest.mark.parametrize("provider", ["kimi", "deepseek", "openai"])
 @pytest.mark.parametrize("bound", ["count", "encoded_bytes"])
 async def test_native_image_limit_refuses_before_transport_and_verifies_retry(native, monkeypatch, provider, bound):
