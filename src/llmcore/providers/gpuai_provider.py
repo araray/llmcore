@@ -49,8 +49,11 @@ import logging
 import os
 from typing import Any
 
+import httpx
+
 from ..exceptions import ProviderError
 from ..models import ModelDetails
+from ..runtimes.accounts import AccountBalance, _gpuai_account_balance
 from .openai_provider import OpenAIProvider
 
 logger = logging.getLogger(__name__)
@@ -145,6 +148,22 @@ class GpuAiProvider(OpenAIProvider):
     def get_name(self) -> str:
         """Return the provider instance name (``"gpuai"`` by default)."""
         return self._provider_instance_name or "gpuai"
+
+    async def get_balance(self) -> AccountBalance:
+        """Read the organization wallet using this instance's URL and credential."""
+        try:
+            response = await self._get_http().get("/billing/balance", follow_redirects=False)
+        except httpx.RequestError:
+            raise ProviderError(self.get_name(), "GPU.ai wallet request failed.") from None
+        if not response.is_success:
+            raise ProviderError(self.get_name(), "GPU.ai wallet lookup failed.", status_code=response.status_code)
+        try:
+            balance = _gpuai_account_balance(response.json())
+        except (ValueError, OverflowError):
+            raise ProviderError(self.get_name(), "Invalid GPU.ai wallet response.") from None
+        if not balance.ok:
+            raise ProviderError(self.get_name(), "Invalid GPU.ai wallet response.")
+        return balance
 
     # ------------------------------------------------------------------
     # Discovery

@@ -18,6 +18,7 @@ nothing is running while something is.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -151,7 +152,7 @@ def _number(value: Any) -> float | None:
         return None
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -234,6 +235,27 @@ class AccountBalance:
             "error": self.error,
             "notes": list(self.notes),
         }
+
+
+def _gpuai_account_balance(payload: object) -> AccountBalance:
+    """Normalize GPU.ai's organization wallet for runtime and inference clients."""
+    if not isinstance(payload, Mapping):
+        return AccountBalance.failed("gpuai", "Invalid GPU.ai wallet response.")
+
+    def finite(value: Any) -> float | None:
+        amount = _number(value) if type(value) in (int, float, str) else None
+        return amount if amount is not None and math.isfinite(amount) else None
+
+    cents = finite(payload.get("balance_cents"))
+    burn = finite(payload.get("burn_cents_per_hour"))
+    autopay = payload.get("auto_pay_enabled")
+    return AccountBalance(
+        provider="gpuai",
+        balance_usd=cents / 100 if cents is not None else finite(payload.get("balance_dollars")),
+        burn_usd_per_hour=burn / 100 if burn is not None and burn >= 0 else None,
+        auto_pay=autopay if type(autopay) is bool else None,
+        notes=("gpu.ai could not determine the burn rate: unknown, not zero",) if burn is None or burn < 0 else (),
+    )
 
 
 @dataclass(frozen=True, slots=True)
