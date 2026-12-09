@@ -662,19 +662,23 @@ class ResearchLedger:
                 return existing
             self._check_report_tail(db, job_id, ledger_digest)
             validation = self._read_report_validation(db, job_id, digest)
-            approval = {
+            serialized = _json({
                 "job_id": job_id,
                 "report_sha256": digest,
                 "approved_by": approved_by,
                 "approved_at_unix": float(self._clock()),
-            }
-            approval_sha256 = report_digest(approval)
+            })
+            approval_sha256 = hashlib.sha256(serialized.encode()).hexdigest()
             db.execute(
                 "INSERT INTO report_publication VALUES (?, ?, ?, ?)",
-                (job_id, digest, _json(approval), approval_sha256),
+                (job_id, digest, serialized, approval_sha256),
             )
-            return {**validation, "report_status": "published", "approval": approval,
-                    "approval_sha256": approval_sha256}
+            return {
+                **validation,
+                "report_status": "published",
+                "approval": json.loads(serialized),
+                "approval_sha256": approval_sha256,
+            }
 
     def find_report_publication(self, job_id: str, digest: str) -> dict | None:
         with closing(self._connect()) as db:
@@ -694,8 +698,12 @@ class ResearchLedger:
         if (approval["job_id"], approval["report_sha256"]) != (job_id, digest):
             raise ResearchIntegrityError("Saved publication approval belongs to a different report")
         validation = cls._read_report_validation(db, job_id, digest)
-        return {**validation, "report_status": "published", "approval": approval,
-                "approval_sha256": row["approval_sha256"]}
+        return {
+            **validation,
+            "report_status": "published",
+            "approval": approval,
+            "approval_sha256": row["approval_sha256"],
+        }
 
     def _check_report_tail(self, db: sqlite3.Connection, job_id: str, ledger_digest: str) -> None:
         job = self._job(db, job_id)

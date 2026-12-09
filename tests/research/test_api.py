@@ -553,7 +553,8 @@ async def test_publish_report_requires_validation_and_retains_the_first_approval
         assert "The default concurrency is four." not in json.dumps(publication)
 
         await client.propose_claim(job, ClaimDraft("fixture", "more", "Unknown", (), "unverified"), None)
-        assert await reader.read_published_report(job, digest) == publication
+        reopened = await reader.read_published_report(job, digest)
+        assert json.dumps(reopened) == json.dumps(publication)
         assert await reader.publish_report(job, approval=approval) == publication
         assert transport.requests == ["/robots.txt", "/guide"]
         with closing(sqlite3.connect(client.ledger.path)) as db, db:
