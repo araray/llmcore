@@ -1023,7 +1023,7 @@ if _openai_lane_available:
                             route=ROUTE_CHAT,
                         )
                     async with aclosing(self._httpx_chat_chunks(
-                        resp, verify_stream_terminal=verify_stream_terminal,
+                        resp, verify_stream_terminal=verify_stream_terminal, require_done=verify_stream_terminal,
                     )) as chunks:
                         async for chunk in chunks:
                             yield chunk
@@ -1324,6 +1324,16 @@ class CommandCodeProvider(BaseProvider):
     def get_name(self) -> str:
         return self._provider_instance_name or PROVIDER_NAME
 
+    def supports_recorded_stream(self, model: str | None = None) -> bool:
+        """Check the local model route for terminal Chat Completions receipts."""
+        try:
+            return self.transport == "httpx" and self.route_for(model) == ROUTE_CHAT
+        except (ConfigError, ProviderError):
+            return False
+
+    def stream_receipt_options(self) -> dict[str, Any]:
+        return {"verify_stream_terminal": True}
+
     async def warm_up(self) -> None:
         """Read the catalog ahead of the first request."""
         await self.catalog.ensure()
@@ -1510,6 +1520,7 @@ class CommandCodeProvider(BaseProvider):
         tool_choice: str | None = None,
         *,
         http_capture: HttpCapture | None = None,
+        verify_stream_terminal: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request to whichever route serves ``model``.
@@ -1536,6 +1547,11 @@ class CommandCodeProvider(BaseProvider):
 
         for attempt in (0, 1):
             route = self.route_for(model_id, responses=prefer_responses)
+            if verify_stream_terminal and (not stream or self.transport != "httpx" or route != ROUTE_CHAT):
+                raise ProviderError(
+                    self.get_name(), "Command Code stream receipts require direct HTTPX Chat Completions",
+                    model_name=model_id,
+                )
             if route == ROUTE_SYSTEM_ONE:
                 raise ProviderError(
                     self.get_name(),
@@ -1545,6 +1561,8 @@ class CommandCodeProvider(BaseProvider):
                 )
             lane = self._lane(route, zdr)
             options = dict(kwargs)
+            if verify_stream_terminal:
+                options["verify_stream_terminal"] = True
             if route == ROUTE_MESSAGES and http_capture is not None:
                 options["http_capture"] = http_capture
             try:
@@ -1827,11 +1845,19 @@ class CommandCodeProvider(BaseProvider):
         keeps its chain across a tool loop with nothing stored server-side.
         """
         try:
-            message = (response.get("choices") or [{}])[0].get("message") or {}
+            choice = (response.get("choices") or [{}])[0]
+            message = choice.get("message") or choice.get("delta") or {}
         except (AttributeError, IndexError, TypeError):
             return None
         items = message.get("reasoning_items")
         return list(items) if items else None
+
+    def assistant_replay_metadata(self, response: dict[str, Any]) -> dict[str, Any]:
+        from .openai_provider import _compatible_replay_metadata
+
+        if items := self.extract_reasoning_items(response):
+            return {"reasoning_items": items}
+        return _compatible_replay_metadata(response)
 
     def extract_tool_calls(self, response: dict[str, Any]) -> list[ToolCall]:
         out: list[ToolCall] = []

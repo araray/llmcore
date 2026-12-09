@@ -2078,7 +2078,7 @@ class LLMCore:
             active_provider = self._provider_manager.get_provider(provider_name)
             actual_model = model_name or active_provider.default_model
 
-        stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider)
+        stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider, actual_model)
         if scheduled_recorded_stream and not stream_receipt:
             raise ValueError("Scheduled recorded streaming requires an adapter with terminal stream receipts")
         native_scheduled_request = scheduled_result_proof or (
@@ -2088,8 +2088,10 @@ class LLMCore:
             raise ConfigError("The selected adapter cannot confirm tool results on a scheduled stream")
         if effort_provider is not None and (not stream_receipt or active_provider is not effort_provider):
             raise ValueError("The original pinned effort route cannot save a stream receipt")
-        if keyed_tool_stream and not stream_receipt:
-            raise ValueError("A recorded tool stream requires an adapter with terminal stream receipts")
+        if stream and completion_key is not None and not stream_receipt and (
+            keyed_tool_stream or callable(getattr(active_provider, "supports_recorded_stream", None))
+        ):
+            raise ValueError("A recorded stream requires an adapter with terminal stream receipts")
         if accept_tools_disabled_stream_rejection and (
             any(value is not None for value in (pool, lane, profile, complexity, routing))
             or not stream_receipt
@@ -2810,7 +2812,10 @@ class LLMCore:
         )
 
     @staticmethod
-    def _can_seal_native_stream(provider: BaseProvider) -> bool:
+    def _can_seal_native_stream(provider: BaseProvider, model: str | None = None) -> bool:
+        capability = getattr(provider, "supports_recorded_stream", None)
+        if callable(capability):
+            return capability(model) is True
         return (
             getattr(provider, "supports_stream_completion_receipts", False) is True
             and getattr(provider, "responses_api", None) != "always"
@@ -2853,10 +2858,10 @@ class LLMCore:
         """Check direct stream receipts without planning, dispatching or provisioning a target."""
         if target is not None:
             provider = self._recorded_stream_provider(target, provider_name, model_name)
-            return provider is not None and self._can_seal_native_stream(provider)
+            return provider is not None and self._can_seal_native_stream(provider, Target.parse(target).model)
         return (
             not self._uses_default_routing(self._routing_manager.settings)
-            and self._can_seal_native_stream(self._provider_manager.get_provider(provider_name))
+            and self._can_seal_native_stream(self._provider_manager.get_provider(provider_name), model_name)
         )
 
     @classmethod

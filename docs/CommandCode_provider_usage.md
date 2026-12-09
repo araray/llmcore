@@ -138,6 +138,20 @@ by llmcore's own Anthropic or OpenAI implementation. That covers `tools=` and
 caching through `metadata["cache_control"]`. Request bodies are capped at
 32 MiB.
 
+### Recorded Chat Completions streams
+
+Use `transport = "httpx"` with a model routed to `/chat/completions`.
+`LLMCore.can_record_tool_stream(target=...)` checks the selected model.
+For a saved stream, pass the session input pin and completion key to
+`chat`. Retain native tool requests for tool-enabled calls. The saved
+assistant includes the complete call group and the reasoning data needed
+for its next request.
+
+The stream needs a verified terminal choice and the gateway's `[DONE]`
+marker. If the catalog refresh changes the model's route during that
+request, the recorded call stops before dispatching to a different
+protocol.
+
 ### OpenAI Responses API
 
 Most non-Claude models answer on both `/chat/completions` and `/responses`.

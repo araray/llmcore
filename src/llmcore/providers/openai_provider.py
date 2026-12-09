@@ -466,6 +466,27 @@ class _ModelEntry:
 _OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 
 
+def _compatible_replay_metadata(response: dict[str, Any]) -> dict[str, Any]:
+    try:
+        choice = (response.get("choices") or [{}])[0]
+    except (AttributeError, IndexError, TypeError):
+        return {}
+    message = choice.get("message") or {}
+    delta = choice.get("delta") or {}
+    out: dict[str, Any] = {}
+    details = message.get("reasoning_details") or delta.get("replay_reasoning_details")
+    if details:
+        out["reasoning_details"] = list(details)
+    text = (
+        message.get("reasoning_content")
+        or message.get("reasoning")
+        or delta.get("replay_reasoning_content")
+    )
+    if isinstance(text, str) and text:
+        out["reasoning_content"] = text
+    return out
+
+
 class OpenAIProvider(BaseProvider):
     """LLMCore provider for the OpenAI API.
 
@@ -2125,24 +2146,7 @@ class OpenAIProvider(BaseProvider):
             return {"reasoning_items": items}
         if self._is_openai_itself():
             return {}
-        try:
-            choice = (response.get("choices") or [{}])[0]
-        except (AttributeError, IndexError, TypeError):
-            return {}
-        message = choice.get("message") or {}
-        delta = choice.get("delta") or {}
-        out: dict[str, Any] = {}
-        details = message.get("reasoning_details") or delta.get("replay_reasoning_details")
-        if details:
-            out["reasoning_details"] = list(details)
-        text = (
-            message.get("reasoning_content")
-            or message.get("reasoning")
-            or delta.get("replay_reasoning_content")
-        )
-        if isinstance(text, str) and text:
-            out["reasoning_content"] = text
-        return out
+        return _compatible_replay_metadata(response)
 
     async def count_tokens(self, text: str, model: str | None = None) -> int:
         if not text:

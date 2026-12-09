@@ -22,7 +22,8 @@ import httpx
 import pytest
 import respx
 
-from llmcore.exceptions import ConfigError, ContextLengthError, ProviderError
+from llmcore import LLMCore
+from llmcore.exceptions import ConfigError, ContextLengthError, ProviderError, StreamCompletionUnconfirmed
 from llmcore.models import Message, Role, Tool
 from llmcore.providers import commandcode_provider as cc
 from llmcore.providers.commandcode_provider import (
@@ -437,6 +438,89 @@ class TestChatLane:
         with pytest.raises(ProviderError) as info:
             await provider.chat_completion(CTX, "kimi-k3", stream=True)
         assert info.value.failure_kind == "rate_limit"
+
+    @pytest.mark.parametrize("mode", ["complete", "missing-done", "malformed-event", "changed-route"])
+    async def test_recorded_chat_stream_binds_model_and_preserves_feedback(self, tmp_path, gateway, mode):
+        model = "deepseek/deepseek-v4-flash"
+        target = f"commandcode:{model}#commandcode"
+        config = tmp_path / "config.toml"
+        config.write_text(
+            '[llmcore]\ndefault_provider="commandcode"\n[providers.commandcode]\n'
+            f'api_key="{KEY}"\ndefault_model="gpt-6-luna"\nmax_retries=0\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        )
+        details = [{"type": "reasoning.text", "text": "Check fixture value.", "format": "unknown", "index": 0}]
+        usage = {"prompt_tokens": 42, "completion_tokens": 9, "total_tokens": 51}
+
+        def chunk(delta, finish=None):
+            return {"id": "gen-1", "model": model, "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+        tool_delta = {"index": 0, "id": "fixture-read", "type": "function",
+                      "function": {"name": "read", "arguments": '{"key":'}}
+        chunks = [
+            chunk({"content": "Reading.", "reasoning": "Check fixture value.", "reasoning_details": details}),
+            chunk({"tool_calls": [tool_delta]}),
+            chunk({"tool_calls": [{"index": 0, "function": {"arguments": ' "sample"}'}}]}),
+            chunk({}, "tool_calls"),
+            {"id": "gen-1", "model": model, "choices": [], "usage": usage},
+        ]
+        data = _sse(*chunks, done=mode not in {"missing-done", "malformed-event"})
+        if mode == "malformed-event":
+            data += b"data: {broken}\n\ndata: [DONE]\n\n"
+        response = httpx.Response(200, content=data, headers={"content-type": "text/event-stream"})
+        if mode == "changed-route":
+            response = httpx.Response(400, json={"error": {
+                "code": "unsupported_model", "message": "This model is only served on /provider/v1/responses",
+            }})
+        chat = gateway.post(f"{V1}/chat/completions").mock(return_value=response)
+        other = gateway.post(f"{V1}/responses").mock(return_value=httpx.Response(500))
+        client = await LLMCore.create(config_file_path=str(config), load_dotenv_file=False, env_prefix=None)
+        try:
+            provider = client.get_provider("commandcode")
+            await provider.catalog.ensure()
+            assert client.can_record_tool_stream("commandcode") is False
+            assert client.can_record_tool_stream("commandcode", model_name=model) is True
+            assert client.can_record_tool_stream(target=target) is True
+            assert client.can_record_tool_stream(target="commandcode:claude-haiku-5-5#commandcode") is False
+            assert client.can_record_tool_stream(target="commandcode:gpt-6-luna#commandcode") is False
+            if mode == "changed-route":
+                catalog = [row for row in CATALOG if row["id"] != model]
+                catalog.append({"id": model, "supported_endpoints": ["/responses"]})
+                gateway.get(f"{V1}/models").mock(return_value=httpx.Response(200, json={"data": catalog}))
+            pin = await client.get_session_input_pin("recorded-fixture")
+            key = "a" * 32
+            tool = Tool(name="read", description="Read a fixture value.", parameters={"type": "object"})
+            options = dict(target=target, stream=True, session_id=pin.session_id, session_input_pin=pin,
+                           completion_key=key, tools=[tool], retain_tool_requests=True)
+            if mode == "complete":
+                stream = await client.chat("Read the fixture.", **options)
+                assert "".join([piece async for piece in stream]) == "Reading."
+                saved = await client.get_saved_chat_completion(pin, key)
+                assert saved.assistant.tool_calls[0]["function"]["arguments"] == '{"key": "sample"}'
+                assert saved.assistant.metadata["reasoning_details"] == details
+                assert saved.assistant.metadata["reasoning_content"] == "Check fixture value."
+                chat.mock(return_value=httpx.Response(200, json=_chat_body("Done.")))
+                feedback = Message(role=Role.TOOL, content="fixture answer", tool_call_id="fixture-read")
+                await client.chat("Summarize.", target=target, session_id=pin.session_id,
+                                  extra_messages=[feedback], retain_tool_requests=True)
+                sent = json.loads(chat.calls.last.request.content)["messages"]
+                [assistant] = [message for message in sent if message.get("tool_calls")]
+                assert assistant["reasoning_details"] == details
+                assert assistant["reasoning_content"] == "Check fixture value."
+                assert sent[sent.index(assistant) + 1]["tool_call_id"] == "fixture-read"
+            else:
+                with pytest.raises((ProviderError, StreamCompletionUnconfirmed)):
+                    stream = await client.chat("Read the fixture.", **options)
+                    _ = [piece async for piece in stream]
+                assert await client.get_saved_chat_completion(pin, key) is None
+                assert chat.call_count == 1
+                if mode == "changed-route":
+                    assert provider.route_for(model) == "responses"
+        finally:
+            await client.close()
+        assert other.call_count == 0
 
 
 # ---------------------------------------------------------------------------
