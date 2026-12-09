@@ -12,6 +12,7 @@ import pytest
 
 from llmcore.research.claims import (
     ClaimDraft,
+    ClaimEvidence,
     EntityBinding,
     IssueCode,
     check_claim,
@@ -102,6 +103,47 @@ async def test_exact_stored_anchor_verifies(store):
     assert result.status == "supported"
     assert result.issues == ()
     assert result.entailment == "not_checked"
+
+
+async def test_opposing_evidence_stays_visible_and_requires_both_bound_sources(store):
+    support, support_page = await put_source(store)
+    opposite, opposite_page = await put_source(
+        store, BODY.replace(b"supports", b"does not support"), url="https://acme.example/release-notes",
+    )
+    entity = EntityBinding("acme-widget", bind(support_page).anchors + bind(opposite_page).anchors)
+    affirmative = anchor(support_page, "supports SAML single sign-on")
+    contradiction = ClaimEvidence(anchor(opposite_page, "does not support SAML single sign-on"), "contradicts")
+    adjudicated = draft(affirmative, contradiction)
+    scoped = {support.snapshot_id, opposite.snapshot_id}
+    result = await check(store, adjudicated, entity, scoped)
+    assert result.status == "contested" and not result.issues
+    assert not result.verified and result.entailment == "not_checked"
+
+    foreign = await check(store, adjudicated, entity, {support.snapshot_id})
+    assert foreign.status == "unverified"
+    assert IssueCode.SOURCE_NOT_ADMITTED in foreign.codes
+
+    forged = replace(contradiction, anchor=replace(contradiction.anchor, exact="invented quote"))
+    bad_draft = replace(adjudicated, evidence=(affirmative, forged))
+    bad = await check(store, bad_draft, entity, scoped)
+    assert bad.status == "unverified" and IssueCode.ANCHOR_MISMATCH in bad.codes
+
+
+@pytest.mark.parametrize(
+    "status,stances,reason",
+    [
+        ("supported", ("context",), IssueCode.NO_SUPPORTING_EVIDENCE),
+        ("contested", ("supports", "context"), IssueCode.NO_CONTRADICTING_EVIDENCE),
+        ("contested", ("contradicts",), IssueCode.NO_SUPPORTING_EVIDENCE),
+        ("contested", ("supports", "contradicts"), IssueCode.CONFLICTING_STANCE),
+    ],
+)
+async def test_a_conflict_requires_distinct_quotes_on_both_sides(store, status, stances, reason):
+    source, page = await put_source(store)
+    quote = anchor(page, "supports SAML single sign-on")
+    claim = draft(*(ClaimEvidence(quote, stance) for stance in stances), status=status)
+    result = await check(store, claim, bind(page), {source.snapshot_id})
+    assert result.status == "unverified" and result.codes == {reason}
 
 
 async def test_forged_anchor_is_rejected(store):
@@ -263,7 +305,7 @@ async def test_not_observed_and_unverified_are_preserved(store):
 
 def test_drafts_are_frozen_and_typed():
     with pytest.raises(ValueError):
-        ClaimDraft("e", "f", "s", (), status="contested")
+        ClaimDraft("e", "f", "s", (), status="unknown")
     with pytest.raises(TypeError):
         ClaimDraft("e", "f", "s", ("not an anchor",))
     with pytest.raises(ValueError):

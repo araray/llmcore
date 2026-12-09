@@ -10,7 +10,7 @@ from .api import (
     RevalidatedSource,
     SourceEvidence,
 )
-from .claims import ClaimCheck, ClaimDraft, EntityBinding
+from .claims import ClaimCheck, ClaimDraft, ClaimEvidence, EntityBinding
 from .fetch import FetchBroker
 from .ledger import JobProgress, SearchBinding, TaskSpec
 from .policy import FetchPolicy
@@ -29,6 +29,7 @@ __all__ = [
     "CitationRecheck",
     "ClaimCheck",
     "ClaimDraft",
+    "ClaimEvidence",
     "EntityBinding",
     "Extraction",
     "FetchBroker",

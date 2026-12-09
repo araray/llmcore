@@ -22,6 +22,7 @@ from .claims import (
     HOST_DIRECT,
     ClaimCheck,
     ClaimDraft,
+    ClaimEvidence,
     EntityBinding,
     IssueCode,
     check_claim,
@@ -500,6 +501,22 @@ class ResearchClient:
                 _verified_passage_page, record, page, start, min(limit, self._passage_limit)
             )
 
+    async def reopen_citation(
+        self, snapshot_id: str, extraction_id: str, *, start: int, end: int, quote_sha256: str,
+    ) -> PassageAnchor:
+        """Resolve a compact citation reference to the exact archived quote."""
+        if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in (snapshot_id, extraction_id, quote_sha256)):
+            raise ValueError("Supply the snapshot, extraction and quote digests from a citation")
+        if type(start) is not int or type(end) is not int or not 0 <= start < end:
+            raise ValueError("Supply the start and end from a citation")
+        if end - start > self._passage_limit:
+            raise ValueError("Citation exceeds the configured passage limit")
+        page = await self.read_verified_passage(snapshot_id, extraction_id, start=start, limit=end - start)
+        if page.anchor.text_end != end or page.anchor.quote_sha256 != quote_sha256:
+            raise ValueError("Citation digest or offsets do not match the archived quote")
+        return page.anchor
+
     async def find_in_snapshot(
         self, snapshot_id: str, extraction_id: str, quote: str
     ) -> list[PassageAnchor]:
@@ -819,11 +836,16 @@ class ResearchClient:
             "statement": draft.statement,
             "requested_status": draft.status,
             "evidence": (
-                [asdict(self._report_anchor(anchor)) for anchor in draft.evidence]
-                if check["status"] == "supported" else []
+                [self._report_evidence(item) for item in draft.evidence]
+                if check["status"] in {"supported", "contested"} else []
             ),
             **check,
         }
+
+    def _report_evidence(self, item: PassageAnchor | ClaimEvidence) -> dict:
+        if isinstance(item, ClaimEvidence):
+            return {"stance": item.stance, "anchor": asdict(self._report_anchor(item.anchor))}
+        return asdict(self._report_anchor(item))
 
     def _report_anchor(self, anchor: PassageAnchor) -> PassageAnchor:
         """Keep the exact quote and fit adjoining text in the report's quote cap."""

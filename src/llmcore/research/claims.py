@@ -18,7 +18,9 @@ Rules applied to every cited anchor:
 * the snapshot is within ``max_age`` of ``now`` when a maximum age is given;
 * the quote is at most ``max_quote_chars`` code points.
 
-A ``supported`` draft with any issue becomes ``unverified``. Explicit
+A claim with anchors on opposing sides is ``contested`` when both sides
+pass the checks. ``context`` anchors give background. A draft with any
+issue becomes ``unverified``. Explicit
 ``unverified`` and ``not_observed`` drafts keep their status when well formed;
 ``not_observed`` records observation scope (the examined sources), never proof
 of absence.
@@ -39,14 +41,19 @@ from .evidence import ExtractedPage, verify_anchor
 from .store import SnapshotStore, StoredSnapshot
 from .types import PassageAnchor, Snapshot, SourceRevalidation
 
-ClaimStatus = Literal["supported", "unverified", "not_observed"]
-_STATUSES = frozenset({"supported", "unverified", "not_observed"})
+ClaimStatus = Literal["supported", "contested", "unverified", "not_observed"]
+EvidenceStance = Literal["supports", "contradicts", "context"]
+_STATUSES = frozenset({"supported", "contested", "unverified", "not_observed"})
+_STANCES = frozenset({"supports", "contradicts", "context"})
 HOST_DIRECT = "host_direct"
 DEFAULT_MAX_QUOTE_CHARS = 300
 
 
 class IssueCode(StrEnum):
     NO_EVIDENCE = "no_evidence"
+    NO_SUPPORTING_EVIDENCE = "no_supporting_evidence"
+    NO_CONTRADICTING_EVIDENCE = "no_contradicting_evidence"
+    CONFLICTING_STANCE = "conflicting_stance"
     EVIDENCE_ON_NOT_OBSERVED = "evidence_on_not_observed"
     NO_EXAMINED_SOURCES = "no_examined_sources"
     SOURCE_NOT_ADMITTED = "source_not_admitted"
@@ -119,11 +126,29 @@ class EntityBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class ClaimEvidence:
+    """An anchor with the submitter's stated relationship to the claim."""
+
+    anchor: PassageAnchor
+    stance: EvidenceStance
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.anchor, PassageAnchor):
+            raise TypeError("Evidence requires a PassageAnchor")
+        if not isinstance(self.stance, str) or self.stance not in _STANCES:
+            raise ValueError(f"stance must be one of {sorted(_STANCES)}")
+
+    @classmethod
+    def from_dict(cls, value: dict) -> "ClaimEvidence":
+        return cls(PassageAnchor.from_dict(value["anchor"]), value["stance"])
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimDraft:
     entity_id: str
     feature_key: str
     statement: str
-    evidence: tuple[PassageAnchor, ...]
+    evidence: tuple[PassageAnchor | ClaimEvidence, ...]
     status: ClaimStatus = "supported"
     examined_source_ids: tuple[str, ...] = ()
 
@@ -132,7 +157,10 @@ class ClaimDraft:
         return cls(
             **{
                 **value,
-                "evidence": tuple(PassageAnchor.from_dict(item) for item in value["evidence"]),
+                "evidence": tuple(
+                    ClaimEvidence.from_dict(item) if "anchor" in item else PassageAnchor.from_dict(item)
+                    for item in value["evidence"]
+                ),
             }
         )
 
@@ -142,7 +170,10 @@ class ClaimDraft:
         _text(self.statement, "statement")
         if self.status not in _STATUSES:
             raise ValueError(f"status must be one of {sorted(_STATUSES)}")
-        object.__setattr__(self, "evidence", _anchors(self.evidence, "evidence"))
+        evidence = tuple(self.evidence)
+        if not all(isinstance(item, (PassageAnchor, ClaimEvidence)) for item in evidence):
+            raise TypeError("evidence must contain PassageAnchor or ClaimEvidence values")
+        object.__setattr__(self, "evidence", evidence)
         examined = tuple(self.examined_source_ids)
         if not all(isinstance(item, str) and item for item in examined):
             raise ValueError("examined_source_ids must be non-empty strings")
@@ -160,6 +191,7 @@ class ClaimCheck:
 
     @property
     def verified(self) -> bool:
+        """Whether the claim cleared the checks as an affirmative supported finding."""
         return self.status == "supported" and not self.issues
 
     @property
@@ -300,9 +332,18 @@ async def check_claim(
         max_age,
     )
     issues: list[ClaimIssue] = []
+    evidence = tuple(
+        item if isinstance(item, ClaimEvidence) else ClaimEvidence(item, "supports")
+        for item in draft.evidence
+    )
+    stances = {item.stance for item in evidence}
 
-    if draft.status == "supported" and not draft.evidence:
+    if draft.status == "supported" and not evidence:
         issues.append(ClaimIssue(IssueCode.NO_EVIDENCE, "claim"))
+    elif draft.status in {"supported", "contested"} and "supports" not in stances:
+        issues.append(ClaimIssue(IssueCode.NO_SUPPORTING_EVIDENCE, "claim"))
+    if draft.status == "contested" and "contradicts" not in stances:
+        issues.append(ClaimIssue(IssueCode.NO_CONTRADICTING_EVIDENCE, "claim"))
     if draft.status == "not_observed":
         if draft.evidence:
             issues.append(ClaimIssue(IssueCode.EVIDENCE_ON_NOT_OBSERVED, "claim"))
@@ -316,9 +357,11 @@ async def check_claim(
         elif stale := await checker.freshness(record.snapshot):
             issues.append(ClaimIssue(stale, "examined", source_id))
 
-    if draft.evidence:
+    if evidence:
         bound = await _bound_sources(checker, draft, binding, issues)
-        for anchor in draft.evidence:
+        quote_stances: dict[str, EvidenceStance] = {}
+        for item in evidence:
+            anchor = item.anchor
             code, snapshot = await checker.anchor(anchor)
             sid = anchor.snapshot_id if isinstance(anchor.snapshot_id, str) else None
             if code is not None:
@@ -332,10 +375,16 @@ async def check_claim(
                 issues.append(ClaimIssue(stale, "evidence", sid))
             if len(anchor.exact) > max_quote_chars:
                 issues.append(ClaimIssue(IssueCode.QUOTE_TOO_LONG, "evidence", sid))
+            if item.stance != "context":
+                previous = quote_stances.setdefault(anchor.quote_sha256, item.stance)
+                if previous != item.stance:
+                    issues.append(ClaimIssue(IssueCode.CONFLICTING_STANCE, "evidence", sid))
 
     status: ClaimStatus = draft.status
-    if issues and status != "unverified":
+    if issues:
         status = "unverified"
+    elif status == "supported" and "contradicts" in stances:
+        status = "contested"
     return ClaimCheck(status, tuple(issues), draft.examined_source_ids)
 
 

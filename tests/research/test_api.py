@@ -15,6 +15,7 @@ import respx
 from llmcore.research import (
     REPORT_SECTIONS,
     ClaimDraft,
+    ClaimEvidence,
     EntityBinding,
     FetchBroker,
     FetchRequest,
@@ -424,6 +425,56 @@ async def test_draft_reports_revalidate_evidence_from_this_job(tmp_path):
     damaged = await client.report(job)
     with pytest.raises(ResearchIntegrityError, match="damaged evidence"):
         await client.validate_report(job, draft_sha256=damaged["report_sha256"])
+
+
+async def test_contested_claim_survives_publication_and_downgrades_when_one_source_changes(tmp_path):
+    class OpposingSources(ResearchSite):
+        other_body = BODY.replace(b"four", b"five")
+
+        async def request(self, request):
+            response = await super().request(request)
+            if request.url.path == "/guide2":
+                return TransportResponse(200, response.headers, self.other_body)
+            return response
+
+    site = OpposingSources()
+    client = ResearchClient.from_config(tmp_path, _config(), transport=site)
+    try:
+        job = client.create_job(tuple(TaskSpec("fetch", SITE + path) for path in ("/guide", "/guide2")))
+        assert await client.run(job) == "completed"
+        report = await client.report(job)
+        sources = {row["url"]: (row["snapshot_id"], row["extraction_id"]) for row in report["sources"]}
+        left, right = sources[SITE + "/guide"], sources[SITE + "/guide2"]
+        [affirmative] = await client.find_in_snapshot(*left, "concurrency is four")
+        [opposition] = await client.find_in_snapshot(*right, "concurrency is five")
+        [left_name] = await client.find_in_snapshot(*left, "Research fixture")
+        [right_name] = await client.find_in_snapshot(*right, "Research fixture")
+        entity = EntityBinding("research-fixture", (left_name, right_name))
+        draft = ClaimDraft(
+            entity.entity_id, "concurrency", "Concurrency defaults to four",
+            (ClaimEvidence(affirmative, "supports"), ClaimEvidence(opposition, "contradicts")),
+            status="contested",
+        )
+        _, check = await client.propose_claim(job, draft, entity)
+        assert check.status == "contested" and check.issues == ()
+        page = await client.read_report_page(job, "claims", limit=1)
+        [claim] = page.items
+        assert [row["stance"] for row in claim["evidence"]] == ["supports", "contradicts"]
+        assert [row["anchor"]["snapshot_id"] for row in claim["evidence"]] == [left[0], right[0]]
+        digest = (await client.report(job))["report_sha256"]
+        await client.validate_report(job, draft_sha256=digest)
+        publication = await client.publish_report(job, approval=ReportApproval(digest, "fixture-operator"))
+        assert publication["report"]["claims"][0]["status"] == "contested"
+
+        site.other_body = BODY.replace(b"four", b"six")
+        await client.revalidate_source(right[0])
+        [live] = (await client.report(job))["claims"]
+        assert live["status"] == "unverified"
+        assert any(issue["code"] == "stale_source" for issue in live["issues"])
+        assert live["evidence"] == []
+        assert await client.read_published_report(job, digest) == publication
+    finally:
+        await client.aclose()
 
 
 async def test_validate_report_retains_the_reviewed_draft_across_reopen(tmp_path):
