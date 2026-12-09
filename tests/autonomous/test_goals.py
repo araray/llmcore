@@ -15,6 +15,7 @@ import logging
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -468,6 +469,28 @@ class TestGoalManager:
         # Should be persisted
         loaded = await goal_store.load_goals()
         assert len(loaded) >= 1
+
+    @pytest.mark.asyncio
+    async def test_decomposition_uses_the_facade_chat_contract(self, goal_store):
+        from llmcore.config.autonomous_config import GoalsAutonomousConfig
+
+        chat = AsyncMock(return_value=json.dumps([
+            {"description": "Read the primary source", "priority": "high"},
+            {"description": "Compare later measurements"},
+        ]))
+        manager = GoalManager.from_config(
+            GoalsAutonomousConfig(max_sub_goals=1), storage=goal_store,
+            llm_provider=SimpleNamespace(chat=chat), decomposition_model="fixture-model",
+        )
+        await manager.initialize()
+        goal = await manager.set_primary_goal("Study the measurements", auto_decompose=True)
+
+        assert len(goal.sub_goal_ids) == 1
+        child = await manager.get_goal(goal.sub_goal_ids[0])
+        assert child.description == "Read the primary source" and child.priority is GoalPriority.HIGH
+        call = chat.await_args.kwargs
+        assert "Study the measurements" in call["message"] and call["system_message"]
+        assert call["model_name"] == "fixture-model" and call["save_session"] is False
 
     @pytest.mark.asyncio
     async def test_get_next_actionable(self, goal_store):
