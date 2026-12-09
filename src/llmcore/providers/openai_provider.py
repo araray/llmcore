@@ -574,6 +574,10 @@ class OpenAIProvider(BaseProvider):
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True}
 
+    @property
+    def supports_responses_tool_cutoff_receipts(self) -> bool:
+        return type(self) is OpenAIProvider
+
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         super().__init__(config, log_raw_payloads)
         if not openai_available:
@@ -1226,6 +1230,7 @@ class OpenAIProvider(BaseProvider):
         tool_choice: str | None = None,
         native_search: bool = False,
         verify_stream_terminal: bool = False,
+        accept_truncated_responses_tools: bool = False,
         http_capture: HttpCapture | None = None,
         disable_sdk_retries: bool = False,
         http_read_timeout: int | None = None,
@@ -1332,7 +1337,10 @@ class OpenAIProvider(BaseProvider):
                 with scope:
                     if use_responses:
                         result = await self._responses_completion(
-                            context, model_name, stream, tools, tool_choice, native_search, **stream_options, **call_kwargs
+                            context, model_name, stream, tools, tool_choice, native_search,
+                            **({"accept_truncated_tools": True}
+                               if verify_stream_terminal and accept_truncated_responses_tools else {}),
+                            **stream_options, **call_kwargs,
                         )
                     else:
                         result = await self._chat_completions_once(
@@ -1639,6 +1647,7 @@ class OpenAIProvider(BaseProvider):
         *,
         verify_stream_terminal: bool = False,
         disable_sdk_retries: bool = False,
+        accept_truncated_tools: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One call to ``POST /responses``, normalized to the Chat shape."""
@@ -1673,12 +1682,15 @@ class OpenAIProvider(BaseProvider):
                 self.get_name(),
                 json.dumps(body, indent=2, default=str),
             )
+        normalizer = rsp.ResponsesStreamNormalizer(
+            verify_terminal=verify_stream_terminal, accept_truncated_tools=accept_truncated_tools,
+        ) if stream else None
         if self._transport == "httpx":
-            if stream:
-                return self._responses_stream_httpx(body, model_name, verify_stream_terminal=verify_stream_terminal)
+            if normalizer is not None:
+                return self._responses_stream_httpx(body, model_name, normalizer)
             return await self._responses_httpx(body, model_name)
         return await self._responses_sdk(
-            body, model_name, stream, verify_stream_terminal=verify_stream_terminal,
+            body, model_name, normalizer,
             disable_sdk_retries=disable_sdk_retries, context_recovery=native_recovery,
             input_indices=tuple(input_indices or ()),
         )
@@ -1706,9 +1718,8 @@ class OpenAIProvider(BaseProvider):
             raise self._responses_failed(exc, model_name) from None
 
     async def _responses_stream_httpx(
-        self, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
+        self, body: dict[str, Any], model_name: str, normalizer: rsp.ResponsesStreamNormalizer,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        normalizer = rsp.ResponsesStreamNormalizer(verify_terminal=verify_stream_terminal)
         try:
             async with self._get_http().stream("POST", "/responses", json=body) as resp:
                 self._on_http_response(resp)
@@ -1724,7 +1735,7 @@ class OpenAIProvider(BaseProvider):
                     try:
                         event = json.loads(payload)
                     except ValueError:
-                        if verify_stream_terminal:
+                        if normalizer.verify_terminal:
                             raise ProviderError(self.get_name(), "Invalid Responses stream event") from None
                         logger.warning("Skipping unparseable Responses event from %s.", self.get_name())
                         continue
@@ -1745,11 +1756,12 @@ class OpenAIProvider(BaseProvider):
     _SDK_RESPONSES_KWARGS: ClassVar[frozenset[str]] = rsp.SDK_RESPONSES_KWARGS
 
     async def _responses_sdk(
-        self, body: dict[str, Any], model_name: str, stream: bool, *, verify_stream_terminal: bool = False,
+        self, body: dict[str, Any], model_name: str, normalizer: rsp.ResponsesStreamNormalizer | None, *,
         disable_sdk_retries: bool = False,
         context_recovery: ContextRecoveryDispatch | None = None,
         input_indices: tuple[int, ...] = (),
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
+        stream = normalizer is not None
         try:
             if context_recovery is not None:
                 result = await context_recovery.send_responses(
@@ -1787,17 +1799,16 @@ class OpenAIProvider(BaseProvider):
             raise ProviderError(self.get_name(), f"Connection error: {e}", model_name=model_name) from e
         except OpenAIError as e:
             raise ProviderError(self.get_name(), f"Error: {e}", model_name=model_name) from e
-        if not stream:
+        if normalizer is None:
             try:
                 return rsp.normalize_response(result.model_dump(exclude_none=True))
             except rsp.ResponsesFailed as exc:
                 raise self._responses_failed(exc, model_name) from None
-        return self._responses_stream_sdk(result, model_name, verify_stream_terminal=verify_stream_terminal)
+        return self._responses_stream_sdk(result, model_name, normalizer)
 
     async def _responses_stream_sdk(
-        self, events: Any, model_name: str, *, verify_stream_terminal: bool = False,
+        self, events: Any, model_name: str, normalizer: rsp.ResponsesStreamNormalizer,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        normalizer = rsp.ResponsesStreamNormalizer(verify_terminal=verify_stream_terminal)
         async with events if hasattr(events, "__aenter__") else nullcontext():
             async for event in events:
                 try:

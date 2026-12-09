@@ -208,5 +208,41 @@ class TestStream:
         with pytest.raises(rsp.ResponsesFailed):
             rsp.ResponsesStreamNormalizer().feed({"type": "error", "message": "x", "code": "y"})
 
+    @pytest.mark.parametrize("case", [
+        "matching", "opt-out", "content-filter", "missing-reason", "other-id", "changed-arguments",
+    ])
+    def test_verified_tool_cutoff_requires_opt_in_and_a_matching_output_limit(self, case):
+        normalizer = rsp.ResponsesStreamNormalizer(verify_terminal=True, accept_truncated_tools=case != "opt-out")
+        identity = {"id": "resp_1", "model": "gpt-6-luna"}
+        function = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read"}
+        normalizer.feed({"type": "response.created", "response": identity})
+        normalizer.feed({"type": "response.output_item.added", "output_index": 0,
+                         "item": {**function, "arguments": ""}})
+        normalizer.feed({"type": "response.function_call_arguments.delta", "output_index": 0,
+                         "item_id": "fc_1", "delta": '{"path":'})
+        response = dict(
+            identity, status="incomplete",
+            output=[{**function, "arguments": '{"path":'}],
+            incomplete_details={"reason": "max_output_tokens"}, usage={"input_tokens": 3, "output_tokens": 4},
+        )
+        if case == "content-filter":
+            response["incomplete_details"]["reason"] = "content_filter"
+        elif case == "missing-reason":
+            response.pop("incomplete_details")
+        elif case == "other-id":
+            response["id"] = "resp_2"
+        elif case == "changed-arguments":
+            response["output"][0]["arguments"] = '{"other":'
+        terminal = {"type": "response.incomplete", "response": response}
+        if case == "matching":
+            [chunk] = normalizer.feed(terminal)
+            assert chunk["choices"][0]["finish_reason"] == "length"
+            assert chunk["usage"]["total_tokens"] == 7
+            with pytest.raises(rsp.ResponsesFailed, match="after its terminal snapshot"):
+                normalizer.feed(terminal)
+        else:
+            with pytest.raises(rsp.ResponsesFailed):
+                normalizer.feed(terminal)
+
     def test_unknown_events_are_ignored(self):
         assert rsp.ResponsesStreamNormalizer().feed({"type": "response.content_part.added"}) == []

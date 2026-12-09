@@ -2181,6 +2181,9 @@ class LLMCore:
 
         if stream_receipt and (receipt_options := getattr(active_provider, "stream_receipt_options", None)):
             provider_kwargs.update(receipt_options())
+        if (stream_receipt and accept_truncated_tool_stream
+                and getattr(active_provider, "supports_responses_tool_cutoff_receipts", False) is True):
+            provider_kwargs["accept_truncated_responses_tools"] = True
 
         guarded_attempt = None
         if spend_guard is not None:

@@ -485,12 +485,13 @@ class ResponsesStreamNormalizer:
         ResponsesFailed: On ``response.failed`` or an ``error`` event.
     """
 
-    def __init__(self, *, verify_terminal: bool = False) -> None:
+    def __init__(self, *, verify_terminal: bool = False, accept_truncated_tools: bool = False) -> None:
         self.response_id: str | None = None
         self.model: str | None = None
         self._tool_index: dict[int, int] = {}
         self._text: list[str] = []
-        self._verify_terminal = verify_terminal
+        self.verify_terminal = verify_terminal
+        self._accept_truncated_tools = accept_truncated_tools
         self._finished = False
         self._calls: list[tuple[str, str, str, list[str]]] = []
 
@@ -512,11 +513,16 @@ class ResponsesStreamNormalizer:
             (item.get("id"), item.get("call_id"), item.get("name"), item.get("arguments"))
             for item in response["output"] if isinstance(item, Mapping) and item.get("type") == "function_call"
         ]
+        details = response.get("incomplete_details")
+        confirmed_tool_cutoff = (
+            self._accept_truncated_tools and isinstance(details, Mapping)
+            and details.get("reason") == "max_output_tokens"
+        )
         if (
             (message.get("content") or "") != "".join(self._text)
             or calls != [(item, call, name, "".join(args)) for item, call, name, args in self._calls]
             or message.get("refusal")
-            or (status == "incomplete" and calls)
+            or (status == "incomplete" and calls and not confirmed_tool_cutoff)
         ):
             raise self._unconfirmed("Responses terminal output did not verify the streamed reply")
         self.response_id = response["id"]
@@ -535,11 +541,11 @@ class ResponsesStreamNormalizer:
 
     def feed(self, event: Mapping[str, Any]) -> list[dict[str, Any]]:
         kind = event.get("type")
-        if self._verify_terminal and self._finished:
+        if self.verify_terminal and self._finished:
             raise self._unconfirmed("Responses stream contained an event after its terminal snapshot")
         if kind in ("response.created", "response.in_progress"):
             resp = event.get("response") or {}
-            if self._verify_terminal:
+            if self.verify_terminal:
                 self._verify_identity(resp)
             self.response_id = resp.get("id") or self.response_id
             self.model = resp.get("model") or self.model
@@ -561,7 +567,7 @@ class ResponsesStreamNormalizer:
             output_index = event.get("output_index", index)
             call_id, name = item.get("call_id") or item.get("id"), item.get("name")
             arguments = ""
-            if self._verify_terminal:
+            if self.verify_terminal:
                 arguments = item.get("arguments", "")
                 item_id = item.get("id")
                 if (
@@ -590,11 +596,11 @@ class ResponsesStreamNormalizer:
             ]
         if kind == "response.function_call_arguments.delta":
             output_index = event.get("output_index", -1)
-            if self._verify_terminal and type(output_index) is not int:
+            if self.verify_terminal and type(output_index) is not int:
                 raise self._unconfirmed("Responses stream had an invalid function output index")
             index = self._tool_index.get(int(output_index))
             arguments = event.get("delta", "")
-            if self._verify_terminal:
+            if self.verify_terminal:
                 if index is None or event.get("item_id") != self._calls[index][0] or not isinstance(arguments, str):
                     raise self._unconfirmed("Responses stream had an unmatched function argument delta")
                 self._calls[index][3].append(arguments)
@@ -614,7 +620,7 @@ class ResponsesStreamNormalizer:
             resp = event.get("response") or {}
             final = normalize_response(resp)
             message = final["choices"][0]["message"]
-            if self._verify_terminal:
+            if self.verify_terminal:
                 self._verify_output(kind, resp, message)
             delta: dict[str, Any] = {"role": "assistant", "content": ""}
             if message.get("reasoning_items"):
