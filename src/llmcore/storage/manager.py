@@ -200,10 +200,11 @@ class StorageManager:
         self._validation_result = validator.validate(config_dict)
 
         if not self._validation_result.valid:
-            error_msg = self._validation_result.format_report()
-            logger.error(f"Storage configuration validation failed:\n{error_msg}")
+            fields = tuple(dict.fromkeys(issue.field for issue in self._validation_result.errors))
+            logger.error("Storage configuration validation failed for %s", ", ".join(fields))
             raise ConfigError(
-                f"Invalid storage configuration. {len(self._validation_result.errors)} error(s) found."
+                f"Invalid storage configuration. {len(self._validation_result.errors)} error(s) found.",
+                fields=fields,
             )
 
         # Log warnings even if validation passed

@@ -65,6 +65,7 @@ from .embedding.manager import EmbeddingManager
 from .exceptions import (
     ConfigError,
     ContextLengthError,
+    InitializationError,
     LLMCoreError,
     NoTargetAvailableError,
     ProviderError,
@@ -808,6 +809,7 @@ class LLMCore:
             observability: Optional observability object for lifecycle telemetry
         """
         logger.debug("Initializing LLMCore components from configuration...")
+        stage = "configuration"
         try:
             self.config = self.load_config(
                 config_file_path, config_overrides=config_overrides, env_prefix=env_prefix,
@@ -833,10 +835,12 @@ class LLMCore:
             event_logger = self._resolve_observability_event_logger(self._observability)
 
             # Initialize managers
+            stage = "storage"
             logger.debug("Initializing StorageManager...")
             self._storage_manager = StorageManager(self.config)
             await self._storage_manager.initialize_storages()
 
+            stage = "providers"
             logger.debug("Initializing ProviderManager...")
             self._provider_manager = ProviderManager(
                 self.config,
@@ -847,6 +851,7 @@ class LLMCore:
             )
             await self._provider_manager.initialize()
 
+            stage = "search"
             logger.debug("Initializing SearchProviderManager...")
             # Search is an optional capability: the manager loads zero or more
             # providers from [search_providers] and never fails when the section
@@ -856,6 +861,7 @@ class LLMCore:
             )
             await self._search_provider_manager.initialize()
 
+            stage = "media"
             logger.debug("Initializing MediaManager...")
             # Media is an optional capability layered on the SAME provider
             # instances as chat: any provider implementing the media protocols
@@ -871,6 +877,7 @@ class LLMCore:
             # existing, so construction deliberately only builds the manager:
             # no backend is contacted, nothing is provisioned, and the whole
             # thing stays inert unless [runtimes] enabled = true.
+            stage = "runtimes"
             from llmcore.runtimes import RuntimeManager
 
             self._runtime_manager = RuntimeManager(
@@ -882,6 +889,7 @@ class LLMCore:
             # classifier chain: with none of those, every call resolves exactly
             # as it did before. Constructing it is free -- it reads config and
             # contacts nothing.
+            stage = "routing"
             from llmcore.routing import RoutingManager
 
             self._routing_manager = RoutingManager(
@@ -891,9 +899,11 @@ class LLMCore:
             )
             self._routing = RoutingFacade(self)
 
+            stage = "sessions"
             logger.debug("Initializing SessionManager...")
             self._session_manager = SessionManager(self._storage_manager.session_storage)
 
+            stage = "embedding"
             logger.debug("Initializing EmbeddingManager...")
             self._embedding_manager = EmbeddingManager(
                 self.config,
@@ -902,6 +912,7 @@ class LLMCore:
             )
             await self._embedding_manager.initialize()
 
+            stage = "memory"
             logger.debug("Initializing MemoryManager...")
             self._memory_manager = MemoryManager(
                 config=self.config,
@@ -916,6 +927,7 @@ class LLMCore:
             # overlays; a host (wairu) may inject its own layered instance.
             # Fail-loud: a configured overlay that breaks a required template
             # aborts init here — never a silent fallback.
+            stage = "grimoire"
             logger.debug("Initializing Grimoire control plane...")
             from llmcore.config.grimoire_config import load_grimoire_config
             from llmcore.grimoire_runtime import (
@@ -948,9 +960,9 @@ class LLMCore:
             logger.debug("LLMCore initialization complete")
 
         except Exception as e:
-            logger.error(f"Failed to initialize LLMCore: {e}", exc_info=True)
+            logger.error("LLMCore initialization failed during %s (%s)", stage, type(e).__name__)
             await self._abort_initialization()
-            raise ConfigError(f"Initialization failed: {e}") from e
+            raise InitializationError(stage, e) from e
 
     async def _abort_initialization(self) -> None:
         """Release whatever initialization opened, before the error propagates.
