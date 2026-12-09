@@ -50,6 +50,7 @@
     "routes": [
       "/chat/completions"
     ],
+    "route": "/chat/completions",
     "upstream_org": "Qwen",
     "inherits_from": "deepinfra/Qwen/Qwen3.8-Flash",
     "capabilities_from": "deepinfra/Qwen/Qwen3.8-Flash"

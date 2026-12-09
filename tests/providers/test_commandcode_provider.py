@@ -5,8 +5,9 @@ Command Code is a gateway with three wire protocols behind one key, so most of
 what can go wrong is routing: a model sent to a route that does not serve it,
 an error reported under the wrong provider name, or a gateway quirk that a
 plain OpenAI-compatible client would let through. Every quirk tested here was
-observed against the live API (2026-11-15). The fixtures reproduce the
-observed bodies.
+observed against the live API (2026-11-15, and again 2026-12-08 for the models
+served on two wires, the newer error bodies and the Responses limits). The
+fixtures reproduce the observed bodies.
 
 The gateway is mocked with ``respx``, so the default (httpx) transport is
 exercised end to end without a network.
@@ -53,7 +54,11 @@ CATALOG = [
      "context_length": 1000000, "supported_endpoints": ["/chat/completions"]},
     {"id": "gpt-6-luna", "name": "GPT-6 Luna", "context_length": 1050000,
      "supported_endpoints": ["/chat/completions", "/responses"]},
+    # Since December a few open models answer on the Anthropic wire as well.
+    {"id": "z-ai/glm-5.3-flash", "name": "GLM-5.3 Flash", "context_length": 200000,
+     "supported_endpoints": ["/chat/completions", "/messages", "/responses"]},
 ]
+ALL_WIRES = ["/chat/completions", "/messages", "/responses"]
 TRACE = {"x-trace-id": "trace123", "x-powered-by": "Hono"}
 CTX = [Message(role=Role.SYSTEM, content="Be terse."), Message(role=Role.USER, content="hi")]
 
@@ -137,10 +142,22 @@ class TestRouting:
             (["/systemone"], "system_one"),
             (["/responses"], "responses"),
             ([], None),
+            # /messages next to an OpenAI wire is a second wire, not the home.
+            (ALL_WIRES, "chat"),
+            (["/chat/completions", "/messages"], "chat"),
+            (["/messages", "/responses"], "responses"),
         ],
     )
     def test_endpoints_pick_the_lane(self, endpoints, route):
         assert route_for_endpoints("x/y", endpoints) == route
+
+    def test_messages_policy(self):
+        assert route_for_endpoints("x/y", ALL_WIRES, "openai", "all") == "messages"
+        assert route_for_endpoints("x/y", ALL_WIRES, "all", "exclusive") == "responses"
+        # GPT keeps its Responses default when it has no /messages to offer.
+        assert route_for_endpoints("gpt-6-luna", ["/chat/completions", "/responses"], "openai", "all") == "responses"
+        # Claude has one wire whatever the policies say.
+        assert route_for_endpoints("claude-haiku-5-5", ["/messages"], "all", "exclusive") == "messages"
 
     @pytest.mark.parametrize(
         ("model", "policy", "route"),
@@ -178,6 +195,37 @@ class TestRouting:
         assert p.route_for("gpt-6-luna") == "chat"
         assert p.route_for("gpt-6-luna", responses=True) == "responses"
         assert CommandCodeProvider({"api_key": KEY, "responses_api": "bogus"}).responses_policy == "openai"
+
+    def test_open_models_on_two_wires_stay_on_chat(self, provider):
+        """Listing /messages must not move an open model off Chat Completions."""
+        provider.catalog.load_rows(CATALOG)
+        assert provider.route_for("z-ai/glm-5.3-flash") == "chat"
+        assert provider.route_for("z-ai/glm-5.3-flash", responses=True) == "responses"
+        assert provider.route_for("z-ai/glm-5.3-flash", route="messages") == "messages"
+        assert provider.route_for("z-ai/glm-5.3-flash", route="/chat/completions") == "chat"
+        assert CommandCodeModel(id="z-ai/glm-5.3-flash", endpoints=tuple(ALL_WIRES)).route == "chat"
+
+    def test_messages_policy_config_and_per_call_override(self):
+        p = CommandCodeProvider({"api_key": KEY, "messages_api": "all"})
+        p.catalog.load_rows(CATALOG)
+        assert p.route_for("z-ai/glm-5.3-flash") == "messages"
+        # Asking for an OpenAI wire by name outranks the instance's preference.
+        assert p.route_for("z-ai/glm-5.3-flash", responses=False) == "chat"
+        assert p.route_for("z-ai/glm-5.3-flash", responses=True) == "responses"
+        assert p.route_for("z-ai/glm-5.3-flash", route="chat") == "chat"
+        assert p.route_for("gpt-6-luna") == "responses"  # no /messages to prefer
+        assert CommandCodeProvider({"api_key": KEY, "messages_api": "bogus"}).messages_policy == "exclusive"
+
+    def test_named_route_must_be_one_the_model_lists(self, provider):
+        provider.catalog.load_rows(CATALOG)
+        with pytest.raises(ProviderError, match=r"not served on /messages.*lists it on /chat/completions"):
+            provider.route_for("gpt-6-luna", route="messages")
+        with pytest.raises(ProviderError, match="not served on /responses"):
+            provider.route_for("claude-haiku-5-5", route="responses")
+        with pytest.raises(ProviderError, match="Unknown Command Code route 'batch'"):
+            provider.route_for("gpt-6-luna", route="batch")
+        # Nothing knows this model, so the caller's choice stands.
+        assert provider.route_for("brand/new-model", route="messages") == "messages"
 
     async def test_catalog_outage_falls_back_to_cards_then_families(self, provider):
         with respx.mock() as mock:
@@ -353,6 +401,36 @@ class TestChatLane:
         assert usage["route"] == "chat"
         assert provider.last_call_info()["trace_id"] == "trace123"
 
+    async def test_december_usage_shape(self, provider, gateway):
+        """Cache writes moved to the top level, the upstream's name is gone, and
+        reasoning counts the gateway had to estimate are flagged as such."""
+        body = _chat_body()
+        del body["provider"]
+        body["usage"] = {
+            "prompt_tokens": 1000, "completion_tokens": 300, "total_tokens": 1300,
+            "prompt_tokens_details": {"cached_tokens": 200, "audio_tokens": 0, "video_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": 221, "reasoning_tokens_estimated": True,
+                                          "image_tokens": 0},
+            "cache_creation_input_tokens": 400,
+        }
+        gateway.post(f"{V1}/chat/completions").mock(
+            return_value=httpx.Response(200, json=body, headers=TRACE)
+        )
+        resp = await provider.chat_completion(CTX, "inkling-2-small:free")
+        usage = provider.extract_usage_details(resp)
+        assert (usage["cached_tokens"], usage["cache_write_tokens"]) == (200, 400)
+        assert usage["reasoning_tokens"] == 221 and usage["reasoning_tokens_estimated"] is True
+        assert "upstream" not in usage and "upstream" not in resp["commandcode"]
+
+    def test_direct_status_hook_takes_the_headers_the_base_passes(self, provider):
+        """OpenAIProvider calls this hook with ``headers=``; the lanes must accept it."""
+        for route in ("chat", "responses", "messages"):
+            lane = provider._lane(route, False)
+            with pytest.raises(ProviderError) as info:
+                lane._raise_direct_status(429, '{"error": {"message": "slow"}}', "m",
+                                          headers=httpx.Headers(TRACE))
+            assert info.value.trace_id == "trace123" and info.value.failure_kind == "rate_limit"
+
     async def test_reasoning_details_are_echoed_back(self, provider, gateway):
         route = gateway.post(f"{V1}/chat/completions").mock(
             return_value=httpx.Response(200, json=_chat_body())
@@ -476,6 +554,76 @@ class TestMessagesLane:
         stream = await provider.chat_completion(CTX, "claude-haiku-5-5", stream=True)
         assert "".join([provider.extract_delta_content(c) async for c in stream]) == "Hello"
 
+    async def test_streaming_keeps_the_trace_id(self, provider, gateway):
+        events = [
+            {"type": "message_start", "message": {"id": "m", "model": "claude-haiku-5-5",
+                                                  "usage": {"input_tokens": 5, "output_tokens": 0}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+            {"type": "message_stop"},
+        ]
+        gateway.post(f"{V1}/messages").mock(
+            return_value=httpx.Response(200, content=_sse(*events, done=False),
+                                        headers={"content-type": "text/event-stream", **TRACE})
+        )
+        stream = await provider.chat_completion(CTX, "claude-haiku-5-5", stream=True)
+        assert "".join([provider.extract_delta_content(c) async for c in stream]) == "Hi"
+        assert provider.last_call_info()["trace_id"] == "trace123"
+
+    async def test_stream_errors_carry_the_trace_id(self, provider, gateway):
+        gateway.post(f"{V1}/messages").mock(return_value=httpx.Response(
+            503, headers=TRACE,
+            json={"type": "error", "error": {"type": "overloaded_error", "message": "busy"}},
+        ))
+        with pytest.raises(ProviderError) as info:
+            await provider.chat_completion(CTX, "claude-haiku-5-5", stream=True)
+        assert info.value.trace_id == "trace123"
+        assert info.value.retryable is True
+
+    async def test_open_model_on_the_anthropic_wire_when_asked(self, provider, gateway):
+        """Kimi, GLM and DeepSeek flash models answer on /messages too, on request."""
+        chat = gateway.post(f"{V1}/chat/completions").mock(
+            return_value=httpx.Response(200, json=_chat_body("chat wire"))
+        )
+        messages = gateway.post(f"{V1}/messages").mock(
+            return_value=httpx.Response(200, json=_messages_body("anthropic wire"), headers=TRACE)
+        )
+        default = await provider.chat_completion(CTX, "glm-5.3-flash", reasoning_effort="low")
+        assert default["commandcode"]["route"] == "chat"
+        assert json.loads(chat.calls.last.request.content)["reasoning_effort"] == "low"
+        assert messages.call_count == 0
+
+        asked = await provider.chat_completion(CTX, "glm-5.3-flash", route="messages", max_tokens=32)
+        assert provider.extract_response_content(asked) == "anthropic wire"
+        assert asked["commandcode"]["route"] == "messages"
+        body = json.loads(messages.calls.last.request.content)
+        assert body["model"] == "z-ai/glm-5.3-flash" and body["system"] == "Be terse."
+        assert "route" not in body
+
+    async def test_stale_catalog_heals_from_the_anthropic_envelope(self, provider, gateway):
+        """/messages errors carry no code, so the wording is what re-routes the call."""
+        await provider.catalog.ensure()
+        provider.catalog._models["gpt-6-luna"] = CommandCodeModel(
+            id="gpt-6-luna", endpoints=("/messages",)
+        )
+        gateway.post(f"{V1}/messages").mock(return_value=httpx.Response(400, json={
+            "type": "error",
+            "error": {"type": "invalid_request_error",
+                      "message": 'Model "gpt-6-luna" is not supported on this endpoint. Use '
+                                 "/provider/v1/chat/completions for OpenAI and OSS models."},
+        }))
+        responses = gateway.post(f"{V1}/responses").mock(return_value=httpx.Response(200, json={
+            "id": "gen_1", "object": "response", "status": "completed", "model": "gpt-6-luna",
+            "output": [{"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+        }))
+        resp = await provider.chat_completion(CTX, "gpt-6-luna")
+        assert provider.extract_response_content(resp) == "ok"
+        assert resp["commandcode"]["route"] == "responses"
+        assert responses.call_count == 1
+
     async def test_stale_catalog_heals_itself(self, provider, gateway):
         """A model the catalog put on the wrong route is re-routed after one refresh."""
         await provider.catalog.ensure()
@@ -542,7 +690,16 @@ class TestErrors:
                    "code": "unsupported_model"}, "model_not_found", False, "does not serve"),
             (401, {"message": "Invalid 'Authorization' header or token.",
                    "type": "authentication_error", "code": "UNAUTHORIZED"}, "auth", False, "CMD_API_KEY"),
-            (403, {"message": "upgrade", "code": "upgrade_required"}, "auth", False, "Go"),
+            # The Go plan has API access now, paid from credits only. Out of
+            # credits is a billing state, not a bad key.
+            (403, {"message": "Go plans use the Provider API with credits. Add credits or "
+                              "upgrade to GOAT.", "type": "permission_error",
+                   "code": "upgrade_required"}, "insufficient_credit", False, "add credits"),
+            (422, {"message": "The `web_search` tool runs outside this request.",
+                   "type": "invalid_request_error", "code": "cmd_zdr_unsupported_tool"},
+             "bad_request", False, "function, custom and local_shell"),
+            (502, {"message": "down", "code": "model_temporarily_unavailable"},
+             "server", True, "model_temporarily_unavailable"),
             (403, {"message": "region", "code": "model_region_unavailable"},
              "model_not_found", False, "region"),
             (403, {"message": "no", "code": "content_policy_refused"}, "refusal", False, "refused"),
@@ -586,6 +743,66 @@ class TestErrors:
                 "cause": "GET /x is not a registered API route"}
         err = build_commandcode_error("cc", 404, hono, model="m")
         assert "not a registered API route" in str(err)
+
+    def test_anthropic_envelope_has_no_code_so_wording_decides(self):
+        """On /messages the gateway sends type and message only (docs, 2026-12)."""
+        wrong = {"type": "error", "error": {
+            "type": "invalid_request_error",
+            "message": 'Model "gpt-5.4-mini" is not supported on this endpoint. Use '
+                       "/provider/v1/chat/completions for OpenAI and OSS models."}}
+        err = build_commandcode_error("cc", 400, wrong, model="gpt-5.4-mini", route="messages")
+        assert err.error_code == "unsupported_model"
+        assert CommandCodeProvider._wrong_route(err)
+        assert "served on /chat/completions" in str(err)
+
+        busy = {"type": "error", "error": {"type": "overloaded_error", "message": "No lane."}}
+        err = build_commandcode_error("cc", 503, busy, model="moonshotai/Kimi-K3", route="messages")
+        assert (err.failure_kind, err.retryable, err.error_code) == ("server", True, "overloaded_error")
+        assert "still answers on /chat/completions" in str(err)
+
+        big = {"type": "error", "error": {"type": "request_too_large", "message": "too big"}}
+        assert "32 MiB" in str(build_commandcode_error("cc", 413, big, model="m", route="messages"))
+
+    def test_a_tool_the_endpoint_refuses_is_not_a_missing_model(self):
+        body = {"error": {"message": 'Remote `type:"mcp"` tools are not supported on this endpoint. '
+                                     "Run the MCP server on your side and declare its tools as "
+                                     '`type:"function"`.', "type": "invalid_request_error"}}
+        err = build_commandcode_error("cc", 400, body, model="gpt-5.4-mini", route="responses")
+        assert err.failure_kind == "bad_request" and err.error_code is None
+        assert "declare its tools" in str(err)
+
+    def test_a_part_the_schema_refuses_says_which_parts_are_allowed(self):
+        """Observed 2026-12-08 for an audio part and for a file part."""
+        body = {"error": {"message": "Invalid input", "type": "invalid_request_error",
+                          "param": "messages.0.content"}}
+        err = build_commandcode_error("cc", 400, body, model="m", route="chat")
+        assert err.failure_kind == "bad_request"
+        assert "text and image parts only" in str(err)
+
+    def test_unknown_model_on_the_anthropic_wire(self):
+        body = {"type": "error", "error": {"type": "invalid_request_error",
+                "message": 'Model "claude-nope-9" is not supported on this endpoint.'}}
+        err = build_commandcode_error("cc", 400, body, model="claude-nope-9", route="messages")
+        assert (err.failure_kind, err.error_code) == ("model_not_found", "unsupported_model")
+        assert not CommandCodeProvider._wrong_route(err)
+
+    def test_listed_model_whose_upstream_is_gone(self):
+        """Observed 2026-12-08: /models lists the model, the upstream answers 404."""
+        inner = {"error": {"message": "Model 'stealth/tinsel-alpha' not found",
+                           "type": "model_not_found"}}
+        body = {"error": {"message": json.dumps(inner), "type": "not_found_error"}}
+        err = build_commandcode_error("cc", 404, body, model="stealth/tinsel-alpha:free")
+        assert (err.failure_kind, err.retryable) == ("model_not_found", False)
+        assert err.error_code == "model_not_found"
+        assert "upstream does not know model 'stealth/tinsel-alpha:free'" in str(err)
+
+    def test_previous_response_id_points_to_stateless_replay(self):
+        inner = {"error": {"message": "Invalid 'previous_response_id': 'gen_01'. Expected an ID "
+                                      "that begins with 'resp'.", "type": "AI_APICallError"}}
+        body = {"error": {"message": json.dumps(inner), "type": "invalid_request_error"}}
+        err = build_commandcode_error("cc", 400, body, model="gpt-5.4-mini", route="responses")
+        assert err.failure_kind == "bad_request"
+        assert "stateless" in str(err) and "reasoning_items" in str(err)
 
     def test_context_overflow_is_a_context_length_error(self):
         err = build_commandcode_error(

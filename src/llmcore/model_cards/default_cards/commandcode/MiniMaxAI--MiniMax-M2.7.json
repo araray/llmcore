@@ -52,6 +52,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "MiniMaxAI",
     "inherits_from": "deepinfra/MiniMaxAI/MiniMax-M2.7",
     "capabilities_from": "deepinfra/MiniMaxAI/MiniMax-M2.7"

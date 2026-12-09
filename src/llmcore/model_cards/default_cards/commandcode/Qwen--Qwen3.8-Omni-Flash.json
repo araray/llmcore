@@ -51,6 +51,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "Qwen",
     "capabilities_from": "family-defaults"
   }

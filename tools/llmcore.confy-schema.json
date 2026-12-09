@@ -2434,7 +2434,7 @@
     {
       "id": "provider_commandcode",
       "title": "Provider: Command Code",
-      "description": "Command Code's Provider API (https://commandcode.ai/docs/provider): one key for 98+ models over three protocols. llmcore routes each model to the route that serves it, read from the live /models catalog: Claude to /messages (Anthropic shape), all other chat models to /chat/completions (OpenAI shape), and typesafe/jev to /systemone via provider.system_one(...). Short names resolve like the CLI's --model (kimi-k3 -> moonshotai/Kimi-K3). Needs a GOAT plan or higher. Aliases: command_code, command-code. Install with: pip install llmcore[commandcode]",
+      "description": "Command Code's Provider API (https://commandcode.ai/docs/provider): one key for 110+ models over three protocols. llmcore routes each model to the route that serves it, read from the live /models catalog: Claude to /messages (Anthropic shape), GPT to /responses, all other chat models to /chat/completions (OpenAI shape), and typesafe/jev to /systemone via provider.system_one(...). Short names resolve like the CLI's --model (kimi-k3 -> moonshotai/Kimi-K3). GOAT plans and higher include API usage; the Go plan and plan-less accounts pay from credits. Aliases: command_code, command-code. Install with: pip install llmcore[commandcode]",
       "icon": "⌘",
       "order": 14,
       "fields": [
@@ -2525,6 +2525,24 @@
             {
               "value": "never",
               "label": "never (Chat Completions only)"
+            }
+          ]
+        },
+        {
+          "key": "providers.commandcode.messages_api",
+          "title": "Messages API",
+          "type": "enum",
+          "required": false,
+          "description": "Which models use /messages, the Anthropic wire. exclusive keeps it for models served nowhere else (Claude); the open models that also list it (Kimi K3, GLM-5.3 Flash, DeepSeek V4 and V4.1 Flash, Ergo 1.0) stay on their OpenAI wire. all sends every model that lists /messages there. Per call: route=\"messages\" | \"chat\" | \"responses\".",
+          "default": "exclusive",
+          "options": [
+            {
+              "value": "exclusive",
+              "label": "exclusive (Claude only, default)"
+            },
+            {
+              "value": "all",
+              "label": "all (every model that lists it)"
             }
           ]
         },

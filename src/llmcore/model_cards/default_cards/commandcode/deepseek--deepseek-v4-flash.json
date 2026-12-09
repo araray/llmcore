@@ -52,8 +52,10 @@
   "provider_extension": {
     "routes": [
       "/chat/completions",
-      "/responses"
+      "/responses",
+      "/messages"
     ],
+    "route": "/chat/completions",
     "upstream_org": "deepseek",
     "inherits_from": "deepseek/deepseek-v4-flash",
     "capabilities_from": "deepseek/deepseek-v4-flash",

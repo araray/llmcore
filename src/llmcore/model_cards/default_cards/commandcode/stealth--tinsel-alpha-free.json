@@ -1,0 +1,61 @@
+{
+  "model_id": "stealth/tinsel-alpha:free",
+  "display_name": "Tinsel Alpha",
+  "provider": "commandcode",
+  "model_type": "chat",
+  "architecture": null,
+  "context": {
+    "max_input_tokens": 1048576
+  },
+  "capabilities": {
+    "streaming": true,
+    "function_calling": true,
+    "tool_use": true,
+    "json_mode": false,
+    "structured_output": false,
+    "vision": false,
+    "audio_input": false,
+    "audio_output": false,
+    "video_input": false,
+    "reasoning": false,
+    "image_generation": false,
+    "image_edit": false,
+    "image_upscale": false,
+    "video_generation": false,
+    "video_interpolation": false,
+    "speech_synthesis": false,
+    "transcription": false,
+    "music_generation": false,
+    "sfx_generation": false,
+    "voice_design": false
+  },
+  "pricing": {
+    "currency": "USD",
+    "per_million_tokens": {
+      "input": 0.0,
+      "output": 0.0,
+      "cached_input": 0.0
+    }
+  },
+  "lifecycle": {
+    "status": "active"
+  },
+  "license": null,
+  "open_weights": false,
+  "aliases": [],
+  "description": "Tinsel Alpha via Command Code's Provider API (/chat/completions).",
+  "tags": [
+    "free"
+  ],
+  "source": "generated",
+  "provider_extension": {
+    "routes": [
+      "/chat/completions",
+      "/responses"
+    ],
+    "route": "/chat/completions",
+    "upstream_org": "stealth",
+    "capabilities_from": "family-defaults",
+    "note": "Free while the stealth preview lasts, with no daily request limit; excluded from ZDR sessions; the provider may keep and train on prompts. Listed by /models on 2026-12-08 while its upstream answered 404 model_not_found."
+  }
+}

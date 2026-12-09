@@ -50,6 +50,7 @@
     "routes": [
       "/chat/completions"
     ],
+    "route": "/chat/completions",
     "upstream_org": "ornith",
     "capabilities_from": "family-defaults"
   }

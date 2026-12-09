@@ -8,7 +8,7 @@
   },
   "context": {
     "max_input_tokens": 1000000,
-    "max_output_tokens": 65536
+    "max_output_tokens": 393216
   },
   "capabilities": {
     "streaming": true,
@@ -54,6 +54,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "deepseek",
     "inherits_from": "deepseek/deepseek-v4-pro",
     "capabilities_from": "deepseek/deepseek-v4-pro",

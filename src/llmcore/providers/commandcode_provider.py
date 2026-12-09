@@ -1,6 +1,6 @@
 # src/llmcore/providers/commandcode_provider.py
 """
-LLMCore provider for Command Code's Provider API, one key for 98+ models.
+LLMCore provider for Command Code's Provider API, one key for 110+ models.
 
 Command Code (https://commandcode.ai) is a coding-agent CLI and a paid model
 gateway at ``https://api.commandcode.ai/provider/v1``. The gateway serves
@@ -8,24 +8,29 @@ Claude, GPT, Gemini, Grok, DeepSeek, Kimi, GLM, Qwen, MiniMax and more behind
 one key. It does not speak one protocol. It speaks three, plus one bespoke
 endpoint, and each model answers on only some of them:
 
-=========================  ===========================  =======================
+=========================  ===========================  ==========================
 route                      wire shape                   served models
-=========================  ===========================  =======================
-``POST /messages``         Anthropic Messages           Claude only
+=========================  ===========================  ==========================
+``POST /messages``         Anthropic Messages           Claude, plus a few open
+                                                        models as a second wire
 ``POST /chat/completions`` OpenAI Chat Completions      everything but Claude
 ``POST /responses``        OpenAI Responses             most non-Claude models
 ``POST /systemone``        TypeSafe System One          ``typesafe/jev`` only
 ``GET  /models``           OpenAI list + routes         public, no key needed
-=========================  ===========================  =======================
+=========================  ===========================  ==========================
 
-A model sent to the wrong route gets ``400 unsupported_model``. So this
-provider routes **per model**: it reads ``supported_endpoints`` from the live
-catalog and hands each call to a *lane*. A lane is a small subclass of an
-existing llmcore wire implementation:
+A model sent to the wrong route gets a 400. So this provider routes **per
+model**: it reads ``supported_endpoints`` from the live catalog and hands each
+call to a *lane*. A lane is a small subclass of an existing llmcore wire
+implementation:
 
 - ``messages``: :class:`AnthropicProvider` pointed at the gateway. Claude's
   per-generation thinking rules, effort mapping, prompt caching, vision and
-  tools are inherited rather than re-derived.
+  tools are inherited rather than re-derived. Claude answers nowhere else.
+  The open models that also list ``/messages`` (Kimi K3, GLM-5.3 Flash,
+  DeepSeek V4 Flash and V4.1 Flash, Ergo 1.0 on 2026-12-08) stay on their
+  OpenAI wire unless ``messages_api = "all"`` or a call passes
+  ``route="messages"``.
 - ``chat``: :class:`OpenAIProvider` pointed at the gateway, plus the gateway's
   quirks (see :class:`_ChatLane`).
 - ``responses``: OpenAI's Responses API (:mod:`.openai_responses`), used for
@@ -41,7 +46,8 @@ estimates and routing events all say ``commandcode``. They never say
 ``anthropic`` or ``openai``. Command Code prices models itself, so cost
 estimates must come from ``commandcode`` cards.
 
-Gateway behaviour verified live (2026-11-15) that the docs do not state:
+Gateway behaviour verified live (2026-11-15, again 2026-12-08) that the docs do
+not state:
 
 - An upstream failure can arrive as **HTTP 200** with
   ``choices[0].finish_reason == "error"``, a ``choices[0].error`` object and
@@ -50,8 +56,16 @@ Gateway behaviour verified live (2026-11-15) that the docs do not state:
 - Some 400s carry an ``error.message`` that is itself JSON: the upstream
   error plus the gateway's routing attempts. It is unwrapped here.
 - Every response carries ``x-trace-id``. No rate-limit headers are sent.
-- Chat Completions responses carry the upstream's name (``provider``) and
-  OpenRouter-style ``reasoning`` / ``reasoning_details``.
+- Chat Completions responses carry OpenRouter-style ``reasoning`` /
+  ``reasoning_details``. In November they also named the upstream
+  (``provider``); since December they do not, so ``upstream`` is reported only
+  when the gateway sends it.
+- ``/responses`` is stateless here. Response ids are the gateway's own
+  (``gen_...``), the upstream refuses them as ``previous_response_id``, and
+  there is no ``GET /responses/{id}``. Carry state by replaying the encrypted
+  reasoning items, which this provider does by default.
+- A model can be listed by ``/models`` while its upstream is gone. The gateway
+  then answers ``404`` with ``type: model_not_found``.
 
 Transport: Command Code publishes no SDK of its own. Its docs use the OpenAI
 and Anthropic SDKs as clients. So, following llmcore's rule, the default is
@@ -68,6 +82,7 @@ Configuration (``[providers.commandcode]``)::
     transport = "httpx"     # or "sdk"
     zdr = false             # send x-cmd-zdr: 1 on every request (env CMD_ZDR=1)
     responses_api = "openai"  # GPT -> /responses; "all" | "never"
+    messages_api = "exclusive"  # /messages only for Claude; "all" = every model listing it
     catalog_ttl = 3600      # seconds the live /models catalog is trusted
     timeout = 120
     max_retries = 2
@@ -146,6 +161,21 @@ ROUTE_SYSTEM_ONE = "system_one"
 RESPONSES_POLICIES: tuple[str, ...] = ("openai", "all", "never")
 DEFAULT_RESPONSES_POLICY = "openai"
 
+#: Which models use ``/messages`` (the Anthropic wire). ``exclusive`` (default)
+#: keeps it for the models served nowhere else, which today means Claude.
+#: ``all`` sends every model that lists ``/messages`` there. Command Code's docs
+#: name Chat Completions as the home of its open models and ``/messages`` as a
+#: second wire for a few of them, with a 503 ``overloaded_error`` of its own.
+MESSAGES_POLICIES: tuple[str, ...] = ("exclusive", "all")
+DEFAULT_MESSAGES_POLICY = "exclusive"
+
+#: The wire path behind each lane a chat call can be sent over.
+_ROUTE_ENDPOINTS: dict[str, str] = {
+    ROUTE_CHAT: "/chat/completions",
+    ROUTE_RESPONSES: "/responses",
+    ROUTE_MESSAGES: "/messages",
+}
+
 _OPENAI_FAMILY = re.compile(r"^(gpt-|openai/|o\d)", re.IGNORECASE)
 
 _DEFAULT_CATALOG_TTL = 3600.0
@@ -169,6 +199,14 @@ _RETRYABLE_INBAND_TYPES = frozenset(
 )
 
 _ROUTE_HINT = re.compile(r"/provider/v1/(messages|chat/completions|responses)")
+
+#: How the gateway words "this model is not served here". The OpenAI envelope
+#: also sets ``code: unsupported_model``. The Anthropic envelope carries no
+#: code at all, so on ``/messages`` the wording is the only signal.
+_UNSUPPORTED_MODEL_MSG = re.compile(
+    r"""model\s+["'`][^"'`]+["'`]\s+(?:is not supported on this endpoint|must be called via)""",
+    re.IGNORECASE,
+)
 
 #: Details of the most recent wire call made by a lane in this task: trace id
 #: and the upstream's name. A ContextVar, not instance state, so concurrent
@@ -237,22 +275,25 @@ def route_for_endpoints(
     model_id: str,
     endpoints: tuple[str, ...] | list[str],
     policy: str = DEFAULT_RESPONSES_POLICY,
+    messages_policy: str = DEFAULT_MESSAGES_POLICY,
 ) -> str | None:
     """Pick the lane for a model from its ``supported_endpoints``.
 
-    ``/messages`` and ``/systemone`` are exclusive. A model on both
-    ``/responses`` and ``/chat/completions`` goes to Responses when ``policy``
-    says so (``openai``: GPT models only; ``all``; ``never``). A model listed
-    only on one of the two goes there whatever the policy. ``None`` means no
-    endpoint llmcore can drive.
+    ``/systemone`` is exclusive. ``/messages`` is chosen when it is the only
+    chat route the model has (Claude), or for every model that lists it when
+    ``messages_policy`` is ``all``. A model on both ``/responses`` and
+    ``/chat/completions`` goes to Responses when ``policy`` says so
+    (``openai``: GPT models only; ``all``; ``never``). A model listed only on
+    one of the two goes there whatever the policy. ``None`` means no endpoint
+    llmcore can drive.
     """
     eps = set(endpoints)
-    if "/messages" in eps:
+    has_responses = "/responses" in eps
+    has_chat = "/chat/completions" in eps
+    if "/messages" in eps and (messages_policy == "all" or not (has_chat or has_responses)):
         return ROUTE_MESSAGES
     if "/systemone" in eps:
         return ROUTE_SYSTEM_ONE
-    has_responses = "/responses" in eps
-    has_chat = "/chat/completions" in eps
     if has_responses and has_chat:
         if policy == "all" or (policy == "openai" and _OPENAI_FAMILY.search(model_id)):
             return ROUTE_RESPONSES
@@ -508,6 +549,9 @@ def _parse_error_body(body: Any) -> dict[str, Any]:
             for key in ("type", "code"):
                 if key not in out and inner_parsed.get(key):
                     out[key] = inner_parsed[key]
+            if inner_parsed.get("type"):
+                # The outer type is the gateway's verdict; this is the upstream's.
+                out["upstream_type"] = inner_parsed["type"]
             if isinstance(routing, Mapping):
                 out["routing"] = dict(routing)
     return out
@@ -560,7 +604,10 @@ def build_commandcode_error(
     kind = "unknown"
     lowered = f"{message} {code} {etype}".lower()
 
-    if status == 400 and code == "unsupported_model":
+    if status == 400 and (code == "unsupported_model" or _UNSUPPORTED_MODEL_MSG.search(message)):
+        # Same code on every lane, so callers and the stale-catalog retry need
+        # not know which envelope the answer came in.
+        code = "unsupported_model"
         hint = _ROUTE_HINT.search(message)
         if hint:
             text = (
@@ -590,10 +637,12 @@ def build_commandcode_error(
         kind, retryable = "auth", False
     elif status == 403 and code == "upgrade_required":
         text = (
-            "This Command Code plan has no API access (403 upgrade_required). The $1 "
-            f"Go plan is CLI-only; GOAT or higher includes the API. Gateway said: {message}"
+            "This Command Code account cannot pay for API calls (403 upgrade_required). "
+            "The Go plan uses the Provider API with credits only: add credits in Studio > "
+            f"Billing, or move to GOAT or higher. Gateway said: {message}"
         )
-        kind, retryable = "auth", False
+        # Billing, not a bad key: the key works again once credits are added.
+        kind, retryable = "insufficient_credit", False
     elif status == 403 and code == "model_region_unavailable":
         text = (
             f"Model '{model}' is not served in your region (not charged). "
@@ -615,6 +664,13 @@ def build_commandcode_error(
             f"has no ZDR upstream. Pick another model or drop zdr. Gateway said: {message}"
         )
         kind, retryable = "model_not_found", False
+    elif status == 422 and code == "cmd_zdr_unsupported_tool":
+        text = (
+            "Zero data retention (x-cmd-zdr: 1) accepts only tools your own client runs: "
+            "function, custom and local_shell. Drop the built-in tool or drop zdr. "
+            f"Gateway said: {message}"
+        )
+        kind, retryable = "bad_request", False
     elif status == 402 or "usage limit" in lowered or "usage_exceeded" in lowered or (
         "spending limit" in lowered
     ):
@@ -623,19 +679,48 @@ def build_commandcode_error(
     elif status == 429:
         text = f"Command Code rate limit (429); retry with backoff. Gateway said: {message}"
         kind, retryable = "rate_limit", True
+    elif status == 404 and not parsed.get("cause") and (
+        "model_not_found" in (etype, str(parsed.get("upstream_type") or ""), code)
+        or ("model" in lowered and "not found" in lowered)
+    ):
+        text = (
+            f"Command Code's upstream does not know model '{model}' (404 model_not_found). "
+            "The catalog can list a model whose upstream is gone; pick another model. "
+            f"Gateway said: {message}"
+        )
+        code = code or "model_not_found"
+        kind, retryable = "model_not_found", False
     elif status == 404:
         text = f"Command Code route not found (404). Gateway said: {message}"
         if parsed.get("cause"):
             text += f" ({parsed['cause']})"
         kind, retryable = "bad_request", False
     elif status >= 500:
-        text = f"Command Code upstream unavailable ({status}{', ' + code if code else ''}; not charged). Gateway said: {message}"
+        label = code or (etype if etype == "overloaded_error" else "")
+        text = f"Command Code upstream unavailable ({status}{', ' + label if label else ''}; not charged). Gateway said: {message}"
+        if status == 503 and etype == "overloaded_error" and route == ROUTE_MESSAGES:
+            text += (
+                " This is the /messages wire's own outage for open models; the same "
+                "model still answers on /chat/completions (drop route='messages')."
+            )
+        code = code or (etype if etype == "overloaded_error" else "")
         kind, retryable = "server", True
     elif status == 403:
         text = f"Command Code permission denied (403{', ' + code if code else ''}). Gateway said: {message}"
         kind, retryable = "auth", False
     elif status == 400:
         text = f"Command Code rejected the request (400). Gateway said: {message}"
+        if message == "Invalid input" and str(parsed.get("param") or "").endswith(".content"):
+            text += (
+                " The gateway's message schema takes text and image parts only; audio, "
+                "file and document parts are refused before any model sees them."
+            )
+        if "previous_response_id" in lowered:
+            text += (
+                " Command Code's /responses is stateless: it returns its own ids, which the "
+                "upstream does not accept. Send the turn's reasoning items back instead "
+                "(message metadata['reasoning_items'])."
+            )
         kind, retryable = "bad_request", False
     else:
         text = f"Command Code API error ({status}). Gateway said: {message}"
@@ -948,9 +1033,11 @@ if _openai_lane_available:
 
         # -- direct transport, with headers kept for the trace id ----------
 
-        def _raise_direct_status(self, status: int, body: str, model_name: str) -> None:
+        def _raise_direct_status(
+            self, status: int, body: str, model_name: str, *, headers: Any = None
+        ) -> None:
             raise build_commandcode_error(
-                self.get_name(), status, body, model=model_name, route=ROUTE_CHAT
+                self.get_name(), status, body, model=model_name, headers=headers, route=ROUTE_CHAT
             )
 
         async def _chat_via_httpx(
@@ -1126,8 +1213,9 @@ if _anthropic_lane_available:
         """``/messages`` lane: Claude through the gateway.
 
         Thinking, effort, caching, vision and tool use are all inherited. This
-        class adds the gateway's headers, its error mapping and context windows
-        from the catalog.
+        class adds the gateway's headers, its error mapping, its trace ids and
+        context windows from the catalog. A few open models answer here too,
+        when a call asks for this wire (``route="messages"``).
         """
 
         def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False) -> None:
@@ -1155,10 +1243,53 @@ if _anthropic_lane_available:
                 client.headers[key] = value
             return client
 
-        def _raise_direct_status(self, status: int, body: str, model_name: str) -> None:
+        def _raise_direct_status(
+            self, status: int, body: str, model_name: str, *, headers: Any = None
+        ) -> None:
             raise build_commandcode_error(
-                self.get_name(), status, body, model=model_name, route=ROUTE_MESSAGES
+                self.get_name(),
+                status,
+                body,
+                model=model_name,
+                headers=headers,
+                route=ROUTE_MESSAGES,
             )
+
+        async def _direct_message_events(
+            self, body: dict[str, Any], model_name: str
+        ) -> AsyncGenerator[dict[str, Any], None]:
+            """The base stream, with the trace id kept and errors given headers."""
+            client = self._get_http()
+            try:
+                async with client.stream(
+                    "POST", "/v1/messages", json={**body, "stream": True}
+                ) as resp:
+                    _note_call(resp.headers)
+                    if resp.status_code >= 400:
+                        await resp.aread()
+                        self._raise_direct_status(
+                            resp.status_code, resp.text, model_name, headers=resp.headers
+                        )
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if not payload or payload == "[DONE]":
+                            continue
+                        try:
+                            event = json.loads(payload)
+                        except ValueError:
+                            logger.warning("Skipping unparseable SSE chunk from %s.", self.get_name())
+                            continue
+                        yield self._drop_none(event)
+            except ProviderError:
+                raise
+            except httpx.TimeoutException as e:
+                raise ProviderError(self.get_name(), f"Timeout: {e}", model_name=model_name) from e
+            except httpx.HTTPError as e:
+                raise ProviderError(
+                    self.get_name(), f"Connection error: {e}", model_name=model_name
+                ) from e
 
         async def _direct_messages(self, body: dict[str, Any], model_name: str) -> dict[str, Any]:
             try:
@@ -1267,7 +1398,7 @@ class CommandCodeProvider(BaseProvider):
             raise ConfigError(
                 "Command Code API key not found. Set one of "
                 f"{', '.join(tried)}, or configure api_key in [providers.commandcode]. "
-                "Keys come from https://commandcode.ai/studio (GOAT plan or higher)."
+                "Keys come from https://commandcode.ai/studio."
             )
         self.api_key: str = str(api_key)
 
@@ -1300,6 +1431,16 @@ class CommandCodeProvider(BaseProvider):
             )
             policy = DEFAULT_RESPONSES_POLICY
         self.responses_policy: str = policy
+
+        messages_policy = str(config.get("messages_api") or DEFAULT_MESSAGES_POLICY).lower()
+        if messages_policy not in MESSAGES_POLICIES:
+            logger.warning(
+                "Unknown messages_api '%s' for Command Code; using '%s'.",
+                messages_policy,
+                DEFAULT_MESSAGES_POLICY,
+            )
+            messages_policy = DEFAULT_MESSAGES_POLICY
+        self.messages_policy: str = messages_policy
 
         self.catalog = CommandCodeCatalog(
             base_url=self.base_url,
@@ -1348,40 +1489,80 @@ class CommandCodeProvider(BaseProvider):
         card = self._card(model)
         return card.model_id if card is not None else model
 
-    def route_for(self, model: str | None, *, responses: bool | None = None) -> str:
+    def route_for(
+        self,
+        model: str | None,
+        *,
+        responses: bool | None = None,
+        route: str | None = None,
+    ) -> str:
         """Which lane serves ``model``: ``messages``, ``chat``, ``responses`` or ``system_one``.
 
         The live catalog is consulted first, then bundled cards, then family
-        names. ``responses`` overrides the instance's ``responses_api`` policy
-        for this lookup: ``True`` prefers ``/responses``, ``False`` avoids it,
-        wherever the model offers the choice.
+        names. Two per-lookup overrides of the instance's policies:
+
+        - ``responses``: ``True`` prefers ``/responses`` and ``False`` avoids
+          it, wherever the model offers the choice.
+        - ``route``: ``"chat"``, ``"responses"`` or ``"messages"`` names the
+          wire outright, and wins over ``responses``. It is checked against
+          what the model lists, so a wire the model lacks is refused here
+          rather than by the gateway.
 
         Raises:
             ProviderError: If the catalog lists the model on no route llmcore
-                can drive.
+                can drive, or not on the ``route`` asked for.
         """
+        model_id = self.resolve_model(model)
+        endpoints = self._endpoints_for(model_id)
+
+        if route is not None:
+            wanted = str(route).strip().lower().replace("/", "").replace("chatcompletions", "chat")
+            if wanted not in _ROUTE_ENDPOINTS:
+                raise ProviderError(
+                    self.get_name(),
+                    f"Unknown Command Code route '{route}'; use one of "
+                    f"{', '.join(_ROUTE_ENDPOINTS)}.",
+                    model_name=model_id,
+                )
+            if endpoints is not None and _ROUTE_ENDPOINTS[wanted] not in endpoints:
+                raise ProviderError(
+                    self.get_name(),
+                    f"Model '{model_id}' is not served on {_ROUTE_ENDPOINTS[wanted]}; "
+                    f"Command Code lists it on {', '.join(endpoints) or 'no route'}.",
+                    model_name=model_id,
+                )
+            return wanted
+
         policy = (
             self.responses_policy if responses is None else ("all" if responses else "never")
         )
-        model_id = self.resolve_model(model)
-        entry = self.catalog.get(model_id)
-        if entry is not None:
-            route = route_for_endpoints(model_id, entry.endpoints, policy)
-            if route is None:
+        # A per-call `responses` choice is a choice of OpenAI wire, so it also
+        # outranks an instance-wide preference for /messages.
+        messages_policy = self.messages_policy if responses is None else DEFAULT_MESSAGES_POLICY
+        if endpoints is not None:
+            chosen = route_for_endpoints(model_id, endpoints, policy, messages_policy)
+            if chosen is not None:
+                return chosen
+            if model_id in self.catalog:
                 raise ProviderError(
                     self.get_name(),
-                    f"Model '{model_id}' is served only on {list(entry.endpoints)}, none of "
+                    f"Model '{model_id}' is served only on {list(endpoints)}, none of "
                     "which llmcore's Command Code provider drives.",
                     model_name=model_id,
                 )
-            return route
+        return guess_route(model_id)
+
+    def _endpoints_for(self, model_id: str) -> tuple[str, ...] | None:
+        """The routes a model lists: live catalog first, then its card. ``None`` if unknown."""
+        entry = self.catalog.get(model_id)
+        if entry is not None:
+            return entry.endpoints
         card = self._card(model_id)
         if card is not None:
             routes = (card.provider_extension or {}).get("routes") or []
-            route = route_for_endpoints(model_id, tuple(routes), policy)
-            if route is not None:
-                return route
-        return guess_route(model_id)
+            if routes:
+                return tuple(str(r) for r in routes)
+        return None
 
     def _card(self, model: str) -> Any:
         try:
@@ -1514,6 +1695,10 @@ class CommandCodeProvider(BaseProvider):
         - ``responses``: ``True`` sends the call over ``/responses`` and
           ``False`` over ``/chat/completions``, for models served on both.
           Overrides ``responses_api`` for this call.
+        - ``route``: ``"chat"``, ``"responses"`` or ``"messages"`` names the
+          wire for this call and wins over ``responses``. ``"messages"`` is
+          how an open model that also lists ``/messages`` is reached on the
+          Anthropic wire. A wire the model does not list is refused.
 
         A stale catalog heals itself. If the gateway answers that the model is
         served on another route, the catalog is re-read and the call is retried
@@ -1521,6 +1706,7 @@ class CommandCodeProvider(BaseProvider):
         """
         kwargs.pop("native_search", None)  # no native search surface here
         prefer_responses = kwargs.pop("responses", None)
+        wire = kwargs.pop("route", None)
         zdr_arg = kwargs.pop("zdr", None)
         zdr = self.zdr if zdr_arg is None else _truthy(zdr_arg)
         await self.catalog.ensure()
@@ -1528,7 +1714,7 @@ class CommandCodeProvider(BaseProvider):
         _LAST_CALL.set({})
 
         for attempt in (0, 1):
-            route = self.route_for(model_id, responses=prefer_responses)
+            route = self.route_for(model_id, responses=prefer_responses, route=wire)
             if route == ROUTE_SYSTEM_ONE:
                 raise ProviderError(
                     self.get_name(),
@@ -1557,7 +1743,7 @@ class CommandCodeProvider(BaseProvider):
                         await self.catalog.refresh()
                     except ProviderError:
                         raise exc from None
-                    if self.route_for(model_id, responses=prefer_responses) != route:
+                    if self.route_for(model_id, responses=prefer_responses, route=wire) != route:
                         continue
                 raise
             self._annotate(result, model_id, route)  # type: ignore[arg-type]
@@ -1688,6 +1874,9 @@ class CommandCodeProvider(BaseProvider):
             await self.catalog.refresh()
         out: list[ModelDetails] = []
         for entry in self.catalog.entries():
+            route = route_for_endpoints(
+                entry.id, entry.endpoints, self.responses_policy, self.messages_policy
+            )
             card = self._card(entry.id)
             caps = getattr(card, "capabilities", None) if card is not None else None
             ctx_block = getattr(card, "context", None) if card is not None else None
@@ -1698,13 +1887,13 @@ class CommandCodeProvider(BaseProvider):
                     display_name=entry.name,
                     context_length=entry.context_length,
                     max_output_tokens=getattr(ctx_block, "max_output_tokens", None),
-                    supports_streaming=entry.route != ROUTE_SYSTEM_ONE,
+                    supports_streaming=route != ROUTE_SYSTEM_ONE,
                     supports_tools=(bool(caps.tool_use or caps.function_calling) if caps else None),
                     supports_vision=(bool(caps.vision) if caps else None),
                     supports_reasoning=(bool(caps.reasoning) if caps else None),
-                    model_type="decision" if entry.route == ROUTE_SYSTEM_ONE else "chat",
+                    model_type="decision" if route == ROUTE_SYSTEM_ONE else "chat",
                     metadata={
-                        "route": entry.route,
+                        "route": route,
                         "endpoints": list(entry.endpoints),
                         "owned_by": "command-code",
                         "created": entry.created,
@@ -1749,6 +1938,11 @@ class CommandCodeProvider(BaseProvider):
         params["responses"] = {
             "type": "boolean",
             "description": "True: use /responses; False: use /chat/completions (models on both).",
+        }
+        params["route"] = {
+            "type": "string",
+            "enum": list(_ROUTE_ENDPOINTS),
+            "description": "Name the wire for this call; must be one the model lists.",
         }
         params["zdr"] = {
             "type": "boolean",
@@ -1880,6 +2074,10 @@ class CommandCodeProvider(BaseProvider):
             out["cache_write_tokens"] = written
         if reasoning is not None:
             out["reasoning_tokens"] = reasoning
+        if cd.get("reasoning_tokens_estimated"):
+            # Some open-model upstreams do not report reasoning tokens; the
+            # gateway then estimates them and says so. Not a billing figure.
+            out["reasoning_tokens_estimated"] = True
         info = response.get("commandcode")
         if isinstance(info, Mapping):
             out.update({k: info[k] for k in ("trace_id", "upstream", "route") if info.get(k)})
