@@ -128,12 +128,13 @@ pip install llmcore[all,sandbox]
 
 ```python
 import asyncio
+import llmcore
 from llmcore import LLMCore, AgentManager
 
 async def verify():
     # Check core installation
     llm = await LLMCore.create()
-    print(f"LLMCore version: {llm.__version__}")
+    print(f"LLMCore version: {llmcore.__version__}")
 
     # Check sandbox availability
     try:
@@ -313,7 +314,8 @@ max_runs = 100
 
 ### 4.8 Environment Variables
 
-All configuration can be overridden via environment variables:
+Settings that have a value in the packaged defaults can be overridden through
+environment variables, with two underscores between levels:
 
 ```bash
 # Sandbox mode
@@ -328,9 +330,9 @@ export LLMCORE_AGENTS__SANDBOX__DOCKER__MEMORY_LIMIT="2g"
 # VM host
 export LLMCORE_AGENTS__SANDBOX__VM__HOST="192.168.1.100"
 
-# API keys (for LLM providers)
-export LLMCORE_PROVIDERS__OPENAI__API_KEY="sk-..."
-export LLMCORE_PROVIDERS__ANTHROPIC__API_KEY="sk-ant-..."
+# API keys (for LLM providers): the vendor's own variable
+export OPENAI_API_KEY="sk-..."
+export ANTHROPIC_API_KEY="sk-ant-..."
 ```
 
 ---
@@ -491,7 +493,7 @@ async def run_with_specific_provider():
         result = await agent_manager.run_agent_loop(
             task=task,
             provider_name="anthropic",      # Use Anthropic
-            model_name="claude-3-opus-20240229",  # Specific model
+            model_name="claude-opus-5-5",  # Specific model
             max_iterations=5
         )
 
@@ -2489,13 +2491,13 @@ default_model = "llama3.2:latest"
 timeout = 120
 
 [providers.openai]
-# api_key = ""  # Set via LLMCORE_PROVIDERS__OPENAI__API_KEY
-default_model = "gpt-4o"
+# api_key = ""  # Set via OPENAI_API_KEY
+default_model = "gpt-5.4"
 timeout = 60
 
 [providers.anthropic]
-# api_key = ""  # Set via LLMCORE_PROVIDERS__ANTHROPIC__API_KEY
-default_model = "claude-3-opus-20240229"
+# api_key = ""  # Set via ANTHROPIC_API_KEY
+default_model = "claude-opus-5-5"
 timeout = 60
 
 # =============================================================================

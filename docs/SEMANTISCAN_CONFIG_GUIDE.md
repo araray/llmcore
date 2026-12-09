@@ -2,22 +2,16 @@
 
 ## Overview
 
-As of Phase 2, Step 2.1 of the resurrection plan, `llmcore` serves as the **single source of truth** for `semantiscan` configuration. The `[semantiscan]` section in `llmcore`'s `default_config.toml` contains all configuration parameters that `semantiscan` needs for operation.
+`llmcore` is the **single source of truth** for `semantiscan` configuration. The `[semantiscan]` section in `llmcore`'s `default_config.toml` contains all configuration parameters that `semantiscan` needs for operation.
 
 This document explains the structure and purpose of each configuration section.
 
 ## Configuration Architecture
 
-### Before Phase 2
-- `semantiscan` maintained its own `config/` directory
-- Configuration was loaded from `semantiscan/config.toml.example`
-- Schema defined in `semantiscan/config/models.py`
-
-### After Phase 2 (Current State)
-- `semantiscan`'s `config/` directory has been removed
-- All configuration is now in `llmcore/src/llmcore/config/default_config.toml` under `[semantiscan]`
-- `llmcore` uses `confy` to load and expose configuration
-- `llmchat` passes configuration to `semantiscan` pipelines via `ctx.llmcore_instance.config.semantiscan`
+- `semantiscan` has no configuration directory of its own.
+- All of its settings are in `src/llmcore/config/default_config.toml` under `[semantiscan]`.
+- `llmcore` loads them with `confy` and exposes them as `llm.config.semantiscan`.
+- An application that runs `semantiscan` pipelines passes that section to them.
 
 ## Configuration Sections
 
@@ -251,7 +245,7 @@ top_p = 0.9
 ```
 
 **Key Points:**
-- In Phase 2, semantiscan uses llmcore's LLM providers directly
+- semantiscan uses llmcore's LLM providers directly
 - Multiple providers can be configured for different purposes
 - Query rewriting uses a separate provider (can be different from answer generation)
 
@@ -478,9 +472,8 @@ pytest tests/config/test_semantiscan_config.py::TestSemantiscanConfigValidation 
 
 ## References
 
-- **Resurrection Plan**: Phase 2, Step 2.1
 - **semantiscan Config Models**: `semantiscan/config/models.py`
-- **llmcore Config Models**: `llmcore/src/llmcore/config/models.py`
+- **llmcore Config Models**: `src/llmcore/config/models.py`
 - **confy Documentation**: https://github.com/araray/confy
 
 ---
@@ -498,19 +491,3 @@ pytest tests/config/test_semantiscan_config.py::TestSemantiscanConfigValidation 
 
 ### Issue: "Config not loading from environment variables"
 **Solution**: Ensure you're using the correct prefix (`LLMCORE_SEMANTISCAN__`) and double underscores (`__`) for nesting
-
----
-
-## Future Enhancements
-
-Planned improvements to the configuration system:
-
-1. **PostgreSQL metadata store support** (currently SQLite only)
-2. **Additional vector stores** (Pinecone, Weaviate, Qdrant)
-3. **More embedding providers** (Cohere, Voyage AI, etc.)
-4. **Advanced retrieval strategies** (MMR, contextual compression)
-5. **Config validation UI** in llmchat
-
----
-
-*Last Updated: 2025-11-16 (Phase 2, Step 2.1)*

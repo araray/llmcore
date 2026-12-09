@@ -1,0 +1,635 @@
+# llmcore manual
+
+This is the place to start. It takes you from an empty environment to a program
+that chats, streams, keeps a conversation, calls tools, and knows what each call
+cost. Every example on this page was run against a live provider on 2026-12-08
+with llmcore 0.53.0; the output shown is the output that came back.
+
+For a one-page summary, see the [cheat sheet](reference/cheatsheet.md). For
+every method and its signature, see the [API reference](reference/api.md). For
+everything else, see the [documentation index](README.md).
+
+**Contents**
+
+1. [How llmcore is organised](#1-how-llmcore-is-organised)
+2. [Install](#2-install)
+3. [First call](#3-first-call)
+4. [Configuration](#4-configuration)
+5. [Choosing the provider and model](#5-choosing-the-provider-and-model)
+6. [Chat options and streaming](#6-chat-options-and-streaming)
+7. [Sessions](#7-sessions)
+8. [Tokens and cost](#8-tokens-and-cost)
+9. [Tools](#9-tools)
+10. [Structured output](#10-structured-output)
+11. [Model cards](#11-model-cards)
+12. [Errors](#12-errors)
+13. [Logging and debugging](#13-logging-and-debugging)
+14. [The other subsystems](#14-the-other-subsystems)
+
+---
+
+## 1. How llmcore is organised
+
+llmcore is a library, not a service. Your program creates one `LLMCore` object
+and calls methods on it. Three ideas explain most of it:
+
+- **The facade.** `LLMCore` is the one object you hold. `await llm.chat(...)`
+  is the main call. Subsystems hang off it as properties: `llm.media`,
+  `llm.routing`, `llm.runtimes`.
+- **Providers.** A provider is a vendor or server that answers requests:
+  `openai`, `anthropic`, `gemini`, `ollama` and 21 more. Each one is configured
+  in a `[providers.<name>]` section. The
+  [providers reference](reference/providers.md) lists them all.
+- **Model cards.** A model card is a JSON record of what one model can do, how
+  large its context window is and what it costs. llmcore ships thousands of
+  them and uses them to count tokens against the right limit and to price
+  usage without asking the vendor.
+
+Everything is `async`. Methods marked `async` in the API reference must be
+awaited; the rest are plain calls.
+
+---
+
+## 2. Install
+
+llmcore needs Python 3.11 or later. Each provider is a separate extra, so you
+install only what you use:
+
+```bash
+pip install "llmcore[openai]"              # one provider
+pip install "llmcore[openai,anthropic]"    # several
+pip install "llmcore[all]"                 # everything
+```
+
+The extra for each provider is in the **Extra** column of the
+[providers reference](reference/providers.md). From a checkout, use
+`pip install -e ".[dev,all]"`.
+
+---
+
+## 3. First call
+
+Give llmcore a credential through the vendor's own environment variable:
+
+```bash
+export OPENAI_API_KEY="sk-..."
+```
+
+Then:
+
+```python
+import asyncio
+from llmcore import LLMCore
+
+async def main():
+    config = {
+        "llmcore": {"default_provider": "openai"},
+        "providers": {"openai": {"default_model": "gpt-5.4-mini"}},
+    }
+    async with await LLMCore.create(config_overrides=config) as llm:
+        print(await llm.chat("Reply with exactly: pong"))
+
+asyncio.run(main())
+```
+
+```text
+pong
+```
+
+Three things to notice:
+
+- `LLMCore.create(...)` is a coroutine. `LLMCore()` on its own gives an object
+  that is not ready to use.
+- `async with` closes network clients and storage when the block ends. Without
+  it, call `await llm.close()` yourself.
+- The packaged default provider is `ollama`, a local server. The example sets
+  `default_provider` because most first runs use a hosted vendor.
+
+---
+
+## 4. Configuration
+
+### Where settings come from
+
+Settings are merged from five places. A later one wins over an earlier one:
+
+| Order | Source | Use it for |
+|---|---|---|
+| 1 | Packaged defaults (`llmcore/config/default_config.toml`) | Nothing to do; this is the baseline |
+| 2 | `~/.config/llmcore/config.toml` | Your machine-wide settings |
+| 3 | `LLMCore.create(config_file_path="...")` | A project's settings |
+| 4 | Environment variables | Deployment-specific values |
+| 5 | `LLMCore.create(config_overrides={...})` | Values your program decides |
+
+Every key, with its type and default, is in the
+[configuration reference](CONFIG_REFERENCE.md).
+
+### A config file
+
+```toml
+# ~/.config/llmcore/config.toml
+[llmcore]
+default_provider = "openai"
+
+[providers.openai]
+default_model = "gpt-5.4-mini"
+timeout = 60
+
+[providers.anthropic]
+default_model = "claude-sonnet-5-5"
+```
+
+### Credentials
+
+A provider finds its key in this order:
+
+1. `api_key` in its config section. Avoid this in files you commit.
+2. The environment variable named by `api_key_env_var` in its section.
+3. The vendor's usual variable, for example `OPENAI_API_KEY`,
+   `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`. The **Key variables** column of the
+   [providers reference](reference/providers.md) lists them for every provider.
+
+Two behaviours to know about:
+
+- **A `.env` file is loaded for you.** `LLMCore.create()` looks for a file
+  named `.env` in the current directory, then in each parent directory, and
+  loads the first one it finds. Vendor keys and `LLMCORE_*` settings in it both
+  take effect. A variable already set in the environment wins over the file.
+  If a provider has a key you did not set, look for a `.env` above the
+  directory you started from.
+- **Five providers fall back to the OpenAI key.** `xai`, `groq`, `together`,
+  `gpuai` and `deepinfra` are built on the OpenAI client. When their own
+  variable (`XAI_API_KEY`, `GROQ_API_KEY`, `TOGETHER_API_KEY`, `GPUAI_API_KEY`,
+  `DEEPINFRA_API_KEY`) is not set and `OPENAI_API_KEY` is, they load with the
+  OpenAI key, and a call to one of them sends that key to the other vendor's
+  address. This applies to `provider_name=`, to `target="groq:..."` and to a
+  pool that lists one of them. Set the vendor's own key before you name one of
+  these providers.
+
+### Environment variables for settings
+
+The pattern is `LLMCORE_<SECTION>__<KEY>`, upper case, with **two underscores**
+between levels:
+
+```bash
+export LLMCORE_LLMCORE__DEFAULT_PROVIDER="openai"     # [llmcore] default_provider
+export LLMCORE_LLMCORE__LOG_LEVEL="DEBUG"             # [llmcore] log_level
+export LLMCORE_PROVIDERS__OPENAI__DEFAULT_MODEL="gpt-5.4-mini"
+export LLMCORE_PROVIDERS__OPENAI__TIMEOUT="30"
+export LLMCORE_STORAGE__SESSION__TYPE="postgres"
+```
+
+Two rules that are easy to get wrong:
+
+- Keys in the `[llmcore]` section need the section name, so the prefix appears
+  twice: `LLMCORE_LLMCORE__LOG_LEVEL`. A shorter name such as a bare
+  `LOG_LEVEL` after the prefix is accepted without error and sets nothing.
+- This pattern only reaches keys that have a value in the packaged defaults.
+  A key that is absent there, such as a provider's `api_key` or `base_url`, is
+  not set by it. Use the vendor's variable for credentials, and a config file or
+  `config_overrides` for the rest.
+
+### Overrides from code
+
+`config_overrides` takes a nested dictionary shaped like the TOML:
+
+```python
+llm = await LLMCore.create(
+    config_file_path="project.toml",
+    config_overrides={"providers": {"openai": {"timeout": 30}}},
+)
+```
+
+### Changing settings while running
+
+```python
+llm.get_runtime_config("llmcore")["default_provider"]    # read a section
+llm.set_runtime_config("providers.openai.default_model", "gpt-5.4")
+llm.is_config_dirty()          # True: memory differs from what was loaded
+llm.sync_config_to_file()      # write it to ~/.config/llmcore/config.toml
+```
+
+---
+
+## 5. Choosing the provider and model
+
+There are three ways to say where a call goes, from least to most specific.
+
+**The defaults.** With no arguments, `chat()` uses
+`[llmcore] default_provider` and that provider's `default_model`.
+
+**Per call, by name.** `provider_name` picks a configured provider;
+`model_name` picks one of its models:
+
+```python
+await llm.chat("hi", provider_name="anthropic", model_name="claude-haiku-5-5")
+```
+
+**Per call, by target.** A target is a string of the form
+`provider:model?params`. It reaches any provider whose credential is in the
+environment, whether or not it has a config section:
+
+```python
+await llm.chat("Reply with exactly: pong", target="openai:gpt-5.4-mini")
+await llm.chat("hi", target="xai:grok-4.7?effort=high")
+```
+
+A target also reproduces a result exactly, because it bypasses every routing
+decision. Pools, lanes, failover and classifiers build on targets and are
+described in the [routing guide](Routing_usage.md).
+
+To see what is available:
+
+```python
+llm.get_available_providers()
+# ['openai', 'xai', 'groq', 'together', 'ollama', 'gpuai', 'deepinfra']
+
+details = await llm.get_provider_model_details("openai")   # from model cards
+len(details["openai"])                                     # 136
+live = await llm.get_provider_model_details("openai", fetch_remote=True)
+```
+
+`get_available_providers()` lists the providers that loaded from configuration.
+The list above is what a machine with only `OPENAI_API_KEY` set shows.
+`anthropic`, `gemini` and the others appear once their key is set. `ollama`
+needs no key. `xai`, `groq`, `together`, `gpuai` and `deepinfra` are listed
+because they loaded with the OpenAI key, as described under
+[Credentials](#credentials); being listed does not mean you have an account
+with them. `fetch_remote=True` asks the vendor what your key can reach instead
+of reading the shipped cards.
+
+---
+
+## 6. Chat options and streaming
+
+### System message and provider parameters
+
+`system_message` sets the model's instructions for the call. Any keyword that
+`chat()` does not define itself is passed to the provider:
+
+```python
+reply = await llm.chat(
+    "Who are you?",
+    system_message="You are a pirate. Answer in five words.",
+    temperature=0.2,
+    max_tokens=40,
+)
+# 'Pirate AI, at yer service.'
+```
+
+A parameter the provider does not know is rejected before any request is sent:
+
+```python
+await llm.chat("hi", bogus_parameter=1)
+# ValueError: Unsupported parameter 'bogus_parameter' for provider 'openai'.
+# Supported parameters are: ['temperature', 'top_p', 'max_completion_tokens', ...
+```
+
+To list what a provider accepts for a model:
+
+```python
+sorted(llm.get_provider("openai").get_supported_parameters("gpt-5.4-mini"))
+```
+
+`effort=` is the one reasoning control that works across providers. It takes
+`none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` and is mapped to
+the nearest level the model supports, or dropped for a model with no reasoning
+mode.
+
+### Streaming
+
+With `stream=True`, `chat()` returns an async generator of text pieces. Note the
+`await` before the loop: the call itself is still a coroutine.
+
+```python
+async for piece in await llm.chat("Count from 1 to 5.", stream=True):
+    print(piece, end="", flush=True)
+```
+
+```text
+1 2 3 4 5
+```
+
+That reply arrived in 9 pieces. A streaming call cannot fail over to another
+target once the first piece has been delivered.
+
+---
+
+## 7. Sessions
+
+A session is a stored conversation. Pass the same `session_id` and the model
+sees the earlier turns:
+
+```python
+await llm.chat("My favourite colour is teal. Just say OK.", session_id="demo")
+await llm.chat("What is my favourite colour? One word.", session_id="demo")
+# 'Teal'
+```
+
+Sessions are saved by the backend in `[storage.session]`. The default is SQLite
+at `~/.llmcore/sessions.db`; `json` and `postgres` are the alternatives.
+
+```python
+session = await llm.get_session("demo")       # a ChatSession
+[m.role for m in session.messages]            # ['user', 'assistant', 'user', ...]
+
+for row in await llm.list_sessions():         # a list of dictionaries
+    print(row["id"], row["message_count"])
+
+await llm.delete_session("demo")
+```
+
+Two behaviours worth knowing:
+
+- A call **without** `session_id` is still saved, under a generated id. Pass
+  `save_session=False` for a call that should leave nothing behind.
+- `Message.role` reads back as a plain string (`"user"`), not as the `Role`
+  enum member.
+
+Sessions can also be forked, cloned, exported and imported; see
+[Sessions in the API reference](reference/api.md#sessions).
+
+---
+
+## 8. Tokens and cost
+
+`chat_with_usage()` is `chat()` that also returns the token counts:
+
+```python
+text, usage = await llm.chat_with_usage("Say hi in three words.", session_id="demo")
+print(text, usage)
+```
+
+```text
+Hi there, friend ChatUsage(prompt_tokens=89, completion_tokens=4, total_tokens=93, provider='openai', model='gpt-5.4-mini')
+```
+
+The prompt count includes the session's earlier turns, which is why a
+four-word question cost 89 prompt tokens here. `chat_with_usage()` does not
+stream; details are in [USAGE_chat_with_usage.md](USAGE_chat_with_usage.md).
+
+Price a call from its counts with the model's card:
+
+```python
+cost = llm.estimate_cost("openai", "gpt-5.4-mini",
+                         usage.prompt_tokens, usage.completion_tokens)
+cost.total_cost          # 8.475e-05
+cost.currency            # 'USD'
+cost.pricing_source      # 'model_card'
+```
+
+Totals for a whole conversation need one extra step. `chat()` does not write
+the vendor's token counts into the session, so record them yourself after each
+call:
+
+```python
+text, usage = await llm.chat_with_usage("What is my name?", session_id="demo")
+await llm.record_agent_usage("demo", [{
+    "provider": usage.provider, "model": usage.model,
+    "prompt_tokens": usage.prompt_tokens,
+    "completion_tokens": usage.completion_tokens,
+}])
+
+stats = await llm.get_session_token_stats("demo")
+stats.total_prompt_tokens, stats.total_completion_tokens, stats.interaction_count
+# (49, 2, 2) after two recorded calls
+cost = await llm.estimate_session_cost("demo")
+cost.total_cost, cost.pricing_source     # (4.575e-05, 'model_card')
+```
+
+Without recorded usage both methods still answer, but with less:
+
+- `get_session_token_stats` falls back to the token count stored on each
+  message. That counts each message once, so it leaves out the system message
+  and the history that is sent again on every turn, and the newest exchange is
+  missing until the next call. Two calls that the vendor billed as 49 prompt
+  tokens showed as 16.
+- `estimate_session_cost` does not know which model was used. It returns
+  `total_cost=0.0` with `pricing_source='unavailable'`. Check `pricing_source`
+  before trusting a zero.
+
+To count before sending, ask the provider, which uses the model's own tokenizer
+where one exists:
+
+```python
+provider = llm.get_provider("openai")
+await provider.count_tokens("How many tokens is this sentence?", "gpt-5.4-mini")  # 7
+provider.get_max_context_length("gpt-5.4-mini")                                   # 272000
+```
+
+`preview_context_for_chat(...)` takes the same arguments as `chat()` and returns
+what would be sent, with its token count, without calling the model.
+
+---
+
+## 9. Tools
+
+A tool is a function the model may ask your program to run. llmcore sends the
+definitions and carries the results; your program runs the function.
+
+```python
+import json
+from llmcore import Message, Role, Tool
+
+weather = Tool(
+    name="get_weather",
+    description="Current weather for a city.",
+    parameters={
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    },
+)
+
+def get_weather(city: str) -> dict:
+    return {"city": city, "temp_c": 18, "sky": "clear"}
+
+sid = "tools-demo"
+
+# 1. Ask. The model answers with a tool call, so the text comes back empty.
+text = await llm.chat("What is the weather in Paris right now?",
+                      session_id=sid, tools=[weather])
+
+# 2. Read the tool calls from the raw response.
+provider = llm.get_provider("openai")
+calls = provider.extract_tool_calls(llm.get_last_raw_response(sid))
+# [ToolCall(id='call_15ab...', name='get_weather', arguments={'city': 'Paris'})]
+
+# 3. Run them, then send the calls and their results back.
+assistant = Message(role=Role.ASSISTANT, content="", tool_calls=[
+    {"id": c.id, "type": "function",
+     "function": {"name": c.name, "arguments": json.dumps(c.arguments)}}
+    for c in calls
+])
+results = [
+    Message(role=Role.TOOL, tool_call_id=c.id,
+            content=json.dumps(get_weather(**c.arguments)))
+    for c in calls
+]
+final = await llm.chat("Answer using the tool result.", session_id=sid,
+                       tools=[weather], extra_messages=[assistant, *results])
+print(final)
+```
+
+```text
+The weather in Paris right now is 18°C and clear.
+```
+
+The rules behind this:
+
+- `chat()` returns text only. Tool calls are in the raw response, which
+  `get_last_raw_response(session_id)` keeps for the most recent non-streaming
+  call of that session. A `session_id` is therefore required.
+- `extract_tool_calls()` turns the vendor's response into `ToolCall` objects.
+  It is defined on the chat providers that support tools.
+- `extra_messages` are appended to the session before the new user message.
+  `message` must not be empty, because the request always ends with it.
+- `tool_choice` accepts `"auto"`, `"required"` or a tool's name.
+
+Repeat steps 1 to 3 while the model keeps asking for tools. For an agent that
+runs this loop for you, with planning, sandboxing and approval, see the
+[agent guide](Agentic_System_Guide.md).
+
+---
+
+## 10. Structured output
+
+To get JSON that matches a schema, pass the provider's own parameter for it.
+On OpenAI and the providers that follow its wire format this is
+`response_format`:
+
+```python
+schema = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string"},
+        "population_millions": {"type": "number"},
+    },
+    "required": ["city", "population_millions"],
+    "additionalProperties": False,
+}
+reply = await llm.chat(
+    "Give the capital of France and its approximate population.",
+    response_format={
+        "type": "json_schema",
+        "json_schema": {"name": "capital", "schema": schema, "strict": True},
+    },
+)
+# '{"city":"Paris","population_millions":2.1}'
+```
+
+The reply is a JSON string; parse it with `json.loads`. Whether a model
+supports this is recorded on its model card, and the accepted parameter name is
+in `get_supported_parameters(model)`.
+
+---
+
+## 11. Model cards
+
+```python
+card = llm.get_model_card("openai", "gpt-5.4-mini")
+card.model_id                                        # 'gpt-5.4-mini'
+llm.get_model_context_length("openai", "gpt-5.4-mini")   # 272000
+llm.get_model_pricing("openai", "gpt-5.4-mini")
+# {'currency': 'USD', 'batch_discount_percent': 50.0, 'input': 0.75,
+#  'output': 4.5, 'cached_input': 0.075, 'reasoning_output': None}
+
+llm.list_model_cards(provider_name="anthropic")      # summaries, filterable
+```
+
+Prices are in US dollars per million tokens. Your own cards go in
+`~/.config/llmcore/model_cards/<provider>/<model>.json` and take precedence over
+the shipped ones. The schema, the lookup rules and the tool that refreshes the
+shipped cards are in [model_cards.md](model_cards.md).
+
+---
+
+## 12. Errors
+
+Every error llmcore raises derives from `LLMCoreError`. The ones a chat program
+meets:
+
+| Exception | Raised when | Useful attributes |
+|---|---|---|
+| `ConfigError` | Configuration is invalid, or a named provider is not configured | — |
+| `ProviderError` | The vendor refused or failed the request | `provider_name`, `model_name`, `status_code`, `retryable`, `retry_after_seconds`, `original_exception` |
+| `ContextLengthError` | The prompt does not fit the model even after trimming | `model_name`, `limit`, `actual` |
+| `SessionNotFoundError` | A session id does not exist | — |
+| `ValueError` | A keyword argument is not a parameter the provider supports | — |
+
+```python
+from llmcore import ConfigError, ProviderError
+
+try:
+    await llm.chat("hi", model_name="no-such-model-xyz")
+except ProviderError as error:
+    print(error.status_code, error.retryable, error.provider_name, error.model_name)
+    # 404 False openai no-such-model-xyz
+except ConfigError as error:
+    print(error)
+```
+
+`retryable` tells you whether the same request could succeed later (rate
+limits, timeouts, server errors) or never will (bad request, unknown model,
+missing permission). The full hierarchy is under
+[Exceptions in the API reference](reference/api.md#exceptions).
+
+What is retried for you depends on the provider's transport, not on llmcore:
+
+| Setup | Requests sent for one `chat()` that gets a 503 |
+|---|---|
+| SDK transport (the default for most providers), `max_retries` unset | 3: the vendor's SDK retries twice |
+| SDK transport, `max_retries = 0` in the provider's section | 1 |
+| Direct transport (`transport = "httpx"`) | 1 |
+
+The `provider_retry_*` keys in `[llmcore]` do not change this. They apply to
+the model calls the agent system makes, not to `llm.chat()`. To recover from a
+failure in your own calls, use a [pool](howto/fail_over_between_providers.md),
+or catch `ProviderError` and wait `retry_after_seconds` when `retryable` is
+true.
+
+---
+
+## 13. Logging and debugging
+
+llmcore logs through the standard `logging` module under the `llmcore` logger
+and is quiet on the console by default.
+
+```python
+llm.set_log_level("DEBUG")            # for this process
+llm.set_raw_payload_logging(True)     # log exact request and response bodies
+```
+
+The same two settings in configuration are `[llmcore] log_level` and
+`[llmcore] log_raw_payloads`. Raw payloads are logged at `DEBUG` level and
+contain your prompts, so leave them off in production.
+
+To inspect one call:
+
+```python
+raw = llm.get_last_raw_response("demo")          # the vendor's response body
+info = llm.get_last_interaction_context_info("demo")   # what was sent, and why
+preview = await llm.preview_context_for_chat("Hello", system_message="Be brief.")
+preview["final_token_count"], preview["max_context_length"]
+```
+
+---
+
+## 14. The other subsystems
+
+Each is optional and does nothing until configured or called.
+
+| You want to | Use | Guide |
+|---|---|---|
+| Generate or edit images, video, speech, music; transcribe audio | `llm.media` | [README, Generative media](../README.md#-generative-media) and the provider guides in the [index](README.md) |
+| Fail over between vendors, route by request kind, cap cost | `target=`, `pool=`, `lane=` on `chat()`; `llm.routing` | [Routing_usage.md](Routing_usage.md) |
+| Serve an open-weights model on rented GPUs | `llm.runtimes` | [Runtimes_usage.md](Runtimes_usage.md) |
+| Run against vLLM, llama.cpp or Ollama | `[providers.vllm]`, `[providers.ollama]` | [Local_servers_usage.md](Local_servers_usage.md) |
+| Search the web or scholarly papers | `llm.web_search(...)` | [Search_providers_usage.md](Search_providers_usage.md) |
+| Answer from your own documents | `llm.add_documents_to_vector_store(...)`, `chat(enable_rag=True)` | [README, RAG](../README.md#-rag-system), [External_RAG_integration_guide.md](External_RAG_integration_guide.md) |
+| Run an agent that plans, uses tools and a sandbox | `AgentManager` | [Agentic_System_Guide.md](Agentic_System_Guide.md) |
+| Drive an agent loop from your own application | `llm.run_hosted_tool_engine(...)` | [Hosted_engines_usage.md](Hosted_engines_usage.md) |
+| Collect sources and check citations | `llmcore.research.ResearchClient` | [Research_usage.md](Research_usage.md) |
+| Get calibrated yes/no, choice or score answers | `provider_name="typesafe"` | [TypeSafe_provider_usage.md](TypeSafe_provider_usage.md) |
+
+Step-by-step recipes for common jobs are in the [how-to guides](howto/README.md).

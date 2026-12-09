@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added — a manual, how-to guides and a generated reference (2026-12-08)
+
+The documentation is now organised by kind and indexed in `docs/README.md`.
+No runtime behaviour changes; the only edit under `src/` is to comments in
+`default_config.toml`.
+
+- **Manual** (`docs/MANUAL.md`): install, configure, chat, stream, sessions,
+  tokens and cost, tools, structured output, model cards, errors, logging.
+  Its examples were run against a live model and show the output they
+  produced.
+- **How-to guides** (`docs/howto/`): fail over between providers, debug a
+  failing call, add a custom model card, add a provider, refresh model cards,
+  keep the docs current.
+- **Reference generated from the code** (`docs/reference/`), by
+  `python -m tools.docgen`:
+  - `api.md`: every public `LLMCore` method grouped by task with its exact
+    signature, the `llm.media`, `llm.routing` and `llm.runtimes` objects, the
+    provider interface, data models, exceptions and all exported names.
+  - `providers.md`: every provider name with aliases, class, key variables,
+    extra, default model and media capabilities; search providers, embedding
+    models, storage backends.
+  - `cli.md`: every command, argument and option.
+  - `cheatsheet.md` (by hand): the most-used calls on one page.
+- **New guides**: `Hosted_engines_usage.md`, `Research_usage.md`,
+  `Local_servers_usage.md`. `Search_providers_usage.md` gains SearXNG.
+- **For AI agents**: `llms.txt` lists every page with a one-line description,
+  and `AGENTS.md` holds the layout, commands and rules for changing the
+  repository.
+- **`CONFIG_REFERENCE.md` and `tools/llmcore.confy-schema.json`** brought up to
+  the packaged configuration.
+- **Tests that keep it true** (`tests/docs/`, no network): generated pages
+  match a fresh build; every public `LLMCore` method, provider and command is
+  listed; links and anchors resolve; every page is indexed; every
+  `llm.<method>(...)` in an example exists and accepts the keywords shown;
+  every documented `LLMCORE_*` variable sets a real key; the README's provider,
+  alias, extra and media-capability counts match the code.
+
+### Fixed — environment variables the docs named but llmcore ignored (2026-12-08)
+
+`LLMCORE_<SECTION>__<KEY>` only reaches keys that have a value in the packaged
+defaults. The comments in `default_config.toml` and several guides named
+variables that were accepted and set nothing. 30 of the 108 variables named in
+`default_config.toml` were wrong. The documentation now gives the form that
+works:
+
+- Keys of the `[llmcore]` section repeat the section name:
+  `LLMCORE_LLMCORE__LOG_LEVEL`, `LLMCORE_LLMCORE__DEFAULT_PROVIDER`.
+  `LLMCORE_LOG_LEVEL` and `LLMCORE_DEFAULT_PROVIDER` set nothing.
+- Provider keys use the vendor's variable (`OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY`, ...). `LLMCORE_PROVIDERS__OPENAI__API_KEY` sets nothing.
+- Search provider keys use `SERPER_API_KEY`, `BRIGHTDATA_API_TOKEN`,
+  `SERPAPI_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`.
+- The user card directory is `LLMCORE_MODEL_CARDS__USER_CARDS_PATH`, not
+  `LLMCORE_MODEL_CARDS_USER_PATH`.
+
+Comments in `default_config.toml` that contradicted the code now say what the
+code does. No value changed.
+
+- The remote Docker daemon key is `agents.sandbox.docker.host`. The comment
+  showed `docker_host`, which nothing reads.
+- `runtimes.defaults.supervise_seconds = 0` and
+  `runtimes.colab.keepalive_seconds = 0` are read as the default, 60. Only a
+  negative value disables them.
+- `default_search_provider` ships as `"brightdata"`, and the Semantic Scholar
+  section ships enabled; the comments said unset and commented out.
+- `providers.openai.default_headers` reach both transports.
+- `[llmcore] provider_retry_*` covers the agent system's model calls. A direct
+  `llm.chat()` does not go through it.
+
+Behaviour that was undocumented and is now in the manual: a `.env` file in the
+current directory or a parent is loaded at `LLMCore.create()`; `xai`, `groq`,
+`together`, `gpuai` and `deepinfra` load with `OPENAI_API_KEY` when their own
+variable is unset; session token totals are exact only for usage the caller
+records.
+
+Also corrected: `llm.list_models()` and `llm.__version__` in examples (neither
+exists; use `get_provider_model_details()` and `llmcore.__version__`), the
+README's counts (25 providers, 2,786 cards, 37 extras, 8,140 tests, 72%
+coverage), and a retired model id in the agent guide.
+
 ### Changed — Command Code refreshed against the live gateway (2026-12-08)
 
 Audited against Command Code's current docs and the live API, with both

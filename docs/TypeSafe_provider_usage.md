@@ -27,7 +27,7 @@ export TYPESAFE_API_KEY="..."            # https://console.typesafe.ai/settings/
 
 ```toml
 [providers.typesafe]
-# api_key = "..."                 # prefer TYPESAFE_API_KEY / LLMCORE_PROVIDERS__TYPESAFE__API_KEY
+# api_key = "..."                 # prefer the TYPESAFE_API_KEY environment variable
 # api_key_env_var = "TYPESAFE_API_KEY"
 # base_url = "https://api.typesafe.ai"   # env TYPESAFE_BASE_URL honoured when unset
 default_model = "jev-latest"      # env TYPESAFE_DEFAULT_MODEL honoured when unset

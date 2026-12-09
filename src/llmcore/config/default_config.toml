@@ -6,7 +6,13 @@
 # Users can override these settings via:
 #   1. User config file: ~/.config/llmcore/config.toml
 #   2. Custom config file: Specified via LLMCore.create(config_file_path=...)
-#   3. Environment variables: Prefixed with LLMCORE_ (e.g., LLMCORE_DEFAULT_PROVIDER)
+#   3. Environment variables: LLMCORE_<SECTION>__<KEY>, with two underscores
+#      between levels (e.g., LLMCORE_LLMCORE__DEFAULT_PROVIDER for the
+#      default_provider key of the [llmcore] section, or
+#      LLMCORE_PROVIDERS__OPENAI__DEFAULT_MODEL). This form applies to keys
+#      that are set in this file. A key that is only shown commented out here
+#      (api_key, base_url, ...) is not picked up that way: put it in a config
+#      file, pass it in config_overrides, or use the variable named beside it.
 #   4. Direct overrides: Passed via LLMCore.create(config_overrides=...)
 
 # ==============================================================================
@@ -21,7 +27,7 @@
 # Possible Values: The name of any configured provider instance (e.g., "ollama",
 #                  "openai", "anthropic", "gemini", "openrouter").
 # Default Value: "ollama"
-# Environment Variable: LLMCORE_DEFAULT_PROVIDER
+# Environment Variable: LLMCORE_LLMCORE__DEFAULT_PROVIDER
 default_provider = "ollama"
 
 # --- Default Web/Data Search Provider ---
@@ -34,9 +40,10 @@ default_provider = "ollama"
 # Note: Search is OPTIONAL. If you do not configure any [search_providers.*]
 #       section, this is ignored and the search methods raise a clear error only
 #       if you actually call them. Existing setups are unaffected.
-# Default Value: "" (unset). If exactly one search provider is configured, it is
-#                adopted as the default automatically.
-# Environment Variable: LLMCORE_DEFAULT_SEARCH_PROVIDER
+# Default Value: "brightdata". Set it to "" to have no default; then, if exactly
+#                one search provider is configured, that one is adopted
+#                automatically.
+# Environment Variable: LLMCORE_LLMCORE__DEFAULT_SEARCH_PROVIDER
 default_search_provider = "brightdata"
 
 # --- Default Embedding Model ---
@@ -49,7 +56,7 @@ default_search_provider = "brightdata"
 #   - For service-based models: A string in the format "provider:model_name"
 #     (e.g., "openai:text-embedding-3-small", "google:gemini-embedding-001").
 # Default Value: "all-MiniLM-L6-v2"
-# Environment Variable: LLMCORE_DEFAULT_EMBEDDING_MODEL
+# Environment Variable: LLMCORE_LLMCORE__DEFAULT_EMBEDDING_MODEL
 default_embedding_model = "all-MiniLM-L6-v2"
 
 # --- Logging Verbosity ---
@@ -57,7 +64,7 @@ default_embedding_model = "all-MiniLM-L6-v2"
 # Purpose: Control the amount of diagnostic information emitted by the library.
 # Possible Options: "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"
 # Default Value: "INFO"
-# Environment Variable: LLMCORE_LOG_LEVEL
+# Environment Variable: LLMCORE_LLMCORE__LOG_LEVEL
 log_level = "INFO"
 
 # --- Raw Payload Logging (for Debugging) ---
@@ -69,7 +76,7 @@ log_level = "INFO"
 #          for diagnosing provider errors or understanding unexpected behavior.
 # Possible Options: true, false
 # Default Value: false
-# Environment Variable: LLMCORE_LOG_RAW_PAYLOADS
+# Environment Variable: LLMCORE_LLMCORE__LOG_RAW_PAYLOADS
 log_raw_payloads = false
 
 # --- Provider Warm-Up Lifecycle ---
@@ -79,7 +86,7 @@ log_raw_payloads = false
 #               or remote model services.
 # Possible Options: true, false
 # Default Value: false
-# Environment Variable: LLMCORE_PROVIDER_WARM_UP_ENABLED
+# Environment Variable: LLMCORE_LLMCORE__PROVIDER_WARM_UP_ENABLED
 provider_warm_up_enabled = false
 
 # What it does: If true, provider warm-up failures abort initialization. When
@@ -87,7 +94,7 @@ provider_warm_up_enabled = false
 #               is preserved.
 # Possible Options: true, false
 # Default Value: false
-# Environment Variable: LLMCORE_PROVIDER_WARM_UP_STRICT
+# Environment Variable: LLMCORE_LLMCORE__PROVIDER_WARM_UP_STRICT
 provider_warm_up_strict = false
 
 # --- Embedding Warm-Up Lifecycle ---
@@ -97,14 +104,14 @@ provider_warm_up_strict = false
 #               can be expensive.
 # Possible Options: true, false
 # Default Value: false
-# Environment Variable: LLMCORE_EMBEDDING_WARM_UP_ENABLED
+# Environment Variable: LLMCORE_LLMCORE__EMBEDDING_WARM_UP_ENABLED
 embedding_warm_up_enabled = false
 
 # What it does: Optional list of embedding identifiers to warm when embedding
 #               warm-up is enabled. When empty, the manager warms
 #               llmcore.default_embedding_model.
 # Example Values: ["openai:text-embedding-3-small", "ollama:mxbai-embed-large"]
-# Environment Variable: LLMCORE_EMBEDDING_WARM_UP_MODELS
+# Environment Variable: LLMCORE_LLMCORE__EMBEDDING_WARM_UP_MODELS
 embedding_warm_up_models = []
 
 # What it does: If true, embedding warm-up failures abort initialization. When
@@ -112,7 +119,7 @@ embedding_warm_up_models = []
 #               preserved.
 # Possible Options: true, false
 # Default Value: false
-# Environment Variable: LLMCORE_EMBEDDING_WARM_UP_STRICT
+# Environment Variable: LLMCORE_LLMCORE__EMBEDDING_WARM_UP_STRICT
 embedding_warm_up_strict = false
 
 # --- Provider Retry Policy ---
@@ -120,25 +127,28 @@ embedding_warm_up_strict = false
 #               completion failures surfaced as ProviderError.retryable. The
 #               default performs the initial request plus one retry for common
 #               429/5xx/timeout/connection failures.
+#               Scope: the model calls made by the agent system. A direct
+#               llm.chat() call does not go through this wrapper; what is
+#               retried there is the vendor SDK's own max_retries.
 # Possible Options: true, false
 # Default Value: true
-# Environment Variable: LLMCORE_PROVIDER_RETRY_ENABLED
+# Environment Variable: LLMCORE_LLMCORE__PROVIDER_RETRY_ENABLED
 provider_retry_enabled = true
 
 # Total attempts including the first request. Set to 1 to disable retries
 # without turning off the structured retry metadata path.
 # Default Value: 2
-# Environment Variable: LLMCORE_PROVIDER_RETRY_MAX_ATTEMPTS
+# Environment Variable: LLMCORE_LLMCORE__PROVIDER_RETRY_MAX_ATTEMPTS
 provider_retry_max_attempts = 2
 
 # Base exponential backoff delay in seconds when Retry-After is unavailable.
 # Default Value: 0.5
-# Environment Variable: LLMCORE_PROVIDER_RETRY_BASE_DELAY_SECONDS
+# Environment Variable: LLMCORE_LLMCORE__PROVIDER_RETRY_BASE_DELAY_SECONDS
 provider_retry_base_delay_seconds = 0.5
 
 # Upper bound for retry delays, including provider Retry-After values.
 # Default Value: 30.0
-# Environment Variable: LLMCORE_PROVIDER_RETRY_MAX_DELAY_SECONDS
+# Environment Variable: LLMCORE_LLMCORE__PROVIDER_RETRY_MAX_DELAY_SECONDS
 provider_retry_max_delay_seconds = 30.0
 
 # --- Administrative API Key ---
@@ -159,7 +169,7 @@ provider_retry_max_delay_seconds = 30.0
 # What DOES protect the bridge today is transport-level: mTLS
 # (--tls-client-ca) and --auth authflow. See llmcore-bridge serve --help.
 #
-# Environment Variable: LLMCORE_ADMIN_API_KEY
+# Environment Variable: LLMCORE_LLMCORE__ADMIN_API_KEY
 admin_api_key = ""
 
 # =============================================================================
@@ -349,12 +359,12 @@ max_retries = 2
   # provider class is the base for deepinfra/vllm/poe/openrouter.
   # transport = "sdk"
 
-  # Extra headers for the direct transport (the SDK client takes its own).
+  # Extra headers, sent by both transports.
   # [providers.openai.default_headers]
   # X-Example = "value"
 
   # API Key: It is STRONGLY recommended to set this via an environment variable.
-  # Environment Variable: LLMCORE_PROVIDERS__OPENAI__API_KEY or OPENAI_API_KEY
+  # Environment Variable: OPENAI_API_KEY
   # api_key = "sk-..."
 
   # Base URL: Override for proxies or compatible APIs.
@@ -394,7 +404,7 @@ max_retries = 2
   # For Claude models.
   [providers.anthropic]
   # API Key: Set via environment variable for security.
-  # Environment Variable: LLMCORE_PROVIDERS__ANTHROPIC__API_KEY or ANTHROPIC_API_KEY
+  # Environment Variable: ANTHROPIC_API_KEY
   # api_key = "sk-ant-..."
 
   # Default model for this provider instance (exact API ids, dash format).
@@ -788,8 +798,9 @@ max_retries = 2
   timeout = 300
 
   # Optional webhook. When set, submissions register this callback with fal.
-  # NOTE: llmcore has no webhook receiver yet (spec phase M9), so you must run
-  # and reconcile the endpoint yourself. Polling is the supported path.
+  # llmcore's webhook receiver (media.jobs.webhook_base_url) issues a per-job
+  # URL automatically, which is preferable to a static one. Polling always
+  # works without either.
   # webhook_url = "https://your-server.example.com/fal-webhook"
 
   # Queue root (normally no need to change).
@@ -976,7 +987,9 @@ max_retries = 2
   # For Gemini models via Google AI (Gemini API) or Vertex AI.
   [providers.gemini]
   # API Key: Set via environment variable for security.
-  # Environment Variable: LLMCORE_PROVIDERS__GEMINI__API_KEY or GOOGLE_API_KEY
+  # Environment Variable: GOOGLE_API_KEY. GEMINI_API_KEY is read only by a
+  # target="gemini:..." call when GOOGLE_API_KEY is not set; this section does
+  # not load from it.
   # api_key = "..."
 
   # Default model for this provider instance.
@@ -1158,7 +1171,7 @@ max_retries = 2
   #   - Accepts vLLM-specific params: structured_outputs, prompt_logprobs,
   #     min_p, top_k, repetition_penalty, kv_transfer_params, and more
   #     (guided_* are translated into structured_outputs).
-  #     See `docs/providers/vllm.md` for the full list.
+  #     See `docs/Local_servers_usage.md` for the full list.
   #   - Strips OpenAI-only params (service_tier, prompt_cache_key,
   #     web_search_options, verbosity) that vLLM ignores.
   #
@@ -1173,7 +1186,7 @@ max_retries = 2
   #
   # REQUIRED: base URL of your vLLM server, including the /v1 suffix.
   # There is no default because vLLM is self-hosted.
-  # Environment Variable: LLMCORE_PROVIDERS__VLLM__BASE_URL
+  # Environment Variable: LLMCORE_PROVIDERS_VLLM_BASE_URL (single underscores)
   # base_url = "http://localhost:8000/v1"
 
   # API key — only needed if vLLM was launched with --api-key <secret>.
@@ -1378,7 +1391,7 @@ max_retries = 2
   # a reference, not an invoice; check real numbers against your billing.
 
   # API Key — set via the environment rather than here.
-  # Environment Variable: LLMCORE_PROVIDERS__GPUAI__API_KEY or GPUAI_API_KEY
+  # Environment Variable: GPUAI_API_KEY
   # api_key = "..."
 
   # Base URL. /v1 is included: the catalogue, chat and embedding endpoints all
@@ -1552,7 +1565,7 @@ max_retries = 2
   # type = "deepgram"  # auto-detected from the section name
 
   # --- Authentication (choose ONE; environment variable strongly preferred) ---
-  # API key:   env LLMCORE_PROVIDERS__DEEPGRAM__API_KEY or DEEPGRAM_API_KEY (auto-detected)
+  # API key:   env DEEPGRAM_API_KEY (auto-detected)
   # api_key = "..."
   # api_key_env_var = "DEEPGRAM_API_KEY"
   # Bearer access token (takes precedence over api_key when set):
@@ -1716,7 +1729,7 @@ max_retries = 2
   # type = "typesafe"  # auto-detected from the section name (alias: jev)
 
   # --- Authentication (environment variable strongly preferred) ---
-  # API key: env LLMCORE_PROVIDERS__TYPESAFE__API_KEY or TYPESAFE_API_KEY (auto-detected)
+  # API key: env TYPESAFE_API_KEY (auto-detected)
   # api_key = "..."
   # api_key_env_var = "TYPESAFE_API_KEY"
 
@@ -1942,8 +1955,9 @@ state_dir = "~/.llmcore/runtimes"
   headroom_fraction = 0.15
 
   # How often the supervisor probes liveness and applies the deadlines above.
-  # 0 disables it -- which also disables the idle reaper, so the deadlines
-  # become documentation rather than limits. Leave it on.
+  # A negative value disables it -- which also disables the idle reaper, so
+  # the deadlines become documentation rather than limits. Leave it on.
+  # 0 is read as the default, 60.
   supervise_seconds = 60
 
   [runtimes.colab]
@@ -1969,7 +1983,8 @@ state_dir = "~/.llmcore/runtimes"
 
   # Holds the kernel active so Colab does not reclaim the VM. Runs in the
   # llmcore process rather than on the VM, deliberately: a keepalive that
-  # outlives its owner is a leaked VM with a heartbeat. 0 disables it.
+  # outlives its owner is a leaked VM with a heartbeat. A negative value
+  # disables it; 0 is read as the default, 60.
   keepalive_seconds = 60
 
   # Where the Hugging Face token is read from, for gated repos. The token is
@@ -2324,7 +2339,6 @@ affinity = "session"
   # API token (Bearer).  STRONGLY recommended to set via an environment variable.
   # A single token authenticates every Bright Data endpoint.
   # Environment Variable: BRIGHTDATA_API_TOKEN
-  #   (or LLMCORE_SEARCH_PROVIDERS__BRIGHTDATA__API_KEY)
   # api_key = "..."
   api_key_env_var = "BRIGHTDATA_API_TOKEN"
 
@@ -2373,7 +2387,6 @@ affinity = "session"
   # API key (sent as the X-API-KEY header, NOT a Bearer token).
   # STRONGLY recommended to set via an environment variable.
   # Environment Variable: SERPER_API_KEY
-  #   (or LLMCORE_SEARCH_PROVIDERS__SERPER__API_KEY)
   # api_key = "..."
   api_key_env_var = "SERPER_API_KEY"
 
@@ -2409,7 +2422,6 @@ affinity = "session"
   # API key (sent as the `api_key` query parameter).
   # STRONGLY recommended to set via an environment variable.
   # Environment Variable: SERPAPI_API_KEY  (SERPAPI_KEY is also honored)
-  #   (or LLMCORE_SEARCH_PROVIDERS__SERPAPI__API_KEY)
   # api_key = "..."
   api_key_env_var = "SERPAPI_API_KEY"
 
@@ -2471,9 +2483,8 @@ affinity = "session"
   # Docs: https://www.semanticscholar.org/product/api
   #
   # IMPORTANT: Semantic Scholar works WITHOUT an API key (shared, rate-limited
-  # public pool). This block is COMMENTED OUT so the search subsystem stays
-  # empty by default. To enable Semantic Scholar, uncomment the section header
-  # (and any settings you want to change) below. Optionally set
+  # public pool). The section header below is active, so this provider loads
+  # by default. Uncomment any setting you want to change. Optionally set
   # SEMANTIC_SCHOLAR_API_KEY for a dedicated, higher rate limit.
   #
   [search_providers.semanticscholar]
@@ -2481,7 +2492,7 @@ affinity = "session"
   #
   # # API key (sent as the `x-api-key` header). OPTIONAL — omit to use the
   # # public pool. Environment Variable: SEMANTIC_SCHOLAR_API_KEY (S2_API_KEY
-  # # is also honored), or LLMCORE_SEARCH_PROVIDERS__SEMANTICSCHOLAR__API_KEY.
+  # # is also honored).
   # # api_key = "..."
   api_key_env_var = "SEMANTIC_SCHOLAR_API_KEY"
   #
@@ -2744,14 +2755,14 @@ affinity = "session"
 
   [embedding.openai]
   # API Key for OpenAI embeddings.
-  # Environment Variable: LLMCORE_EMBEDDING__OPENAI__API_KEY
+  # Environment Variable: LLMCORE_EMBEDDING_OPENAI_API_KEY (single underscores)
   # api_key = ""
   default_model = "text-embedding-3-small"
   # base_url = "..." # Optional proxy URL
 
   [embedding.google]
   # API Key for Google AI (Gemini) embeddings.
-  # Environment Variable: LLMCORE_EMBEDDING__GOOGLE__API_KEY
+  # Environment Variable: LLMCORE_EMBEDDING_GOOGLE_API_KEY (single underscores)
   # api_key = ""
   #
   # Default embedding model. As of 2026:
@@ -3798,8 +3809,8 @@ affinity = "session"
 
         # Docker host URL (for remote Docker daemons).
         # Leave empty for local Docker socket.
-        # Environment Variable: LLMCORE_AGENTS__SANDBOX__DOCKER__HOST
-        # docker_host = "tcp://192.168.1.100:2375"
+        # Environment Variable: LLMCORE_AGENTS_SANDBOX_DOCKER_HOST (single underscores)
+        # host = "tcp://192.168.1.100:2375"
 
         # --- VM Sandbox Settings ---
         [agents.sandbox.vm]
@@ -3968,7 +3979,7 @@ affinity = "session"
         # Maximum number of similar failures to retrieve before planning
         # Higher values provide more context but increase prompt size.
         # Default Value: 5
-        # Environment Variable: LLMCORE_AGENTS__DARWIN__FAILURE_LEARNING__MAX_FAILURES
+        # Environment Variable: LLMCORE_AGENTS__DARWIN__FAILURE_LEARNING__MAX_FAILURES_TO_RETRIEVE
         max_failures_to_retrieve = 5
 
         # PostgreSQL connection pool settings (only used when backend = "postgres")
