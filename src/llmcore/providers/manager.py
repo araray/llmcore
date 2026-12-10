@@ -169,6 +169,32 @@ _OPENAI_COMPATIBLE_DEFAULTS: dict[str, dict[str, str]] = {
 }
 
 
+def _configured_provider_settings(instance: str, provider_type: str, settings: dict[str, Any]) -> dict[str, Any]:
+    """Resolve typed compatible endpoints before selecting a credential."""
+    config = dict(settings)
+    compatible_type = instance if provider_type == "openai" and instance in _OPENAI_COMPATIBLE_DEFAULTS else provider_type
+    compatible = _OPENAI_COMPATIBLE_DEFAULTS.get(compatible_type)
+    if compatible:
+        config.setdefault("base_url", compatible["base_url"])
+    if provider_type == "openai" or compatible:
+        config["_provider_type"] = compatible_type
+    if config.get("api_key") or config.get("api_key_env_var"):
+        return config
+
+    candidates = []
+    # A reserved vendor name must not supply another vendor's credential.
+    if (instance != provider_type or compatible) and (instance not in PROVIDER_MAP or instance == compatible_type):
+        candidates.append(f"{instance.upper()}_API_KEY")
+    if compatible:
+        candidates.append(compatible["env_var"])
+    for variable in dict.fromkeys(candidates):
+        if key := os.environ.get(variable):
+            config["api_key"] = key
+            logger.debug("Loaded API key for '%s' from environment variable '%s'.", instance, variable)
+            break
+    return config
+
+
 class ProviderManager:
     """
     Manages the initialization and access to LLM providers.
@@ -702,14 +728,12 @@ class ProviderManager:
             )
             return False
 
-        provider_specific_config = dict(provider_specific_config)
+        provider_specific_config = _configured_provider_settings(
+            current_section_name_lower, provider_type_key, provider_specific_config,
+        )
 
         # Handle flexible API key loading
-        if (
-            "api_key" not in provider_specific_config
-            and "api_key_env_var" in provider_specific_config
-        ):
-            env_var_name = provider_specific_config["api_key_env_var"]
+        if not provider_specific_config.get("api_key") and (env_var_name := provider_specific_config.get("api_key_env_var")):
             api_key = os.environ.get(env_var_name)
             if api_key:
                 provider_specific_config["api_key"] = api_key
@@ -720,46 +744,6 @@ class ProviderManager:
                 logger.warning(
                     f"Environment variable '{env_var_name}' specified for provider '{current_section_name_lower}' but it is not set."
                 )
-
-        # Auto-detect API key from conventional env var.
-        #
-        # Original condition only triggered when section name !=
-        # provider type key, but for providers like ``[providers.deepseek]``
-        # with no explicit ``type``, both equal "deepseek" - so the
-        # check was skipped and OpenAIProvider fell back to
-        # OPENAI_API_KEY which doesn't exist.
-        #
-        # Now also triggers for any section listed in
-        # ``_OPENAI_COMPATIBLE_DEFAULTS`` so that DeepSeek, Mistral,
-        # xAI, etc. correctly resolve their own env vars.
-        compat_defaults = _OPENAI_COMPATIBLE_DEFAULTS.get(current_section_name_lower)
-        if (
-            "api_key" not in provider_specific_config
-            and "api_key_env_var" not in provider_specific_config
-            and (current_section_name_lower != provider_type_key or compat_defaults is not None)
-        ):
-            # Prefer the well-known env var for compatible providers,
-            # fall back to the generic {SECTION}_API_KEY convention.
-            if compat_defaults:
-                conventional_env = compat_defaults["env_var"]
-            else:
-                conventional_env = f"{current_section_name_lower.upper()}_API_KEY"
-            api_key = os.environ.get(conventional_env)
-            if api_key:
-                provider_specific_config["api_key"] = api_key
-                logger.debug(
-                    f"Loaded API key for '{current_section_name_lower}' from conventional env var '{conventional_env}'."
-                )
-
-        # Auto-inject base_url for known OpenAI-compatible providers
-        # when not explicitly configured.  Without this, OpenAIProvider
-        # would send requests to the default OpenAI endpoint.
-        if compat_defaults and "base_url" not in provider_specific_config:
-            provider_specific_config["base_url"] = compat_defaults["base_url"]
-            logger.debug(
-                f"Injected default base_url for '{current_section_name_lower}': "
-                f"{compat_defaults['base_url']}"
-            )
 
         private_key = None
         if api_key_resolver is not None and not provider_specific_config.get("api_key"):
@@ -774,8 +758,10 @@ class ProviderManager:
             if private_key:
                 provider_specific_config["api_key"] = private_key
 
-        if provider_type_key in _OPENAI_COMPATIBLE_DEFAULTS and not provider_specific_config.get("api_key"):
-            logger.warning("No API key for compatible provider '%s'.", current_section_name_lower)
+        compatible = _OPENAI_COMPATIBLE_DEFAULTS.get(provider_specific_config.get("_provider_type"))
+        if compatible and not provider_specific_config.get("api_key"):
+            variable = provider_specific_config.get("api_key_env_var") or compatible["env_var"]
+            logger.warning("No API key for compatible provider '%s'. Set %s.", current_section_name_lower, variable)
             return False
 
         try:
@@ -858,7 +844,13 @@ class ProviderManager:
                 f"Provider instance '{key}' already exists. Pass replace=True to swap it."
             )
 
-        instance_config = dict(config)
+        normalized_type = provider_type.lower()
+        if normalized_type in _OPENAI_COMPATIBLE_DEFAULTS or (
+            normalized_type == "openai" and key in _OPENAI_COMPATIBLE_DEFAULTS
+        ):
+            instance_config = _configured_provider_settings(key, normalized_type, config)
+        else:
+            instance_config = dict(config)
         instance_config["_instance_name"] = key
         log_raw = (
             self._log_raw_payloads_override

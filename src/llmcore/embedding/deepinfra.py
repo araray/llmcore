@@ -46,6 +46,9 @@ class DeepInfraEmbedding(OpenAIEmbedding):
     defaults differ.
     """
 
+    _allows_openai_key = False
+    _credential_hint = "Set DEEPINFRA_TOKEN or DEEPINFRA_API_KEY, or configure api_key or api_key_env_var."
+
     def __init__(self, config: dict[str, Any]):
         """Initialise the DeepInfra embedding backend.
 

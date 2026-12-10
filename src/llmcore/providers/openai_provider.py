@@ -104,7 +104,7 @@ from ..tokens import cached_model_encoding
 from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
-from .base import BaseProvider, ContextPayload, carry_replay_to_tail
+from .base import BaseProvider, ContextPayload, carry_replay_to_tail, is_openai_api_endpoint
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import AsyncIterator
@@ -597,17 +597,30 @@ class OpenAIProvider(BaseProvider):
         api_key = config.get("api_key")
         if not api_key and self._api_key_env_var:
             api_key = os.environ.get(self._api_key_env_var)
-        if not api_key:
+        self.base_url = config.get("base_url")
+        openai_key_applies = (
+            type(self) is OpenAIProvider and config.get("_provider_type", "openai") == "openai"
+            and (self._provider_instance_name == "openai" or is_openai_api_endpoint(self.base_url))
+        )
+        if not api_key and openai_key_applies:
             api_key = os.environ.get("OPENAI_API_KEY")
 
         self.api_key = api_key
-        self.base_url = config.get("base_url")
         self.default_model = config.get("default_model", DEFAULT_MODEL)
         self.timeout = float(config.get("timeout", 60.0))
         self.max_retries = int(config.get("max_retries", 2))
 
         if not self.api_key:
-            raise ConfigError("OpenAI API key not found. Set OPENAI_API_KEY or configure api_key.")
+            if openai_key_applies and not self._api_key_env_var:
+                raise ConfigError("OpenAI API key not found. Set OPENAI_API_KEY or configure api_key.")
+            name = self.get_name()
+            variable = self._api_key_env_var
+            if not variable and (openai_key_applies or name != "openai"):
+                variable = f"{name.upper()}_API_KEY"
+            alternative = f"Set {variable} or configure api_key or api_key_env_var." if variable else (
+                "Configure api_key or api_key_env_var for this endpoint."
+            )
+            raise ConfigError(f"No API key for provider '{name}'. {alternative}")
 
         try:
             client_kwargs: dict[str, Any] = {
@@ -683,7 +696,7 @@ class OpenAIProvider(BaseProvider):
         # /responses and word their errors differently, so for them both stay
         # off unless configured.
         base = str(self.base_url or "")
-        self._native_openai = not base or "api.openai.com" in base
+        self._native_openai = is_openai_api_endpoint(base)
         self._vendor = None if self._native_openai else _vendor_profile(
             self._VENDOR_PROFILE_NAME or self.get_name(), base,
         )

@@ -11,6 +11,7 @@ Tested against openai Python SDK v2.31.0.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 try:
@@ -43,6 +44,7 @@ except ImportError:
     OpenAIAPITimeoutError = Exception  # type: ignore
 
 from ..exceptions import ConfigError, EmbeddingError
+from ..providers.base import is_openai_api_endpoint
 from .base import BaseEmbeddingModel
 
 logger = logging.getLogger(__name__)
@@ -62,14 +64,15 @@ class OpenAIEmbedding(BaseEmbeddingModel):
     _timeout: float = 60.0
     _dimensions: int | None = None
     _encoding_format: str | None = None
+    _allows_openai_key = True
+    _credential_hint = "Configure api_key or api_key_env_var for this endpoint."
 
     def __init__(self, config: dict[str, Any]):
         if not openai_available:
             raise ImportError("OpenAI library not found.")
 
-        self._api_key = config.get("api_key")
-        if not self._api_key:
-            logger.debug("API key not in embedding config, using env var.")
+        variable = config.get("api_key_env_var")
+        self._api_key = config.get("api_key") or (os.getenv(variable) if variable else None)
 
         self._model_name = config.get("default_model", DEFAULT_OPENAI_EMBEDDING_MODEL)
         self._base_url = config.get("base_url")
@@ -86,6 +89,11 @@ class OpenAIEmbedding(BaseEmbeddingModel):
     async def initialize(self) -> None:
         if self._client:
             return
+        if not self._api_key and not (
+            self._allows_openai_key and is_openai_api_endpoint(self._base_url)
+        ):
+            # A missing key would let the SDK read OPENAI_API_KEY itself.
+            raise ConfigError(f"No API key for the embedding endpoint. {self._credential_hint}")
         try:
             self._client = AsyncOpenAI(
                 api_key=self._api_key,

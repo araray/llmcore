@@ -15,6 +15,7 @@ import abc
 import time
 from collections.abc import AsyncGenerator, Callable
 from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import urlsplit
 
 # Import models for type hinting
 from ..models import Message, ModelDetails, Role, Tool
@@ -26,6 +27,17 @@ ModelCardLookup = Callable[[str, str], "ModelCard | None"]
 
 # Define a type alias for the context payload that can be passed to providers.
 ContextPayload = list[Message]
+
+
+def is_openai_api_endpoint(url: str | None) -> bool:
+    """Recognize the default OpenAI endpoint and its explicit HTTPS origin."""
+    if not url:
+        return True
+    try:
+        endpoint = urlsplit(url)
+        return endpoint.scheme == "https" and endpoint.hostname == "api.openai.com"
+    except (ValueError, TypeError):
+        return False
 
 
 def flatten_tool_messages_for_text_protocol(messages: list[Message]) -> list[Message]:
