@@ -19,7 +19,7 @@ parallel — batching many questions into one call is the intended (and cheapest
 ## 1. Install & configure
 
 ```bash
-pip install "llmcore[typesafe]"          # httpx (default transport) + typesafe-sdk>=0.7.5 (backend = "sdk")
+pip install "llmcore[typesafe]"          # httpx (default transport) + typesafe-sdk>=0.7.6 (backend = "sdk")
 export TYPESAFE_API_KEY="..."            # https://console.typesafe.ai/settings/keys
 ```
 

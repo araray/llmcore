@@ -30,7 +30,7 @@ Audited against the live router and huggingface_hub 2.4 on 2026-11-16:
 - ``effort`` / ``reasoning_effort``, ``top_k`` and other non-SDK fields travel
   in ``extra_body``; streams request usage.
 
-Requires: ``pip install huggingface_hub>=2.4``
+Requires: ``pip install "llmcore[huggingface]"`` (huggingface_hub 2.6 or later)
 """
 
 from __future__ import annotations
@@ -206,7 +206,7 @@ class HuggingFaceProvider(BaseProvider):
         if not huggingface_hub_available:
             raise ConfigError(
                 "HuggingFace provider requires the 'huggingface_hub' package. "
-                "Install with: pip install huggingface_hub>=0.28"
+                'Install with: pip install "llmcore[huggingface]"'
             )
 
         # Resolve API key
