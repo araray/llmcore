@@ -964,7 +964,7 @@ class CognitiveCycle:
         circuit_breaker: AgentCircuitBreaker | None = None
         if cb_config.enabled:
             circuit_breaker = AgentCircuitBreaker(
-                max_iterations=min(max_iterations, cb_config.max_iterations),
+                max_iterations=cb_config.max_iterations,
                 max_same_errors=cb_config.max_same_errors,
                 max_execution_time_seconds=cb_config.max_execution_time_seconds,
                 max_total_cost=cb_config.max_total_cost,
@@ -1155,9 +1155,8 @@ class CognitiveCycle:
                             f"Iterations completed: {actual_iterations}"
                         )
 
-                # If circuit breaker hasn't tripped, the error is fatal
-                # (unlike the old behavior which silently returned)
-                if circuit_breaker is None:
+                # Only continue after an error when another work iteration remains.
+                if circuit_breaker is None or remaining_iterations == 1:
                     agent_state.termination_reason = TerminationReason.ERROR.value
                     return f"Task failed: {e!s}"
 
@@ -1267,7 +1266,7 @@ class CognitiveCycle:
         circuit_breaker: AgentCircuitBreaker | None = None
         if cb_config.enabled:
             circuit_breaker = AgentCircuitBreaker(
-                max_iterations=min(max_iterations, cb_config.max_iterations),
+                max_iterations=cb_config.max_iterations,
                 max_same_errors=cb_config.max_same_errors,
                 max_execution_time_seconds=cb_config.max_execution_time_seconds,
                 max_total_cost=cb_config.max_total_cost,
@@ -1407,29 +1406,25 @@ class CognitiveCycle:
                         )
                         return
 
-                # Yield error update
-                if circuit_breaker is None:
+                fatal_error = circuit_breaker is None or remaining_iterations == 1
+                if fatal_error:
                     agent_state.termination_reason = TerminationReason.ERROR.value
                 yield StreamingIterationResult(
                     iteration=iteration_num + 1,
                     max_iterations=max_iterations,
                     progress=getattr(agent_state, "progress_estimate", 0.0),
                     is_complete=False,
-                    is_final=circuit_breaker is None,  # Fatal if no circuit breaker
+                    is_final=fatal_error,
                     status="error",
                     current_phase="error",
                     message=f"Iteration failed: {error_msg[:100]}",
                     error=error_msg,
-                    stop_reason=agent_state.termination_reason
-                    if circuit_breaker is None
-                    else None,
-                    termination_reason=agent_state.termination_reason
-                    if circuit_breaker is None
-                    else None,
+                    stop_reason=agent_state.termination_reason if fatal_error else None,
+                    termination_reason=agent_state.termination_reason if fatal_error else None,
                 )
 
-                if circuit_breaker is None:
-                    return  # Fatal error without circuit breaker
+                if fatal_error:
+                    return
                 continue  # Continue to next iteration with circuit breaker
 
             # Extract information from successful iteration

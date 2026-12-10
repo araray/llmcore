@@ -116,6 +116,50 @@ def _patch_never_finishing(cycle: CognitiveCycle) -> Mock:
     return mock
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(("breaker_limit", "last_iteration_fails"), [(3, False), (10, False), (10, True)])
+async def test_loop_exhaustion_preserves_the_configured_breaker_limit(
+    bundled_prompt_registry, streaming, breaker_limit, last_iteration_fails
+):
+    config = AgentsConfig()
+    config.convergence.finalize_when_remaining = 0
+    config.circuit_breaker.enabled = True
+    config.circuit_breaker.max_iterations = breaker_limit
+    provider = _mock_provider(_finalize_native_response("Used the full work budget."))
+    cycle = _make_cycle(provider, bundled_prompt_registry)
+    run_iteration = _patch_never_finishing(cycle)
+    if last_iteration_fails:
+        successful_iteration = run_iteration.side_effect
+
+        async def fail_last_iteration(**kwargs):
+            if run_iteration.call_count == 3:
+                raise RuntimeError("Final work attempt failed")
+            return await successful_iteration(**kwargs)
+
+        run_iteration.side_effect = fail_last_iteration
+    state = EnhancedAgentState(goal="G", session_id="s")
+    options = {"agent_state": state, "session_id": "s", "max_iterations": 3, "agents_config": config}
+
+    if streaming:
+        updates = [update async for update in cycle.run_streaming(**options)]
+        assert updates[-1].is_final
+    else:
+        await cycle.run_until_complete(**options)
+
+    assert run_iteration.call_count == 3
+    if breaker_limit == 3:
+        assert state.termination_reason == TerminationReason.CIRCUIT_BREAKER.value
+        provider.chat_completion.assert_not_awaited()
+    elif last_iteration_fails:
+        assert state.termination_reason == TerminationReason.ERROR.value
+        provider.chat_completion.assert_not_awaited()
+    else:
+        assert state.termination_reason == TerminationReason.SYNTHESIS_FALLBACK.value
+        assert state.final_answer == "Used the full work budget."
+        provider.chat_completion.assert_awaited_once()
+
+
 # =============================================================================
 # run_until_complete
 # =============================================================================
