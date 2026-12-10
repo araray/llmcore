@@ -15,7 +15,7 @@ from collections.abc import Callable
 from itertools import groupby
 from typing import Any
 
-from ..context.budgeting import build_context_budget
+from ..context.budgeting import ContextBudget, build_context_budget
 from ..context.guidance import prepend_request_guidance
 from ..context.history_handoff import ResolvedHistoryHandoff
 from ..context.messages import (
@@ -40,6 +40,77 @@ from ..models import Role as LLMCoreRole
 from ..tokens import MessageTokenCounter
 
 logger = logging.getLogger(__name__)
+
+_HistoryInterval = tuple[PreparationAction, PreparationSource, ResolvedHistoryHandoff]
+
+
+class _PreparationObservations:
+    """Attribute projection and repair to the input objects used on this attempt."""
+
+    def __init__(
+        self, note_sources: dict[int, PreparationSource], *, enabled: bool, rendered_retrieval: bool,
+    ) -> None:
+        self.enabled = enabled
+        self.rendered_retrieval = rendered_retrieval
+        self.note_sources = note_sources
+        self.history_sources: dict[int, PreparationSource] = {}
+        self.retrieval_items: set[int] = set()
+        self.changes: Counter[tuple[PreparationAction, PreparationSource]] = Counter()
+        self.repairs: Counter[ToolPairRepair] = Counter()
+
+    def source(self, category: str, message: Message) -> PreparationSource:
+        if category == "system_history":
+            return "system"
+        if category == "history_chat":
+            if label := self.note_sources.get(id(message)) or self.history_sources.get(id(message)):
+                return label
+            return "tool_exchange" if is_native_tool_message(message) else "history"
+        if category == "final_user_query":
+            return "retrieval_query" if self.rendered_retrieval else "query"
+        if id(message) in self.retrieval_items:
+            return "retrieval"
+        return "staged" if category == "explicitly_staged" else "active_item"
+
+    def observe_item(self, category: str, item: ContextItem, message: Message, *, included: bool) -> None:
+        if item.type in (ContextItemType.RAG_SNIPPET, ContextItemType.PRESET_RAG_CONTENT):
+            self.retrieval_items.add(id(message))
+        if item.is_truncated and included:
+            self.changes["item_clipped", self.source(category, message)] += 1
+
+    def repair(
+        self, messages: list[Message], labels: list[PreparationSource],
+    ) -> tuple[list[Message], list[PreparationSource]]:
+        removed: set[int] = set()
+
+        def record(index: int, action: ToolPairRepair) -> None:
+            self.repairs[action] += 1
+            if action == "orphan_result":
+                removed.add(index)
+            if self.enabled:
+                self.changes[action, labels[index]] += 1
+
+        repaired = sanitize_tool_message_pairs(messages, on_repair=record)
+        return repaired, [label for index, label in enumerate(labels) if index not in removed]
+
+    def build_evidence(
+        self,
+        prepared: list[Message],
+        sources: list[PreparationSource],
+        original: list[Message],
+        intervals: tuple[_HistoryInterval, ...],
+    ) -> ContextPreparationEvidence | None:
+        if not self.enabled:
+            return None
+        evidence = ContextPreparationEvidence(
+            sources=tuple(sources),
+            changes=tuple((action, label, count) for (action, label), count in sorted(self.changes.items())),
+        )
+        evidence._message_objects = tuple(prepared)
+        evidence._handoffs = {
+            action: (handoff.start, handoff.end, handoff.message, tuple(original[handoff.start:handoff.end]))
+            for action, _, handoff in intervals
+        }
+        return evidence
 
 
 async def build_context_payload(
@@ -145,28 +216,9 @@ async def build_context_payload(
                 or any(message.role != LLMCoreRole.SYSTEM for message in history[:-1])
                 or final_user_query_content != history[-1].content):
             raise ContextError("Measured context requires an unmodified standalone text request")
-        query = history[-1].model_copy(update={"id": f"final_query_{history[-1].id}"})
-        text_components = {"system_history": history[:-1], "final_user_query": [query]}
-        messages = [message for category in inclusion_priority for message in text_components.get(category, ())]
-        count = measured_input_count(messages)
-        if budget.reserve_overflows_context or count > available_tokens_for_prompt:
-            raise RequiredContextOverflow(
-                target_model, max_model_tokens, count, available_tokens_for_prompt,
-                budget.reserved_non_prompt_tokens, source="chat_request",
-            )
-        evidence = None
-        if observe_preparation:
-            evidence = ContextPreparationEvidence(
-                sources=tuple("system" if message.role == LLMCoreRole.SYSTEM else "query" for message in messages),
-                changes=(),
-            )
-            evidence._message_objects = tuple(messages)
-        return ContextPreparationDetails(
-            prepared_messages=messages, final_token_count=count, max_tokens_for_model=max_model_tokens,
-            reserved_response_tokens=budget.reserved_output_tokens, tool_schema_tokens=budget.tool_schema_tokens,
-            safety_margin_tokens=budget.safety_margin_tokens, available_context_tokens=available_tokens_for_prompt,
-            truncation_actions_taken={**truncation_actions, "input_token_basis": "provider_tokenizer"},
-            context_truncation_applied=False, preparation_evidence=evidence,
+        return _prepare_measured_payload(
+            history, inclusion_priority, measured_input_count, budget, target_model, max_model_tokens,
+            truncation_actions, observe_preparation=observe_preparation,
         )
     if budget.reserve_overflows_context:
         truncation_actions["details"].append(
@@ -177,45 +229,9 @@ async def build_context_payload(
     all_categories = set(inclusion_priority) | set(truncation_priority)
     components: dict[str, list[Message]] = {cat: [] for cat in all_categories}
     component_tokens: dict[str, int] = dict.fromkeys(all_categories, 0)
-    retrieval_items: set[int] = set()
-    changes: Counter[tuple[PreparationAction, PreparationSource]] = Counter()
-    repairs: Counter[ToolPairRepair] = Counter()
-    history_sources: dict[int, PreparationSource] = {}
-
-    def source(category: str, message: Message) -> PreparationSource:
-        if category == "system_history":
-            return "system"
-        if category == "history_chat":
-            if label := note_sources.get(id(message)):
-                return label
-            if label := history_sources.get(id(message)):
-                return label
-            return "tool_exchange" if is_native_tool_message(message) else "history"
-        if category == "final_user_query":
-            return "retrieval_query" if rendered_retrieval else "query"
-        if id(message) in retrieval_items:
-            return "retrieval"
-        return "staged" if category == "explicitly_staged" else "active_item"
-
-    def observe_item(category: str, item: ContextItem, message: Message) -> None:
-        if item.type in (ContextItemType.RAG_SNIPPET, ContextItemType.PRESET_RAG_CONTENT):
-            retrieval_items.add(id(message))
-        if item.is_truncated and category in inclusion_priority:
-            changes["item_clipped", source(category, message)] += 1
-
-    def repair(messages: list[Message], labels: list[PreparationSource]):
-        removed: set[int] = set()
-
-        def record(index: int, action: ToolPairRepair) -> None:
-            repairs[action] += 1
-            if action == "orphan_result":
-                removed.add(index)
-            if observe_preparation:
-                changes[action, labels[index]] += 1
-
-        return sanitize_tool_message_pairs(messages, on_repair=record), [
-            label for index, label in enumerate(labels) if index not in removed
-        ]
+    observations = _PreparationObservations(
+        note_sources, enabled=observe_preparation, rendered_retrieval=rendered_retrieval,
+    )
 
     # 1. Gather and Prepare All Potential Components
     for action, _, handoff in intervals:
@@ -223,7 +239,7 @@ async def build_context_payload(
         name = "History handoff" if action == "history_handoff" else "Active history handoff"
         truncation_actions["details"].append(f"{name} replaced {len(covered)} message(s).")
         if observe_preparation:
-            changes.update((action, source("history_chat", message)) for message in covered)
+            observations.changes.update((action, observations.source("history_chat", message)) for message in covered)
     # System messages from session history
     for msg in history:
         if msg.role == LLMCoreRole.SYSTEM:
@@ -243,7 +259,9 @@ async def build_context_payload(
             if "explicitly_staged" in inclusion_priority and isinstance(item, ContextItem):
                 truncation_applied |= item.is_truncated
             if observe_preparation and isinstance(item, ContextItem):
-                observe_item("explicitly_staged", item, formatted_msg)
+                observations.observe_item(
+                    "explicitly_staged", item, formatted_msg, included="explicitly_staged" in inclusion_priority,
+                )
 
     # Active user items from session pool
     if active_context_item_ids and session.context_items:
@@ -258,7 +276,9 @@ async def build_context_payload(
                 if "user_items_active" in inclusion_priority:
                     truncation_applied |= item.is_truncated
                 if observe_preparation:
-                    observe_item("user_items_active", item, formatted_msg)
+                    observations.observe_item(
+                        "user_items_active", item, formatted_msg, included="user_items_active" in inclusion_priority,
+                    )
 
     # Final User Query
     last_user_message_obj = next(
@@ -304,35 +324,10 @@ async def build_context_payload(
         for message in required_history:
             message.tokens = await provider.count_message_tokens([message], target_model)
 
-    # 2. Initial Assembly & Budget for History
-    def belongs_to_history(message: Message) -> bool:
-        return (
-            message.role != LLMCoreRole.SYSTEM
-            and (last_user_message_obj is None or message.id != last_user_message_obj.id)
-        )
-
-    history_messages = []
-    if "history_chat" in inclusion_priority:
-        # Validate stored request/reply boundaries before excluding or joining ranges.
-        # Otherwise a removed separator could attach an orphan to a reused wire ID.
-        for included, original in groupby(history, key=belongs_to_history):
-            if included:
-                run = list(original)
-                labels = [source("history_chat", message) for message in run] if observe_preparation else []
-                repaired, labels = repair(run, labels)
-                history_messages.extend(repaired)
-                if observe_preparation:
-                    history_sources.update(zip(map(id, repaired), labels, strict=True))
-    if message_inclusion_map:
-        included_history = []
-        for start, end in tool_exchange_spans(history_messages):
-            unit = history_messages[start:end]
-            if all(message_inclusion_map.get(message.id, True) for message in unit):
-                included_history.extend(unit)
-            elif observe_preparation and "history_chat" in inclusion_priority:
-                changes.update(("history_policy", source("history_chat", message)) for message in unit)
-        history_messages = included_history
-
+    history_messages = _select_context_history(
+        history, last_user_message_obj, message_inclusion_map, observations,
+        include_history="history_chat" in inclusion_priority,
+    )
     tokens_for_non_history = sum(
         component_tokens.get(cat, 0) for cat in inclusion_priority if cat != "history_chat"
     )
@@ -364,51 +359,25 @@ async def build_context_payload(
                 if retained[identifier]:
                     retained[identifier] -= 1
                 else:
-                    changes["history_budget", source("history_chat", message)] += 1
+                    observations.changes["history_budget", observations.source("history_chat", message)] += 1
 
-    current_tokens = sum(component_tokens[category] for category in inclusion_priority)
-    if current_tokens > available_tokens_for_prompt:
-        logger.info(
-            "Context over budget (%s/%s). Applying truncation.",
-            current_tokens,
-            available_tokens_for_prompt,
-        )
-        for category_to_truncate in truncation_priority:
-            if current_tokens <= available_tokens_for_prompt:
-                break
-            occurrences = inclusion_priority.count(category_to_truncate)
-            if not occurrences:
-                continue
-            tokens_to_free = current_tokens - available_tokens_for_prompt
-            original = components[category_to_truncate]
-            truncated_list, removed, freed_tokens = _truncate_message_list_from_start(
-                original, (tokens_to_free + occurrences - 1) // occurrences, protected=protected,
-            )
-
-            if freed_tokens > 0:
-                removed_count = len(removed)
-                truncation_actions["details"].append(
-                    f"Truncated '{category_to_truncate}': removed "
-                    f"{removed_count} item(s), freed {freed_tokens} tokens."
-                )
-                components[category_to_truncate] = truncated_list
-                current_tokens -= freed_tokens * occurrences
-                truncation_applied = True
-                if observe_preparation:
-                    for message in removed:
-                        changes["late_budget", source(category_to_truncate, message)] += occurrences
+    truncation_applied |= _trim_context_components(
+        components, component_tokens, inclusion_priority, truncation_priority,
+        available_tokens_for_prompt, protected, truncation_actions["details"], observations,
+    )
 
     assembled = [message for category in inclusion_priority for message in components[category]]
     sources = [
-        source(category, message) for category in inclusion_priority for message in components[category]
+        observations.source(category, message)
+        for category in inclusion_priority for message in components[category]
     ] if observe_preparation else []
-    final_payload_messages, sources = repair(assembled, sources)
-    if repairs["orphan_result"]:
+    final_payload_messages, sources = observations.repair(assembled, sources)
+    if observations.repairs["orphan_result"]:
         truncation_actions["details"].append(
             "Removed orphan tool result message(s) during context preparation."
         )
         truncation_applied = True
-    if repairs["request_repaired"]:
+    if observations.repairs["request_repaired"]:
         truncation_actions["details"].append("Repaired dangling tool declarations during context preparation.")
         truncation_applied = True
     current_tokens = sum(msg.tokens or 0 for msg in final_payload_messages)
@@ -426,37 +395,14 @@ async def build_context_payload(
 
     final_token_count = await provider.count_message_tokens(final_payload_messages, target_model)
     if preserve_query:
-        mandatory = set(map(id, essential))
-        if not mandatory.issubset(map(id, final_payload_messages)):
-            raise ContextError("Prepared context lost mandatory messages")
-        if final_token_count > available_tokens_for_prompt:
-            # Aggregate tokenization can differ from the sum of isolated counts.
-            # Use the measured mandatory input when optional content cannot fit.
-            if observe_preparation:
-                changes.update(
-                    ("late_budget", label)
-                    for message, label in zip(final_payload_messages, sources, strict=True)
-                    if id(message) not in mandatory
-                )
-                sources = [
-                    label for message, label in zip(final_payload_messages, sources, strict=True)
-                    if id(message) in mandatory
-                ]
-            final_payload_messages = essential
+        final_payload_messages, sources, fell_back = _retain_mandatory_payload(
+            final_payload_messages, sources, essential, final_token_count, available_tokens_for_prompt, observations,
+        )
+        if fell_back:
             final_token_count = essential_count
             truncation_actions["details"].append("Kept mandatory input after counting the complete context.")
             truncation_applied = True
-    evidence = None
-    if observe_preparation:
-        evidence = ContextPreparationEvidence(
-            sources=tuple(sources),
-            changes=tuple((action, label, count) for (action, label), count in sorted(changes.items())),
-        )
-        evidence._message_objects = tuple(final_payload_messages)
-        evidence._handoffs = {
-            action: (handoff.start, handoff.end, handoff.message, tuple(session.messages[handoff.start:handoff.end]))
-            for action, _, handoff in intervals
-        }
+    evidence = observations.build_evidence(final_payload_messages, sources, session.messages, intervals)
 
     return ContextPreparationDetails(
         prepared_messages=final_payload_messages,
@@ -472,10 +418,153 @@ async def build_context_payload(
     )
 
 
+def _prepare_measured_payload(
+    history: list[Message],
+    inclusion_priority: list[str],
+    measured_input_count: Callable[[list[Message]], int],
+    budget: ContextBudget,
+    target_model: str,
+    max_model_tokens: int,
+    truncation_actions: dict[str, Any],
+    *,
+    observe_preparation: bool,
+) -> ContextPreparationDetails:
+    """Use a provider tokenizer measurement for the exact standalone input."""
+    query = history[-1].model_copy(update={"id": f"final_query_{history[-1].id}"})
+    text_components = {"system_history": history[:-1], "final_user_query": [query]}
+    messages = [message for category in inclusion_priority for message in text_components.get(category, ())]
+    count = measured_input_count(messages)
+    available = budget.prompt_tokens_available
+    if budget.reserve_overflows_context or count > available:
+        raise RequiredContextOverflow(
+            target_model, max_model_tokens, count, available, budget.reserved_non_prompt_tokens, source="chat_request",
+        )
+    evidence = None
+    if observe_preparation:
+        evidence = ContextPreparationEvidence(
+            sources=tuple("system" if message.role == LLMCoreRole.SYSTEM else "query" for message in messages),
+            changes=(),
+        )
+        evidence._message_objects = tuple(messages)
+    return ContextPreparationDetails(
+        prepared_messages=messages, final_token_count=count, max_tokens_for_model=max_model_tokens,
+        reserved_response_tokens=budget.reserved_output_tokens, tool_schema_tokens=budget.tool_schema_tokens,
+        safety_margin_tokens=budget.safety_margin_tokens, available_context_tokens=available,
+        truncation_actions_taken={**truncation_actions, "input_token_basis": "provider_tokenizer"},
+        context_truncation_applied=False, preparation_evidence=evidence,
+    )
+
+
+def _select_context_history(
+    history: list[Message],
+    last_user_message: Message | None,
+    inclusion_map: dict[str, bool] | None,
+    observations: _PreparationObservations,
+    *,
+    include_history: bool,
+) -> list[Message]:
+    if not include_history:
+        return []
+
+    def belongs_to_history(message: Message) -> bool:
+        return (
+            message.role != LLMCoreRole.SYSTEM
+            and (last_user_message is None or message.id != last_user_message.id)
+        )
+
+    # Repair the original ranges before excluding separators or joining ranges.
+    # Otherwise an orphan could attach to an earlier request that reused its wire ID.
+    selected = []
+    for included, original in groupby(history, key=belongs_to_history):
+        if not included:
+            continue
+        run = list(original)
+        sources = [observations.source("history_chat", message) for message in run] if observations.enabled else []
+        repaired, labels = observations.repair(run, sources)
+        selected.extend(repaired)
+        if observations.enabled:
+            observations.history_sources.update(zip(map(id, repaired), labels, strict=True))
+    if not inclusion_map:
+        return selected
+
+    allowed = []
+    for start, end in tool_exchange_spans(selected):
+        unit = selected[start:end]
+        if all(inclusion_map.get(message.id, True) for message in unit):
+            allowed.extend(unit)
+        elif observations.enabled:
+            observations.changes.update(("history_policy", observations.source("history_chat", msg)) for msg in unit)
+    return allowed
+
+
+def _trim_context_components(
+    components: dict[str, list[Message]],
+    component_tokens: dict[str, int],
+    inclusion_priority: list[str],
+    truncation_priority: list[str],
+    available_tokens: int,
+    protected: frozenset[int],
+    details: list[str],
+    observations: _PreparationObservations,
+) -> bool:
+    current_tokens = sum(component_tokens[category] for category in inclusion_priority)
+    if current_tokens <= available_tokens:
+        return False
+
+    logger.info("Context over budget (%s/%s). Applying truncation.", current_tokens, available_tokens)
+    truncated = False
+    for category in truncation_priority:
+        if current_tokens <= available_tokens:
+            break
+        occurrences = inclusion_priority.count(category)
+        if not occurrences:
+            continue
+        tokens_to_free = current_tokens - available_tokens
+        kept, removed, freed = _truncate_message_list_from_start(
+            components[category], (tokens_to_free + occurrences - 1) // occurrences, protected=protected,
+        )
+        if freed <= 0:
+            continue
+        details.append(f"Truncated '{category}': removed {len(removed)} item(s), freed {freed} tokens.")
+        components[category] = kept
+        current_tokens -= freed * occurrences
+        truncated = True
+        if observations.enabled:
+            for message in removed:
+                observations.changes["late_budget", observations.source(category, message)] += occurrences
+    return truncated
+
+
+def _retain_mandatory_payload(
+    messages: list[Message],
+    sources: list[PreparationSource],
+    essential: list[Message],
+    token_count: int,
+    available_tokens: int,
+    observations: _PreparationObservations,
+) -> tuple[list[Message], list[PreparationSource], bool]:
+    mandatory = set(map(id, essential))
+    if not mandatory.issubset(map(id, messages)):
+        raise ContextError("Prepared context lost mandatory messages")
+    if token_count <= available_tokens:
+        return messages, sources, False
+
+    # Aggregate tokenization can exceed the sum of isolated estimates.
+    if observations.enabled:
+        kept = []
+        for message, label in zip(messages, sources, strict=True):
+            if id(message) in mandatory:
+                kept.append(label)
+            else:
+                observations.changes["late_budget", label] += 1
+        sources = kept
+    return essential, sources, True
+
+
 def _project_history(
     session: ChatSession,
     required: tuple[Message, ...],
-    intervals: tuple[tuple[PreparationAction, PreparationSource, ResolvedHistoryHandoff], ...],
+    intervals: tuple[_HistoryInterval, ...],
     task: Message | None,
 ) -> tuple[list[Message], tuple[Message, ...], dict[int, PreparationSource]]:
     if not intervals:

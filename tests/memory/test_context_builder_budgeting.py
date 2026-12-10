@@ -267,3 +267,42 @@ async def test_required_feedback_reserves_mandatory_input_before_optional_compon
     assert denied.value.actual == 45
     with pytest.raises(ContextError, match="absent or ambiguous"):
         await build_context_payload(max_model_tokens=45, **{**options, "required_tool_result_ids": ("same",)})
+
+
+@pytest.mark.asyncio
+async def test_aggregate_overflow_keeps_the_mandatory_payload_and_its_sources() -> None:
+    class AggregateTokenProvider(FixedTokenProvider):
+        async def count_message_tokens(self, messages, model=None):
+            isolated_total = await super().count_message_tokens(messages, model)
+            overhead = 12 if len(messages) > 1 and any(msg.content == "optional" for msg in messages) else 0
+            return isolated_total + overhead
+
+    system = Message(role="system", content="instructions")
+    proposal = Message(role="assistant", content="Read the file.", tool_calls=[
+        {"id": "read", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+    ])
+    result = Message(role="tool", content="verified source", tool_call_id="read")
+    query = Message(role="user", content="continue")
+    prepared = await build_context_payload(
+        session=ChatSession(messages=[system, proposal, result, query]),
+        provider=AggregateTokenProvider(),
+        target_model="fixture",
+        max_model_tokens=55,
+        config={"inclusion_priority_order": ["system_history", "explicitly_staged", "history_chat", "final_user_query"]},
+        explicitly_staged_items=[Message(role="user", content="optional")],
+        final_user_query_content=query.content,
+        required_tool_result_ids=(result.id,),
+        response_token_reserve=5,
+        observe_preparation=True,
+    )
+    assert prepared.prepared_messages[:3] == [system, proposal, result]
+    assert len(prepared.prepared_messages) == 4
+    assert prepared.prepared_messages[-1].content == query.content
+    assert prepared.final_token_count == 40
+    assert prepared.context_truncation_applied
+    assert prepared.truncation_actions_taken["details"] == ["Kept mandatory input after counting the complete context."]
+    evidence = prepared.preparation_evidence
+    assert evidence is not None
+    assert evidence.sources == ("system", "tool_exchange", "tool_exchange", "query")
+    assert evidence.changes == (("late_budget", "staged", 1),)
+    assert all(a is b for a, b in zip(evidence._message_objects, prepared.prepared_messages, strict=True))
