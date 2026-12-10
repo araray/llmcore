@@ -99,6 +99,7 @@ except ImportError:  # pragma: no cover - httpx is a dependency of the extra
 
 from .._tiktoken_cache import cached_encoding
 from ..context.native_input import ANTHROPIC_MESSAGES_API
+from ..context.recovery import ChatInputRejection, ContextRecoveryDispatch
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..routing.destination import native_chat_revision
@@ -1189,6 +1190,10 @@ if _anthropic_lane_available:
             client = self._get_http() if self._backend == "httpx" else self._client
             return native_chat_revision(client, api=ANTHROPIC_MESSAGES_API)
 
+        @property
+        def supports_native_context_recovery(self) -> bool:
+            return self.chat_destination_revision() is not None
+
         def _raise_direct_status(self, status: int, body: str, model_name: str) -> None:
             raise build_commandcode_error(
                 self.get_name(), status, body, model=model_name, route=ROUTE_MESSAGES
@@ -1196,10 +1201,14 @@ if _anthropic_lane_available:
 
         async def _direct_messages(
             self, body: dict[str, Any], model_name: str, *, http_capture: HttpCapture | None = None,
+            input_evidence: ChatInputRejection | None = None, timeout: float | None = None,
         ) -> dict[str, Any]:
             try:
                 with http_scope(http_capture):
-                    resp = await self._get_http().post("/v1/messages", json=body)
+                    resp = await self._get_http().post(
+                        "/v1/messages", json=body, follow_redirects=False,
+                        **({"timeout": timeout} if timeout is not None else {}),
+                    )
             except httpx.TimeoutException as e:
                 raise ProviderError(self.get_name(), f"Timeout: {e}", model_name=model_name) from e
             except httpx.HTTPError as e:
@@ -1207,7 +1216,8 @@ if _anthropic_lane_available:
                     self.get_name(), f"Connection error: {e}", model_name=model_name
                 ) from e
             _note_call(resp.headers)
-            if resp.status_code >= 400:
+            if not resp.is_success:
+                self._check_native_http_rejection(resp, input_evidence)
                 raise build_commandcode_error(
                     self.get_name(),
                     resp.status_code,
@@ -1378,6 +1388,9 @@ class CommandCodeProvider(BaseProvider):
         if route != ROUTE_MESSAGES or _MessagesLane is None:
             return None
         return self._lane(route, self.zdr).chat_destination_revision()
+
+    def supports_context_recovery_for_model(self, model: str | None, *, stream: bool = False) -> bool:
+        return self.chat_destination_for_model(model or self.default_model) is not None
 
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True}
@@ -1572,6 +1585,7 @@ class CommandCodeProvider(BaseProvider):
         http_capture: HttpCapture | None = None,
         verify_stream_terminal: bool = False,
         accept_truncated_native_tools: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request to whichever route serves ``model``.
@@ -1592,14 +1606,19 @@ class CommandCodeProvider(BaseProvider):
         prefer_responses = kwargs.pop("responses", None)
         zdr_arg = kwargs.pop("zdr", None)
         zdr = self.zdr if zdr_arg is None else _truthy(zdr_arg)
-        admitted_model = self.resolve_model(model) if verify_stream_terminal else None
-        admitted_route = self.route_for(admitted_model) if verify_stream_terminal else None
+        pinned = verify_stream_terminal or context_recovery is not None
+        admitted_model = self.resolve_model(model) if pinned else None
+        admitted_route = self.route_for(admitted_model) if pinned else None
         await self.catalog.ensure()
         model_id = self.resolve_model(model)
         _LAST_CALL.set({})
 
         for attempt in (0, 1):
             route = self.route_for(model_id, responses=prefer_responses)
+            if context_recovery is not None and (
+                route != ROUTE_MESSAGES or admitted_route != route or model_id != admitted_model
+            ):
+                context_recovery.refuse_configuration("Command Code context recovery requires the admitted Messages route")
             if verify_stream_terminal and (
                 not stream or model_id != admitted_model or route != admitted_route or not self._can_record_stream_route(route)
             ):
@@ -1620,6 +1639,8 @@ class CommandCodeProvider(BaseProvider):
             if verify_stream_terminal:
                 options["verify_stream_terminal"] = True
             if route == ROUTE_MESSAGES:
+                if context_recovery is not None:
+                    options["context_recovery"] = context_recovery
                 if http_capture is not None:
                     options["http_capture"] = http_capture
                 if verify_stream_terminal and accept_truncated_native_tools:

@@ -2119,20 +2119,28 @@ async def test_bound_route_cannot_drop_a_current_inline_image(native):
 
 @pytest.mark.parametrize(("stream", "scheduled"), [(False, False), (True, False), (True, True)],
                          ids=["buffered", "recorded-stream", "scheduled-worker"])
-async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, monkeypatch, stream, scheduled):
+@pytest.mark.parametrize(("adapter", "transport"), [
+    ("anthropic", "sdk"), ("anthropic", "httpx"), ("commandcode", "sdk"), ("commandcode", "httpx"),
+])
+async def test_messages_recovery_pins_signed_feedback_and_api(native, monkeypatch, stream, scheduled, adapter, transport):
     from llmcore.context.recovery import ContextRecoveryDispatch
     from llmcore.providers.anthropic_provider import AnthropicProvider
+    from llmcore.providers.commandcode_provider import CommandCodeProvider
     from llmcore.routing.context_manifest import AttemptContextPolicy
 
     pytest.importorskip("anthropic")
-    http = pytest.importorskip("httpx2")
+    http = pytest.importorskip("httpx2" if transport == "sdk" else "httpx")
     llm, sent, _ = native
     model = "claude-sonnet-4-6"
-    target = f"anthropic:{model}#anthropic"
-    provider = AnthropicProvider({"api_key": "offline-fixture", "default_model": model, "capability_lookup": False})
+    target = f"{adapter}:{model}#{adapter}"
+    config = {"api_key": "offline-fixture", "default_model": model, "capability_lookup": False, "backend": transport}
+    provider = AnthropicProvider(config) if adapter == "anthropic" else CommandCodeProvider({**config, "max_retries": 0})
+    if adapter == "commandcode":
+        provider.catalog.load_rows([{"id": model, "supported_endpoints": ["/messages"], "context_length": 1000000}])
     monkeypatch.setattr(AnthropicProvider, "_NO_FORCED_TOOL_CHOICE", set())
-    llm._provider_manager._providers["anthropic"] = provider
-    assert provider.supports_native_context_recovery and llm.can_record_context_stream(target=target)
+    llm._provider_manager._providers[adapter] = provider
+    assert llm.preview_context_retry_target(target).spec() == target
+    assert llm.can_record_context_stream(target=target)
     assert llm.can_observe_scheduled_stream_results(target)
     signed_call = [
         {"type": "thinking", "thinking": "Checking the file.", "signature": "fixture-signed"},
@@ -2150,7 +2158,7 @@ async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, 
     result = Message(role="tool", tool_call_id="toolu_keep", content="Verified output.")
     tool = Tool(name="read", description="Read a file.", parameters={"type": "object"})
     shape = {"type": "json_schema", "schema": {"type": "object"}}
-    failures = [(400, "invalid_request_error", "prompt is too long: 200100 tokens > 200000 maximum")]
+    failures = [(400, "invalid_request_error", "prompt is too long: 3000 tokens > 2500 maximum")]
     late = False
 
     async def serve(_transport, request):
@@ -2158,7 +2166,8 @@ async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, 
         body = json.loads(await request.aread())
         if request.url.path == "/v1/messages/count_tokens":
             return http.Response(200, json={"input_tokens": (len(json.dumps(body)) + 3) // 4})
-        assert request.url.path == "/v1/messages"
+        expected_path = "/v1/messages" if adapter == "anthropic" else "/provider/v1/messages"
+        assert request.url.path == expected_path
         sent.append(body)
         if failures:
             status, kind, message = failures.pop(0)
@@ -2192,13 +2201,14 @@ async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, 
     class Schedule:
         @asynccontextmanager
         async def slot(self, instance, selected):
-            assert (instance, selected) == ("anthropic", model)
+            assert (instance, selected) == (adapter, model)
             yield
 
     async def send(**options):
         if scheduled:
             options.setdefault("target", target)
-            options.update(request_schedule=Schedule(), expected_destinations={target: provider.chat_destination_revision()},
+            options.update(request_schedule=Schedule(),
+                           expected_destinations={target: llm.preview_chat_destination(target).revision},
                            observe_tool_results=(result.id, "unavailable"))
         request = dict(session_id=pin.session_id, extra_messages=[result], tools=[tool],
                        required_tool_result_ids=(result.id,), retain_tool_requests=True,
@@ -2214,6 +2224,7 @@ async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, 
                    attempt_context=AttemptContextPolicy(key=b"a" * 32, capture_native_input=True))
     proof = stopped.value.receipt
     assert proof.record()["api"] == "anthropic_messages"
+    assert proof.provider == adapter and proof.context_window == 2500
     original, = sent
     measured = {key: original[key] for key in ("messages", "system", "tools")}
     measured["output_config"] = {"format": shape}
@@ -2245,6 +2256,8 @@ async def test_anthropic_messages_recovery_pins_signed_feedback_and_api(native, 
     for status, kind, message in (
         (307, "invalid_request_error", "prompt is too long"),
         (429, "rate_limit_error", "prompt is too long"),
+        (413, "request_too_large", "prompt is too long"),
+        (400, "invalid_request_error", '{"error":{"type":"invalid_request_error","message":"prompt is too long"}}'),
         (400, "invalid_request_error", "tool_choice: type tool and any are not supported for this model"),
         (400, "invalid_request_error", "prompt is too long: 2 tokens > 3 maximum"),
     ):

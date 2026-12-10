@@ -13,10 +13,16 @@ from llmcore.exceptions import ConfigError, ContextLengthError
 from llmcore.models import Message
 
 
-def supports_recovery_dispatch(adapter: Any) -> bool:
+def supports_recovery_dispatch(adapter: Any, model: str | None = None, *, stream: bool = False) -> bool:
     """Check the adapter implementation and its resolved transport."""
+    per_model = getattr(adapter, "supports_context_recovery_for_model", None)
+    if callable(per_model):
+        enabled = per_model(model, stream=stream)
+    else:
+        capability = "supports_native_stream_context_recovery" if stream else "supports_native_context_recovery"
+        enabled = getattr(adapter, capability, not stream)
     return (
-        getattr(adapter, "supports_native_context_recovery", True) is True
+        enabled is True
         and "context_recovery" in inspect.signature(adapter.chat_completion).parameters
     )
 
@@ -48,7 +54,7 @@ class ChatInputRejection:
             or self.reserved_tokens < 0
             or self.api not in (CHAT_COMPLETIONS_API, RESPONSES_API, ANTHROPIC_MESSAGES_API)
             or (self.api == RESPONSES_API and self.provider != "openai")
-            or (self.api == ANTHROPIC_MESSAGES_API and self.provider != "anthropic")
+            or (self.api == ANTHROPIC_MESSAGES_API and self.provider not in ("anthropic", "commandcode"))
         ):
             raise ValueError("Invalid native context rejection receipt")
 

@@ -74,7 +74,7 @@ async def call_provider(
     """Hold the slot through the complete provider reply, including mapped errors."""
     method = provider.chat_completion
     if context_recovery is not None:
-        native = instance and supports_recovery_dispatch(provider)
+        native = instance and supports_recovery_dispatch(provider, model)
         if native:
             media = tuple(
                 (index, message)

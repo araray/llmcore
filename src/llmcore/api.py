@@ -1961,7 +1961,13 @@ class LLMCore:
             )
         if spend_guard is None and isinstance(context_recovery, ContextRecovery) and not context_recovery.target:
             if prior := context_recovery.retry_after:
-                target = Target(provider=prior.provider, instance=prior.instance, model=prior.model).spec()
+                original = Target(provider=prior.provider, instance=prior.instance, model=prior.model)
+                if target is not None:
+                    requested = Target.parse(target)
+                    if self.preview_chat_target(replace(requested, params={}).spec()) != original:
+                        raise ContextRetryRefused("The authorized context recovery route changed")
+                    original = replace(original, params=requested.params)
+                target = original.spec()
                 model_name = prior.model
         keyed_tool_stream = bool(completion_key is not None and stream and tools)
         if validate_tool_proposal is not None and (not callable(validate_tool_proposal) or not retain_tool_requests or not tools):
@@ -2136,7 +2142,7 @@ class LLMCore:
             raise ConfigError("The read-timeout override no longer matches the selected provider instance and model")
         if recorded_context_stream and (
             not stream_receipt or not active_instance
-            or getattr(active_provider, "supports_native_stream_context_recovery", False) is not True
+            or not supports_recovery_dispatch(active_provider, actual_model, stream=True)
         ):
             raise ConfigError("The selected adapter cannot recover a recorded stream's context")
         destination_revision = None
@@ -2786,7 +2792,7 @@ class LLMCore:
         selected = self.preview_chat_target(target)
         provider = self._provider_manager.resolve_target(selected, autoprovision=False)
         if (
-            not selected.instance or not supports_recovery_dispatch(provider)
+            not selected.instance or not supports_recovery_dispatch(provider, selected.model)
             or getattr(provider, "responses_api", None) == "always"
             or (guarded and getattr(provider, "supports_guarded_context_recovery", False) is not True)
         ):
@@ -2905,15 +2911,16 @@ class LLMCore:
                     return False
                 provider = self._provider_manager.get_provider(provider_name)
             else:
-                selected = self.preview_chat_target(target)
+                selected = self.preview_chat_target(replace(Target.parse(target), params={}).spec())
                 if (provider_name and provider_name != selected.instance) or (model_name and model_name != selected.model):
                     return False
                 provider = self._provider_manager.resolve_target(selected, autoprovision=False)
+                model_name = selected.model
         except (ConfigError, ValueError):
             return False
         return (
-            getattr(provider, "supports_native_stream_context_recovery", False) is True
-            and self._can_seal_native_stream(provider)
+            supports_recovery_dispatch(provider, model_name, stream=True)
+            and self._can_seal_native_stream(provider, model_name)
         )
 
     async def _resolve_routing(
