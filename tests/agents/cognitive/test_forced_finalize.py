@@ -4,12 +4,14 @@
 The invariant under test: the cognitive loop cannot exit un-converged on the
 max-iterations / update-stopped paths. The last budgeted iteration becomes a
 finalize synthesis pass (``forced_finalize``) and loop exhaustion triggers a
-synthesis fallback (``synthesis_fallback``). Only human-approval,
-circuit-breaker, and hard-error exits remain un-converged.
+synthesis fallback (``synthesis_fallback``). A progress-only breaker has
+an optional terminal synthesis. Human approval and hard stops remain
+interrupted.
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -599,6 +601,90 @@ class TestForceFinalizeUnit:
 # =============================================================================
 # remaining_steps plumbing
 # =============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", ["enabled", "disabled", "approval", "hard_limit", "provider_failure"])
+async def test_progress_stall_synthesis_preserves_hard_stops(
+    bundled_prompt_registry, agents_config, stream, case,
+):
+    config = agents_config
+    config.circuit_breaker.enabled = True
+    config.circuit_breaker.progress_stall_threshold = 1
+    config.convergence.finalize_when_remaining = 0
+    config.convergence.synthesis_on_progress_stall = case != "disabled"
+    if case == "hard_limit":
+        config.circuit_breaker.max_iterations = 2
+
+    provider = _mock_provider(_finalize_native_response("Observed partial work."))
+    if case == "provider_failure":
+        provider.chat_completion.side_effect = RuntimeError("final provider unavailable")
+    cycle = _make_cycle(provider, bundled_prompt_registry)
+    state = EnhancedAgentState(goal="Keep the settled observations", session_id="s", progress_estimate=0.2)
+    observed_iterations = []
+
+    async def stalled_iteration(**kwargs):
+        number = len(observed_iterations) + 1
+        observed_iterations.append(number)
+        iteration = _non_finishing_iteration(number)
+        if number == 2 and case in ("approval", "hard_limit"):
+            state.awaiting_human_approval = case == "approval"
+            iteration.update_output.should_continue = False
+        return iteration
+
+    cycle.run_iteration = AsyncMock(side_effect=stalled_iteration)
+    params = {"agent_state": state, "session_id": "s", "max_iterations": 6, "agents_config": config}
+    if stream:
+        updates = [update async for update in cycle.run_streaming(**params)]
+        assert updates[-1].is_final
+        assert updates[-1].is_complete is (case == "enabled")
+        if case == "hard_limit":
+            assert updates[-1].stop_reason == "max_iterations"
+    else:
+        await cycle.run_until_complete(**params)
+    assert observed_iterations == [1, 2]
+    assert provider.chat_completion.await_count == (1 if case in ("enabled", "provider_failure") else 0)
+    if case == "enabled":
+        assert state.final_answer == "Observed partial work."
+        assert state.termination_reason == TerminationReason.PROGRESS_STALL_FINALIZED.value
+        assert provider.chat_completion.await_args.kwargs["tools"] == [FINISH_TOOL]
+    else:
+        assert not state.final_answer
+        if case != "approval":
+            assert state.termination_reason == TerminationReason.CIRCUIT_BREAKER.value
+
+
+@pytest.mark.asyncio
+async def test_progress_stall_synthesis_keeps_the_breaker_deadline(
+    bundled_prompt_registry, agents_config, monkeypatch,
+):
+    from llmcore.agents.resilience.circuit_breaker import AgentCircuitBreaker
+
+    config = agents_config
+    config.circuit_breaker.enabled = True
+    config.circuit_breaker.progress_stall_threshold = 1
+    config.circuit_breaker.max_execution_time_seconds = 1
+    config.convergence.synthesis_on_progress_stall = True
+    monkeypatch.setattr(AgentCircuitBreaker, "elapsed_time", property(lambda _: 0.99))
+
+    provider = _mock_provider(_finalize_native_response("Would arrive too late."))
+
+    async def late_reply(**kwargs):
+        await asyncio.sleep(1)
+        return _finalize_native_response("Would arrive too late.")
+
+    provider.chat_completion.side_effect = late_reply
+    cycle = _make_cycle(provider, bundled_prompt_registry)
+    _patch_never_finishing(cycle)
+    state = EnhancedAgentState(goal="Stop at the original deadline", session_id="s", progress_estimate=0.2)
+    updates = [update async for update in cycle.run_streaming(
+        agent_state=state, session_id="s", max_iterations=6, agents_config=config,
+    )]
+    assert provider.chat_completion.await_count == 1
+    assert updates[-1].stop_reason == "progress_stall"
+    assert state.termination_reason == TerminationReason.CIRCUIT_BREAKER.value
+    assert not state.final_answer
 
 
 class TestRemainingStepsPlumbing:

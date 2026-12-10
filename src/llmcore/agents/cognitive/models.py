@@ -238,6 +238,7 @@ class TerminationReason(str, Enum):
     FINAL_ANSWER_TEXT = "final_answer_text"  # Parsed from text/activity protocol
     FORCED_FINALIZE = "forced_finalize"  # In-loop finalize at budget edge
     SYNTHESIS_FALLBACK = "synthesis_fallback"  # Exhaustion synthesis pass
+    PROGRESS_STALL_FINALIZED = "progress_stall_finalized"
     PLAN_COMPLETE = "plan_complete"  # UPDATE flipped is_finished (plan/progress done)
     UPDATE_STOPPED = "update_stopped"  # UPDATE stopped the loop un-finished
     HUMAN_APPROVAL_REQUIRED = "human_approval_required"  # Paused for HITL

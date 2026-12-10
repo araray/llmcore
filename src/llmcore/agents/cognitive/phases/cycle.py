@@ -15,6 +15,7 @@ References:
     - Dossier: Step 2.7 (Cognitive Cycle Orchestrator)
 """
 
+import asyncio
 import inspect
 import json
 import logging
@@ -68,9 +69,7 @@ if TYPE_CHECKING:
     from ...sandbox import SandboxProvider
     from ...tools import ToolManager
 
-from ...resilience.circuit_breaker import (
-    AgentCircuitBreaker,
-)
+from ...resilience.circuit_breaker import AgentCircuitBreaker, TripReason
 
 logger = logging.getLogger(__name__)
 
@@ -408,6 +407,7 @@ class CognitiveCycle:
     """
 
     supports_initial_context_in_decisions = True
+    supports_progress_stall_finalization = True
 
     def __init__(
         self,
@@ -1052,7 +1052,7 @@ class CognitiveCycle:
                 if circuit_breaker is not None:
                     # Estimate progress (0.0 to 1.0)
                     progress = getattr(agent_state, "progress_estimate", 0.0)
-                    if progress == 0.0:
+                    if progress == 0.0 and not convergence.synthesis_on_progress_stall:
                         # Fallback: estimate based on iterations
                         progress = actual_iterations / max_iterations
 
@@ -1077,6 +1077,12 @@ class CognitiveCycle:
                             f"{cb_result.message}"
                         )
                         agent_state.termination_reason = TerminationReason.CIRCUIT_BREAKER.value
+                        if (convergence_active and not finalize_attempted
+                                and cb_result.reason == TripReason.PROGRESS_STALL
+                                and await self._finalize_progress_stall(
+                                    agent_state, circuit_breaker, convergence, provider_name, model_name,
+                                )):
+                            return agent_state.final_answer or "Task completed"
                         return (
                             f"Execution stopped by circuit breaker.\n"
                             f"Reason: {cb_result.reason.value}\n"
@@ -1507,21 +1513,29 @@ class CognitiveCycle:
                     logger.warning(f"Circuit breaker tripped: {stop_reason}")
 
             # Check if UPDATE phase says to stop
-            if (
-                iteration_result.update_output
-                and not iteration_result.update_output.should_continue
-            ):
-                should_stop = True
+            if iteration_result.update_output and not iteration_result.update_output.should_continue:
                 if agent_state.awaiting_human_approval:
                     stop_reason = "human_approval_required"
                     if not is_complete:
                         agent_state.termination_reason = (
                             TerminationReason.HUMAN_APPROVAL_REQUIRED.value
                         )
-                else:
+                elif not should_stop:
                     stop_reason = "update_stopped"
                     if not is_complete and not agent_state.termination_reason:
                         agent_state.termination_reason = TerminationReason.UPDATE_STOPPED.value
+                should_stop = True
+
+            if (convergence_active and not is_complete and not finalize_attempted
+                    and stop_reason == TripReason.PROGRESS_STALL.value and circuit_breaker is not None):
+                if await self._finalize_progress_stall(
+                    agent_state, circuit_breaker, convergence, provider_name, model_name,
+                ):
+                    is_complete = True
+                    progress = 1.0
+                    current_phase = "finalize"
+                    message = agent_state.final_answer or "Task completed"
+                    stop_reason = agent_state.termination_reason
 
             # Convergence (2.2): an update-stopped exit must not leave the
             # run un-converged — synthesize from the accumulated work.
@@ -1646,6 +1660,32 @@ class CognitiveCycle:
             stop_reason="max_iterations",
             termination_reason=agent_state.termination_reason,
         )
+
+    async def _finalize_progress_stall(
+        self,
+        agent_state: EnhancedAgentState,
+        breaker: AgentCircuitBreaker,
+        convergence: Any,
+        provider_name: str | None,
+        model_name: str | None,
+    ) -> bool:
+        if (not convergence.synthesis_on_progress_stall or agent_state.is_finished
+                or agent_state.awaiting_human_approval):
+            return False
+        remaining = breaker.config.max_execution_time_seconds - breaker.elapsed_time
+        if remaining <= 0:
+            return False
+        try:
+            async with asyncio.timeout(remaining):
+                if await self._force_finalize(
+                    agent_state, reason=TerminationReason.PROGRESS_STALL_FINALIZED, convergence=convergence,
+                    provider_name=provider_name, model_name=model_name,
+                ):
+                    return True
+        except TimeoutError:
+            logger.info("Progress-stall synthesis reached the circuit breaker deadline")
+        agent_state.termination_reason = TerminationReason.CIRCUIT_BREAKER.value
+        return False
 
     async def _force_finalize(
         self,

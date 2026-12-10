@@ -378,6 +378,10 @@ class ConvergenceConfig(BaseModel):
             "(max-iterations / update-stopped exits only)"
         ),
     )
+    synthesis_on_progress_stall: bool = Field(
+        default=False,
+        description="Allow a terminal synthesis after a progress-only circuit break",
+    )
     require_final_answer: bool = Field(
         default=False,
         description="Treat plan progress as guidance and require an explicit final answer",
