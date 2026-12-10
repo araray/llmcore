@@ -34,8 +34,7 @@
     "currency": "USD",
     "per_million_tokens": {
       "input": 1.25,
-      "output": 5.0,
-      "cached_input": 0.625
+      "output": 5.0
     }
   },
   "lifecycle": {
@@ -54,13 +53,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/openai/gpt-4o:batch",
     "match": "exact key match",
-    "fetched_at": "2026-12-09T03:17:02+00:00",
+    "fetched_at": "2026-12-10T19:17:02+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/openai/gpt-4o:batch",
-      "fetched_at": "2026-12-09T03:17:15+00:00"
+      "fetched_at": "2026-12-10T19:17:11+00:00"
     }
   }
 }
