@@ -17,7 +17,7 @@ from llmcore.providers.openai_provider import OpenAIProvider
 @pytest.fixture(autouse=True)
 def isolated_provider_environment(monkeypatch):
     for name in (
-        "OPENAI_BASE_URL", "GPUAI_API_KEY", "GPU_AI_API_KEY", "DEEPINFRA_TOKEN", "DEEPINFRA_API_KEY",
+        "OPENAI_BASE_URL", "OPENAI_CUSTOM_HEADERS", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "GPUAI_API_KEY", "GPU_AI_API_KEY", "DEEPINFRA_TOKEN", "DEEPINFRA_API_KEY",
         "XAI_API_KEY", "GROQ_API_KEY", "TOGETHER_API_KEY", "FAST_API_KEY", "TEST_GATEWAY_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -164,3 +164,85 @@ async def test_embedding_accepts_native_and_explicit_gateway_credentials(monkeyp
         assert gateway._client.api_key == "fixture-gateway"
     finally:
         await asyncio.gather(native.close(), gateway.close())
+
+
+@pytest.mark.parametrize("base_url", [
+    "https://elsewhere.example/v1",
+    "https://api.openai.com:8443/v1",
+    "http://api.openai.com/v1",
+])
+def test_ambient_base_url_cannot_redirect_chat_or_embedding(monkeypatch, base_url):
+    monkeypatch.setenv("OPENAI_BASE_URL", base_url)
+    with pytest.raises(ConfigError, match="explicit base_url"):
+        OpenAIProvider({"_instance_name": "alias"})
+    with pytest.raises(ConfigError, match="explicit base_url"):
+        OpenAIEmbedding({})
+
+
+@pytest.mark.asyncio
+async def test_compatible_sdk_sends_only_bound_headers_across_client_copies(monkeypatch):
+    import httpx2
+
+    monkeypatch.setenv(
+        "OPENAI_CUSTOM_HEADERS",
+        "authorization: Bearer fixture-unrelated\nX-Private-Token: fixture-unrelated\n"
+        "X-App: fixture-environment",
+    )
+    monkeypatch.setenv("OPENAI_ORG_ID", "fixture-unrelated")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "fixture-unrelated")
+    provider = OpenAIProvider({
+        "_instance_name": "vendor",
+        "base_url": "https://gateway.example/v1",
+        "api_key": "fixture-gateway",
+        "default_model": "gpt-4o-mini",
+        "default_headers": {"x-app": "fixture-configured"},
+    })
+    received = []
+
+    def respond(request):
+        received.append((request.url.host, dict(request.headers)))
+        return httpx2.Response(200, json={"ok": True})
+
+    try:
+        transport = httpx2.MockTransport(respond)
+        async with httpx2.AsyncClient(transport=transport) as wire:
+            client = provider._client.with_options(http_client=wire, max_retries=0)
+            # The copy reads SDK settings again. It must scope newly
+            # introduced settings and retain the provider's own headers.
+            monkeypatch.setenv(
+                "OPENAI_CUSTOM_HEADERS",
+                "Authorization: Bearer fixture-new\nx-second-secret: fixture-new",
+            )
+            client = client.with_options()
+            await client.get("/fixture", cast_to=object)
+    finally:
+        await provider.close()
+
+    [(host, headers)] = received
+    assert host == "gateway.example"
+    assert headers["authorization"] == "Bearer fixture-gateway"
+    assert headers["x-app"] == "fixture-configured"
+    for name in ("x-private-token", "x-second-secret", "openai-organization", "openai-project"):
+        assert not headers.get(name)
+
+
+@pytest.mark.asyncio
+async def test_compatible_embedding_sdk_preserves_the_embedding_credential(monkeypatch):
+    import httpx2
+
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer fixture-unrelated")
+    embedding = DeepInfraEmbedding({"api_key": "fixture-embedding"})
+    await embedding.initialize()
+    seen = []
+
+    def respond(request):
+        seen.append(request.headers["authorization"])
+        return httpx2.Response(200, json={"ok": True})
+
+    try:
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as wire:
+            client = embedding._client.with_options(http_client=wire, max_retries=0)
+            await client.get("/fixture", cast_to=object)
+    finally:
+        await embedding.close()
+    assert seen == ["Bearer fixture-embedding"]

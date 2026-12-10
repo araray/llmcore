@@ -105,6 +105,7 @@ from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail, is_openai_api_endpoint
+from .openai_sdk import OPENAI_API_BASE_URL, resolve_openai_sdk_url, route_bound_openai
 from .retry_scope import retry_aware
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -470,7 +471,6 @@ class _ModelEntry:
 
 
 #: Public API root, used by the direct transport when no ``base_url`` is set.
-_OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 
 
 def _compatible_replay_metadata(response: dict[str, Any]) -> dict[str, Any]:
@@ -545,7 +545,7 @@ class OpenAIProvider(BaseProvider):
             return super().chat_destination_for_model(model)
         if (
             self._transport == "sdk" and self._responses_policy in ("auto", "always")
-            and str(getattr(self._client, "base_url", "")).rstrip("/") == _OPENAI_DEFAULT_BASE_URL
+            and str(getattr(self._client, "base_url", "")).rstrip("/") == OPENAI_API_BASE_URL
             and self._use_responses(model, {}, [], None)
         ):
             return native_chat_revision(self._client, api=RESPONSES_API)
@@ -598,7 +598,7 @@ class OpenAIProvider(BaseProvider):
         api_key = config.get("api_key")
         if not api_key and self._api_key_env_var:
             api_key = os.environ.get(self._api_key_env_var)
-        self.base_url = config.get("base_url")
+        self.base_url = resolve_openai_sdk_url(config.get("base_url"))
         openai_key_applies = (
             type(self) is OpenAIProvider and config.get("_provider_type", "openai") == "openai"
             and (self._provider_instance_name == "openai" or is_openai_api_endpoint(self.base_url))
@@ -651,7 +651,7 @@ class OpenAIProvider(BaseProvider):
                 client_kwargs["default_headers"] = dict(headers)
             if self.supports_chat_http_observation:
                 client_kwargs["http_client"] = native_chat_http_client(self.timeout, observe_responses=True)
-            self._client = retry_aware(AsyncOpenAI)(**client_kwargs)
+            self._client = route_bound_openai(retry_aware(AsyncOpenAI))(**client_kwargs)
             logger.debug("AsyncOpenAI client initialized.")
         except Exception as e:
             raise ConfigError(f"OpenAI client initialization failed: {e}")
@@ -729,7 +729,7 @@ class OpenAIProvider(BaseProvider):
 
     def _direct_base_url(self) -> str:
         """Return the REST root for the direct transport."""
-        return str(self.base_url or _OPENAI_DEFAULT_BASE_URL).rstrip("/")
+        return str(self.base_url or OPENAI_API_BASE_URL).rstrip("/")
 
     def _get_http(self) -> Any:
         """Return the lazily-built direct HTTP client."""

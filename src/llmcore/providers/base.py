@@ -35,7 +35,10 @@ def is_openai_api_endpoint(url: str | None) -> bool:
         return True
     try:
         endpoint = urlsplit(url)
-        return endpoint.scheme == "https" and endpoint.hostname == "api.openai.com"
+        return (
+            endpoint.scheme == "https" and endpoint.hostname == "api.openai.com"
+            and endpoint.port in {None, 443} and endpoint.username is None and endpoint.password is None
+        )
     except (ValueError, TypeError):
         return False
 

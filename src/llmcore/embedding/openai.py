@@ -45,6 +45,7 @@ except ImportError:
 
 from ..exceptions import ConfigError, EmbeddingError
 from ..providers.base import is_openai_api_endpoint
+from ..providers.openai_sdk import resolve_openai_sdk_url, route_bound_openai
 from .base import BaseEmbeddingModel
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,7 @@ class OpenAIEmbedding(BaseEmbeddingModel):
         self._api_key = config.get("api_key") or (os.getenv(variable) if variable else None)
 
         self._model_name = config.get("default_model", DEFAULT_OPENAI_EMBEDDING_MODEL)
-        self._base_url = config.get("base_url")
+        self._base_url = resolve_openai_sdk_url(config.get("base_url"))
         self._timeout = float(config.get("timeout", 60.0))
         self._dimensions = config.get("dimensions")
         self._encoding_format = config.get("encoding_format")
@@ -105,7 +106,7 @@ class OpenAIEmbedding(BaseEmbeddingModel):
             # A missing key would let the SDK read OPENAI_API_KEY itself.
             raise ConfigError(self._missing_key_message())
         try:
-            self._client = AsyncOpenAI(
+            self._client = route_bound_openai(AsyncOpenAI)(
                 api_key=self._api_key,
                 base_url=self._base_url,
                 timeout=self._timeout,
