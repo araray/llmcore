@@ -16,6 +16,7 @@ Create one instance per application and close it when done. Runtime configuratio
 
 | Member | Kind | Summary |
 |---|---|---|
+| `load_config` | classmethod | Read configuration without opening providers, stores, or sessions. |
 | `create` | async classmethod | Asynchronously creates and initializes an LLMCore instance. |
 | `close` | async | Closes all connections and cleans up resources. |
 | `reload_config` | async | Performs a live, state-aware reload of the configuration. |
@@ -33,6 +34,13 @@ Create one instance per application and close it when done. Runtime configuratio
 | `set_raw_payload_logging` | sync | Enable or disable raw payload logging for all providers at runtime. |
 
 ```python
+load_config(
+    config_file_path: str | None = None,
+    *,
+    config_overrides: dict[str, Any] | None = None,
+    env_prefix: str | None = "LLMCORE",
+    load_dotenv_file: bool = True,
+) -> ConfyConfig
 async create(
     config_overrides: dict[str, Any] | None = None,
     config_file_path: str | None = None,
@@ -69,6 +77,9 @@ set_raw_payload_logging(enable: bool) -> None
 | `chat` | async | Sends a message to an LLM and returns the response. |
 | `chat_with_usage` | async | Send a message and return both the response text and its usage. |
 | `preview_context_for_chat` | async | Previews the context that would be sent to the LLM without making an API call. |
+| `measure_rendered_chat_window` | async | Measure rendered chat on an exact configured route without invoking generation. |
+| `default_context_reserves` | property | Resolved response reserve and margin used by context preparation. |
+| `default_response_token_reserve` | property | Configured output space used when a request supplies no override. |
 | `get_last_interaction_context_info` | sync | Retrieves the context preparation details from the most recent interaction. |
 | `get_last_raw_response` | sync | Retrieve the raw provider response from the most recent chat() call. |
 | `discard_transient_state` | sync | Drop the cached introspection and raw response for *session_id*. |
@@ -198,6 +209,17 @@ async preview_context_for_chat(
     rendered_context_window: RenderedChatWindow | None = None,
     response_format: dict[str, Any] | None = None,
 ) -> dict[str, Any]
+async measure_rendered_chat_window(
+    messages: list[Message],
+    *,
+    provider_name: str,
+    model_name: str,
+    response_format: dict[str, Any] | None = None,
+    reasoning_effort: str | None = None,
+    near_limit: bool = False,
+) -> RenderedChatWindow | None
+default_context_reserves: ContextReserves
+default_response_token_reserve: int
 get_last_interaction_context_info(session_id: str) -> ContextPreparationDetails | None
 get_last_raw_response(session_id: str) -> dict[str, Any] | None
 discard_transient_state(session_id: str) -> None
@@ -211,6 +233,7 @@ What is configured, what each provider serves, and direct access to a provider i
 |---|---|---|
 | `get_available_providers` | sync | Returns a list of provider names that are currently configured and available. |
 | `get_provider` | sync | Return an LLM-provider instance by name, or the default. |
+| `ensure_configured_provider` | sync | Retry a configured provider unavailable at startup, without replacing live clients. |
 | `get_provider_details` | sync | Gets detailed information about a specific provider or the default provider. |
 | `get_provider_model_details` | async | Get detailed model information for one or all providers. |
 | `validate_model_for_provider` | async | Validate if a model is available for a provider. |
@@ -220,6 +243,11 @@ What is configured, what each provider serves, and direct access to a provider i
 ```python
 get_available_providers() -> list[str]
 get_provider(provider_name: str | None = None) -> BaseProvider
+ensure_configured_provider(
+    name: str,
+    *,
+    api_key_resolver: ProviderAPIKeyResolver | None = None,
+) -> bool
 get_provider_details(provider_name: str | None = None) -> ModelDetails
 async get_provider_model_details(
     provider_name: str | None = None,
@@ -254,6 +282,9 @@ Model cards hold context windows, capabilities and prices. These methods read th
 | Member | Kind | Summary |
 |---|---|---|
 | `get_model_card` | sync | Get model card for a specific model. |
+| `get_chat_model_card` | sync | Find an instance-local card first, then shared model metadata. |
+| `get_chat_tariff_card` | sync | Resolve a card eligible to quote the selected endpoint's tariff. |
+| `list_chat_model_cards` | sync | List locally known models for one instance, retaining its overrides. |
 | `list_model_cards` | sync | List available model cards with optional filtering. |
 | `get_model_card_providers` | sync | Get list of providers that have model cards registered. |
 | `get_models_for_provider` | sync | Get list of model IDs available for a specific provider. |
@@ -270,6 +301,9 @@ Model cards hold context windows, capabilities and prices. These methods read th
 
 ```python
 get_model_card(provider_name: str, model_id: str) -> Optional["ModelCard"]
+get_chat_model_card(provider: BaseProvider, model: str) -> Optional["ModelCard"]
+get_chat_tariff_card(provider: BaseProvider, model: str) -> Optional["ModelCard"]
+list_chat_model_cards(provider: BaseProvider) -> list["ModelCardSummary"]
 list_model_cards(
     provider_name: str | None = None,
     model_type: str | None = None,
@@ -412,6 +446,68 @@ async import_bundle(
     merge_into: str | None = None,
     extract_files_to: str | None = None,
 ) -> dict[str, Any]
+```
+
+### Route inspection and recorded completions
+
+Inspect a configured route, pin the stored session input, and reopen a verified reply.
+
+| Member | Kind | Summary |
+|---|---|---|
+| `preview_chat_target` | sync | Resolve a configured, exact text route locally. An optional cap validates its tariff. |
+| `preview_chat_destination` | sync | Resolve the configured native chat destination without transport or ledger use. |
+| `preview_context_retry_target` | sync | Resolve an already configured target that supports native context recovery. |
+| `preview_guarded_pool` | sync | Resolve and quote every explicit member of a guarded pool locally. |
+| `can_record_tool_stream` | sync | Check direct stream receipts without planning, dispatching or provisioning a target. |
+| `can_record_context_stream` | sync | Check whether a configured text route can seal and recover saved streams. |
+| `can_observe_scheduled_stream_results` | sync | Check for terminal receipts and a pinned native request boundary. |
+| `get_session_input_pin` | async | Inspect the stored input without creating a session or sending a model request. |
+| `get_saved_chat_completion` | async | Read the matching session head, or return None for the unchanged input. |
+| `recover_openrouter_native_completion` | async | Publish a staged reply after verifying its charge. |
+
+```python
+preview_chat_target(
+    target: str,
+    *,
+    guarded_output_tokens: int | None = None,
+    guarded_stream: bool = False,
+) -> Target
+preview_chat_destination(target: str) -> ChatDestination
+preview_context_retry_target(target: str, *, guarded: bool = False) -> Target
+preview_guarded_pool(
+    pool: str,
+    *,
+    guarded_output_tokens: int,
+    stream: bool = False,
+    context_recovery: bool = False,
+) -> tuple[tuple[Target, SpendQuote], ...]
+can_record_tool_stream(
+    provider_name: str | None = None,
+    *,
+    target: str | None = None,
+    model_name: str | None = None,
+) -> bool
+can_record_context_stream(
+    provider_name: str | None = None,
+    *,
+    target: str | None = None,
+    model_name: str | None = None,
+) -> bool
+can_observe_scheduled_stream_results(target: str) -> bool
+async get_session_input_pin(session_id: str) -> SessionInputPin
+async get_saved_chat_completion(
+    input_pin: SessionInputPin,
+    completion_key: str,
+) -> SavedChatCompletion | None
+async recover_openrouter_native_completion(
+    input_pin: SessionInputPin,
+    completion_key: str,
+    *,
+    quote: OpenRouterTextQuote,
+    destination_revision: str,
+    spend_guard,
+    wait_for_accounting: bool = True,
+) -> SavedChatCompletion | None
 ```
 
 ### Context items and presets
@@ -628,102 +724,6 @@ routing: Any
 runtimes: Any
 grimoire: Any
 prompt_registry: Any
-```
-
-### Other
-
-Members not yet filed under a task above (add them to `FACADE_GROUPS` in `tools/docgen/api.py`).
-
-| Member | Kind | Summary |
-|---|---|---|
-| `can_observe_scheduled_stream_results` | sync | Check for terminal receipts and a pinned native request boundary. |
-| `can_record_context_stream` | sync | Check whether a configured text route can seal and recover saved streams. |
-| `can_record_tool_stream` | sync | Check direct stream receipts without planning, dispatching or provisioning a target. |
-| `default_context_reserves` | property | Resolved response reserve and margin used by context preparation. |
-| `default_response_token_reserve` | property | Configured output space used when a request supplies no override. |
-| `ensure_configured_provider` | sync | Retry a configured provider unavailable at startup, without replacing live clients. |
-| `get_chat_model_card` | sync | Find an instance-local card first, then shared model metadata. |
-| `get_chat_tariff_card` | sync | Resolve a card eligible to quote the selected endpoint's tariff. |
-| `get_saved_chat_completion` | async | Read the matching session head, or return None for the unchanged input. |
-| `get_session_input_pin` | async | Inspect the stored input without creating a session or sending a model request. |
-| `list_chat_model_cards` | sync | List locally known models for one instance, retaining its overrides. |
-| `load_config` | classmethod | Read configuration without opening providers, stores, or sessions. |
-| `measure_rendered_chat_window` | async | Measure rendered chat on an exact configured route without invoking generation. |
-| `preview_chat_destination` | sync | Resolve the configured native chat destination without transport or ledger use. |
-| `preview_chat_target` | sync | Resolve a configured, exact text route locally. An optional cap validates its tariff. |
-| `preview_context_retry_target` | sync | Resolve an already configured target that supports native context recovery. |
-| `preview_guarded_pool` | sync | Resolve and quote every explicit member of a guarded pool locally. |
-| `recover_openrouter_native_completion` | async | Publish a staged reply after verifying its charge. |
-
-```python
-can_observe_scheduled_stream_results(target: str) -> bool
-can_record_context_stream(
-    provider_name: str | None = None,
-    *,
-    target: str | None = None,
-    model_name: str | None = None,
-) -> bool
-can_record_tool_stream(
-    provider_name: str | None = None,
-    *,
-    target: str | None = None,
-    model_name: str | None = None,
-) -> bool
-default_context_reserves: ContextReserves
-default_response_token_reserve: int
-ensure_configured_provider(
-    name: str,
-    *,
-    api_key_resolver: ProviderAPIKeyResolver | None = None,
-) -> bool
-get_chat_model_card(provider: BaseProvider, model: str) -> Optional["ModelCard"]
-get_chat_tariff_card(provider: BaseProvider, model: str) -> Optional["ModelCard"]
-async get_saved_chat_completion(
-    input_pin: SessionInputPin,
-    completion_key: str,
-) -> SavedChatCompletion | None
-async get_session_input_pin(session_id: str) -> SessionInputPin
-list_chat_model_cards(provider: BaseProvider) -> list["ModelCardSummary"]
-load_config(
-    config_file_path: str | None = None,
-    *,
-    config_overrides: dict[str, Any] | None = None,
-    env_prefix: str | None = "LLMCORE",
-    load_dotenv_file: bool = True,
-) -> ConfyConfig
-async measure_rendered_chat_window(
-    messages: list[Message],
-    *,
-    provider_name: str,
-    model_name: str,
-    response_format: dict[str, Any] | None = None,
-    reasoning_effort: str | None = None,
-    near_limit: bool = False,
-) -> RenderedChatWindow | None
-preview_chat_destination(target: str) -> ChatDestination
-preview_chat_target(
-    target: str,
-    *,
-    guarded_output_tokens: int | None = None,
-    guarded_stream: bool = False,
-) -> Target
-preview_context_retry_target(target: str, *, guarded: bool = False) -> Target
-preview_guarded_pool(
-    pool: str,
-    *,
-    guarded_output_tokens: int,
-    stream: bool = False,
-    context_recovery: bool = False,
-) -> tuple[tuple[Target, SpendQuote], ...]
-async recover_openrouter_native_completion(
-    input_pin: SessionInputPin,
-    completion_key: str,
-    *,
-    quote: OpenRouterTextQuote,
-    destination_revision: str,
-    spend_guard,
-    wait_for_accounting: bool = True,
-) -> SavedChatCompletion | None
 ```
 
 ## Subsystem objects

@@ -17,9 +17,16 @@ import pathlib
 import pytest
 
 from tools.docgen import PAGES, build_all
-from tools.docgen.common import OUT_DIR, SRC
+from tools.docgen.common import OUT_DIR, SRC, Module, squash
 
 REGENERATE = "Run `python -m tools.docgen` and commit the result."
+
+
+def test_source_segments_use_utf8_columns():
+    source = 'á = ["東京",\n     "café"]; trailing = "✓"\n'
+    module = Module(pathlib.Path("fixture.py"), source, ast.parse(source))
+    expected = [ast.get_source_segment(source, node) for node in ast.walk(module.tree)]
+    assert [module.segment(node) for node in ast.walk(module.tree)] == [squash(text or "") for text in expected]
 
 
 @pytest.fixture(scope="module")
