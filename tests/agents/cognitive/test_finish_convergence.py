@@ -483,6 +483,7 @@ class TestTerminationReasonPlumbing:
             "update_stopped",
             "human_approval_required",
             "circuit_breaker",
+            "tool_attempt_limit",
             "max_iterations",
             "tool_attempt_limit",
             "error",

@@ -1,0 +1,283 @@
+"""``chat()`` records what each call used, so a session can be costed.
+
+``get_session_token_stats`` and ``estimate_session_cost`` read the session's
+interaction log. Only ``record_agent_usage`` wrote to it, so after any number
+of plain ``chat()`` calls the statistics showed a few dozen tokens and the cost
+was zero at the rates of a model called "unknown".
+"""
+
+from __future__ import annotations
+
+import socket
+from collections.abc import AsyncGenerator
+from typing import Any
+
+import pytest
+
+from llmcore import LLMCore
+
+MINI = "gpt-5.4-mini"
+FULL = "gpt-5.4"
+UNPRICED = "a-model-with-no-card"
+
+USAGE: dict[str, dict[str, Any]] = {
+    MINI: {
+        "prompt_tokens": 12000,
+        "completion_tokens": 800,
+        "total_tokens": 12800,
+        "prompt_tokens_details": {"cached_tokens": 10000},
+    },
+    FULL: {"prompt_tokens": 30000, "completion_tokens": 2000, "total_tokens": 32000},
+    UNPRICED: {"prompt_tokens": 500, "completion_tokens": 50, "total_tokens": 550},
+}
+
+
+def _reply(model: str, usage: dict[str, Any] | None) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "model": model,
+        "choices": [
+            {"message": {"role": "assistant", "content": "Paris."}, "finish_reason": "stop"}
+        ],
+    }
+    if usage is not None:
+        body["usage"] = usage
+    return body
+
+
+async def _stream(model: str, usage: dict[str, Any] | None) -> AsyncGenerator[dict[str, Any], None]:
+    for piece in ("Par", "is."):
+        yield {"model": model, "choices": [{"index": 0, "delta": {"content": piece}}]}
+    if usage is not None:
+        yield {"model": model, "choices": [], "usage": usage}
+
+
+@pytest.fixture
+async def llm(tmp_path, monkeypatch):
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    def refuse(_self: socket.socket, address: Any, *_args: Any) -> None:
+        raise AssertionError(f"a test tried to open a connection to {address!r}")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+
+    instance = await LLMCore.create(
+        config_overrides={
+            "providers": {"openai": {"api_key": "sk-test"}},
+            "storage": {
+                "vector": {"type": ""},
+                "session": {"type": "json", "path": str(tmp_path / "sessions")},
+            },
+        },
+        load_dotenv_file=False,
+    )
+    provider = instance.get_provider("openai")
+    instance.reported = dict(USAGE)  # what the vendor "reports"; a test may change it
+
+    async def chat_completion(
+        context: Any, model: str | None = None, stream: bool = False, **_: Any
+    ):
+        usage = instance.reported.get(model)
+        return _stream(model, usage) if stream else _reply(model, usage)
+
+    async def no_listing(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(provider, "chat_completion", chat_completion)
+    monkeypatch.setattr(provider, "get_models_details", no_listing)
+    try:
+        yield instance
+    finally:
+        await instance.close()
+
+
+async def _ask(llm: LLMCore, model: str, *, session_id: str = "s", stream: bool = False) -> str:
+    result = await llm.chat(
+        "Capital of France?",
+        provider_name="openai",
+        model_name=model,
+        session_id=session_id,
+        stream=stream,
+    )
+    if stream:
+        return "".join([piece async for piece in result])
+    return result
+
+
+async def _records(llm: LLMCore, session_id: str = "s") -> list[dict[str, Any]]:
+    return (await llm.get_session(session_id)).metadata.get("interactions", [])
+
+
+class TestOneRecordForEachCall:
+    async def test_the_vendors_numbers_are_recorded(self, llm):
+        assert await _ask(llm, MINI) == "Paris."
+
+        (record,) = await _records(llm)
+
+        assert record["source"] == "chat"
+        assert record["usage_source"] == "provider"
+        assert (record["provider"], record["model"]) == ("openai", MINI)
+        assert (record["prompt_tokens"], record["completion_tokens"]) == (12000, 800)
+        assert record["total_tokens"] == 12800
+        assert record["cached_tokens"] == 10000
+        expected = llm.estimate_cost("openai", MINI, 12000, 800, cached_tokens=10000).total_cost
+        assert record["cost"] == pytest.approx(expected)
+        assert record["cost"] > 0
+        assert record["timestamp"]
+
+    async def test_a_response_without_usage_is_counted_by_llmcore_and_marked(self, llm):
+        llm.reported[MINI] = None
+        await _ask(llm, MINI)
+
+        (record,) = await _records(llm)
+        details = llm.get_last_interaction_context_info("s")
+
+        assert record["usage_source"] == "estimated"
+        assert record["prompt_tokens"] == details.prompt_tokens > 0
+        assert record["completion_tokens"] == details.completion_tokens > 0
+        assert record["cached_tokens"] == 0
+
+    async def test_a_stream_is_recorded_from_its_usage_chunk(self, llm):
+        assert await _ask(llm, FULL, stream=True) == "Paris."
+
+        (record,) = await _records(llm)
+
+        assert record["usage_source"] == "provider"
+        assert (record["prompt_tokens"], record["completion_tokens"]) == (30000, 2000)
+
+    async def test_a_stream_without_usage_is_estimated(self, llm):
+        llm.reported[FULL] = None
+        await _ask(llm, FULL, stream=True)
+
+        (record,) = await _records(llm)
+
+        assert record["usage_source"] == "estimated"
+        assert record["prompt_tokens"] > 0 and record["completion_tokens"] > 0
+
+    async def test_the_log_is_saved_with_the_session(self, llm):
+        await _ask(llm, MINI)
+        await _ask(llm, FULL)
+        llm._transient_sessions_cache.clear()
+
+        stored = await llm._session_manager.load_or_create_session("s")
+
+        assert [r["model"] for r in stored.metadata["interactions"]] == [MINI, FULL]
+
+    async def test_bookkeeping_never_fails_the_call(self, llm, monkeypatch):
+        def broken(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("pricing table is unreadable")
+
+        monkeypatch.setattr("llmcore.agents.cognitive.phases.usage.extract_usage", broken)
+
+        assert await _ask(llm, MINI) == "Paris."
+        assert await _records(llm) == []
+
+    async def test_agent_records_and_chat_records_share_the_log(self, llm):
+        await _ask(llm, MINI)
+        await llm.record_agent_usage(
+            "s",
+            [{"provider": "openai", "model": FULL, "prompt_tokens": 100, "completion_tokens": 10}],
+        )
+
+        assert [r["source"] for r in await _records(llm)] == ["chat", "darwin"]
+
+
+class TestTheSessionAddsUp:
+    async def test_statistics_come_from_the_recorded_calls(self, llm):
+        await _ask(llm, MINI)
+        await _ask(llm, FULL)
+
+        stats = await llm.get_session_token_stats("s")
+
+        assert stats.interaction_count == 2
+        assert (stats.total_prompt_tokens, stats.total_completion_tokens) == (42000, 2800)
+        assert stats.total_cached_tokens == 10000
+        assert stats.by_model == {
+            MINI: {"prompt": 12000, "completion": 800, "count": 1},
+            FULL: {"prompt": 30000, "completion": 2000, "count": 1},
+        }
+        assert stats.estimated_interactions == 0
+        assert stats.total_cost == pytest.approx(sum(r["cost"] for r in await _records(llm)))
+
+    async def test_estimates_are_counted_as_estimates(self, llm):
+        await _ask(llm, MINI)
+        llm.reported[FULL] = None
+        await _ask(llm, FULL)
+
+        stats = await llm.get_session_token_stats("s")
+
+        assert (stats.interaction_count, stats.estimated_interactions) == (2, 1)
+
+    async def test_each_call_is_priced_with_the_model_that_answered(self, llm):
+        await _ask(llm, MINI)
+        await _ask(llm, FULL)
+
+        cost = await llm.estimate_session_cost("s")
+
+        mini = llm.estimate_cost("openai", MINI, 12000, 800, cached_tokens=10000)
+        full = llm.estimate_cost("openai", FULL, 30000, 2000)
+        assert mini.total_cost > 0 and full.total_cost > 0
+        assert cost.total_cost == pytest.approx(mini.total_cost + full.total_cost)
+        assert cost.input_cost == pytest.approx(mini.input_cost + full.input_cost)
+        assert cost.output_cost == pytest.approx(mini.output_cost + full.output_cost)
+        assert cost.cached_discount == pytest.approx(mini.cached_discount)
+        assert (cost.prompt_tokens, cost.completion_tokens, cost.cached_tokens) == (
+            42000,
+            2800,
+            10000,
+        )
+        assert cost.pricing_source == "model_card"
+        # The model that used the most tokens names the total; with two models
+        # no single rate describes it.
+        assert (cost.provider, cost.model_id) == ("openai", FULL)
+        assert cost.input_price_per_million is None
+
+    async def test_one_model_keeps_its_rates_on_the_total(self, llm):
+        await _ask(llm, FULL)
+        await _ask(llm, FULL)
+
+        cost = await llm.estimate_session_cost("s")
+
+        single = llm.estimate_cost("openai", FULL, 30000, 2000)
+        assert cost.total_cost == pytest.approx(2 * single.total_cost)
+        assert cost.input_price_per_million == single.input_price_per_million
+        assert cost.output_price_per_million == single.output_price_per_million
+
+    async def test_a_call_with_no_price_makes_the_total_partial(self, llm):
+        await _ask(llm, FULL)
+        await _ask(llm, UNPRICED)
+
+        cost = await llm.estimate_session_cost("s")
+        stats = await llm.get_session_token_stats("s")
+
+        assert cost.pricing_source == "partial"
+        assert cost.total_cost == pytest.approx(
+            llm.estimate_cost("openai", FULL, 30000, 2000).total_cost
+        )
+        assert cost.prompt_tokens == 30500
+        assert (await _records(llm))[1]["cost"] is None
+        assert stats.total_cost == pytest.approx(cost.total_cost)
+
+    async def test_no_priced_call_at_all(self, llm):
+        await _ask(llm, UNPRICED)
+
+        cost = await llm.estimate_session_cost("s")
+        stats = await llm.get_session_token_stats("s")
+
+        assert (cost.pricing_source, cost.total_cost) == ("unavailable", 0.0)
+        assert stats.total_cost is None
+
+    async def test_a_session_with_no_records_is_estimated_as_before(self, llm):
+        session = await llm._session_manager.load_or_create_session("old")
+        session.add_message("hello", "user")
+        await llm._session_manager.save_session(session)
+
+        stats = await llm.get_session_token_stats("old")
+        cost = await llm.estimate_session_cost("old")
+
+        assert (stats.total_cost, stats.estimated_interactions) == (None, 0)
+        # This path read an attribute the facade does not have and raised
+        # AttributeError for any session not chatted with in this process.
+        assert cost.model_id == "unknown"
+        assert cost.provider == llm.config.get("llmcore.default_provider")

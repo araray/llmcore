@@ -26,6 +26,8 @@ Create one instance per application and close it when done. Runtime configuratio
 | `is_config_dirty` | sync | Check if runtime configuration has unsaved changes. |
 | `sync_config_to_file` | sync | Write current runtime configuration to a TOML file. |
 | `get_config_file_path` | sync | Get the path to the currently loaded configuration file. |
+| `get_dotenv_file_path` | sync | Return the `.env` file that was loaded when this instance was configured. |
+| `get_ignored_environment_variables` | sync | Return the `LLMCORE_*` variables that are set and changed no setting. |
 | `get_default_config_path` | sync | Get the default user configuration file path. |
 | `set_log_level` | sync | Set the log level for the llmcore library at runtime. |
 | `set_raw_payload_logging` | sync | Enable or disable raw payload logging for all providers at runtime. |
@@ -37,6 +39,8 @@ async create(
     env_prefix: str | None = "LLMCORE",
     observability: Any | None = None,
     grimoire_instance: Any | None = None,
+    *,
+    load_dotenv_file: bool = True,
 ) -> "LLMCore"
 async close() -> None
 async reload_config() -> None
@@ -47,6 +51,8 @@ diff_config() -> dict[str, Any]
 is_config_dirty() -> bool
 sync_config_to_file(path: str | None = None) -> str
 get_config_file_path() -> str | None
+get_dotenv_file_path() -> str | None
+get_ignored_environment_variables() -> list[str]
 get_default_config_path() -> str
 set_log_level(level: str) -> None
 set_raw_payload_logging(enable: bool) -> None
@@ -193,6 +199,7 @@ Model cards hold context windows, capabilities and prices. These methods read th
 | `get_model_card_registry_stats` | sync | Get statistics about the model card registry. |
 | `save_model_card` | sync | Save a model card to disk. |
 | `get_model_context_length` | sync | Get context length for a model. |
+| `get_model_context_length_info` | sync | Get a model's context window together with where the number came from. |
 | `get_model_pricing` | sync | Get pricing information for a model. |
 | `estimate_model_cost` | sync | Estimate cost for a given token usage. |
 | `estimate_cost` | sync | Estimate cost for given token counts. |
@@ -217,7 +224,13 @@ get_model_context_length(
     model_id: str,
     *,
     fallback_to_provider: bool = True,
-) -> int
+) -> int | None
+get_model_context_length_info(
+    provider_name: str,
+    model_id: str,
+    *,
+    fallback_to_provider: bool = True,
+) -> ContextLengthInfo
 get_model_pricing(provider_name: str, model_id: str) -> dict[str, Any] | None
 estimate_model_cost(
     provider_name: str,
@@ -971,6 +984,7 @@ What `llm.get_provider(name)` returns. Every provider implements this interface;
 | `get_models_details` | async | Asynchronously discover and return detailed information about available models. |
 | `get_supported_parameters` | sync | Return a schema describing the supported inference parameters for a model. |
 | `get_max_context_length` | sync | Return the maximum context length (in tokens) for a specific model. |
+| `describe_max_context_length` | sync | Return `get_max_context_length(model)` and whether the provider knows the model. |
 | `chat_completion` | async | Perform a chat completion request to the provider's API. |
 | `count_tokens` | async | Asynchronously count the number of tokens for a given text string. |
 | `count_message_tokens` | async | Asynchronously count the total tokens for a list of messages. |
@@ -991,6 +1005,7 @@ supports_native_search(model: str | None = None) -> bool
 async get_models_details() -> list[ModelDetails]
 get_supported_parameters(model: str | None = None) -> dict[str, Any]
 get_max_context_length(model: str | None = None) -> int
+describe_max_context_length(model: str | None = None) -> tuple[int, bool]
 async chat_completion(
     context: ContextPayload,
     model: str | None = None,
@@ -1114,6 +1129,7 @@ Fields as declared in the source. A default of *(required)* means the field must
 | `tool_call_id` | `str` | *(required)* | The ID of the ToolCall this result corresponds to. |
 | `content` | `str` | *(required)* | The string representation of the tool's output. |
 | `is_error` | `bool` | `False` | Whether the tool execution resulted in an error. |
+| `error_type` | `str \| None` | `None` | Why the tool failed, when is_error is true: 'unknown_tool', 'invalid_arguments', 'execution_failed' or 'tool_reported'. None for a success and for results built by a host that does not say. |
 
 ### `ChatSession`
 
@@ -1220,7 +1236,7 @@ get_context_item(item_id: str) -> ContextItem | None
 | `cache_write_cost` | `float` | `0.0` | Cost for tokens written to the prompt cache. |
 | `total_cost` | `float` | `0.0` | Total estimated cost. |
 | `currency` | `str` | `"USD"` | Currency code (ISO 4217). |
-| `pricing_source` | `str` | `"model_card"` | Source of pricing data: 'model_card', 'estimated', 'unavailable'. |
+| `pricing_source` | `str` | `"model_card"` | Source of pricing data: 'model_card', 'estimated', 'unavailable', or 'partial' for a session total in which some calls have no price. |
 | `prompt_tokens` | `int` | `0` | Prompt tokens in this estimate. |
 | `completion_tokens` | `int` | `0` | Completion tokens in this estimate. |
 | `cached_tokens` | `int` | `0` | Cached tokens (subset of prompt). |
@@ -1260,6 +1276,8 @@ format_cost(precision: int = 4) -> str
 | `first_interaction_at` | `datetime \| None` | `None` | Timestamp of first interaction (UTC). |
 | `last_interaction_at` | `datetime \| None` | `None` | Timestamp of most recent interaction (UTC). |
 | `by_model` | `dict[str, dict[str, int]]` | `{}` | Token usage breakdown by model. Format: {'model_name': {'prompt': int, 'completion': int, 'count': int}} |
+| `total_cost` | `float \| None` | `None` | Sum of the cost recorded for each interaction, priced from the model card of the model that answered. None when no interaction has a price. |
+| `estimated_interactions` | `int` | `0` | Interactions whose counts are llmcore's own estimate because the vendor's response carried no usage. |
 
 ### `ChatUsage`
 
@@ -1290,6 +1308,8 @@ All in `src/llmcore/exceptions.py`; every one derives from `LLMCoreError`. Catch
     - `InitializationError`: A component failed to start. Hosts can report the stage and field names.
   - `ProviderError`: Raised for errors originating from an LLM provider.
   - `SearchProviderError`: Raised for errors originating from a web/data **search** provider.
+  - `ToolExecutionError`: Raised by an agent tool that could not do what it was asked.
+  - `AgentModeNotAvailableError`: Raised when an agent mode that this release does not implement is requested.
   - `MediaError`: Base class for errors raised by the media subsystem.
     - `MediaCapabilityError`: Raised when no configured provider can satisfy a media capability.
     - `MediaJobError`: Raised when a long-running media job fails or is unrecoverable.
@@ -1340,6 +1360,13 @@ SearchProviderError(
     message: str = "Search provider error.",
     status_code: int | None = None,
 )
+ToolExecutionError(
+    message: str = "Tool execution failed.",
+    *,
+    tool_name: str | None = None,
+    kind: str = "execution_failed",
+)
+AgentModeNotAvailableError(mode: str, available: list[str] | None = None)
 MediaError(
     message: str = "Media error.",
     *,
@@ -1482,16 +1509,16 @@ SandboxCleanupError(
 
 ## Everything `from llmcore import ...` offers
 
-204 names, grouped by the subpackage they come from. A name not listed here is imported from its subpackage, for example `from llmcore.media import MediaRef`.
+208 names, grouped by the subpackage they come from. A name not listed here is imported from its subpackage, for example `from llmcore.media import MediaRef`.
 
 | Area | Defined in | Names |
 |---|---|---|
 | Agents | `llmcore.agents` | `AgentCircuitBreaker`, `AgentManager`, `AgentMode`, `AgentPersona`, `AgentResult`, `audit_dangerous_patterns`, `CapabilityChecker`, `clear_active_sandbox`, `CognitiveCycle`, `CognitiveMemoryIntegrator`, `CognitivePhase`, `create_registry_config`, `DockerSandboxProvider`, `EnhancedAgentManager`, `EnhancedAgentState`, `EphemeralResourceManager`, `ExecutionResult`, `FileInfo`, `get_active_sandbox`, `get_sandbox_tool_definitions`, `HITLConfig`, `HITLManager`, `load_sandbox_config`, `OutputTracker`, `PersonaManager`, `PromptComposer`, `PromptRegistry`, `PromptTemplate`, `RAGContextFilter`, `register_sandbox_tools`, `RiskAssessor`, `RiskLevel`, `SANDBOX_TOOL_IMPLEMENTATIONS`, `SANDBOX_TOOL_SCHEMAS`, `SandboxAccessDenied`, `SandboxAccessLevel`, `SandboxAgentMixin`, `SandboxCleanupError`, `SandboxConfig`, `SandboxConnectionError`, `SandboxContext`, `SandboxError`, `SandboxExecutionError`, `SandboxInitializationError`, `SandboxIntegration`, `SandboxMode`, `SandboxProvider`, `SandboxRegistry`, `SandboxRegistryConfig`, `SandboxResourceError`, `SandboxStatus`, `SandboxTimeoutError`, `set_active_sandbox`, `SingleAgentMode`, `ToolManager`, `VMSandboxProvider` |
 | Autonomous operation | `llmcore.autonomous` | `AutonomousScheduler`, `AutonomousState`, `ConstraintViolation`, `Escalation`, `EscalationLevel`, `EscalationManager`, `EscalationReason`, `Goal`, `GoalManager`, `GoalPriority`, `GoalStatus`, `GoalStore`, `heartbeat_task`, `HeartbeatManager`, `HeartbeatTask`, `ResourceConstraints`, `ResourceMonitor`, `ResourceStatus`, `Skill`, `SkillLoader`, `SkillMetadata`, `StateManager`, `SuccessCriterion`, `TaskPriority` |
 | Context | `llmcore.context` | `ContentPrioritizer`, `ContextChunk`, `ContextCompressor`, `ContextSource`, `ContextSynthesizer`, `EstimateCounter`, `SynthesizedContext`, `TiktokenCounter`, `TokenCounter` |
-| Data models | `llmcore.models` | `AgentState`, `AgentTask`, `ChatSession`, `ContextDocument`, `ContextItem`, `ContextItemType`, `ContextPreparationDetails`, `ContextPreset`, `ContextPresetItem`, `CostEstimate`, `Episode`, `EpisodeType`, `Message`, `ModelDetails`, `ModelValidationResult`, `PullProgress`, `PullResult`, `Role`, `SessionTokenStats`, `Tool`, `ToolCall`, `ToolResult` |
+| Data models | `llmcore.models` | `AgentState`, `AgentTask`, `ChatSession`, `ContextDocument`, `ContextItem`, `ContextItemType`, `ContextLengthInfo`, `ContextPreparationDetails`, `ContextPreset`, `ContextPresetItem`, `CostEstimate`, `Episode`, `EpisodeType`, `Message`, `ModelDetails`, `ModelValidationResult`, `PullProgress`, `PullResult`, `Role`, `SessionTokenStats`, `Tool`, `ToolCall`, `ToolFailure`, `ToolResult` |
 | Embedding | `llmcore.embedding` | `BaseEmbeddingModel`, `create_embedding_cache`, `EmbeddingCache`, `EmbeddingCacheConfig`, `EmbeddingManager`, `SentenceTransformerEmbedding` |
-| Exceptions | `llmcore.exceptions` | `ConfigError`, `ContextError`, `ContextLengthError`, `EmbeddingError`, `InitializationError`, `LLMCoreError`, `ProviderError`, `SearchProviderError`, `SessionNotFoundError`, `SessionStorageError`, `StorageError`, `VectorStorageError` |
+| Exceptions | `llmcore.exceptions` | `AgentModeNotAvailableError`, `ConfigError`, `ContextError`, `ContextLengthError`, `EmbeddingError`, `InitializationError`, `LLMCoreError`, `ProviderError`, `SearchProviderError`, `SessionNotFoundError`, `SessionStorageError`, `StorageError`, `ToolExecutionError`, `VectorStorageError` |
 | Facade | `llmcore.api` | `LLMCore` |
 | Ingestion and chunking | `llmcore.ingestion` | `Chunk`, `ChunkingConfig`, `ChunkingStrategy`, `FixedSizeChunker`, `RecursiveTextChunker`, `SentenceChunker` |
 | Integration | `llmcore.integration` | `LLMCoreVectorClient`, `LLMCoreVectorClientConfig`, `VectorClientProtocol` |

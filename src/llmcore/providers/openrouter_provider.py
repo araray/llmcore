@@ -386,7 +386,7 @@ class OpenRouterProvider(OpenAIProvider):
             return int(cached["context_length"])
 
         # 3. Fallback
-        return 128000
+        return self._assume_context_length(128000)
 
     # ------------------------------------------------------------------
     # Chat Completion (extends OpenAIProvider with OpenRouter features)

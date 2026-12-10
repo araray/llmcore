@@ -45,6 +45,7 @@ from .openai_provider import OpenAIProvider
 from .openrouter_provider import OpenRouterProvider
 from .poe_provider import PoeProvider
 from .replicate_provider import ReplicateProvider
+from .retry_scope import owns_retries
 from .typesafe_provider import TypeSafeProvider
 from .vllm_provider import VLLMProvider
 from .zai_provider import ZaiProvider
@@ -319,6 +320,7 @@ class ProviderManager:
         self._warm_up_complete = True
         logger.debug("ProviderManager async initialize() complete")
 
+    @owns_retries
     async def chat_completion_with_retry(
         self,
         provider: BaseProvider,
@@ -330,15 +332,27 @@ class ProviderManager:
         tool_choice: str | None = None,
         tracer: Any | None = None,
         operation: str = "chat_completion",
+        raise_unexpected: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Call a provider with config-driven retry for transient failures.
 
         ``ProviderError.retryable`` is the contract boundary: providers can set
         it explicitly, while legacy providers benefit from the inference in
-        :class:`ProviderError`.  The default policy is deliberately small: one
-        retry for 429/5xx/timeout-like failures and no retry for auth, config,
-        context, or model errors.
+        :class:`ProviderError`.  The policy is ``[llmcore] provider_retry_*``:
+        three attempts in total by default for 429/5xx/timeout-like failures,
+        and no retry for auth, config, context, or model errors.
+
+        This method owns the retries of the call: while it runs, the vendor SDK
+        underneath makes one attempt per request (see
+        :mod:`llmcore.providers.retry_scope`), so the number of requests is the
+        number of attempts configured here and not a multiple of it.
+
+        Args:
+            raise_unexpected: When true, an exception that is not a
+                ``ProviderError`` (a ``ValueError`` for an unsupported
+                parameter, a ``ContextLengthError``) is raised unchanged and
+                not retried. When false it is wrapped in a ``ProviderError``.
         """
         from ..tracing import add_span_attributes, create_span, record_span_exception
 
@@ -402,6 +416,8 @@ class ProviderManager:
                     error = exc
                     self._complete_provider_error_context(error, provider_name, target_model)
                 except Exception as exc:
+                    if raise_unexpected:
+                        raise
                     error = ProviderError(
                         provider_name,
                         str(exc),
@@ -559,8 +575,8 @@ class ProviderManager:
     def _get_retry_policy(self) -> dict[str, Any]:
         enabled = bool(self._config.get("llmcore.provider_retry_enabled", True))
         max_attempts = self._coerce_int(
-            self._config.get("llmcore.provider_retry_max_attempts", 2),
-            default=2,
+            self._config.get("llmcore.provider_retry_max_attempts", 3),
+            default=3,
             minimum=1,
         )
         if not enabled:
@@ -690,33 +706,38 @@ class ProviderManager:
 
             # Auto-detect API key from conventional env var.
             #
-            # Original condition only triggered when section name !=
-            # provider type key, but for providers like ``[providers.deepseek]``
-            # with no explicit ``type``, both equal "deepseek" - so the
-            # check was skipped and OpenAIProvider fell back to
-            # OPENAI_API_KEY which doesn't exist.
+            # Triggers when the section name differs from the provider type,
+            # and for any vendor listed in ``_OPENAI_COMPATIBLE_DEFAULTS``, so
+            # that xAI, Groq and Together resolve their own variables. When
+            # none is set the section gets no key: ``OpenAIProvider`` does not
+            # send OPENAI_API_KEY to another vendor's endpoint, and the
+            # provider is reported as not configured.
             #
-            # Now also triggers for any section listed in
-            # ``_OPENAI_COMPATIBLE_DEFAULTS`` so that DeepSeek, Mistral,
-            # xAI, etc. correctly resolve their own env vars.
-            compat_defaults = _OPENAI_COMPATIBLE_DEFAULTS.get(current_section_name_lower)
+            # The vendor is looked up by the section's name and then by its
+            # ``type``: ``[providers.fast] type = "groq"`` is Groq, and must
+            # get Groq's endpoint and Groq's key, not OpenAI's.
+            compat_defaults = _OPENAI_COMPATIBLE_DEFAULTS.get(
+                current_section_name_lower
+            ) or _OPENAI_COMPATIBLE_DEFAULTS.get(provider_type_key)
             if (
                 "api_key" not in provider_specific_config
                 and "api_key_env_var" not in provider_specific_config
                 and (current_section_name_lower != provider_type_key or compat_defaults is not None)
             ):
-                # Prefer the well-known env var for compatible providers,
-                # fall back to the generic {SECTION}_API_KEY convention.
-                if compat_defaults:
-                    conventional_env = compat_defaults["env_var"]
-                else:
-                    conventional_env = f"{current_section_name_lower.upper()}_API_KEY"
-                api_key = os.environ.get(conventional_env)
-                if api_key:
-                    provider_specific_config["api_key"] = api_key
-                    logger.debug(
-                        f"Loaded API key for '{current_section_name_lower}' from conventional env var '{conventional_env}'."
-                    )
+                # The section's own {SECTION}_API_KEY first, so two accounts
+                # with one vendor can have a key each, then the vendor's
+                # well-known variable.
+                candidates = [f"{current_section_name_lower.upper()}_API_KEY"]
+                if compat_defaults and compat_defaults["env_var"] not in candidates:
+                    candidates.append(compat_defaults["env_var"])
+                for conventional_env in candidates:
+                    api_key = os.environ.get(conventional_env)
+                    if api_key:
+                        provider_specific_config["api_key"] = api_key
+                        logger.debug(
+                            f"Loaded API key for '{current_section_name_lower}' from conventional env var '{conventional_env}'."
+                        )
+                        break
 
             # Auto-inject base_url for known OpenAI-compatible providers
             # when not explicitly configured.  Without this, OpenAIProvider
@@ -987,6 +1008,51 @@ class ProviderManager:
         # 2. Autoprovision.
         built = self._autoprovision(provider_type, spec, cache=cache)
         return built
+
+    def resolution_problem(self, target: Any, *, autoprovision: bool = True) -> str | None:
+        """Say why :meth:`resolve_target` would refuse *target*, without building anything.
+
+        The router asks this while it plans, so a pool member with no key is
+        marked unusable and the next member is chosen, where resolving it
+        would raise in the middle of the call.
+
+        Returns:
+            ``None`` when the target can be resolved, otherwise the reason,
+            worded like the ``ConfigError`` that ``resolve_target`` raises.
+        """
+        from ..routing.models import Target
+
+        spec = Target.parse(target) if not isinstance(target, Target) else target
+        requested = (spec.instance or spec.provider).lower()
+        if requested in self._providers:
+            return None
+        alias = _PROVIDER_INSTANCE_ALIASES.get(requested)
+        if alias and alias in self._providers:
+            return None
+        if spec.instance:
+            return f"instance '{spec.instance}' is not configured"
+
+        provider_type = _PROVIDER_INSTANCE_ALIASES.get(
+            spec.provider.lower(), spec.provider.lower()
+        )
+        if provider_type not in PROVIDER_MAP:
+            return f"unknown provider '{spec.provider}'"
+        if not autoprovision:
+            return (
+                f"provider '{spec.provider}' has no [providers.{spec.provider}] section "
+                f"and routing.autoprovision is false"
+            )
+        if provider_type == "ollama":
+            return None
+        api_key, env_tried = self._discover_credential(
+            provider_type, _OPENAI_COMPATIBLE_DEFAULTS.get(provider_type)
+        )
+        if api_key:
+            return None
+        return (
+            f"provider '{spec.provider}' is not configured and no credential was found; "
+            f"set one of: {', '.join(env_tried)}"
+        )
 
     def _autoprovision(self, provider_type: str, spec: Any, *, cache: bool) -> BaseProvider:
         """Build an ephemeral instance for *provider_type*.

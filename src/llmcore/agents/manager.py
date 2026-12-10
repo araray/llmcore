@@ -30,7 +30,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..exceptions import LLMCoreError
+from ..exceptions import AgentModeNotAvailableError, LLMCoreError
 from ..memory.manager import MemoryManager
 from ..models import AgentTask
 from ..providers.manager import ProviderManager
@@ -538,7 +538,12 @@ class AgentManager:
                         and agent_state.pending_tool_call
                     ):
                         try:
-                            success = not tool_result.content.startswith("ERROR:")
+                            # is_error is what ToolManager sets. The text check
+                            # covers a host tool that still reports a failure
+                            # as a plain "ERROR:" string.
+                            success = not (
+                                tool_result.is_error or tool_result.content.startswith("ERROR:")
+                            )
                             await self._observability.logger.log_activity(
                                 activity_name=agent_state.pending_tool_call.name,
                                 activity_input=agent_state.pending_tool_call.arguments,
@@ -692,11 +697,37 @@ class AgentManager:
 
 
 class AgentMode(str, Enum):
-    """Agent execution mode for EnhancedAgentManager."""
+    """Agent execution mode for EnhancedAgentManager.
+
+    ``SINGLE`` runs the Darwin cognitive cycle and ``LEGACY`` runs the original
+    loop. ``MULTI`` is a reserved name: no multi-agent loop exists in this
+    release, and asking for it raises ``AgentModeNotAvailableError`` when the
+    manager is created, when the default mode is set, or when ``run`` is
+    called. ``AgentMode.available()`` lists the modes that run.
+    """
 
     SINGLE = "single"  # Single autonomous agent (Darwin Layer 2)
     LEGACY = "legacy"  # Legacy compatibility mode (uses original AgentManager)
-    MULTI = "multi"  # Multi-agent (Darwin Layer 3)
+    MULTI = "multi"  # Reserved: multi-agent (Darwin Layer 3), not implemented
+
+    @property
+    def is_available(self) -> bool:
+        """Whether this mode can be run in this release."""
+        return self is not AgentMode.MULTI
+
+    @classmethod
+    def available(cls) -> list["AgentMode"]:
+        """The modes that can be run in this release."""
+        return [mode for mode in cls if mode.is_available]
+
+
+def _require_available_mode(mode: AgentMode) -> AgentMode:
+    """Return ``mode``, or raise if this release cannot run it."""
+    if not mode.is_available:
+        raise AgentModeNotAvailableError(
+            mode.value, available=[item.value for item in AgentMode.available()]
+        )
+    return mode
 
 
 class EnhancedAgentManager(AgentManager):
@@ -806,7 +837,7 @@ class EnhancedAgentManager(AgentManager):
 
         # Store additional components
         self.prompt_registry = prompt_registry
-        self.default_mode = default_mode
+        self.default_mode = _require_available_mode(default_mode)
 
         # Use parent's tracer if not provided
         if tracer is not None:
@@ -928,7 +959,7 @@ class EnhancedAgentManager(AgentManager):
         from .single_agent import AgentResult
 
         # Use default mode if not specified
-        execution_mode = mode or self.default_mode
+        execution_mode = _require_available_mode(mode or self.default_mode)
 
         logger.info(
             f"Running enhanced agent: mode={execution_mode.value}, goal='{goal[:50]}...', persona={persona}"
@@ -962,9 +993,6 @@ class EnhancedAgentManager(AgentManager):
                 total_time_seconds=0.0,
                 session_id=kwargs.get("session_id", "legacy"),
             )
-
-        elif execution_mode == AgentMode.MULTI:
-            raise NotImplementedError("Multi-agent mode requires Darwin Layer 3 implementation")
 
         else:
             raise ValueError(f"Unknown agent mode: {execution_mode}")
@@ -1102,8 +1130,12 @@ class EnhancedAgentManager(AgentManager):
     # =========================================================================
 
     def set_default_mode(self, mode: AgentMode) -> None:
-        """Set the default execution mode for run()."""
-        self.default_mode = mode
+        """Set the default execution mode for run().
+
+        Raises:
+            AgentModeNotAvailableError: If the mode is not implemented.
+        """
+        self.default_mode = _require_available_mode(mode)
         logger.info(f"Default mode set to: {mode.value}")
 
     def get_capabilities(self) -> dict[str, Any]:
@@ -1114,7 +1146,8 @@ class EnhancedAgentManager(AgentManager):
             Dictionary of capabilities
         """
         capabilities = {
-            "modes": [mode.value for mode in AgentMode],
+            "modes": [mode.value for mode in AgentMode.available()],
+            "unavailable_modes": [mode.value for mode in AgentMode if not mode.is_available],
             "default_mode": self.default_mode.value,
             "sandbox_enabled": self.sandbox_enabled,
             "observability_enabled": self._observability.enabled if self._observability else False,

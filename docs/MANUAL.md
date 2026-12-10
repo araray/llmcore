@@ -52,17 +52,25 @@ awaited; the rest are plain calls.
 
 ## 2. Install
 
-llmcore needs Python 3.11 or later. Each provider is a separate extra, so you
-install only what you use:
+llmcore needs Python 3.11 or later and is installed from GitHub. The names
+`llmcore`, `confy` and `grimoire` on PyPI belong to other projects, so
+`pip install llmcore` in a fresh environment installs something else. Install
+the two libraries llmcore depends on, then llmcore with the extras you use.
+Each provider is a separate extra:
 
 ```bash
-pip install "llmcore[openai]"              # one provider
-pip install "llmcore[openai,anthropic]"    # several
-pip install "llmcore[all]"                 # everything
+pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
+pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
+
+pip install "llmcore[openai] @ git+https://github.com/araray/llmcore.git"             # one provider
+pip install "llmcore[openai,anthropic] @ git+https://github.com/araray/llmcore.git"   # several
+pip install "llmcore[all] @ git+https://github.com/araray/llmcore.git"                # everything
 ```
 
 The extra for each provider is in the **Extra** column of the
-[providers reference](reference/providers.md). From a checkout, use
+[providers reference](reference/providers.md). Once llmcore is installed,
+`pip install "llmcore[anthropic]"` adds an extra to it without fetching
+anything else. From a checkout, run the first two commands and then
 `pip install -e ".[dev,all]"`.
 
 ---
@@ -155,16 +163,20 @@ Two behaviours to know about:
   named `.env` in the current directory, then in each parent directory, and
   loads the first one it finds. Vendor keys and `LLMCORE_*` settings in it both
   take effect. A variable already set in the environment wins over the file.
-  If a provider has a key you did not set, look for a `.env` above the
-  directory you started from.
-- **Five providers fall back to the OpenAI key.** `xai`, `groq`, `together`,
-  `gpuai` and `deepinfra` are built on the OpenAI client. When their own
-  variable (`XAI_API_KEY`, `GROQ_API_KEY`, `TOGETHER_API_KEY`, `GPUAI_API_KEY`,
-  `DEEPINFRA_API_KEY`) is not set and `OPENAI_API_KEY` is, they load with the
-  OpenAI key, and a call to one of them sends that key to the other vendor's
-  address. This applies to `provider_name=`, to `target="groq:..."` and to a
-  pool that lists one of them. Set the vendor's own key before you name one of
-  these providers.
+  `llm.get_dotenv_file_path()` returns the file that was loaded, or `None`.
+  If a provider has a key you did not set, that is where to look.
+  `await LLMCore.create(load_dotenv_file=False)` skips the search and uses
+  only the environment the process was started with.
+- **A provider uses only its own key.** `xai`, `groq`, `together`, `gpuai`,
+  `deepinfra` and any section with `type = "openai"` and its own `base_url`
+  are built on the OpenAI client, but `OPENAI_API_KEY` is not used for them.
+  Without their own key they do not load, and the error names the variable to
+  set. `OPENAI_API_KEY` is read for OpenAI's address and for the section
+  named `openai`, where a `base_url` is your own gateway in front of OpenAI.
+  A section named after itself reads `<SECTION>_API_KEY`: `[providers.fast]`
+  with `type = "groq"` reads `FAST_API_KEY`, then `GROQ_API_KEY`.
+  The same holds for embeddings: `deepinfra:` embedding models read
+  `DEEPINFRA_TOKEN` or `DEEPINFRA_API_KEY` and never `OPENAI_API_KEY`.
 
 ### Environment variables for settings
 
@@ -188,6 +200,23 @@ Two rules that are easy to get wrong:
   A key that is absent there, such as a provider's `api_key` or `base_url`, is
   not set by it. Use the vendor's variable for credentials, and a config file or
   `config_overrides` for the rest.
+
+A variable that sets nothing is reported when the instance is created, by name
+and never by value, with the spelling that works when exactly one setting
+matches:
+
+```text
+WARNING llmcore.api: Environment variable LLMCORE_LOG_LEVEL is set but changes no setting: it was read as 'log_level', which nothing uses. To set llmcore.log_level, use LLMCORE_LLMCORE__LOG_LEVEL.
+WARNING llmcore.api: Environment variable LLMCORE_PROVIDERS__OPENAI__API_KEY is set but changes no setting: it was read as 'providers_openai_api_key', which nothing uses. To set providers.openai.api_key, use LLMCORE_PROVIDERS_OPENAI_API_KEY.
+```
+
+```python
+llm.get_ignored_environment_variables()   # ['LLMCORE_LOG_LEVEL', 'LLMCORE_PROVIDERS__OPENAI__API_KEY']
+```
+
+The check covers names that land on no setting. A misspelled key inside a
+section that takes any key, such as `LLMCORE_PROVIDERS_OPENAI_TIMEOUTT`, is
+stored in that section and is not reported.
 
 ### Overrides from code
 
@@ -242,7 +271,7 @@ To see what is available:
 
 ```python
 llm.get_available_providers()
-# ['openai', 'xai', 'groq', 'together', 'ollama', 'gpuai', 'deepinfra']
+# ['openai', 'ollama']
 
 details = await llm.get_provider_model_details("openai")   # from model cards
 len(details["openai"])                                     # 136
@@ -251,11 +280,8 @@ live = await llm.get_provider_model_details("openai", fetch_remote=True)
 
 `get_available_providers()` lists the providers that loaded from configuration.
 The list above is what a machine with only `OPENAI_API_KEY` set shows.
-`anthropic`, `gemini` and the others appear once their key is set. `ollama`
-needs no key. `xai`, `groq`, `together`, `gpuai` and `deepinfra` are listed
-because they loaded with the OpenAI key, as described under
-[Credentials](#credentials); being listed does not mean you have an account
-with them. `fetch_remote=True` asks the vendor what your key can reach instead
+`anthropic`, `gemini`, `xai` and the others appear once their own key is set.
+`ollama` needs no key. `fetch_remote=True` asks the vendor what your key can reach instead
 of reading the shipped cards.
 
 ---
@@ -378,35 +404,53 @@ cost.currency            # 'USD'
 cost.pricing_source      # 'model_card'
 ```
 
-Totals for a whole conversation need one extra step. `chat()` does not write
-the vendor's token counts into the session, so record them yourself after each
-call:
+Totals for a whole conversation come from the session. `chat()` appends one
+record for each call to `session.metadata["interactions"]`, with the token
+counts the vendor reported and the cost at the model card's price:
 
 ```python
-text, usage = await llm.chat_with_usage("What is my name?", session_id="demo")
-await llm.record_agent_usage("demo", [{
-    "provider": usage.provider, "model": usage.model,
-    "prompt_tokens": usage.prompt_tokens,
-    "completion_tokens": usage.completion_tokens,
-}])
+await llm.chat("My name is Ana. Say hi in three words.", session_id="demo")
+await llm.chat("What is my name?", session_id="demo")
+
+session = await llm.get_session("demo")
+session.metadata["interactions"][-1]      # shown without its 'timestamp'
+# {'provider': 'openai', 'model': 'gpt-5.4-mini', 'prompt_tokens': 35,
+#  'completion_tokens': 9, 'total_tokens': 44, 'cached_tokens': 0,
+#  'cache_write_tokens': 0, 'cost': 6.675e-05, 'source': 'chat',
+#  'usage_source': 'provider'}
 
 stats = await llm.get_session_token_stats("demo")
 stats.total_prompt_tokens, stats.total_completion_tokens, stats.interaction_count
-# (49, 2, 2) after two recorded calls
+# (52, 16, 2)
 cost = await llm.estimate_session_cost("demo")
-cost.total_cost, cost.pricing_source     # (4.575e-05, 'model_card')
+round(cost.total_cost, 8), cost.pricing_source, cost.model_id
+# (0.000111, 'model_card', 'gpt-5.4-mini')
 ```
 
-Without recorded usage both methods still answer, but with less:
+What the records mean:
 
-- `get_session_token_stats` falls back to the token count stored on each
-  message. That counts each message once, so it leaves out the system message
-  and the history that is sent again on every turn, and the newest exchange is
-  missing until the next call. Two calls that the vendor billed as 49 prompt
-  tokens showed as 16.
-- `estimate_session_cost` does not know which model was used. It returns
-  `total_cost=0.0` with `pricing_source='unavailable'`. Check `pricing_source`
-  before trusting a zero.
+- `usage_source` is `'provider'` when the counts are the vendor's, which
+  includes a stream whose last chunk reports usage. When a response carries no
+  usage, llmcore counts the prepared prompt and the reply itself and marks the
+  record `'estimated'`. `stats.estimated_interactions` says how many of those
+  a session has. Cached and cache-write tokens are known only from the vendor.
+- Each call is priced with the model that answered it, so a session that used
+  several models (a pool, or a different `model_name` from one call to the
+  next) adds up correctly. `cost.model_id` names the model that used the most
+  tokens. `cost.pricing_source` is `'partial'` when some calls have no price
+  and `'unavailable'` when none has; check it before trusting a total.
+  `stats.total_cost` is the sum of the recorded costs, or `None`.
+- An agent run is not a `chat()` call. Its host records it with
+  `await llm.record_agent_usage(session_id, records)`, and those records join
+  the same list with `source: 'darwin'`.
+- `chat(save_session=False)` keeps the record in memory only. A streamed turn
+  that produced no text is not recorded.
+- A session saved by an earlier version has no records for its old turns. With
+  no records at all, `get_session_token_stats` falls back to the token count
+  stored on each message, which counts each message once and so leaves out the
+  system message and the history sent again on every turn, and
+  `estimate_session_cost` returns `total_cost=0.0` with
+  `pricing_source='unavailable'`.
 
 To count before sending, ask the provider, which uses the model's own tokenizer
 where one exists:
@@ -537,6 +581,27 @@ llm.get_model_pricing("openai", "gpt-5.4-mini")
 llm.list_model_cards(provider_name="anthropic")      # summaries, filterable
 ```
 
+A model that has no card still gets a context length, because a prompt has to
+be sized against something: the provider's default for a model it does not
+know. `get_model_context_length_info` returns the number with its source, so
+you can tell that default from a stated limit:
+
+```python
+info = llm.get_model_context_length_info("openai", "gpt-5.4-mini")
+info.tokens, info.source, info.is_known              # (272000, 'model_card', True)
+
+info = llm.get_model_context_length_info("openai", "my-finetune-v3")
+info.tokens, info.source, info.is_known              # (4096, 'default', False)
+info.detail      # "no model card, and provider 'openai' does not know the model"
+```
+
+`source` is `'model_card'`, `'provider'` (the vendor's catalogue, the server,
+or the provider's own table) or `'default'`. The first time a default is used
+for a model a warning is logged. After a `chat()`,
+`llm.get_last_interaction_context_info(session_id).max_context_length_source`
+holds the same three values for the window that prompt was sized against. To
+state the real limit, [add a model card](howto/add_a_custom_model_card.md).
+
 Prices are in US dollars per million tokens. Your own cards go in
 `~/.config/llmcore/model_cards/<provider>/<model>.json` and take precedence over
 the shipped ones. The schema, the lookup rules and the tool that refreshes the
@@ -574,19 +639,21 @@ limits, timeouts, server errors) or never will (bad request, unknown model,
 missing permission). The full hierarchy is under
 [Exceptions in the API reference](reference/api.md#exceptions).
 
-What is retried for you depends on the provider's transport, not on llmcore:
+A retryable failure is retried for you, by one layer only:
 
-| Setup | Requests sent for one `chat()` that gets a 503 |
-|---|---|
-| SDK transport (the default for most providers), `max_retries` unset | 3: the vendor's SDK retries twice |
-| SDK transport, `max_retries = 0` in the provider's section | 1 |
-| Direct transport (`transport = "httpx"`) | 1 |
+| How the call is made | Who retries | Requests to a target that keeps answering 503 |
+|---|---|---|
+| `llm.chat()`, `llm.chat_with_usage()`, the agent system's model calls | The `provider_retry_*` keys in `[llmcore]` | 3 (`provider_retry_max_attempts`) |
+| `llm.chat(pool=...)` or a lane | The router | 2 for each target (`routing.retry_same_attempts` is 1), then the next target |
+| `provider.chat_completion()` on a provider object you fetched | The vendor's SDK | 3 (`max_retries` is 2); 1 on `transport = "httpx"` |
 
-The `provider_retry_*` keys in `[llmcore]` do not change this. They apply to
-the model calls the agent system makes, not to `llm.chat()`. To recover from a
-failure in your own calls, use a [pool](howto/fail_over_between_providers.md),
-or catch `ProviderError` and wait `retry_after_seconds` when `retryable` is
-true.
+The vendor's SDK makes a single attempt while one of the first two is in
+charge, so the numbers do not multiply. The wait between attempts is the
+vendor's `Retry-After` when it sends one, otherwise
+`provider_retry_base_delay_seconds` doubling each time, and never more than
+`provider_retry_max_delay_seconds`. Set `provider_retry_max_attempts = 1` to
+get every failure at once. A failure that is not retryable (a rejected key, an
+unknown model, a bad request) is raised after the first request.
 
 ---
 

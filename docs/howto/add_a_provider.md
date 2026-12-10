@@ -31,7 +31,7 @@ implement these nine methods (all abstract in
 | `get_name()` | Return the instance name from config (`config["_instance_name"]`), falling back to `"acme"` |
 | `get_models_details()` | Return a `ModelDetails` for each model, from the vendor's catalog where one exists |
 | `get_supported_parameters(model)` | Return the keyword arguments `chat()` may pass through. Anything else is rejected with `ValueError` before a request is sent |
-| `get_max_context_length(model)` | Return the context window, from the model card first |
+| `get_max_context_length(model)` | Return the context window, from the model card first. For a model nothing describes, return your default through `self._assume_context_length(default)`, so that callers can tell it from a stated limit |
 | `chat_completion(context, model, stream, tools, tool_choice, **kwargs)` | Send the request. Return the response as a dictionary, or an async generator of chunk dictionaries when `stream=True` |
 | `count_tokens(text, model)` | Count with the vendor's tokenizer or endpoint if there is one; estimate otherwise |
 | `count_message_tokens(messages, model)` | The same for a list of `Message` |
@@ -153,7 +153,7 @@ python -m tools.docgen
 
 ```bash
 python -m pytest tests/docs tests/providers/test_acme_provider.py tests/tools -q
-ruff check src/ tests/ --select E9,F63,F7
+ruff check src/ tests/ --select E9,F63,F7,C901
 python -m tools.cardctl doctor
 python -m tools.docgen --check
 ```

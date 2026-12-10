@@ -31,6 +31,24 @@ def entry(amount, *, unit=CostUnit.USD, at=NOW, name="r"):
 
 
 @pytest.fixture
+def today_is_now(monkeypatch):
+    """Make the ledger's clock read ``NOW``.
+
+    The budget check asks the ledger for today's total, and the ledger asks the
+    real clock what today is. Entries written at ``NOW`` are today's only on
+    2026-10-10, so without this the refusal tests failed on every other day and
+    the tests that expect no refusal passed without testing anything.
+    """
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr("llmcore.runtimes.ledger.datetime", Clock)
+
+
+@pytest.fixture
 def ledger(tmp_path):
     return SpendLedger(tmp_path / "spend.jsonl")
 
@@ -148,6 +166,7 @@ class TestRobustness:
         assert ledger.prune(keep_days=90, now=NOW) == 0
 
 
+@pytest.mark.usefixtures("today_is_now")
 class TestTheCap:
     """Enforced before ``up()``, because a cap applied afterwards is not one."""
 
@@ -258,6 +277,7 @@ class TestRecordingOnTeardown:
         assert total.is_partial is True
 
 
+@pytest.mark.usefixtures("today_is_now")
 class TestTheCapStopsProvisioningForReal:
     """The unit tests above call ``_enforce_daily_budget`` directly. This one
     goes through ``up()``, because the property that matters is not "the check

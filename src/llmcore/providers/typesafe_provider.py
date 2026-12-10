@@ -87,6 +87,7 @@ from .._tiktoken_cache import cached_encoding
 from ..exceptions import ConfigError, ProviderError
 from ..models import Message, ModelDetails, Tool
 from .base import BaseProvider, ContextPayload, flatten_tool_messages_for_text_protocol
+from .retry_scope import sdk_retries_suspended
 
 try:  # httpx is the only transport dependency (``pip install llmcore[typesafe]``).
     import httpx
@@ -980,7 +981,7 @@ class TypeSafeProvider(BaseProvider):
                 return max(window, _LONG_CONTEXT_TOKENS) if self.long_context else window
         except Exception as exc:  # best-effort
             logger.debug("TypeSafe context-length lookup failed for %s: %s", target, exc)
-        return self.fallback_context_length
+        return self._assume_context_length(self.fallback_context_length)
 
     # ------------------------------------------------------------------
     # Transport
@@ -1104,7 +1105,7 @@ class TypeSafeProvider(BaseProvider):
             )
 
         client = self._get_http()
-        attempts = self._max_retries + 1
+        attempts = 1 if sdk_retries_suspended() else self._max_retries + 1
         last_error: ProviderError | None = None
         for attempt in range(attempts):
             headers: dict[str, str] = dict(extra_headers or {})

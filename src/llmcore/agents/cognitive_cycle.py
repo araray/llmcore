@@ -395,7 +395,7 @@ async def act_step(
                     span,
                     {
                         "act.result_length": len(result.content),
-                        "act.success": not result.content.startswith("ERROR:"),
+                        "act.success": not result.is_error,
                         "act.hitl_triggered": False,
                     },
                 )
@@ -406,7 +406,12 @@ async def act_step(
             logger.error(f"Error in act step: {e}", exc_info=True)
             if span:
                 record_span_exception(span, e)
-            return ToolResult(tool_call_id=tool_call.id, content=f"ERROR: {e!s}")
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                content=f"ERROR: {e!s}",
+                is_error=True,
+                error_type="execution_failed",
+            )
 
 
 async def observe_step(

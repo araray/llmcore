@@ -425,7 +425,7 @@
           "title": "Provider Retry Enabled",
           "type": "boolean",
           "required": false,
-          "description": "Retry model calls that fail with a retryable ProviderError (429, 5xx, timeout, connection). false forces a single attempt. Used by the agent system's model calls only; llm.chat() does not apply this policy.",
+          "description": "Retry a chat completion that fails with a retryable ProviderError (429, 5xx, timeout, connection). false forces a single attempt. Applies to llm.chat(), llm.chat_with_usage() and the agent system's model calls; the vendor SDK makes one attempt per request while it runs. A pool or lane call is retried by the router instead (routing.retry_same_attempts).",
           "default": true
         },
         {
@@ -434,7 +434,7 @@
           "type": "integer",
           "required": false,
           "description": "Total attempts including the first request. Minimum 1; 1 disables retries.",
-          "default": 2,
+          "default": 3,
           "validation": {
             "min": 1,
             "max": 10
@@ -7165,7 +7165,7 @@
     {
       "id": "agents_routing",
       "title": "Agents: Model Routing",
-      "description": "Intelligent routing based on task complexity, cost, and capability.",
+      "description": "Not applied. No agent loop reads this table; models are chosen by the top-level [routing] section.",
       "icon": "🔀",
       "order": 32,
       "fields": [
@@ -7174,7 +7174,7 @@
           "title": "Enabled",
           "type": "boolean",
           "required": false,
-          "description": "Enable model routing",
+          "description": "Not applied. Nothing reads this key. Models are chosen by the top-level [routing] section.",
           "default": true
         },
         {
@@ -7182,7 +7182,7 @@
           "title": "Strategy",
           "type": "enum",
           "required": false,
-          "description": "Routing optimization strategy",
+          "description": "Not applied. Nothing reads this key. Models are chosen by the top-level [routing] section.",
           "default": "cost_optimized",
           "options": [
             {
@@ -7205,7 +7205,7 @@
           "title": "Fallback Enabled",
           "type": "boolean",
           "required": false,
-          "description": "Enable fallback to alternative models on failure",
+          "description": "Not applied. Nothing reads this key. Models are chosen by the top-level [routing] section.",
           "default": true,
           "condition": "agents.routing.enabled == true"
         },
@@ -7214,7 +7214,8 @@
           "title": "Fast",
           "type": "list",
           "required": false,
-          "default": ["gpt-4o-mini", "claude-3-haiku-20240307", "gemma3:1b"],
+          "description": "Not applied. Nothing reads this key. Models are chosen by the top-level [routing] section.",
+          "default": [],
           "condition": "agents.routing.enabled == true",
           "item_type": "string"
         },
@@ -7223,7 +7224,8 @@
           "title": "Balanced",
           "type": "list",
           "required": false,
-          "default": ["gpt-4o", "claude-3-5-sonnet-20241022", "llama3.3:70b"],
+          "description": "Not applied. Nothing reads this key. Models are chosen by the top-level [routing] section.",
+          "default": [],
           "condition": "agents.routing.enabled == true",
           "item_type": "string"
         },
@@ -7232,7 +7234,8 @@
           "title": "Capable",
           "type": "list",
           "required": false,
-          "default": ["gpt-4-turbo", "claude-3-opus-20240229", "o1-preview"],
+          "description": "Not applied. Nothing reads this key. Models are chosen by the top-level [routing] section.",
+          "default": [],
           "condition": "agents.routing.enabled == true",
           "item_type": "string"
         }

@@ -83,6 +83,7 @@ from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
 from ..tokens import EstimateCounter as _EstimateCounter
 from .base import BaseProvider, ContextPayload
+from .retry_scope import retry_aware
 
 # ---------------------------------------------------------------------------
 # What each model accepts, as Anthropic's Models API states it.
@@ -230,7 +231,7 @@ class AnthropicProvider(BaseProvider):
             )
 
         try:
-            self._client = AsyncAnthropic(
+            self._client = retry_aware(AsyncAnthropic)(
                 api_key=self.api_key,
                 base_url=self.base_url,
                 timeout=self.timeout,
@@ -936,7 +937,7 @@ class AnthropicProvider(BaseProvider):
             model_name,
             fallback,
         )
-        return fallback
+        return self._assume_context_length(fallback)
 
     # ------------------------------------------------------------------
     # Message Conversion

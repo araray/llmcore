@@ -575,7 +575,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             "config.",
             model_name,
         )
-        return 4096
+        return self._assume_context_length(4096)
 
     async def count_rendered_chat_tokens(
         self, context: ContextPayload, model: str | None = None, *, tools: list[Tool] | None = None,

@@ -273,7 +273,8 @@ class GpuAiProvider(OpenAIProvider):
 
         cards = get_model_card_registry()
         card = cards.get(self.get_name(), target) or cards.get(self.shared_token_tariff_namespace, target)
-        return (card.get_context_length() if card is not None else 0) or self._default_context_length
+        known = card.get_context_length() if card is not None else 0
+        return known or self._assume_context_length(self._default_context_length)
 
     # ------------------------------------------------------------------
     # Chat payload

@@ -83,9 +83,25 @@ class OpenAIEmbedding(BaseEmbeddingModel):
             self._dimensions or "default",
         )
 
+    #: Whether the SDK may take a missing key from ``OPENAI_API_KEY``. True for
+    #: OpenAI's own endpoint. A subclass that talks to another vendor sets it
+    #: to False, so that vendor is never sent the OpenAI key.
+    _openai_key_fallback: bool = True
+
+    def _missing_key_message(self) -> str:
+        """What to tell the user when no key is configured and none may be borrowed."""
+        return (
+            f"No API key for embedding endpoint {self._base_url}. Configure api_key. "
+            "OPENAI_API_KEY is used only for OpenAI and is not sent to this endpoint."
+        )
+
     async def initialize(self) -> None:
         if self._client:
             return
+        if not self._api_key and not self._openai_key_fallback:
+            # Without a key the SDK reads OPENAI_API_KEY from the environment
+            # and would send it to this endpoint.
+            raise ConfigError(self._missing_key_message())
         try:
             self._client = AsyncOpenAI(
                 api_key=self._api_key,

@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import urlsplit
 
 try:
     import openai
@@ -91,6 +92,7 @@ from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
+from .retry_scope import retry_aware
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import AsyncIterator
@@ -511,7 +513,11 @@ class OpenAIProvider(BaseProvider):
         api_key = config.get("api_key")
         if not api_key and self._api_key_env_var:
             api_key = os.environ.get(self._api_key_env_var)
-        if not api_key:
+        # OPENAI_API_KEY is OpenAI's key. This class also serves xAI, Groq,
+        # Together, gpu.ai, DeepInfra and any other compatible endpoint, and
+        # falling back to that variable for them sent the OpenAI key to
+        # another company whenever their own variable was unset.
+        if not api_key and self._openai_key_applies(config):
             api_key = os.environ.get("OPENAI_API_KEY")
 
         self.api_key = api_key
@@ -521,7 +527,17 @@ class OpenAIProvider(BaseProvider):
         self.max_retries = int(config.get("max_retries", 2))
 
         if not self.api_key:
-            raise ConfigError("OpenAI API key not found. Set OPENAI_API_KEY or configure api_key.")
+            if self._openai_key_applies(config):
+                raise ConfigError(
+                    "OpenAI API key not found. Set OPENAI_API_KEY or configure api_key."
+                )
+            name = self.get_name()
+            variable = self._api_key_env_var or f"{name.upper()}_API_KEY"
+            raise ConfigError(
+                f"No API key for provider '{name}' ({self.base_url}). Set {variable}, "
+                f"or configure api_key or api_key_env_var. OPENAI_API_KEY is used only "
+                f"for OpenAI and is not sent to this endpoint."
+            )
 
         try:
             client_kwargs: dict[str, Any] = {
@@ -547,7 +563,7 @@ class OpenAIProvider(BaseProvider):
             headers = config.get("default_headers")
             if headers:
                 client_kwargs["default_headers"] = dict(headers)
-            self._client = AsyncOpenAI(**client_kwargs)
+            self._client = retry_aware(AsyncOpenAI)(**client_kwargs)
             logger.debug("AsyncOpenAI client initialized.")
         except Exception as e:
             raise ConfigError(f"OpenAI client initialization failed: {e}")
@@ -796,6 +812,22 @@ class OpenAIProvider(BaseProvider):
     def get_name(self) -> str:
         return self._provider_instance_name or "openai"
 
+    def _openai_key_applies(self, config: Mapping[str, Any]) -> bool:
+        """Whether ``OPENAI_API_KEY`` is this instance's own key.
+
+        It is for OpenAI's endpoint (no ``base_url``, or one on openai.com),
+        and for the instance named ``openai``, where a ``base_url`` is the
+        user's own gateway in front of OpenAI. For any other name with any
+        other endpoint the variable belongs to a different vendor.
+        """
+        base_url = str(config.get("base_url") or "")
+        if not base_url:
+            return True
+        host = (urlsplit(base_url).hostname or "").lower()
+        if host == "openai.com" or host.endswith(".openai.com"):
+            return True
+        return self.get_name() == "openai"
+
     def _is_openai_itself(self) -> bool:
         """True for OpenAI's own API (also for test stubs built without __init__)."""
         if self._native_openai:
@@ -997,14 +1029,14 @@ class OpenAIProvider(BaseProvider):
                                 limit = ctx
                                 break
                         if limit is None:
-                            limit = 4096
+                            limit = self._assume_context_length(4096)
                             if model_name not in _warned_unknown_models:
                                 _warned_unknown_models.add(model_name)
                                 logger.warning(
                                     "Unknown context for '%s'. Fallback: %d.", model_name, limit
                                 )
                 except Exception as e:
-                    limit = 4096
+                    limit = self._assume_context_length(4096)
                     if model_name not in _warned_unknown_models:
                         _warned_unknown_models.add(model_name)
                         logger.warning(

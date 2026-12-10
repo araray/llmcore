@@ -462,7 +462,7 @@ class PoeProvider(OpenAIProvider):
             return int(known)
 
         # 3. Fallback
-        return 128000
+        return self._assume_context_length(128000)
 
     # ------------------------------------------------------------------
     # Chat Completion (dual path)

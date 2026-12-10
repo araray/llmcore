@@ -581,7 +581,7 @@ timeout = 240
 | `api_key` | `"EMPTY"` | Sent as `Authorization: Bearer <key>`. Needed only for a server started with an API key (`--api-key`) |
 | `api_key_env_var` | unset | Name of a variable to read the key from when `api_key` is not set. `VLLM_API_KEY` is not read unless you name it here |
 | `transport` | `"sdk"` | `"sdk"` or `"httpx"`. See [Transports](#transports-1) |
-| `max_retries` | `2` | Retries done by the `openai` SDK client. Not used by `transport = "httpx"` |
+| `max_retries` | `2` | Retries done by the `openai` SDK client when you call the provider object yourself. `llm.chat()` follows `[llmcore] provider_retry_*` instead. Not used by `transport = "httpx"` |
 | `default_headers` | unset | Extra HTTP headers, sent on both transports |
 | `fallback_context_length` | unset | Context window to assume when the server reports none. See [Context length](#context-length-1) |
 | `chat_tokenizer` | `"vllm"` | `"vllm"` or `"llama_cpp"`: which endpoints `count_rendered_chat_tokens()` calls. Any other value: `ConfigError` |
@@ -878,8 +878,8 @@ with `model`, else `default_embedding_model`, else `default_model`.
 
 | `transport` | Chat | Retries |
 |---|---|---|
-| `"sdk"` (default) | the `openai` SDK's `AsyncOpenAI` client | `max_retries` (default 2), done by the SDK |
-| `"httpx"` | a direct `POST /v1/chat/completions` | none |
+| `"sdk"` (default) | the `openai` SDK's `AsyncOpenAI` client | under `llm.chat()`: `[llmcore] provider_retry_*`; on the provider object: `max_retries` (default 2), done by the SDK |
+| `"httpx"` | a direct `POST /v1/chat/completions` | under `llm.chat()`: `[llmcore] provider_retry_*`; on the provider object: none |
 
 Both send the same request body and return the same dictionaries. Whatever
 the setting, model listing and `count_rendered_chat_tokens()` use the direct
@@ -913,12 +913,11 @@ except ProviderError as e:
 Model 'not/served' not found on provider 'vllm'.
 ```
 
-`llm.chat()` does not retry a `ProviderError` itself, whatever its
-`retryable` flag says. The `[llmcore] provider_retry_enabled` and
-`provider_retry_max_attempts` keys are read by
-`ProviderManager.chat_completion_with_retry()`, which the agent runtime
-(`llmcore.agents`) calls and `llm.chat()` does not. Failover across
-providers is configured with pools ([Routing — usage guide](Routing_usage.md)).
+`llm.chat()` retries a `ProviderError` whose `retryable` flag is true, on
+every transport: three attempts in total by default, set by the `[llmcore]
+provider_retry_*` keys. A model that is not served (404) is not retryable and
+is raised after one request. Failover across providers is configured with
+pools ([Routing — usage guide](Routing_usage.md)).
 
 ---
 
@@ -1047,7 +1046,7 @@ server's counts.
 | Structured output | `format="json"` or a JSON Schema | `structured_outputs`, `response_format` | the vLLM fields, sent unadapted; server support not recorded |
 | Reasoning control | `effort` or `think`; no token budget | `effort`, `thinking_token_budget` | `effort`, sent as `reasoning_effort`; server support not recorded |
 | Transports | `backend`: `sdk`, `httpx` | `transport`: `sdk`, `httpx` | `transport`: `sdk`, `httpx` |
-| Retries by `llm.chat()` | none | `max_retries` on `sdk` only, done by the `openai` SDK | as vLLM |
+| Retries by `llm.chat()` | `[llmcore] provider_retry_*`, 3 attempts by default | as Ollama | as Ollama |
 | Embeddings | `create_embeddings()` raises `NotImplementedError` | `create_embeddings()` | `create_embeddings()` |
 | Checked against a live server | 2026-12-08 (this guide) | 2026-11-16 (changelog) | no |
 
@@ -1080,9 +1079,10 @@ server's counts.
 - **vLLM capability flags are guesses** from the model id, and
   `supports_reasoning` stays `None`. llmcore reads nothing from `/v1/models`
   about tool or reasoning support.
-- **No retries on direct transports.** `llm.chat()` sends one request on
-  `transport = "httpx"` and on either Ollama backend. The `[llmcore]
-  provider_retry_*` keys do not change that.
+- **A provider object does not retry on a direct transport.** Calling
+  `provider.chat_completion()` yourself sends one request on
+  `transport = "httpx"` and on either Ollama backend. `llm.chat()` retries on
+  every transport, following `[llmcore] provider_retry_*`.
 - **`VLLM_API_KEY` is not read by default**, and a `vllm` instance is never
   built on demand from a target string.
 - **`count_rendered_chat_tokens()` is opt-in.** llmcore's own prompt

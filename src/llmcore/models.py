@@ -14,7 +14,7 @@ to eliminate deprecation warnings.
 import uuid
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Self
 
 from pydantic import (
     BaseModel,
@@ -381,6 +381,10 @@ class ContextPreparationDetails(BaseModel):
         rag_documents_retrieved: Number of RAG documents retrieved (if applicable).
         context_truncation_applied: Whether context truncation was necessary.
         max_context_length: Maximum context window size for the model.
+        max_context_length_source: Where ``max_context_length`` came from:
+            ``"model_card"``, ``"provider"`` or ``"default"``. ``"default"``
+            means the prompt was sized against the number the provider assumes
+            for a model nothing describes, not against a stated limit.
         reserved_response_tokens: Tokens reserved for the LLM response.
         available_context_tokens: Tokens available for context after reserving response space.
     """
@@ -432,6 +436,13 @@ class ContextPreparationDetails(BaseModel):
     )
     max_context_length: int = Field(
         default=0, description="Maximum context window size for the model"
+    )
+    max_context_length_source: str | None = Field(
+        default=None,
+        description=(
+            "Where max_context_length came from: 'model_card', 'provider' or "
+            "'default' (an assumption, not a stated limit)"
+        ),
     )
     reserved_response_tokens: int = Field(
         default=0, description="Tokens reserved for the LLM response"
@@ -690,6 +701,10 @@ class SessionTokenStats(BaseModel):
         first_interaction_at: Timestamp of the first interaction.
         last_interaction_at: Timestamp of the most recent interaction.
         by_model: Token breakdown by model used (for multi-model sessions).
+        total_cost: Sum of the cost recorded for each interaction, or ``None``
+            when no interaction has a price.
+        estimated_interactions: How many interactions carry llmcore's own
+            token estimate because the vendor reported no usage.
     """
 
     session_id: str = Field(description="Session identifier.")
@@ -724,6 +739,20 @@ class SessionTokenStats(BaseModel):
         description=(
             "Token usage breakdown by model. Format: "
             "{'model_name': {'prompt': int, 'completion': int, 'count': int}}"
+        ),
+    )
+    total_cost: float | None = Field(
+        default=None,
+        description=(
+            "Sum of the cost recorded for each interaction, priced from the model "
+            "card of the model that answered. None when no interaction has a price."
+        ),
+    )
+    estimated_interactions: int = Field(
+        default=0,
+        description=(
+            "Interactions whose counts are llmcore's own estimate because the "
+            "vendor's response carried no usage."
         ),
     )
 
@@ -777,7 +806,10 @@ class CostEstimate(BaseModel):
     currency: str = Field(default="USD", description="Currency code (ISO 4217).")
     pricing_source: str = Field(
         default="model_card",
-        description="Source of pricing data: 'model_card', 'estimated', 'unavailable'.",
+        description=(
+            "Source of pricing data: 'model_card', 'estimated', 'unavailable', or "
+            "'partial' for a session total in which some calls have no price."
+        ),
     )
 
     # Token counts for reference
@@ -867,6 +899,58 @@ class ToolCall(BaseModel):
     )
 
 
+class ContextLengthInfo(BaseModel):
+    """A model's context window and where the number came from.
+
+    Returned by ``LLMCore.get_model_context_length_info``. ``source`` is what
+    makes the number usable: a window read from a model card can be planned
+    against, the default a provider assumes for a model nothing describes can
+    not.
+
+    Attributes:
+        tokens: The context window in tokens. ``None`` when the model's card
+            says it has no token window (image, audio and video models).
+        source: ``"model_card"`` (the shipped or user card for the model),
+            ``"provider"`` (the provider's catalogue, server or table) or
+            ``"default"`` (nothing describes the model; ``tokens`` is the
+            number the provider assumes, or 4096 when no provider could be
+            asked).
+        detail: For ``"default"``, what was tried.
+    """
+
+    tokens: int | None = Field(description="The context window in tokens, or None for no window.")
+    source: str = Field(description="'model_card', 'provider' or 'default'.")
+    detail: str | None = Field(default=None, description="Why a default was used.")
+
+    @property
+    def is_known(self) -> bool:
+        """False when ``tokens`` is an assumed default and not a stated limit."""
+        return self.source != "default"
+
+
+class ToolFailure(str):
+    """Text a tool returns to say that it failed.
+
+    A tool that returns a plain string has succeeded, whatever the string says:
+    the output of a command may itself begin with ``ERROR:``. A tool that could
+    not do its work returns a ``ToolFailure`` (or raises
+    :class:`~llmcore.exceptions.ToolExecutionError`), and
+    ``ToolManager.execute_tool`` turns either into a ``ToolResult`` with
+    ``is_error=True``. It is still a ``str``, so code that reads the text keeps
+    working.
+
+    Attributes:
+        kind: The failure kind copied to ``ToolResult.error_type``.
+    """
+
+    kind: str
+
+    def __new__(cls, text: str = "", kind: str = "tool_reported") -> Self:
+        instance = super().__new__(cls, text)
+        instance.kind = kind
+        return instance
+
+
 class ToolResult(BaseModel):
     """
     Represents the output from the execution of a tool, to be sent back to the LLM.
@@ -875,12 +959,21 @@ class ToolResult(BaseModel):
         tool_call_id: The ID of the ToolCall this result corresponds to.
         content: The string representation of the tool's output.
         is_error: Whether the tool execution resulted in an error.
+        error_type: The kind of failure when ``is_error`` is true (see the field).
     """
 
     tool_call_id: str = Field(description="The ID of the ToolCall this result corresponds to.")
     content: str = Field(description="The string representation of the tool's output.")
     is_error: bool = Field(
         default=False, description="Whether the tool execution resulted in an error."
+    )
+    error_type: str | None = Field(
+        default=None,
+        description=(
+            "Why the tool failed, when is_error is true: 'unknown_tool', "
+            "'invalid_arguments', 'execution_failed' or 'tool_reported'. "
+            "None for a success and for results built by a host that does not say."
+        ),
     )
 
 

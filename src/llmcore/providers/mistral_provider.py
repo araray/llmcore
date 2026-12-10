@@ -630,7 +630,7 @@ class MistralProvider(LegacyMediaBridge, BaseProvider):
                 return ctx
 
         # 5. Default fallback
-        return 32768
+        return self._assume_context_length(32768)
 
     # ------------------------------------------------------------------
     # Message building

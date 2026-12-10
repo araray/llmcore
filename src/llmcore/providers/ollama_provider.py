@@ -458,7 +458,7 @@ class OllamaProvider(BaseProvider):
         logger.warning(
             f"Unknown context length for Ollama model '{model_name}'. Using fallback: {limit}."
         )
-        return limit
+        return self._assume_context_length(limit)
 
     # ------------------------------------------------------------------
     # Message Conversion

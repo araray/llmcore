@@ -44,17 +44,20 @@ llm.get_config_file_path()                    # the file passed to create(), if 
 config file or in `config_overrides`, it is in that dictionary in clear text, so
 do not print the whole thing into a log or a bug report.
 
-A provider is listed when it loaded, which needs a key. If one is listed
-that you set no key for, there are two usual causes. `LLMCore.create()` loads
-the first `.env` file it finds in the current directory or a parent, so the key
-may come from there. And `xai`, `groq`, `together`, `gpuai` and `deepinfra`
-load with `OPENAI_API_KEY` when their own variable is not set; see
+A provider is listed when it loaded, which needs its own key. If one is listed
+that you set no key for, the key came from a `.env` file: `LLMCore.create()`
+loads the first one it finds in the current directory or a parent.
+`llm.get_dotenv_file_path()` returns that file, and
+`LLMCore.create(load_dotenv_file=False)` does not look for one. See
 [Credentials in the manual](../MANUAL.md#credentials).
 
 A setting you put in the environment and do not see here was not applied.
-The variable must be `LLMCORE_<SECTION>__<KEY>` with two underscores between
-levels, and it only reaches keys that have a value in the packaged defaults;
-see [Configuration in the manual](../MANUAL.md#4-configuration).
+`llm.get_ignored_environment_variables()` lists the `LLMCORE_*` variables that
+are set and changed nothing, and each one was logged as a warning at
+`create()`. The variable must be `LLMCORE_<SECTION>__<KEY>` with two
+underscores between levels, and it only reaches keys that have a value in the
+packaged defaults; see
+[Configuration in the manual](../MANUAL.md#4-configuration).
 
 ## 3. See exactly what would be sent
 

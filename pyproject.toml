@@ -33,12 +33,30 @@ classifiers = [
 
 # Core dependencies for llmcore - LIBRARY MODE ONLY
 dependencies = [
-    "confy>=0.4.2",
+    # confy and grimoire are installed from GitHub, BEFORE llmcore:
+    #   pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
+    #   pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
+    # Both names exist on PyPI and belong to other projects (confy 0.3.8, a
+    # different configuration library; grimoire 0.0.2, sequence analysis
+    # tools). pip resolves the two lines below by name. Today no PyPI release
+    # satisfies them, so an install without the step above fails with "no
+    # matching distribution". If either PyPI project ever publishes a version
+    # that satisfies the bound, pip would install it instead. Keep the floors
+    # at released tags and install from GitHub first. They are written as
+    # names and not as "name @ git+https://..." because a direct reference
+    # makes pip replace an editable checkout of the sibling repository.
+    # confy 0.4.3 is the first release that keeps load_dotenv_file=False for
+    # nested tables; LLMCore.create(load_dotenv_file=False) relies on it.
+    "confy>=0.4.3",
     # The prompt/tool/skill control plane. Hard dependency (0.52.0+): ALL
     # agent prompts are grimoire spells (bundled pack in llmcore/grimoire_pack).
-    # Not on PyPI — install from GitHub (see CI):
-    #   pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
     "grimoire>=0.4.0",
+    # llmcore's own HTTP client. 32 modules use it (the direct transports,
+    # search, media), and three provider modules that the provider manager
+    # always loads (OpenRouter, Poe, vLLM) import it unconditionally, so
+    # "import llmcore" fails without it. The vendor SDKs moved to httpx2 and
+    # no longer install it, so it is a dependency of the core.
+    "httpx>=0.27.0",
     "aiohttp>=3.11.0",
     "aiofiles>=24.0.0",
     "python-dotenv>=1.0.0",
@@ -317,10 +335,19 @@ select = [
 ignore = [
     "E501",  # Line too long (handled by formatter)
     "B008",  # Do not perform function calls in argument defaults
-    "C901",  # Too complex
     "E731",  # do not assign a lambda expression, use a def
     "A003",  # Class attribute shadowing builtin
 ]
+
+# Complexity (C901) is checked, and CI fails on it. The ceiling is the
+# complexity of the most complex function in the tree when the check was
+# turned on (bridge/proxy_app.py create_proxy_app, 46), so that nothing gets
+# worse. It is not a target: 196 functions in src/ are over 10 and 10 are
+# over 25. Lower the number when the worst function is split. Do not raise
+# it: a function that has to exceed it gets "# noqa: C901" on its "def" line
+# with the reason, so that the exception is visible where it is.
+[tool.ruff.lint.mccabe]
+max-complexity = 46
 
 [tool.ruff.format]
 quote-style = "double"
@@ -333,7 +360,11 @@ line-ending = "auto"
 python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
-ignore_missing_imports = true
+# ignore_missing_imports is NOT set for every module. Set globally it also
+# hides an import of one of llmcore's own modules that does not exist (three
+# sat in agents/cognitive/phases/cycle.py; tests/test_own_imports_resolve.py
+# now checks for them without the type checker). The modules that are allowed
+# to be missing or untyped are listed below.
 disallow_untyped_defs = true
 check_untyped_defs = true
 
@@ -341,17 +372,54 @@ check_untyped_defs = true
 module = "tests.*"
 disallow_untyped_defs = false
 
+# Third-party modules with no type information, and optional ones that may
+# not be installed. Measured with every extra installed (".[dev,all]"). An
+# import that is neither typed nor listed here is reported. To use a new
+# untyped dependency, add it here; an SDK that ships types needs no entry but
+# has to be installed for the type checker to see it.
 [[tool.mypy.overrides]]
 module = [
+    "aiofiles.*",
+    "asyncpg.*",
+    "cohere.*",
+    "confy.*",
     "docker.*",
+    "google.api_core.*",
+    "google.protobuf.*",
+    "grpc.*",
+    "higgsfield_client.*",
+    "opentelemetry.instrumentation.*",
     "paramiko.*",
+    "prometheus_client.*",
+    "psutil.*",
+    "semantiscan.*",
+    "sentence_transformers.*",
+    "toml.*",
+    "transformers.*",
+    "voyageai.*",
+    "yaml.*",
+]
+ignore_missing_imports = true
+
+# Not third-party: the import path inside the generated protobuf stubs
+# (bridge/_generated), and the two modules storage/cli.py imports by bare
+# name when it is run as a script and not as part of the package.
+[[tool.mypy.overrides]]
+module = [
+    "llmcore.v1.*",
+    "config_validator",
+    "schema_manager",
 ]
 ignore_missing_imports = true
 
 # --- Pytest Configuration ---
 [tool.pytest.ini_options]
 minversion = "7.0"
-#addopts = "-ra -q --cov=src/llmcore --cov-report=term-missing --cov-report=xml"
+# Coverage is not measured by default: a run of part of the suite would fail
+# the floor in [tool.coverage.report]. CI measures it on the whole unit suite
+# (see .github/workflows/ci.yml). To measure it yourself, add
+#   --cov=src/llmcore --cov-report=term-missing:skip-covered
+# to the CI test command in AGENTS.md.
 addopts = ""
 testpaths = [
     "tests",
@@ -381,7 +449,11 @@ omit = [
 
 [tool.coverage.report]
 show_missing = true
-fail_under = 85
+# A floor, not a target. Measured on 2026-12-09 with the CI test command
+# (statement and branch coverage together): 72.9%. CI fails below 72. It was
+# 85 and nothing enforced it. Raise it when the measured number has risen;
+# do not lower it to make a change pass.
+fail_under = 72
 exclude_lines = [
     "pragma: no cover",
     "def __repr__",

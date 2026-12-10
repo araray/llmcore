@@ -54,10 +54,11 @@ await llm.delete_session("s1")
 ```python
 cost = llm.estimate_cost("openai", "gpt-5.4-mini", prompt_tokens=1000, completion_tokens=200)
 cost.total_cost, cost.currency                                    # USD
-await llm.record_agent_usage("s1", [{"provider": usage.provider, "model": usage.model,   # after each call;
-    "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens}])  # chat() does not record it
-stats = await llm.get_session_token_stats("s1")                   # exact only for recorded calls
-cost = await llm.estimate_session_cost("s1")                      # 0.0 and pricing_source='unavailable' if none recorded
+(await llm.get_session("s1")).metadata["interactions"]            # one record per chat() call: tokens, cost, usage_source
+stats = await llm.get_session_token_stats("s1")                   # totals; .total_cost, .estimated_interactions
+cost = await llm.estimate_session_cost("s1")                      # each call priced with its own model; check .pricing_source
+await llm.record_agent_usage("s1", [{"provider": "openai", "model": "gpt-5.4-mini",   # agent runs are recorded by
+    "prompt_tokens": 1200, "completion_tokens": 300}])                                 # their host, into the same list
 provider = llm.get_provider("openai")
 await provider.count_tokens("some text", "gpt-5.4-mini")
 provider.get_max_context_length("gpt-5.4-mini")
@@ -87,6 +88,7 @@ await llm.get_provider_model_details("openai", fetch_remote=True) # from the ven
 llm.get_provider("openai").get_supported_parameters("gpt-5.4-mini")
 llm.get_model_card("openai", "gpt-5.4-mini")
 llm.get_model_context_length("openai", "gpt-5.4-mini")
+llm.get_model_context_length_info("openai", "gpt-5.4-mini")       # .tokens .source .is_known
 llm.get_model_pricing("openai", "gpt-5.4-mini")                   # USD per million tokens
 llm.list_model_cards(provider_name="anthropic")
 ```
@@ -134,6 +136,10 @@ export LLMCORE_PROVIDERS__OPENAI__DEFAULT_MODEL="gpt-5.4-mini"
 ```
 
 ```python
+llm.get_ignored_environment_variables()   # LLMCORE_* names that are set and changed nothing
+```
+
+```python
 llm.get_runtime_config("providers")
 llm.set_runtime_config("providers.openai.timeout", 30)
 llm.sync_config_to_file()
@@ -143,7 +149,8 @@ llm.set_log_level("DEBUG"); llm.set_raw_payload_logging(True)
 Order of precedence, lowest first: packaged defaults, `~/.config/llmcore/config.toml`,
 `config_file_path`, environment, `config_overrides`. A `.env` file in the
 current directory or a parent is loaded at `create()`; variables already in
-the environment win over it.
+the environment win over it. `llm.get_dotenv_file_path()` names the file;
+`LLMCore.create(load_dotenv_file=False)` skips it.
 
 ## Errors
 

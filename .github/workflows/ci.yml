@@ -27,11 +27,12 @@ jobs:
       - name: Install lint tools
         run: pip install ruff
 
-      # Blocking gate: syntax errors and obvious logic bugs only. The full
-      # repo ruff config still reports pre-existing findings; tighten this
-      # gate as the backlog is cleaned up.
+      # Blocking gate: syntax errors, obvious logic bugs, and the complexity
+      # ceiling (C901, max-complexity in pyproject.toml). The full repo ruff
+      # config still reports pre-existing findings; tighten this gate as the
+      # backlog is cleaned up.
       - name: ruff check (blocking gate)
-        run: ruff check src/ tests/ --select E9,F63,F7
+        run: ruff check src/ tests/ --select E9,F63,F7,C901
 
       - name: ruff check (advisory, full config)
         run: ruff check src/ tests/ --exit-zero
@@ -54,9 +55,10 @@ jobs:
         run: |
           # confy is not published on PyPI (the PyPI 'confy' is an unrelated
           # package capped at 0.3.8); install it from its public GitHub repo
-          # first so the llmcore resolve below finds confy>=0.4.2 satisfied.
-          pip install "confy @ git+https://github.com/araray/confy.git@v0.4.2"
-          # grimoire (the control plane) is also GitHub-only.
+          # first so the llmcore resolve below finds confy>=0.4.3 satisfied.
+          pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
+          # grimoire (the control plane) likewise: the PyPI 'grimoire' is an
+          # unrelated package (0.0.2), so it is installed from GitHub too.
           pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
           # dev pulls in test (pytest, pytest-asyncio, respx, ...) and sandbox
           # deps; [all] pulls every provider/search/storage extra plus the
@@ -71,8 +73,10 @@ jobs:
           # live API. See the provider modernization plan §9.
           #
           # NOTE: openai>=3 and anthropic>=1 are built on httpx2 and no longer
-          # install httpx/certifi transitively; the provider extras declare
-          # httpx explicitly where llmcore's own clients need it.
+          # install httpx/certifi transitively. llmcore imports httpx when the
+          # package is imported, so httpx is a core dependency. Because [all]
+          # is installed here, this job cannot notice a module that only an
+          # extra provides; tests/test_minimal_install_imports.py checks that.
           pip install -e ".[dev,all]"
           pip install numpy
 
@@ -94,10 +98,14 @@ jobs:
           assert llmcore.__version__ == meta == pyproject, "version drift detected"
           EOF
 
+      # Coverage is measured on this run and the job fails below the floor in
+      # pyproject.toml ([tool.coverage.report] fail_under). The last lines of
+      # the log give the total.
       - name: Run unit tests
         run: |
           python -m pytest tests \
             --ignore=tests/integration \
             --ignore=tests/adhoc_checks \
             -m "not slow and not integration and not docker and not vm and not sandbox and not requires_postgres and not requires_pgvector and not requires_ollama" \
-            -q
+            -q \
+            --cov=src/llmcore --cov-report=

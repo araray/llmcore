@@ -56,10 +56,10 @@ measured on 2026-12-08.
 | **Coverage** | **72%** statement+branch, measured on that profile |
 | **Source** | ~188k lines across 375 modules |
 
-> Coverage is reported as measured. `pyproject.toml` sets a `fail_under` of 85%,
-> which the suite does not currently meet — that gate is a target, not a
-> description of today. CI runs the suite without the coverage gate, so this
-> number is informational rather than enforced.
+> Coverage is reported as measured, and it is enforced. CI measures it on
+> every run and fails below the floor in `pyproject.toml` (`fail_under = 72`).
+> The floor is the measured number rounded down, not a target; it rises when
+> the measured number has risen.
 
 ### What the model cards cover
 
@@ -454,8 +454,15 @@ the Colab runtime design spec.
 
 ### Basic Installation
 
+llmcore is installed from GitHub. Do not run `pip install llmcore` in a fresh
+environment: that name on PyPI belongs to a different project, and so do
+`confy` and `grimoire`, two libraries llmcore depends on. Install those two
+first, then llmcore:
+
 ```bash
-pip install llmcore
+pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
+pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
+pip install "llmcore @ git+https://github.com/araray/llmcore.git"
 ```
 
 ### Provider extras
@@ -463,6 +470,11 @@ pip install llmcore
 Each provider is its own extra, so you install only what you use. All 37 extras
 are listed in `pyproject.toml`; the extra for each provider is in the
 [providers reference](docs/reference/providers.md).
+
+With llmcore installed as above, the commands below add an extra to it: pip
+sees the installed package and fetches only what the extra needs. To do it in
+one step, put the extras in the GitHub command:
+`pip install "llmcore[openai,anthropic] @ git+https://github.com/araray/llmcore.git"`.
 
 ```bash
 # Chat and reasoning
@@ -663,7 +675,8 @@ export LLMCORE_LLMCORE__LOG_RAW_PAYLOADS="true"
 
 A `.env` file in the working directory or a parent directory is loaded
 automatically when `LLMCore.create()` runs; variables already set in the
-environment win over it.
+environment win over it. `LLMCore.create(load_dotenv_file=False)` turns that
+off, and `llm.get_dotenv_file_path()` returns the file that was loaded.
 
 The `LLMCORE_<SECTION>__<KEY>` form reaches keys that have a value in the
 packaged defaults. A key that is absent there, such as a provider's `api_key`,

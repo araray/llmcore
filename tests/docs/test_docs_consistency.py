@@ -385,6 +385,8 @@ def _documented_variables() -> dict[str, str]:
         for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
             if "does not" in line or "do not" in line or "not `LLMCORE" in line:
                 continue  # a sentence warning against a spelling may name it
+            if "changes no setting" in line or "get_ignored_environment_variables" in line:
+                continue  # the warning for an ignored variable, and the call that lists them
             for name in re.findall(r"\bLLMCORE_[A-Z0-9_]+\b", line):
                 if name.endswith("_") or name in NOT_CONFIG:
                     continue

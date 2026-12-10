@@ -439,8 +439,11 @@ class TestGetModelsDetails:
 
         with _patch_httpx_client(mock_client):
             result = await provider_no_init.get_models_details()
-            prepared_window = await MemoryManager._get_precise_context_length(
-                None, provider_no_init, "some/ancient-vllm-model"
+            # The method reads the manager's own model catalogue, so it needs
+            # a manager; it used to be callable with no instance.
+            manager = MemoryManager({}, None, None, None)
+            prepared_window = await manager._get_precise_context_length(
+                provider_no_init, "some/ancient-vllm-model"
             )
 
         assert result[0].context_length is None

@@ -54,8 +54,8 @@ The `[llmcore]` table: which provider, search provider and embedding model are u
 | `llmcore.embedding_warm_up_enabled` | boolean |  | `false` | Resolve and warm embedding models in `EmbeddingManager.initialize()` instead of on first use. |
 | `llmcore.embedding_warm_up_models` | list[string] |  | `[]` | Embedding identifiers to warm, as a list or one comma-separated string. Empty warms `llmcore.default_embedding_model`. |
 | `llmcore.embedding_warm_up_strict` | boolean |  | `false` | Abort initialisation when an embedding warm-up fails. When `false` the failure is logged. |
-| `llmcore.provider_retry_enabled` | boolean |  | `true` | Retry model calls that fail with a retryable `ProviderError` (429, 5xx, timeout, connection). `false` forces a single attempt. Used by the agent system's model calls only; `llm.chat()` does not apply this policy. |
-| `llmcore.provider_retry_max_attempts` | integer |  | `2` | Total attempts including the first request. Minimum 1; `1` disables retries. |
+| `llmcore.provider_retry_enabled` | boolean |  | `true` | Retry a chat completion that fails with a retryable `ProviderError` (429, 5xx, timeout, connection). `false` forces a single attempt. Applies to `llm.chat()`, `llm.chat_with_usage()` and the agent system's model calls; the vendor SDK makes one attempt per request while it runs. A pool or lane call is retried by the router instead (`routing.retry_same_attempts`). |
+| `llmcore.provider_retry_max_attempts` | integer |  | `3` | Total attempts including the first request. Minimum 1; `1` disables retries. |
 | `llmcore.provider_retry_base_delay_seconds` | float |  | `0.5` | Base of the exponential backoff, in seconds, used when the provider sends no `Retry-After`. |
 | `llmcore.provider_retry_max_delay_seconds` | float |  | `30.0` | Upper bound for any retry delay in seconds, including a provider's `Retry-After` value. |
 | `llmcore.admin_api_key` | secret |  | `""` | **Not applied.** No code reads this key, so setting it protects nothing. The bridge is protected at the transport level, by mTLS (`--tls-client-ca`) or `--auth authflow`; see `llmcore-bridge serve --help`. |
@@ -63,6 +63,8 @@ The `[llmcore]` table: which provider, search provider and embedding model are u
 ### Environment variables
 
 Environment variables override values from config files. A key that is set in the default config or in a loaded config file can be overridden as `LLMCORE_<SECTION>__<KEY>`, with two underscores between levels: `LLMCORE_LLMCORE__DEFAULT_PROVIDER` sets `llmcore.default_provider`, and `LLMCORE_PROVIDERS__OPENAI__DEFAULT_MODEL` sets `providers.openai.default_model`. `LLMCORE_DEFAULT_PROVIDER` does not set `llmcore.default_provider`.
+
+A variable whose name matches no setting is not an error. Its value is stored under a key nothing reads, a warning names the variable (never its value) when the instance is created, and `llm.get_ignored_environment_variables()` returns the names. `LLMCORE_LOG_LEVEL` does not set `llmcore.log_level`; the variable for it is `LLMCORE_LLMCORE__LOG_LEVEL`.
 
 A key that no file sets is not picked up in that form. That includes every key the default config only shows commented out, such as `providers.openai.api_key`: `LLMCORE_PROVIDERS__OPENAI__API_KEY` does not set it unless a config file already sets `api_key`. Set such a key in a config file or through `config_overrides`, or use the vendor variable named in its row, for example `OPENAI_API_KEY`.
 
@@ -1430,7 +1432,7 @@ Per-provider settings for embedding generation. The model is chosen by `llmcore.
 | `embedding.ollama.timeout` | integer |  | `120` | Request timeout in seconds. |
 | `embedding.ollama.dimensions` | integer |  | *(unset)* | Output dimensions requested from the server. Not listed in the default config. |
 | `embedding.ollama.truncate` | boolean |  | *(unset)* | Whether the server truncates input that exceeds the model's context. Not listed in the default config. |
-| `embedding.deepinfra.api_key` | secret |  | *(unset)* | API key for DeepInfra embeddings. Resolution order: this key, `api_key_env_var`, then `DEEPINFRA_TOKEN`, then `DEEPINFRA_API_KEY`. |
+| `embedding.deepinfra.api_key` | secret |  | *(unset)* | API key for DeepInfra embeddings. Resolution order: this key, `api_key_env_var`, then `DEEPINFRA_TOKEN`, then `DEEPINFRA_API_KEY`. With none of them the first embedding call raises `ConfigError`; `OPENAI_API_KEY` is not used for this endpoint. |
 | `embedding.deepinfra.api_key_env_var` | string |  | *(unset)* | Environment variable that holds the API key. |
 | `embedding.deepinfra.default_model` | string |  | `Qwen/Qwen3-Embedding-8B` | **Not applied.** Replaced by the model named in the embedding identifier. |
 | `embedding.deepinfra.base_url` | url |  | `https://api.deepinfra.com/v1/openai` | OpenAI-compatible API root. |
@@ -1933,20 +1935,20 @@ Policy when approval times out
 
 ## 🔀 Agents: Model Routing
 
-Intelligent routing based on task complexity, cost, and capability.
+This table is not applied. No agent loop chooses its model from it, and `llmcore.agents.routing.ModelRouter`, the class it was written for, is not called by any loop and does not read it. The model for `chat()` and for an agent's model calls is chosen by the top-level [`[routing]`](#routing) section: pools, lanes and failover. The keys remain so that a configuration file that has them still loads.
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `agents.routing.enabled` | boolean |  | `True` | Enable model routing |
-| `agents.routing.strategy` | enum |  | `cost_optimized` | Routing optimization strategy *(when `agents.routing.enabled == true`)* |
-| `agents.routing.fallback_enabled` | boolean |  | `True` | Enable fallback to alternative models on failure *(when `agents.routing.enabled == true`)* |
-| `agents.routing.tiers.fast` | list |  | `['gpt-4o-mini', 'claude-3-haiku-20240307', 'gemma3:1b']` |  *(when `agents.routing.enabled == true`)* |
-| `agents.routing.tiers.balanced` | list |  | `['gpt-4o', 'claude-3-5-sonnet-20241022', 'llama3.3:70b']` |  *(when `agents.routing.enabled == true`)* |
-| `agents.routing.tiers.capable` | list |  | `['gpt-4-turbo', 'claude-3-opus-20240229', 'o1-preview']` |  *(when `agents.routing.enabled == true`)* |
+| `agents.routing.enabled` | boolean |  | `True` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.strategy` | enum |  | `cost_optimized` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.fallback_enabled` | boolean |  | `True` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.tiers.fast` | list |  | `[]` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.tiers.balanced` | list |  | `[]` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
+| `agents.routing.tiers.capable` | list |  | `[]` | **Not applied.** Nothing reads this key. Models are chosen by the top-level `[routing]` section. |
 
 ### `agents.routing.strategy`
 
-Routing optimization strategy
+Not applied. The accepted values are listed so that a file that sets the key still validates.
 
 **Options:**
 

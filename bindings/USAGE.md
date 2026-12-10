@@ -216,7 +216,7 @@ python bindings/scripts/contract_guard.py   # exits non-zero on drift
 python bindings/scripts/e2e_smoke.py         # prints "E2E SMOKE: PASS"
 ```
 
-**Run the real-LLMCore integration test** (needs the sovereign `confy>=0.4.2`,
+**Run the real-LLMCore integration test** (needs the sovereign `confy>=0.4.3`,
 so run it in the llmcore dev environment, not generic CI):
 
 ```bash
