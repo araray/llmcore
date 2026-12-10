@@ -321,6 +321,10 @@ class ToolInventoryConfig(BaseModel):
             "None means unrestricted; 0 disables native schemas."
         ),
     )
+    native_decision_prompt: bool = Field(
+        default=False,
+        description="Use the native function-call prompt when sending native tool schemas",
+    )
 
 
 # =============================================================================

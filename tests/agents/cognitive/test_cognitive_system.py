@@ -488,6 +488,45 @@ class TestThinkPhase:
     """Tests for enhanced THINK phase implementation."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("prefer_native", "limit", "expected_native"), [
+        (True, None, True), (False, None, False), (True, 0, False),
+    ])
+    async def test_think_prompt_matches_the_attached_schemas(
+        self, bundled_prompt_registry, prefer_native, limit, expected_native,
+    ):
+        from llmcore.config.agents_config import AgentsConfig, ToolInventoryConfig
+
+        provider = Mock()
+        provider.chat_completion = AsyncMock(return_value={})
+        provider.extract_response_content.return_value = "Final Answer: Completed."
+        provider_manager = Mock()
+        provider_manager.get_provider.return_value = provider
+        definition = {"name": "read_file_lines", "description": "Read a numbered source range"}
+        tool_manager = Mock()
+        tool_manager.get_tool_definitions.return_value = [definition]
+
+        result = await think_phase(
+            agent_state=EnhancedAgentState(goal="Check the source"),
+            think_input=ThinkInput(goal="Check the source", current_step="Read it", available_tools=[definition]),
+            provider_manager=provider_manager,
+            memory_manager=Mock(),
+            tool_manager=tool_manager,
+            prompt_registry=bundled_prompt_registry,
+            agents_config=AgentsConfig(tool_inventory=ToolInventoryConfig(
+                native_decision_prompt=prefer_native, max_native_tool_schemas=limit,
+            )),
+        )
+
+        assert result.final_answer == "Completed."
+        request = provider.chat_completion.await_args.kwargs
+        assert request["tools"] == (None if limit == 0 else [definition])
+        prompt = "\n".join(message.content for message in request["context"])
+        assert ("send one native function call" in prompt) is expected_native
+        assert ("Use the ReAct format" in prompt) is not expected_native
+        if expected_native:
+            assert "Read a numbered source range" not in prompt
+
+    @pytest.mark.asyncio
     async def test_think_phase_uses_structured_plan_step_tool(self, bundled_prompt_registry):
         """THINK uses a typed plan step tool intent without another LLM call."""
         provider_manager = Mock()

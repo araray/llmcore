@@ -188,21 +188,21 @@ async def think_phase(
                 )
             return output
 
-        # 1. Render the THINK messages (system + user) from the registry.
-        #    Built BEFORE the LLM try/except: a broken template must abort
-        #    the phase (fail-loud), never degrade it.
+        tool_definitions = _select_native_tool_definitions(
+            tool_manager=tool_manager, think_input=think_input, agents_config=agents_config,
+        )
+        use_activity_execution = agent_state.get_working_memory("use_activity_execution", False)
+        inventory = getattr(agents_config, "tool_inventory", None)
+        native_decision = bool(
+            tool_definitions and getattr(inventory, "native_decision_prompt", False) and not use_activity_execution
+        )
+        prompt_id = "native_thinking_prompt" if native_decision else "thinking_prompt"
+        # A broken template must abort before a provider request.
         messages = _generate_thinking_messages(
-            think_input=think_input, agent_state=agent_state, prompt_registry=prompt_registry
+            think_input=think_input, agent_state=agent_state, prompt_registry=prompt_registry, prompt_id=prompt_id,
         )
 
         try:
-            # 2. Build provider-native tool definitions
-            tool_definitions = _select_native_tool_definitions(
-                tool_manager=tool_manager,
-                think_input=think_input,
-                agents_config=agents_config,
-            )
-
             # 3. Call LLM
             provider = provider_manager.get_provider(provider_name)
             target_model = model_name or provider.default_model
@@ -213,8 +213,6 @@ async def think_phase(
             # =================================================================
             # G3 Phase 6: Proactive activity check (pre-enabled by capability check)
             # =================================================================
-            use_activity_execution = agent_state.get_working_memory("use_activity_execution", False)
-
             if use_activity_execution:
                 logger.info("Proactive activity execution - skipping native tools")
                 return await _think_phase_with_activities(
@@ -333,7 +331,7 @@ async def think_phase(
             total_tokens = usage.get("total_tokens") if usage else None
             record_template_use(
                 prompt_registry,
-                "thinking_prompt",
+                prompt_id,
                 success=output.proposed_action is not None or output.is_final_answer,
                 tokens=total_tokens,
             )
@@ -755,7 +753,8 @@ def _tool_call_from_plan_step(step_spec: PlanStepSpec | None):
 
 
 def _generate_thinking_messages(
-    think_input: ThinkInput, agent_state: EnhancedAgentState, prompt_registry: Any
+    think_input: ThinkInput, agent_state: EnhancedAgentState, prompt_registry: Any,
+    *, prompt_id: str = "thinking_prompt",
 ) -> list["Message"]:
     """
     Render the THINK phase messages (system + user) from the prompt registry.
@@ -767,6 +766,7 @@ def _generate_thinking_messages(
         think_input: Thinking input configuration
         agent_state: Current agent state
         prompt_registry: Prompt registry (grimoire adapter)
+        prompt_id: Template matched to the tools carried by this request
 
     Returns:
         Role-structured messages for the LLM call
@@ -775,13 +775,17 @@ def _generate_thinking_messages(
 
     return messages_from_registry(
         prompt_registry,
-        "thinking_prompt",
+        prompt_id,
         {
             "goal": think_input.goal,
             "current_step": think_input.current_step,
             "history": think_input.history or "No previous actions.",
             "context": think_input.context or "",
-            "tools": _format_tools(think_input.available_tools),
+            "tools": (
+                "Use the native function schemas attached to this request."
+                if prompt_id == "native_thinking_prompt"
+                else _format_tools(think_input.available_tools)
+            ),
             "remaining_steps": "unlimited"
             if think_input.remaining_steps is None
             else str(think_input.remaining_steps),

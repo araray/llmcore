@@ -4317,6 +4317,8 @@ affinity = "session"
         # provider-native schemas and rely on textual ReAct/activity execution.
         # Default Value: unset
         # max_native_tool_schemas = 32
+        # Prefer the native decision prompt when attaching a nonempty schema catalog.
+        # native_decision_prompt = false
 
         # ==============================================================================
         # [agents.capability_check] - Pre-flight Capability Checking (G3 Phase 5)
