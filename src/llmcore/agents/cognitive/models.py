@@ -501,14 +501,39 @@ class ValidateOutput(BaseModel):
     )
 
 
-class ActResumeCheckpoint(BaseModel):
-    """A host-owned, validated native proposal at the boundary before execution."""
+class NativeDecisionCheckpoint(BaseModel):
+    """A settled buffered native tool decision before deterministic or model validation."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     session_id: str
     iteration: int = Field(ge=1)
     action: ToolCall
+
+    @staticmethod
+    def from_response(state: "EnhancedAgentState", response: dict[str, Any]) -> "NativeDecisionCheckpoint | None":
+        """Use Darwin's native parser without retaining the response text."""
+        from .phases.think import _extract_native_tool_call
+
+        current = state.current_iteration
+        if (current is None or current.think_output is not None or current.act_output is not None
+                or not isinstance(response, dict) or response.get("error")):
+            return None
+        incomplete = ("length", "max_tokens", "content_filter", "error")
+        choices = response.get("choices")
+        if response.get("finish_reason") in incomplete or (
+            isinstance(choices, list)
+            and any(isinstance(choice, dict) and choice.get("finish_reason") in incomplete for choice in choices)
+        ):
+            return None
+        if action := _extract_native_tool_call(response):
+            return NativeDecisionCheckpoint(session_id=state.session_id, iteration=current.iteration_number, action=action)
+        return None
+
+
+class ActResumeCheckpoint(NativeDecisionCheckpoint):
+    """A host-owned, validated native proposal at the boundary before execution."""
+
     expected_outcome: str | None = None
 
     @classmethod
