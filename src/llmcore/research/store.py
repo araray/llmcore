@@ -16,6 +16,7 @@ from .evidence import ExtractedPage, verify_extraction
 from .types import Extraction, Snapshot, SourceRevalidation
 
 _SCHEMA = """
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS research_body (
     sha256 TEXT PRIMARY KEY,
     body BLOB NOT NULL
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS research_source_revalidation (
 );
 CREATE INDEX IF NOT EXISTS research_source_revalidation_time
     ON research_source_revalidation(snapshot_id, checked_at DESC);
+COMMIT;
 """
 
 

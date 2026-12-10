@@ -20,6 +20,7 @@ from .errors import ResearchError, ResearchIntegrityError
 from .policy import FetchPolicy
 
 _SCHEMA = """
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS job (
     id TEXT PRIMARY KEY,
     spec TEXT NOT NULL,
@@ -71,6 +72,7 @@ CREATE INDEX IF NOT EXISTS task_pending ON task(job_id, status, ordinal);
 CREATE INDEX IF NOT EXISTS event_kind ON event(kind);
 CREATE UNIQUE INDEX IF NOT EXISTS claim_submission_key ON event(job_id, json_extract(payload, '$.key_sha256'))
     WHERE kind='claim.submitted';
+COMMIT;
 """
 _GENESIS = "0" * 64
 _ACTIVE_STATES = {"running", "paused"}

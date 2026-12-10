@@ -5,11 +5,13 @@ import gzip
 import socket
 import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pytest
 from yarl import URL
 
+from llmcore.research import store as snapshot_storage
 from llmcore.research.errors import (
     DeadlineExceeded,
     ResearchIntegrityError,
@@ -316,6 +318,23 @@ async def test_deadline_and_request_overrides_can_only_tighten_policy():
     assert transport.lookups == []
     with pytest.raises(DeadlineExceeded):
         await broker.fetch(FetchRequest(_SITE, deadline_s=0.01))
+
+
+@pytest.mark.asyncio
+async def test_snapshot_schema_rolls_back_and_retries_after_a_failed_initialization(tmp_path, monkeypatch):
+    store = SnapshotStore(tmp_path)
+    broken_schema = snapshot_storage._SCHEMA.replace(
+        "CREATE INDEX IF NOT EXISTS research_source_revalidation_time",
+        "SELECT * FROM missing_table;\nCREATE INDEX IF NOT EXISTS research_source_revalidation_time",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(snapshot_storage, "_SCHEMA", broken_schema)
+        with pytest.raises(sqlite3.OperationalError, match="no such table: missing_table"):
+            await store.get_fetch_effect("missing")
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert not connection.execute("SELECT name FROM sqlite_master").fetchall()
+
+    assert await store.get_fetch_effect("missing") is None
 
 
 @pytest.mark.asyncio
