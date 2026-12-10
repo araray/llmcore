@@ -358,6 +358,11 @@ class CognitiveCycle:
         If no synthesizer is provided, the cycle falls back to direct
         ``MemoryManager`` retrieval for backward compatibility.
 
+        PLAN and THINK receive the host's initial ``EnhancedAgentState.context``
+        alongside retrieved context. When retrieval already supplies that
+        exact block, its existing placement is preserved. Retrieval still
+        uses the original goal.
+
     Example:
         >>> cycle = CognitiveCycle(
         ...     provider_manager=provider_manager,
@@ -401,6 +406,8 @@ class CognitiveCycle:
         prompt_registry: Prompt registry (required, grimoire adapter)
         context_synthesizer: Optional ContextSynthesizer for PERCEIVE phase
     """
+
+    supports_initial_context_in_decisions = True
 
     def __init__(
         self,
@@ -542,13 +549,19 @@ class CognitiveCycle:
                     tracer=self.tracer,
                 )
 
+                retrieved = iteration.perceive_output.retrieved_context
+                initial_context = agent_state.context
+                if initial_context and initial_context not in retrieved:
+                    retrieved = [initial_context, *retrieved]
+                decision_context = "\n".join(retrieved)
+
                 # ============================================================
                 # Phase 2: PLAN (gated by PlanningConfig.mode, 2.5)
                 # ============================================================
                 if _should_plan(agent_state, iteration_number, self.agents_config):
                     plan_input = PlanInput(
                         goal=agent_state.goal,
-                        context="\n".join(iteration.perceive_output.retrieved_context),
+                        context=decision_context,
                         existing_plan=agent_state.plan if len(agent_state.plan) > 0 else None,
                     )
 
@@ -606,7 +619,7 @@ class CognitiveCycle:
                     current_step=current_step,
                     current_step_spec=current_step_spec,
                     history=self._build_history(agent_state),
-                    context="\n".join(iteration.perceive_output.retrieved_context),
+                    context=decision_context,
                     available_tools=available_tools,
                     remaining_steps=remaining_iterations,
                 )
