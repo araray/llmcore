@@ -41,7 +41,7 @@ from .context.budgeting import (
     validate_response_token_reserve,
 )
 from .context.guidance import prepend_request_guidance, validate_request_guidance
-from .context.history_handoff import HistoryHandoff, resolve_history_handoffs
+from .context.history_handoff import HistoryHandoff, ResolvedHistoryHandoff, resolve_history_handoffs
 from .context.recovery import (
     ContextRecovery,
     ContextRequestRejected,
@@ -151,6 +151,45 @@ class _GuardedPoolMember:
     quote: "SpendQuote"
     spend_attempt_id: str
     observations: "ObservationRequest | None" = None
+
+
+@dataclass(frozen=True)
+class _ChatInputAdmission:
+    image_ids: tuple[str, ...]
+    expected_destinations: Mapping[str, str] | None
+    scheduled_destination: bool
+    timeout_target: "Target | None"
+    provider_for_timeout: BaseProvider | None
+
+
+@dataclass(frozen=True)
+class _ChatStreamAdmission:
+    guarded: bool
+    scheduled: bool
+    result_ids: frozenset[str]
+    scheduled_result_proof: bool
+    effort_provider: BaseProvider | None
+    keyed_tool_stream: bool
+
+
+@dataclass(frozen=True)
+class _PreparedChat:
+    details: ContextPreparationDetails
+    options: dict[str, Any]
+    initial_rejection: RequiredContextOverflow | None
+    observations: "ObservationRequest | None"
+    tool_result_capture: NativeToolResultCapture | None
+    guarded_attempt: "GuardedAttempt | None"
+    pooled: bool
+
+
+@dataclass(frozen=True)
+class _ChatRouteBinding:
+    instance: str | None
+    destination_revision: str | None
+    rendered_context_limit: int | None
+    stream_receipt: bool
+    native_scheduled_request: bool
 
 
 # A caller-owned slot is also visible when a wrapper awaits chat in a child task.
@@ -1843,92 +1882,22 @@ class LLMCore:
         # the way: with no routing argument and no pool, lane or classifier
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
-        validate_request_guidance(request_guidance)
-        validate_response_token_reserve(response_token_reserve)
-        timeout_target = None
-        if http_read_timeout is not None:
-            if (native_search or any(value is not None for value in (pool, lane, profile, complexity, routing, spend_guard))
-                    or (target is None and (not provider_name or not model_name))):
-                raise ValueError("A read-timeout override requires one explicit unguarded provider instance and model")
-            pinned = target or Target(provider_name, model_name, instance=provider_name).spec()
-            provider_for_timeout = self._pinned_chat_provider(pinned, provider_name, model_name)
-            if getattr(provider_for_timeout, "supports_chat_read_timeout", False) is not True:
-                raise ConfigError("The selected route does not support a per-request HTTP read timeout")
-            timeout_target = Target.parse(pinned)
-        if response_token_reserve is not None and spend_guard is not None:
-            raise ValueError("A per-request response reserve requires an unguarded model context window")
-        if context_reserves is not None and (not isinstance(context_reserves, ContextReserves) or spend_guard is not None):
-            raise ValueError("Context reserves require an unguarded chat request")
-        if rendered_context_window is not None and (
-            not isinstance(rendered_context_window, RenderedChatWindow)
-            or stream or spend_guard is not None or context_recovery is not None
-            or any(value is not None for value in (pool, lane, profile, complexity, routing))
-        ):
-            raise ValueError("A rendered context window requires a direct buffered request")
-        if openrouter_quote is not None:
-            if (
-                not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
-                or not expected_destinations or enable_rag or native_search
-                or any(value is not None for value in (pool, lane, profile, complexity, effort, routing))
-                or provider_kwargs.keys() - {"response_format"}
-                or ("response_format" in provider_kwargs and not openrouter_quote.structured_outputs)
-            ):
-                raise SpendError("Managed OpenRouter spending requires a pinned request with its quoted cap")
-            if openrouter_quote.local_tools:
-                if not (stream and save_session and completion_key and session_input_pin and retain_tool_requests
-                        and tool_choice in (None, "auto")):
-                    raise SpendError("Managed OpenRouter function tools require a pinned saved stream")
-            elif save_session or tools or tool_choice is not None or completion_key is not None or context_recovery is not None:
-                raise SpendError("An OpenRouter text quote only admits a transient text request")
-        image_ids = ()
-        if require_inline_images:
-            from .providers.inline_media import inline_image_data_url
-
-            images = [m for m in extra_messages or () if m.role == Role.USER and m.metadata.get("inline_images")]
-            image_ids = tuple(m.id for m in images)
-            if not image_ids or len(set(image_ids)) != len(image_ids):
-                raise ValueError("Required inline images need unique extra user messages with image metadata")
-            if any(
-                "content_parts" in message.metadata
-                or not isinstance(message.metadata["inline_images"], list)
-                or any(not inline_image_data_url(image) or "url" in image or "image_url" in image or "type" in image
-                       for image in message.metadata["inline_images"])
-                for message in images
-            ):
-                raise ValueError("Required inline images need local base64 data and an image media type")
-            if any(value is not None for value in (pool, lane, profile, complexity, routing)) or (
-                target is None and self._uses_default_routing(self._routing_manager.settings)
-            ):
-                raise ValueError("Required inline images need a direct vision route")
-            if effort is not None and self._pinned_chat_provider(target, provider_name, model_name) is None:
-                raise ValueError("Reasoning effort with required inline images needs one pinned provider and model")
-        scheduled_destination = bool(
-            spend_guard is None and stream and request_schedule is not None and completion_key and target
-            and all(value is None for value in (pool, lane, profile, complexity, routing))
+        routing_overrides = (pool, lane, profile, complexity, routing)
+        admission = self._admit_chat_input(
+            target, provider_name, model_name,
+            routing_overrides=routing_overrides, pool=pool, effort=effort, provider_kwargs=provider_kwargs,
+            stream=stream, save_session=save_session, enable_rag=enable_rag, native_search=native_search,
+            tools=tools, tool_choice=tool_choice, retain_tool_requests=retain_tool_requests,
+            request_schedule=request_schedule, completion_key=completion_key, session_input_pin=session_input_pin,
+            request_guidance=request_guidance, response_token_reserve=response_token_reserve, context_reserves=context_reserves,
+            context_recovery=context_recovery, rendered_context_window=rendered_context_window,
+            spend_guard=spend_guard, openrouter_quote=openrouter_quote, expected_destinations=expected_destinations,
+            http_read_timeout=http_read_timeout, require_inline_images=require_inline_images, extra_messages=extra_messages,
+            accept_truncated_tool_stream=accept_truncated_tool_stream,
+            accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
         )
-        if expected_destinations is not None:
-            if (
-                (spend_guard is None and not scheduled_destination) or bool(target) == bool(pool)
-                or not isinstance(expected_destinations, Mapping) or not expected_destinations
-                or any(not isinstance(key, str) or not isinstance(revision, str)
-                       or not re.fullmatch(r"[0-9a-f]{64}", revision)
-                       for key, revision in expected_destinations.items())
-            ):
-                raise SpendError("Destination binding requires a guarded target or pool, or a saved scheduled target")
-            expected_destinations = dict(expected_destinations)
-        if type(accept_truncated_tool_stream) is not bool or (accept_truncated_tool_stream and not (
-            stream and tools and completion_key and session_input_pin is not None and spend_guard is None
-        )):
-            raise ValueError("Truncated tool recovery requires an unguarded, pinned native tool stream")
-        if type(accept_tools_disabled_stream_rejection) is not bool or (
-            accept_tools_disabled_stream_rejection and not (
-                stream and not tools and tool_choice is None and completion_key
-                and session_input_pin is not None and spend_guard is None
-            )
-        ):
-            raise ValueError(
-                "Tools-disabled stream rejection requires an unguarded, pinned recorded native stream without a tool catalog"
-            )
+        expected_destinations = admission.expected_destinations
+        image_ids = admission.image_ids
         if spend_guard is not None and pool is not None:
             if not isinstance(pool, str) or not pool or any(value is not None for value in (
                 target, provider_name, model_name, lane, profile, complexity, effort, routing,
@@ -1969,43 +1938,17 @@ class LLMCore:
                     original = replace(original, params=requested.params)
                 target = original.spec()
                 model_name = prior.model
-        keyed_tool_stream = bool(completion_key is not None and stream and tools)
-        if validate_tool_proposal is not None and (not callable(validate_tool_proposal) or not retain_tool_requests or not tools):
-            raise ValueError("Tool proposal validation requires an advertised, retained tool catalog")
-        guarded_stream = stream and spend_guard is not None
-        scheduled_recorded_stream = request_schedule is not None and stream and not guarded_stream
-        result_ids = tool_result_ids(observe_tool_results)
-        scheduled_result_proof = bool(result_ids and scheduled_recorded_stream)
-        if result_ids and (
-            completion_key is None or not (guarded_stream or scheduled_recorded_stream)
-            or (scheduled_result_proof and (not target or any(
-                value is not None for value in (pool, lane, profile, complexity, routing)
-            )))
-        ):
-            raise ValueError("Stream tool result observations require a pinned guarded completion or a direct scheduled completion")
-        if completion_key is not None:
-            validate_completion_key(completion_key)
-            if (
-                session_input_pin is None or not save_session or (spend_guard is not None and not stream)
-                or (tools and not retain_tool_requests)
-                or (stream and native_search)
-            ):
-                raise ValueError("Saved completions require pinned, persistent chat with retained tools and a supported transport")
-        effort_provider = None
-        if stream and completion_key is not None and not guarded_stream and (
-            effort is not None or provider_kwargs.get("reasoning_effort") is not None
-        ):
-            effort_provider = self._pinned_chat_provider(target, provider_name, model_name)
-            if effort_provider is None or any(
-                value is not None for value in (pool, lane, profile, complexity, routing)
-            ):
-                raise ValueError("Recorded effort requires one pinned provider instance and model")
-        if keyed_tool_stream and (
-            any(value is not None for value in (pool, lane, profile, complexity, routing))
-            or (effort is not None and effort_provider is None)
-            or (target is None and self._uses_default_routing(self._routing_manager.settings))
-        ):
-            raise ValueError("A recorded tool stream requires a direct configured route")
+        stream_admission = self._admit_chat_recording(
+            stream, tools, target, provider_name, model_name,
+            routing_overrides=routing_overrides, effort=effort, provider_kwargs=provider_kwargs,
+            request_schedule=request_schedule, spend_guard=spend_guard, completion_key=completion_key,
+            session_input_pin=session_input_pin, save_session=save_session, native_search=native_search,
+            retain_tool_requests=retain_tool_requests, validate_tool_proposal=validate_tool_proposal,
+            observe_tool_results=observe_tool_results,
+        )
+        guarded_stream = stream_admission.guarded
+        scheduled_recorded_stream = stream_admission.scheduled
+        result_ids = stream_admission.result_ids
         chat_session = None
         if session_input_pin is not None:
             if not isinstance(session_input_pin, SessionInputPin) or session_input_pin.session_id != session_id:
@@ -2014,49 +1957,14 @@ class LLMCore:
             chat_session = await self._session_manager.load_or_create_session(
                 session_id, system_message, input_pin=session_input_pin,
             )
-        recorded_context_stream = stream and not guarded_stream and context_recovery is not None
-        bound_recovery = context_recovery.target if isinstance(context_recovery, ContextRecovery) else None
-        if context_recovery is not None:
-            if not isinstance(context_recovery, ContextRecovery):
-                raise ValueError("Invalid native context recovery policy")
-            if spend_guard is not None:
-                if not (
-                    guarded_stream and target and completion_key and session_input_pin and expected_destinations
-                    and not bound_recovery and context_recovery.image_limits is None
-                ):
-                    raise ValueError("Guarded context recovery requires a saved stream on one pinned text destination")
-            if bound_recovery:
-                if enable_rag or native_search:
-                    raise ContextRetryRefused("A bound context recovery call requires caller-provided inputs")
-                try:
-                    selected = self.preview_context_retry_target(bound_recovery)
-                except (ValueError, ConfigError) as exc:
-                    raise ContextRetryRefused("The authorized context recovery route is unavailable") from exc
-                if selected.spec() != bound_recovery:
-                    raise ContextRetryRefused("The authorized context recovery route changed")
-                target, model_name = bound_recovery, selected.model
-            if recorded_context_stream:
-                if (
-                    not (completion_key and session_input_pin)
-                    or bound_recovery or context_recovery.image_limits or enable_rag or native_search
-                    or any(value is not None for value in (pool, lane, profile, complexity, routing))
-                ):
-                    raise ValueError("Recorded stream context recovery requires a saved stream on one direct text route")
-                if not self.can_record_context_stream(provider_name, target=target, model_name=model_name):
-                    raise ConfigError("The selected adapter cannot recover a recorded stream's context")
-        if scheduled_recorded_stream and completion_key is None:
-            raise ValueError("Scheduled streaming requires a guarded or saved native completion")
-        if spend_guard is not None:
-            if native_search or enable_rag or any((pool, lane, profile, complexity, routing)):
-                raise SpendError("A shared spending guard requires an exact text route")
-            if guarded_stream and target is None:
-                raise SpendError("Guarded streams require an explicit target")
-            if guarded_stream and (tools or tool_choice is not None) and completion_key is None:
-                raise SpendError("Guarded tool streams require a pinned completion")
-            if target is not None:
-                pinned = Target.parse(target)
-                if not pinned.model or (model_name and pinned.model != model_name):
-                    raise SpendError("Shared spending requires one explicit model")
+        target, model_name, bound_recovery, recorded_context_stream = self._authorize_chat_recovery(
+            target, provider_name, model_name, context_recovery,
+            routing_overrides=routing_overrides, stream=stream, guarded_stream=guarded_stream,
+            scheduled_recorded_stream=scheduled_recorded_stream, spend_guard=spend_guard,
+            completion_key=completion_key, session_input_pin=session_input_pin,
+            expected_destinations=expected_destinations, enable_rag=enable_rag, native_search=native_search,
+            tools=tools, tool_choice=tool_choice,
+        )
 
         if spend_guard is not None and target is None:
             # Preserve the configured provider instance, including its endpoint
@@ -2098,65 +2006,24 @@ class LLMCore:
             active_provider = self._provider_manager.get_provider(provider_name)
             actual_model = model_name or active_provider.default_model
 
-        stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider, actual_model)
-        if scheduled_recorded_stream and not stream_receipt:
-            raise ValueError("Scheduled recorded streaming requires an adapter with terminal stream receipts")
-        native_scheduled_request = scheduled_result_proof or (
-            scheduled_destination and expected_destinations is not None
+        bound_route = self._bind_chat_route(
+            active_provider, actual_model, routing_plan, target, provider_name,
+            stream=stream, completion_key=completion_key, guarded_stream=guarded_stream,
+            scheduled_recorded_stream=scheduled_recorded_stream, scheduled_result_proof=stream_admission.scheduled_result_proof,
+            scheduled_destination=admission.scheduled_destination, expected_destinations=expected_destinations,
+            effort_provider=stream_admission.effort_provider, keyed_tool_stream=stream_admission.keyed_tool_stream,
+            accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
+            routing_overrides=(pool, lane, profile, complexity, routing),
+            context_recovery=context_recovery, recorded_context_stream=recorded_context_stream,
+            bound_recovery=bound_recovery, openrouter_quote=openrouter_quote,
+            rendered_context_window=rendered_context_window, timeout_target=admission.timeout_target,
+            provider_for_timeout=admission.provider_for_timeout,
         )
-        if native_scheduled_request and not self._can_observe_scheduled_stream_results(active_provider, actual_model):
-            raise ConfigError("The selected adapter cannot confirm tool results on a scheduled stream")
-        if effort_provider is not None and (not stream_receipt or active_provider is not effort_provider):
-            raise ValueError("The original pinned effort route cannot save a stream receipt")
-        if stream and completion_key is not None and not stream_receipt and (
-            keyed_tool_stream or callable(getattr(active_provider, "supports_recorded_stream", None))
-        ):
-            raise ValueError("A recorded stream requires an adapter with terminal stream receipts")
-        if accept_tools_disabled_stream_rejection and (
-            any(value is not None for value in (pool, lane, profile, complexity, routing))
-            or not stream_receipt
-        ):
-            raise ValueError("A recorded tools-disabled stream rejection requires a direct native stream")
-        if guarded_stream:
-            if openrouter_quote is None:
-                self._require_guarded_stream_provider(active_provider)
-            if completion_key is not None and not stream_receipt:
-                raise SpendError("The selected adapter cannot save a guarded stream")
-            if (context_recovery is not None
-                    and getattr(active_provider, "supports_guarded_context_recovery", False) is not True):
-                raise ConfigError("The selected adapter cannot recover a guarded stream's context")
-
-        chosen = routing_plan.chosen if routing_plan else None
-        preferred = (chosen.instance or chosen.provider) if chosen else provider_name
-        active_instance = self._provider_manager.configured_name(active_provider, preferred)
-        rendered_context_limit = None
-        if rendered_context_window is not None:
-            if routing_plan is not None and routing_plan.pool:
-                raise ValueError("A rendered context window cannot size a pool")
-            rendered_context_limit = rendered_context_window.require(active_provider, actual_model, active_instance)
-        if timeout_target is not None and (
-            (routing_plan is not None and (routing_plan.pool is not None or target is None))
-            or (active_provider is not provider_for_timeout)
-            or (active_instance, actual_model) != (timeout_target.instance, timeout_target.model)
-        ):
-            raise ConfigError("The read-timeout override no longer matches the selected provider instance and model")
-        if recorded_context_stream and (
-            not stream_receipt or not active_instance
-            or not supports_recovery_dispatch(active_provider, actual_model, stream=True)
-        ):
-            raise ConfigError("The selected adapter cannot recover a recorded stream's context")
-        destination_revision = None
-        if expected_destinations is not None or native_scheduled_request:
-            resolved = Target(provider=adapter_name(active_provider), instance=active_instance, model=actual_model)
-            destination_revision = active_provider.chat_destination_for_model(actual_model)
-            if not destination_revision or (
-                expected_destinations is not None and expected_destinations != {resolved.spec(): destination_revision}
-            ):
-                raise DestinationChanged()
-        if bound_recovery and Target(
-            provider=adapter_name(active_provider), instance=active_instance, model=actual_model,
-        ).spec() != bound_recovery:
-            raise ContextRetryRefused("The authorized context recovery route changed")
+        active_instance = bound_route.instance
+        destination_revision = bound_route.destination_revision
+        rendered_context_limit = bound_route.rendered_context_limit
+        stream_receipt = bound_route.stream_receipt
+        native_scheduled_request = bound_route.native_scheduled_request
 
         # Routing parameters sit *under* an explicit keyword argument, so a
         # caller's own value always wins (spec 6.1).
@@ -2191,41 +2058,12 @@ class LLMCore:
                 and getattr(active_provider, "supports_native_tool_cutoff_receipts", False) is True):
             provider_kwargs["accept_truncated_native_tools"] = True
 
-        guarded_attempt = None
-        if spend_guard is not None:
-            limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
-            if type(limit) is not int or type(spend_guard.output_limit) is not int:
-                raise SpendError("Invalid shared output-token limit")
-            if openrouter_quote is not None:
-                if (getattr(active_provider, "requires_explicit_managed_quote", False) is not True
-                    or (active_instance, actual_model) != (openrouter_quote.configured_instance, openrouter_quote.model)
-                    or Target.parse(target).params or openrouter_quote.output_limit > spend_guard.output_limit):
-                    raise SpendError("The managed OpenRouter request differs from its pinned quote")
-                quote = openrouter_quote
-            else:
-                quote = self._quote_chat_request(active_provider, actual_model, min(limit, spend_guard.output_limit))
-            spend_attempt = completion_key
-            if _guarded_pool_member:
-                expected = _guarded_pool_member
-                if (
-                    (adapter_name(active_provider), active_instance, actual_model) != (
-                        expected.target.provider, expected.target.instance, expected.target.model,
-                    )
-                    or quote.price_revision != expected.quote.price_revision
-                    or quote.ceiling_nusd > expected.quote.ceiling_nusd
-                ):
-                    raise SpendError("The guarded pool member changed after local preview")
-                quote = replace(quote, configured_instance=active_instance)
-                spend_attempt = expected.spend_attempt_id
-            guarded_attempt = GuardedAttempt(
-                spend_guard, quote, completion_key=spend_attempt,
-                expected_destination_revision=destination_revision,
-                allow_tool_proposal_rejection=validate_tool_proposal is not None,
-                stage_native_openrouter=bool(
-                    openrouter_quote is not None and openrouter_quote.local_tools
-                    and callable(getattr(spend_guard, "stage_openrouter_native_completion", None))
-                ),
-            )
+        guarded_attempt = self._admit_chat_spending(
+            active_provider, actual_model, provider_kwargs, spend_guard,
+            target=target, active_instance=active_instance, destination_revision=destination_revision,
+            completion_key=completion_key, validate_tool_proposal=validate_tool_proposal,
+            openrouter_quote=openrouter_quote, pool_member=_guarded_pool_member,
+        )
 
         # Load or create session
         if chat_session is None:
@@ -2275,132 +2113,29 @@ class LLMCore:
         # Add user message to session with metadata
         current_query = chat_session.add_message(message, Role.USER, metadata=user_message_metadata)
 
-        local_limit = guarded_attempt.quote.input_limit if guarded_attempt else None
-        if bound_recovery:
-            local_limit = await self._memory_manager._get_precise_context_length(active_provider, actual_model)
-            if type(local_limit) is not int or local_limit <= 0:
-                raise ContextRetryRefused("The authorized route has no usable context window")
-        tool_schema_tokens = (
-            estimate_tool_schema_tokens(tools, model=actual_model, counter=EstimateCounter())
-            if local_limit is not None else estimate_tool_schema_tokens(tools, model=actual_model)
+        prepared = await self._prepare_chat_dispatch(
+            chat_session, active_provider, actual_model, active_instance, current_query,
+            message=message, stream=stream, tools=tools, enabled_rag=enable_rag, rag_k=rag_retrieval_k,
+            rag_collection=rag_collection_name, rag_metadata_filter=rag_metadata_filter,
+            active_context_item_ids=active_context_item_ids, explicitly_staged_items=explicitly_staged_items,
+            prompt_template_values=prompt_template_values, required_tool_result_ids=required_tool_result_ids,
+            image_ids=image_ids, handoff=handoff, active_handoff=active_handoff, request_guidance=request_guidance,
+            response_token_reserve=response_token_reserve, context_reserves=context_reserves, extra_messages=extra_messages,
+            rendered_context_limit=rendered_context_limit, measured_input_count=measured_input_count,
+            context_recovery=context_recovery, bound_recovery=bound_recovery, routing_plan=routing_plan,
+            guarded_attempt=guarded_attempt, pool_member=_guarded_pool_member, result_ids=result_ids,
+            attempt_observer=attempt_observer, attempt_context=attempt_context,
         )
-
-        # Prepare context (includes history, RAG, context management).
-        preparation_options: dict[str, Any] = (
-            {"observe_preparation": True}
-            if attempt_observer is not None and attempt_context is not None
-            and (attempt_context.capture_manifest or attempt_context.capture_preparation) else {}
-        )
-        if required_tool_result_ids:
-            preparation_options["required_tool_result_ids"] = required_tool_result_ids
-        if image_ids:
-            preparation_options["required_inline_image_ids"] = image_ids
-        if handoff is not None:
-            preparation_options["history_handoff"] = handoff
-        if active_handoff is not None:
-            preparation_options["active_history_handoff"] = active_handoff
-        if request_guidance is not None:
-            preparation_options["request_guidance"] = request_guidance
-        if response_token_reserve is not None:
-            preparation_options["response_token_reserve"] = response_token_reserve
-        if context_reserves is not None:
-            preparation_options["context_reserves"] = context_reserves
-        if rendered_context_limit is not None:
-            preparation_options["rendered_context_limit"] = rendered_context_limit
-        if measured_input_count is not None:
-            preparation_options["measured_input_count"] = measured_input_count
-        observations = None
-        if _guarded_pool_member is not None:
-            observations = _guarded_pool_member.observations
-        elif attempt_observer is not None:
-            observations = ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
-        pooled = routing_plan is not None and routing_plan.pool and not stream
-        initial_rejection = None
-        try:
-            context_details = await self._memory_manager.prepare_context(
-                session=chat_session,
-                provider_name=active_instance or active_provider.get_name(),
-                model_name=actual_model,
-                rag_enabled=enable_rag,
-                rag_k=rag_retrieval_k,
-                rag_collection=rag_collection_name,
-                rag_metadata_filter=rag_metadata_filter,
-                active_context_item_ids=active_context_item_ids,
-                explicitly_staged_items=explicitly_staged_items,
-                prompt_template_values=prompt_template_values,
-                tool_schema_tokens=tool_schema_tokens,
-                **preparation_options,
-                **({"local_context_limit": local_limit} if local_limit is not None else {}),
-            )
-        except RequiredContextOverflow as error:
-            if not pooled:
-                error.request_not_sent = True
-                if observations is not None:
-                    observations.reject_required_context(adapter_name(active_provider), active_instance, actual_model,
-                                                         streaming=stream, error=error)
-                raise
-            initial_rejection = error
-            context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
+        context_details = prepared.details
         context_payload = context_details.prepared_messages
+        observations = prepared.observations
+        guarded_attempt = prepared.guarded_attempt
+        tool_result_capture = prepared.tool_result_capture
 
         def verify_rendered_context():
             rendered_context_window.require(active_provider, actual_model, active_instance)
             if measured_input_count is not None:
                 measured_input_count(context_payload)
-
-        tool_result_capture = None
-        if result_ids:
-            tool_result_capture = NativeToolResultCapture(context_details, result_ids)
-            if guarded_attempt is not None:
-                guarded_attempt = replace(guarded_attempt, tool_result_capture=tool_result_capture)
-
-        # Pre-populate introspection fields that are known before the LLM call
-        context_details.provider = active_provider.get_name()
-        context_details.model = actual_model
-        context_details.rag_used = enable_rag
-        context_details.max_context_length = (
-            context_details.max_tokens_for_model
-            or active_provider.get_max_context_length(actual_model)
-        )
-        context_details.tool_schema_tokens = tool_schema_tokens
-        context_details.prompt_tokens = context_details.final_token_count + tool_schema_tokens
-
-        if "context_truncation_applied" not in context_details.model_fields_set:
-            context_details.context_truncation_applied = bool(
-                context_details.truncation_actions_taken.get("details")
-            )
-
-        # Count RAG documents if present
-        if context_details.rag_documents_used:
-            context_details.rag_documents_retrieved = len(context_details.rag_documents_used)
-        else:
-            context_details.rag_documents_retrieved = 0 if enable_rag else None
-
-        # Calculate available context tokens
-        reserves = context_reserves or self.default_context_reserves
-        prepared_fields = context_details.model_fields_set
-        budget = build_context_budget(
-            context_window_tokens=context_details.max_context_length,
-            reserved_output_tokens=(
-                context_details.reserved_response_tokens if "reserved_response_tokens" in prepared_fields
-                else (response_token_reserve if response_token_reserve is not None else reserves.reserved_response_tokens)
-            ),
-            tool_schema_tokens=tool_schema_tokens,
-            safety_margin_tokens=(
-                context_details.safety_margin_tokens if "safety_margin_tokens" in prepared_fields
-                else reserves.safety_margin_tokens
-            ),
-        )
-        context_details.reserved_response_tokens = budget.reserved_output_tokens
-        context_details.safety_margin_tokens = budget.safety_margin_tokens
-        context_details.available_context_tokens = budget.prompt_tokens_available
-        if bound_recovery or (context_recovery is not None and context_recovery.max_input_tokens is not None):
-            required = [m for m in chat_session.messages if m.role == Role.SYSTEM]
-            required.extend(m for m in extra_messages or () if m.role in (Role.USER, Role.TOOL))
-            query_text = prepend_request_guidance(message, request_guidance)
-            verify_recovery_input(context_payload, current_query.id, query_text, required)
-            if bound_recovery and context_details.final_token_count > budget.prompt_tokens_available:
-                raise ContextRetryRefused("The prepared input exceeds the authorized route's budget")
 
         # F9 dependency: provider-native web-search routing. Additive and
         # conservative — only forwarded to providers that expose a native search
@@ -2425,13 +2160,13 @@ class LLMCore:
         # caller the call cannot be retracted, so there is nothing honest to
         # fail over to. A stream that fails before its first chunk is still
         # covered, because that failure happens inside this await.
-        if pooled:
+        if prepared.pooled:
             response_data, active_provider, actual_model, active_instance = await self._call_with_failover(
                 plan=routing_plan,
                 request_schedule=request_schedule,
                 observations=observations,
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
-                initial_rejection=initial_rejection,
+                initial_rejection=prepared.initial_rejection,
                 settings=routing_settings,
                 provider=active_provider,
                 model=actual_model,
@@ -2443,17 +2178,8 @@ class LLMCore:
                 native_search=native_search,
                 native_search_call_kwargs=native_search_call_kwargs,
                 provider_kwargs=provider_kwargs,
-                # Forwarded verbatim to prepare_context() on a failover, so the
-                # keyword names here are ITS names, not chat()'s.
-                rag_enabled=enable_rag,
-                rag_k=rag_retrieval_k,
-                rag_collection=rag_collection_name,
-                rag_metadata_filter=rag_metadata_filter,
-                active_context_item_ids=active_context_item_ids,
-                explicitly_staged_items=explicitly_staged_items,
-                prompt_template_values=prompt_template_values,
-                tool_schema_tokens=tool_schema_tokens,
-                **preparation_options,
+                # Reuse the first preparation's inputs on a failover route.
+                **prepared.options,
             )
         else:
             response_data = await call_provider(
@@ -2510,126 +2236,721 @@ class LLMCore:
                     "accept_tools_disabled_stream_rejection": accept_tools_disabled_stream_rejection,
                 } if stream_completion else {}),
             )
-        else:
-            received_calls = response_message(response_data).get("tool_calls")
-            proposed = received_calls if retain_tool_requests and tools else None
-            cutoff = None
-            choices = response_data.get("choices")
-            if proposed and isinstance(choices, list) and choices and isinstance(choices[0], dict):
-                finish = choices[0].get("finish_reason")
-                if finish in ("length", "content_filter"):
-                    if not (finish == "length" and len(choices) == 1 and isinstance(proposed, list)
-                            and validate_tool_proposal is not None and completion_key and session_input_pin is not None
-                            and save_session and spend_guard is None):
-                        raise ProviderError(active_provider.get_name(), f"Native tool proposal ended with {finish}",
-                                            retryable=False)
-                    cutoff = ToolProposalRejection("rejected", ToolProposalIssue(ToolProposalIssueCode.OUTPUT_LIMIT, 1))
+        return await self._finish_buffered_chat(
+            response_data, active_provider, actual_model, chat_session, context_details,
+            active_instance=active_instance, destination_revision=destination_revision,
+            retain_tool_requests=retain_tool_requests, validate_tool_proposal=validate_tool_proposal, tools=tools,
+            save_session=save_session, completion_key=completion_key, session_input_pin=session_input_pin,
+            spend_guard=spend_guard, guarded_attempt=guarded_attempt, openrouter_quote=openrouter_quote,
+            pool_member=_guarded_pool_member,
+        )
 
-            full_content = self._extract_full_content(response_data, active_provider)
-
-            # Cache raw response for tool-call inspection by callers
-            caller_response = response_data
-            if cutoff:
-                caller_response = {"choices": [{
-                    "message": {"role": "assistant", "content": full_content}, "finish_reason": "length",
-                }]}
-            self._transient_last_raw_response_cache[chat_session.id] = caller_response
-
-            # Post-completion: Update token counts from actual response
-            if guarded_attempt or cutoff:
-                # The SDK receipt is the settlement authority. When usage is
-                # missing keep local introspection estimates, never a remote count.
-                usage = (response_data[OPENROUTER_CHARGE_METADATA]["usage"] if openrouter_quote is not None
-                         else reported_token_counts(response_data))
-                completion_tokens = EstimateCounter().count(full_content)
-                if usage is not None:
-                    context_details.prompt_tokens = usage["prompt_tokens"]
-                    completion_tokens = usage["completion_tokens"]
-                else:
-                    completion_tokens += estimate_generated_tool_tokens(received_calls)
-            else:
-                completion_tokens = await self._count_completion_tokens(
-                    full_content, active_provider, actual_model
-                )
-                completion_tokens += estimate_generated_tool_tokens(received_calls)
-            context_details.completion_tokens = completion_tokens
-            context_details.total_tokens = context_details.prompt_tokens + completion_tokens
-
-            # Cache AFTER all fields are populated
-            self._transient_last_interaction_info_cache[chat_session.id] = context_details
-
-            # Build assistant message metadata (Issue 3 fix: track provider/model)
-            assistant_metadata: dict[str, Any] = {
-                **(active_provider.assistant_replay_metadata(response_data) if retain_tool_requests and not cutoff else {}),
-                "provider": active_provider.get_name(),
-                "model": actual_model,
-                "prompt_tokens": context_details.prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": context_details.total_tokens,
-            }
-            if active_instance:
-                assistant_metadata["configured_instance"] = active_instance
-            if destination_revision:
-                assistant_metadata["destination_revision"] = destination_revision
-            reported = response_data.get("model") if isinstance(response_data, dict) else None
-            if isinstance(reported, str) and reported.strip():
-                assistant_metadata["reported_model"] = reported
-            if guarded_attempt or cutoff:
-                assistant_metadata["token_usage_source"] = "provider" if usage is not None else "local_estimate"
-            if context_details.rag_used:
-                assistant_metadata["rag_used"] = True
-                if context_details.rag_documents_retrieved:
-                    assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
-
-            assistant_metadata.pop(PROVIDER_USAGE_METADATA, None)
-            if observed_usage := observed_provider_usage(
-                response_data, adapter_name(active_provider),
-                default_currency=getattr(active_provider, "usage_cost_currency", None),
+    def _admit_chat_input(
+        self,
+        target: str | None,
+        provider_name: str | None,
+        model_name: str | None,
+        *,
+        routing_overrides: tuple[Any, ...],
+        pool: str | None,
+        effort: str | None,
+        provider_kwargs: dict[str, Any],
+        stream: bool,
+        save_session: bool,
+        enable_rag: bool,
+        native_search: bool,
+        tools: list[Tool] | None,
+        tool_choice: str | None,
+        retain_tool_requests: bool,
+        request_schedule: RequestSchedule | None,
+        completion_key: str | None,
+        session_input_pin: SessionInputPin | None,
+        request_guidance: str | None,
+        response_token_reserve: int | None,
+        context_reserves: ContextReserves | None,
+        context_recovery: ContextRecovery | None,
+        rendered_context_window: RenderedChatWindow | None,
+        spend_guard: SpendGuard | None,
+        openrouter_quote: OpenRouterTextQuote | None,
+        expected_destinations: Mapping[str, str] | None,
+        http_read_timeout: int | None,
+        require_inline_images: bool,
+        extra_messages: list[Message] | None,
+        accept_truncated_tool_stream: bool,
+        accept_tools_disabled_stream_rejection: bool,
+    ) -> _ChatInputAdmission:
+        """Validate call-level constraints before loading a session or selecting a route."""
+        validate_request_guidance(request_guidance)
+        validate_response_token_reserve(response_token_reserve)
+        timeout_target = None
+        provider_for_timeout = None
+        if http_read_timeout is not None:
+            if (native_search or any(value is not None for value in (*routing_overrides, spend_guard))
+                    or (target is None and (not provider_name or not model_name))):
+                raise ValueError("A read-timeout override requires one explicit unguarded provider instance and model")
+            pinned = target or Target(provider_name, model_name, instance=provider_name).spec()
+            provider_for_timeout = self._pinned_chat_provider(pinned, provider_name, model_name)
+            if getattr(provider_for_timeout, "supports_chat_read_timeout", False) is not True:
+                raise ConfigError("The selected route does not support a per-request HTTP read timeout")
+            timeout_target = Target.parse(pinned)
+        if response_token_reserve is not None and spend_guard is not None:
+            raise ValueError("A per-request response reserve requires an unguarded model context window")
+        if context_reserves is not None and (not isinstance(context_reserves, ContextReserves) or spend_guard is not None):
+            raise ValueError("Context reserves require an unguarded chat request")
+        if rendered_context_window is not None and (
+            not isinstance(rendered_context_window, RenderedChatWindow)
+            or stream or spend_guard is not None or context_recovery is not None
+            or any(value is not None for value in routing_overrides)
+        ):
+            raise ValueError("A rendered context window requires a direct buffered request")
+        if openrouter_quote is not None:
+            if (
+                not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
+                or not expected_destinations or enable_rag or native_search
+                or any(value is not None for value in (*routing_overrides, effort))
+                or provider_kwargs.keys() - {"response_format"}
+                or ("response_format" in provider_kwargs and not openrouter_quote.structured_outputs)
             ):
-                assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
-            assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
-            assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
-            assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
-            rejection = None
-            if retain_tool_requests and tools:
-                calls = response_tool_calls(caller_response)
-                rejection = cutoff or tool_proposal_rejection(proposed, calls, validate_tool_proposal, tools=tools)
-                if rejection:
-                    # Native Anthropic replay can contain the rejected tool_use blocks.
-                    assistant.metadata.pop("anthropic_content", None)
-                    assistant.metadata.update(rejection.metadata())
-                else:
-                    assistant.tool_calls = calls
-            receipt = _completion_receipt.get()
-            if receipt is not None and receipt.session_id != chat_session.id:
-                receipt = None
-            observed = (
-                observed_tool_results(context_details, receipt.requested_buffered_results)
-                if receipt is not None and receipt.requested_buffered_results else None
+                raise SpendError("Managed OpenRouter spending requires a pinned request with its quoted cap")
+            if openrouter_quote.local_tools:
+                if not (stream and save_session and completion_key and session_input_pin and retain_tool_requests
+                        and tool_choice in (None, "auto")):
+                    raise SpendError("Managed OpenRouter function tools require a pinned saved stream")
+            elif save_session or tools or tool_choice is not None or completion_key is not None or context_recovery is not None:
+                raise SpendError("An OpenRouter text quote only admits a transient text request")
+        image_ids = ()
+        if require_inline_images:
+            from .providers.inline_media import inline_image_data_url
+
+            images = [m for m in extra_messages or () if m.role == Role.USER and m.metadata.get("inline_images")]
+            image_ids = tuple(m.id for m in images)
+            if not image_ids or len(set(image_ids)) != len(image_ids):
+                raise ValueError("Required inline images need unique extra user messages with image metadata")
+            if any(
+                "content_parts" in message.metadata
+                or not isinstance(message.metadata["inline_images"], list)
+                or any(not inline_image_data_url(image) or "url" in image or "image_url" in image or "type" in image
+                       for image in message.metadata["inline_images"])
+                for message in images
+            ):
+                raise ValueError("Required inline images need local base64 data and an image media type")
+            if any(value is not None for value in routing_overrides) or (
+                target is None and self._uses_default_routing(self._routing_manager.settings)
+            ):
+                raise ValueError("Required inline images need a direct vision route")
+            if effort is not None and self._pinned_chat_provider(target, provider_name, model_name) is None:
+                raise ValueError("Reasoning effort with required inline images needs one pinned provider and model")
+        scheduled_destination = bool(
+            spend_guard is None and stream and request_schedule is not None and completion_key and target
+            and all(value is None for value in routing_overrides)
+        )
+        if expected_destinations is not None:
+            if (
+                (spend_guard is None and not scheduled_destination) or bool(target) == bool(pool)
+                or not isinstance(expected_destinations, Mapping) or not expected_destinations
+                or any(not isinstance(key, str) or not isinstance(revision, str)
+                       or not re.fullmatch(r"[0-9a-f]{64}", revision)
+                       for key, revision in expected_destinations.items())
+            ):
+                raise SpendError("Destination binding requires a guarded target or pool, or a saved scheduled target")
+            expected_destinations = dict(expected_destinations)
+        if type(accept_truncated_tool_stream) is not bool or (accept_truncated_tool_stream and not (
+            stream and tools and completion_key and session_input_pin is not None and spend_guard is None
+        )):
+            raise ValueError("Truncated tool recovery requires an unguarded, pinned native tool stream")
+        if type(accept_tools_disabled_stream_rejection) is not bool or (
+            accept_tools_disabled_stream_rejection and not (
+                stream and not tools and tool_choice is None and completion_key
+                and session_input_pin is not None and spend_guard is None
             )
-            if save_session:
-                if completion_key is not None and session_input_pin is not None and (
-                    not tools or not response_message(response_data).get("tool_calls") or assistant.tool_calls or rejection
+        ):
+            raise ValueError(
+                "Tools-disabled stream rejection requires an unguarded, pinned recorded native stream without a tool catalog"
+            )
+        return _ChatInputAdmission(
+            image_ids, expected_destinations, scheduled_destination, timeout_target, provider_for_timeout,
+        )
+
+    def _admit_chat_recording(
+        self,
+        stream: bool,
+        tools: list[Tool] | None,
+        target: str | None,
+        provider_name: str | None,
+        model_name: str | None,
+        *,
+        routing_overrides: tuple[Any, ...],
+        effort: str | None,
+        provider_kwargs: dict[str, Any],
+        request_schedule: RequestSchedule | None,
+        spend_guard: SpendGuard | None,
+        completion_key: str | None,
+        session_input_pin: SessionInputPin | None,
+        save_session: bool,
+        native_search: bool,
+        retain_tool_requests: bool,
+        validate_tool_proposal: ToolProposalValidator | None,
+        observe_tool_results: tuple[str, ...],
+    ) -> _ChatStreamAdmission:
+        """Admit recording modes before any call can affect a pinned session."""
+        keyed_tool_stream = bool(completion_key is not None and stream and tools)
+        if validate_tool_proposal is not None and (not callable(validate_tool_proposal) or not retain_tool_requests or not tools):
+            raise ValueError("Tool proposal validation requires an advertised, retained tool catalog")
+        guarded_stream = stream and spend_guard is not None
+        scheduled_recorded_stream = request_schedule is not None and stream and not guarded_stream
+        result_ids = tool_result_ids(observe_tool_results)
+        scheduled_result_proof = bool(result_ids and scheduled_recorded_stream)
+        if result_ids and (
+            completion_key is None or not (guarded_stream or scheduled_recorded_stream)
+            or (scheduled_result_proof and (not target or any(
+                value is not None for value in routing_overrides
+            )))
+        ):
+            raise ValueError("Stream tool result observations require a pinned guarded completion or a direct scheduled completion")
+        if completion_key is not None:
+            validate_completion_key(completion_key)
+            if (
+                session_input_pin is None or not save_session or (spend_guard is not None and not stream)
+                or (tools and not retain_tool_requests)
+                or (stream and native_search)
+            ):
+                raise ValueError("Saved completions require pinned, persistent chat with retained tools and a supported transport")
+        effort_provider = None
+        if stream and completion_key is not None and not guarded_stream and (
+            effort is not None or provider_kwargs.get("reasoning_effort") is not None
+        ):
+            effort_provider = self._pinned_chat_provider(target, provider_name, model_name)
+            if effort_provider is None or any(
+                value is not None for value in routing_overrides
+            ):
+                raise ValueError("Recorded effort requires one pinned provider instance and model")
+        if keyed_tool_stream and (
+            any(value is not None for value in routing_overrides)
+            or (effort is not None and effort_provider is None)
+            or (target is None and self._uses_default_routing(self._routing_manager.settings))
+        ):
+            raise ValueError("A recorded tool stream requires a direct configured route")
+        return _ChatStreamAdmission(
+            guarded_stream, scheduled_recorded_stream, result_ids, scheduled_result_proof, effort_provider, keyed_tool_stream,
+        )
+
+    def _authorize_chat_recovery(
+        self,
+        target: str | None,
+        provider_name: str | None,
+        model_name: str | None,
+        context_recovery: ContextRecovery | None,
+        *,
+        routing_overrides: tuple[Any, ...],
+        stream: bool,
+        guarded_stream: bool,
+        scheduled_recorded_stream: bool,
+        spend_guard: SpendGuard | None,
+        completion_key: str | None,
+        session_input_pin: SessionInputPin | None,
+        expected_destinations: Mapping[str, str] | None,
+        enable_rag: bool,
+        native_search: bool,
+        tools: list[Tool] | None,
+        tool_choice: str | None,
+    ) -> tuple[str | None, str | None, str | None, bool]:
+        """Check the retry authorization and guarded route after input-pin verification."""
+        recorded_context_stream = stream and not guarded_stream and context_recovery is not None
+        bound_recovery = context_recovery.target if isinstance(context_recovery, ContextRecovery) else None
+        if context_recovery is not None:
+            if not isinstance(context_recovery, ContextRecovery):
+                raise ValueError("Invalid native context recovery policy")
+            if spend_guard is not None:
+                if not (
+                    guarded_stream and target and completion_key and session_input_pin and expected_destinations
+                    and not bound_recovery and context_recovery.image_limits is None
                 ):
-                    seal_completion(
-                        chat_session, session_input_pin, completion_key, adapter_name(active_provider),
-                        buffered_reason=buffered_finish_reason(caller_response) if openrouter_quote is None else None,
-                        tool_results=observed,
+                    raise ValueError("Guarded context recovery requires a saved stream on one pinned text destination")
+            if bound_recovery:
+                if enable_rag or native_search:
+                    raise ContextRetryRefused("A bound context recovery call requires caller-provided inputs")
+                try:
+                    selected = self.preview_context_retry_target(bound_recovery)
+                except (ValueError, ConfigError) as exc:
+                    raise ContextRetryRefused("The authorized context recovery route is unavailable") from exc
+                if selected.spec() != bound_recovery:
+                    raise ContextRetryRefused("The authorized context recovery route changed")
+                target, model_name = bound_recovery, selected.model
+            if recorded_context_stream:
+                if (
+                    not (completion_key and session_input_pin)
+                    or bound_recovery or context_recovery.image_limits or enable_rag or native_search
+                    or any(value is not None for value in routing_overrides)
+                ):
+                    raise ValueError("Recorded stream context recovery requires a saved stream on one direct text route")
+                if not self.can_record_context_stream(provider_name, target=target, model_name=model_name):
+                    raise ConfigError("The selected adapter cannot recover a recorded stream's context")
+        if scheduled_recorded_stream and completion_key is None:
+            raise ValueError("Scheduled streaming requires a guarded or saved native completion")
+        if spend_guard is not None:
+            if native_search or enable_rag or any(routing_overrides):
+                raise SpendError("A shared spending guard requires an exact text route")
+            if guarded_stream and target is None:
+                raise SpendError("Guarded streams require an explicit target")
+            if guarded_stream and (tools or tool_choice is not None) and completion_key is None:
+                raise SpendError("Guarded tool streams require a pinned completion")
+            if target is not None:
+                pinned = Target.parse(target)
+                if not pinned.model or (model_name and pinned.model != model_name):
+                    raise SpendError("Shared spending requires one explicit model")
+        return target, model_name, bound_recovery, recorded_context_stream
+
+    def _bind_chat_route(
+        self,
+        active_provider: BaseProvider,
+        actual_model: str,
+        routing_plan: RoutingPlan | None,
+        target: str | None,
+        provider_name: str | None,
+        *,
+        stream: bool,
+        completion_key: str | None,
+        guarded_stream: bool,
+        scheduled_recorded_stream: bool,
+        scheduled_result_proof: bool,
+        scheduled_destination: bool,
+        expected_destinations: Mapping[str, str] | None,
+        effort_provider: BaseProvider | None,
+        keyed_tool_stream: bool,
+        accept_tools_disabled_stream_rejection: bool,
+        routing_overrides: tuple[Any, ...],
+        context_recovery: ContextRecovery | None,
+        recorded_context_stream: bool,
+        bound_recovery: str | None,
+        openrouter_quote: OpenRouterTextQuote | None,
+        rendered_context_window: RenderedChatWindow | None,
+        timeout_target: Target | None,
+        provider_for_timeout: BaseProvider | None,
+    ) -> _ChatRouteBinding:
+        """Bind the selected provider's native capabilities and destination to this request."""
+        stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider, actual_model)
+        if scheduled_recorded_stream and not stream_receipt:
+            raise ValueError("Scheduled recorded streaming requires an adapter with terminal stream receipts")
+        native_scheduled_request = scheduled_result_proof or (
+            scheduled_destination and expected_destinations is not None
+        )
+        if native_scheduled_request and not self._can_observe_scheduled_stream_results(active_provider, actual_model):
+            raise ConfigError("The selected adapter cannot confirm tool results on a scheduled stream")
+        if effort_provider is not None and (not stream_receipt or active_provider is not effort_provider):
+            raise ValueError("The original pinned effort route cannot save a stream receipt")
+        if stream and completion_key is not None and not stream_receipt and (
+            keyed_tool_stream or callable(getattr(active_provider, "supports_recorded_stream", None))
+        ):
+            raise ValueError("A recorded stream requires an adapter with terminal stream receipts")
+        if accept_tools_disabled_stream_rejection and (
+            any(value is not None for value in routing_overrides)
+            or not stream_receipt
+        ):
+            raise ValueError("A recorded tools-disabled stream rejection requires a direct native stream")
+        if guarded_stream:
+            if openrouter_quote is None:
+                self._require_guarded_stream_provider(active_provider)
+            if completion_key is not None and not stream_receipt:
+                raise SpendError("The selected adapter cannot save a guarded stream")
+            if (context_recovery is not None
+                    and getattr(active_provider, "supports_guarded_context_recovery", False) is not True):
+                raise ConfigError("The selected adapter cannot recover a guarded stream's context")
+
+        chosen = routing_plan.chosen if routing_plan else None
+        preferred = (chosen.instance or chosen.provider) if chosen else provider_name
+        active_instance = self._provider_manager.configured_name(active_provider, preferred)
+        rendered_context_limit = None
+        if rendered_context_window is not None:
+            if routing_plan is not None and routing_plan.pool:
+                raise ValueError("A rendered context window cannot size a pool")
+            rendered_context_limit = rendered_context_window.require(active_provider, actual_model, active_instance)
+        if timeout_target is not None and (
+            (routing_plan is not None and (routing_plan.pool is not None or target is None))
+            or (active_provider is not provider_for_timeout)
+            or (active_instance, actual_model) != (timeout_target.instance, timeout_target.model)
+        ):
+            raise ConfigError("The read-timeout override no longer matches the selected provider instance and model")
+        if recorded_context_stream and (
+            not stream_receipt or not active_instance
+            or not supports_recovery_dispatch(active_provider, actual_model, stream=True)
+        ):
+            raise ConfigError("The selected adapter cannot recover a recorded stream's context")
+        destination_revision = None
+        if expected_destinations is not None or native_scheduled_request:
+            resolved = Target(provider=adapter_name(active_provider), instance=active_instance, model=actual_model)
+            destination_revision = active_provider.chat_destination_for_model(actual_model)
+            if not destination_revision or (
+                expected_destinations is not None and expected_destinations != {resolved.spec(): destination_revision}
+            ):
+                raise DestinationChanged()
+        if bound_recovery and Target(
+            provider=adapter_name(active_provider), instance=active_instance, model=actual_model,
+        ).spec() != bound_recovery:
+            raise ContextRetryRefused("The authorized context recovery route changed")
+        return _ChatRouteBinding(
+            active_instance, destination_revision, rendered_context_limit, stream_receipt, native_scheduled_request,
+        )
+
+    def _admit_chat_spending(
+        self,
+        active_provider: BaseProvider,
+        actual_model: str,
+        provider_kwargs: dict[str, Any],
+        spend_guard: SpendGuard | None,
+        *,
+        target: str | None,
+        active_instance: str | None,
+        destination_revision: str | None,
+        completion_key: str | None,
+        validate_tool_proposal: ToolProposalValidator | None,
+        openrouter_quote: OpenRouterTextQuote | None,
+        pool_member: _GuardedPoolMember | None,
+    ) -> GuardedAttempt | None:
+        """Bind spending to the selected model, tariff and expected destination."""
+        guarded_attempt = None
+        if spend_guard is not None:
+            limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
+            if type(limit) is not int or type(spend_guard.output_limit) is not int:
+                raise SpendError("Invalid shared output-token limit")
+            if openrouter_quote is not None:
+                if (getattr(active_provider, "requires_explicit_managed_quote", False) is not True
+                    or (active_instance, actual_model) != (openrouter_quote.configured_instance, openrouter_quote.model)
+                    or Target.parse(target).params or openrouter_quote.output_limit > spend_guard.output_limit):
+                    raise SpendError("The managed OpenRouter request differs from its pinned quote")
+                quote = openrouter_quote
+            else:
+                quote = self._quote_chat_request(active_provider, actual_model, min(limit, spend_guard.output_limit))
+            spend_attempt = completion_key
+            if pool_member:
+                expected = pool_member
+                if (
+                    (adapter_name(active_provider), active_instance, actual_model) != (
+                        expected.target.provider, expected.target.instance, expected.target.model,
                     )
-                await self._session_manager.save_session(chat_session)
-            if receipt is not None:
-                receipt.details = context_details
-                receipt.tool_results = observed or ()
-                receipt.raw = caller_response
-                receipt.provider_usage = observed_usage
-                receipt.configured_instance = active_instance
-                receipt.destination_revision = destination_revision
-                receipt.adapter_provider = adapter_name(active_provider)
-                receipt.assistant_message_id = assistant.id if save_session else None
-                if _guarded_pool_member:
-                    receipt.pool = _guarded_pool_member.pool
-                    receipt.spend_attempt_id = _guarded_pool_member.spend_attempt_id
-            return full_content
+                    or quote.price_revision != expected.quote.price_revision
+                    or quote.ceiling_nusd > expected.quote.ceiling_nusd
+                ):
+                    raise SpendError("The guarded pool member changed after local preview")
+                quote = replace(quote, configured_instance=active_instance)
+                spend_attempt = expected.spend_attempt_id
+            guarded_attempt = GuardedAttempt(
+                spend_guard, quote, completion_key=spend_attempt,
+                expected_destination_revision=destination_revision,
+                allow_tool_proposal_rejection=validate_tool_proposal is not None,
+                stage_native_openrouter=bool(
+                    openrouter_quote is not None and openrouter_quote.local_tools
+                    and callable(getattr(spend_guard, "stage_openrouter_native_completion", None))
+                ),
+            )
+        return guarded_attempt
+
+    async def _prepare_chat_dispatch(
+        self,
+        chat_session: ChatSession,
+        active_provider: BaseProvider,
+        actual_model: str,
+        active_instance: str | None,
+        current_query: Message,
+        *,
+        message: str,
+        stream: bool,
+        tools: list[Tool] | None,
+        enabled_rag: bool,
+        rag_k: int | None,
+        rag_collection: str | None,
+        rag_metadata_filter: dict[str, Any] | None,
+        active_context_item_ids: list[str] | None,
+        explicitly_staged_items: list[Message | ContextItem] | None,
+        prompt_template_values: dict[str, str] | None,
+        required_tool_result_ids: tuple[str, ...],
+        image_ids: tuple[str, ...],
+        handoff: ResolvedHistoryHandoff | None,
+        active_handoff: ResolvedHistoryHandoff | None,
+        request_guidance: str | None,
+        response_token_reserve: int | None,
+        context_reserves: ContextReserves | None,
+        extra_messages: list[Message] | None,
+        rendered_context_limit: int | None,
+        measured_input_count: Callable[[list[Message]], int] | None,
+        context_recovery: ContextRecovery | None,
+        bound_recovery: str | None,
+        routing_plan: RoutingPlan | None,
+        guarded_attempt: GuardedAttempt | None,
+        pool_member: _GuardedPoolMember | None,
+        result_ids: frozenset[str],
+        attempt_observer: AttemptObserver | None,
+        attempt_context: AttemptContextPolicy | None,
+    ) -> _PreparedChat:
+        """Prepare the first attempt and pass the same inputs to eligible fallback routes."""
+        local_limit = guarded_attempt.quote.input_limit if guarded_attempt else None
+        if bound_recovery:
+            local_limit = await self._memory_manager._get_precise_context_length(active_provider, actual_model)
+            if type(local_limit) is not int or local_limit <= 0:
+                raise ContextRetryRefused("The authorized route has no usable context window")
+        tool_schema_tokens = (
+            estimate_tool_schema_tokens(tools, model=actual_model, counter=EstimateCounter())
+            if local_limit is not None else estimate_tool_schema_tokens(tools, model=actual_model)
+        )
+
+        preparation_options: dict[str, Any] = {
+            "rag_enabled": enabled_rag,
+            "rag_k": rag_k,
+            "rag_collection": rag_collection,
+            "rag_metadata_filter": rag_metadata_filter,
+            "active_context_item_ids": active_context_item_ids,
+            "explicitly_staged_items": explicitly_staged_items,
+            "prompt_template_values": prompt_template_values,
+            "tool_schema_tokens": tool_schema_tokens,
+        }
+        if attempt_observer is not None and attempt_context is not None and (
+            attempt_context.capture_manifest or attempt_context.capture_preparation
+        ):
+            preparation_options["observe_preparation"] = True
+        if required_tool_result_ids:
+            preparation_options["required_tool_result_ids"] = required_tool_result_ids
+        if image_ids:
+            preparation_options["required_inline_image_ids"] = image_ids
+        if handoff is not None:
+            preparation_options["history_handoff"] = handoff
+        if active_handoff is not None:
+            preparation_options["active_history_handoff"] = active_handoff
+        if request_guidance is not None:
+            preparation_options["request_guidance"] = request_guidance
+        if response_token_reserve is not None:
+            preparation_options["response_token_reserve"] = response_token_reserve
+        if context_reserves is not None:
+            preparation_options["context_reserves"] = context_reserves
+        if rendered_context_limit is not None:
+            preparation_options["rendered_context_limit"] = rendered_context_limit
+        if measured_input_count is not None:
+            preparation_options["measured_input_count"] = measured_input_count
+        observations = None
+        if pool_member is not None:
+            observations = pool_member.observations
+        elif attempt_observer is not None:
+            observations = ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
+        pooled = routing_plan is not None and routing_plan.pool and not stream
+        initial_rejection = None
+        try:
+            context_details = await self._memory_manager.prepare_context(
+                session=chat_session,
+                provider_name=active_instance or active_provider.get_name(),
+                model_name=actual_model,
+                **preparation_options,
+                **({"local_context_limit": local_limit} if local_limit is not None else {}),
+            )
+        except RequiredContextOverflow as error:
+            if not pooled:
+                error.request_not_sent = True
+                if observations is not None:
+                    observations.reject_required_context(adapter_name(active_provider), active_instance, actual_model,
+                                                         streaming=stream, error=error)
+                raise
+            initial_rejection = error
+            context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
+        context_payload = context_details.prepared_messages
+
+        tool_result_capture = None
+        if result_ids:
+            tool_result_capture = NativeToolResultCapture(context_details, result_ids)
+            if guarded_attempt is not None:
+                guarded_attempt = replace(guarded_attempt, tool_result_capture=tool_result_capture)
+
+        # Pre-populate introspection fields that are known before the LLM call
+        context_details.provider = active_provider.get_name()
+        context_details.model = actual_model
+        context_details.rag_used = enabled_rag
+        context_details.max_context_length = (
+            context_details.max_tokens_for_model
+            or active_provider.get_max_context_length(actual_model)
+        )
+        context_details.tool_schema_tokens = tool_schema_tokens
+        context_details.prompt_tokens = context_details.final_token_count + tool_schema_tokens
+
+        if "context_truncation_applied" not in context_details.model_fields_set:
+            context_details.context_truncation_applied = bool(
+                context_details.truncation_actions_taken.get("details")
+            )
+
+        # Count RAG documents if present
+        if context_details.rag_documents_used:
+            context_details.rag_documents_retrieved = len(context_details.rag_documents_used)
+        else:
+            context_details.rag_documents_retrieved = 0 if enabled_rag else None
+
+        # Calculate available context tokens
+        reserves = context_reserves or self.default_context_reserves
+        prepared_fields = context_details.model_fields_set
+        budget = build_context_budget(
+            context_window_tokens=context_details.max_context_length,
+            reserved_output_tokens=(
+                context_details.reserved_response_tokens if "reserved_response_tokens" in prepared_fields
+                else (response_token_reserve if response_token_reserve is not None else reserves.reserved_response_tokens)
+            ),
+            tool_schema_tokens=tool_schema_tokens,
+            safety_margin_tokens=(
+                context_details.safety_margin_tokens if "safety_margin_tokens" in prepared_fields
+                else reserves.safety_margin_tokens
+            ),
+        )
+        context_details.reserved_response_tokens = budget.reserved_output_tokens
+        context_details.safety_margin_tokens = budget.safety_margin_tokens
+        context_details.available_context_tokens = budget.prompt_tokens_available
+        if bound_recovery or (context_recovery is not None and context_recovery.max_input_tokens is not None):
+            required = [m for m in chat_session.messages if m.role == Role.SYSTEM]
+            required.extend(m for m in extra_messages or () if m.role in (Role.USER, Role.TOOL))
+            query_text = prepend_request_guidance(message, request_guidance)
+            verify_recovery_input(context_payload, current_query.id, query_text, required)
+            if bound_recovery and context_details.final_token_count > budget.prompt_tokens_available:
+                raise ContextRetryRefused("The prepared input exceeds the authorized route's budget")
+        return _PreparedChat(
+            details=context_details, options=preparation_options, initial_rejection=initial_rejection,
+            observations=observations, tool_result_capture=tool_result_capture, guarded_attempt=guarded_attempt,
+            pooled=bool(pooled),
+        )
+
+    async def _finish_buffered_chat(
+        self,
+        response_data: dict[str, Any],
+        active_provider: BaseProvider,
+        actual_model: str,
+        chat_session: ChatSession,
+        context_details: ContextPreparationDetails,
+        *,
+        active_instance: str | None,
+        destination_revision: str | None,
+        retain_tool_requests: bool,
+        validate_tool_proposal: ToolProposalValidator | None,
+        tools: list[Tool] | None,
+        save_session: bool,
+        completion_key: str | None,
+        session_input_pin: SessionInputPin | None,
+        spend_guard: SpendGuard | None,
+        guarded_attempt: GuardedAttempt | None,
+        openrouter_quote: OpenRouterTextQuote | None,
+        pool_member: _GuardedPoolMember | None,
+    ) -> str:
+        """Publish buffered text, native tool proposals and their saved receipt."""
+        received_calls = response_message(response_data).get("tool_calls")
+        proposed = received_calls if retain_tool_requests and tools else None
+        cutoff = None
+        choices = response_data.get("choices")
+        if proposed and isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            finish = choices[0].get("finish_reason")
+            if finish in ("length", "content_filter"):
+                if not (finish == "length" and len(choices) == 1 and isinstance(proposed, list)
+                        and validate_tool_proposal is not None and completion_key and session_input_pin is not None
+                        and save_session and spend_guard is None):
+                    raise ProviderError(active_provider.get_name(), f"Native tool proposal ended with {finish}",
+                                        retryable=False)
+                cutoff = ToolProposalRejection("rejected", ToolProposalIssue(ToolProposalIssueCode.OUTPUT_LIMIT, 1))
+
+        full_content = self._extract_full_content(response_data, active_provider)
+
+        # Cache raw response for tool-call inspection by callers
+        caller_response = response_data
+        if cutoff:
+            caller_response = {"choices": [{
+                "message": {"role": "assistant", "content": full_content}, "finish_reason": "length",
+            }]}
+        self._transient_last_raw_response_cache[chat_session.id] = caller_response
+
+        # Post-completion: Update token counts from actual response
+        if guarded_attempt or cutoff:
+            # The SDK receipt is the settlement authority. When usage is
+            # missing keep local introspection estimates, never a remote count.
+            usage = (response_data[OPENROUTER_CHARGE_METADATA]["usage"] if openrouter_quote is not None
+                     else reported_token_counts(response_data))
+            completion_tokens = EstimateCounter().count(full_content)
+            if usage is not None:
+                context_details.prompt_tokens = usage["prompt_tokens"]
+                completion_tokens = usage["completion_tokens"]
+            else:
+                completion_tokens += estimate_generated_tool_tokens(received_calls)
+        else:
+            completion_tokens = await self._count_completion_tokens(
+                full_content, active_provider, actual_model
+            )
+            completion_tokens += estimate_generated_tool_tokens(received_calls)
+        context_details.completion_tokens = completion_tokens
+        context_details.total_tokens = context_details.prompt_tokens + completion_tokens
+
+        # Cache AFTER all fields are populated
+        self._transient_last_interaction_info_cache[chat_session.id] = context_details
+
+        # Build assistant message metadata (Issue 3 fix: track provider/model)
+        assistant_metadata: dict[str, Any] = {
+            **(active_provider.assistant_replay_metadata(response_data) if retain_tool_requests and not cutoff else {}),
+            "provider": active_provider.get_name(),
+            "model": actual_model,
+            "prompt_tokens": context_details.prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": context_details.total_tokens,
+        }
+        if active_instance:
+            assistant_metadata["configured_instance"] = active_instance
+        if destination_revision:
+            assistant_metadata["destination_revision"] = destination_revision
+        reported = response_data.get("model") if isinstance(response_data, dict) else None
+        if isinstance(reported, str) and reported.strip():
+            assistant_metadata["reported_model"] = reported
+        if guarded_attempt or cutoff:
+            assistant_metadata["token_usage_source"] = "provider" if usage is not None else "local_estimate"
+        if context_details.rag_used:
+            assistant_metadata["rag_used"] = True
+            if context_details.rag_documents_retrieved:
+                assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
+
+        assistant_metadata.pop(PROVIDER_USAGE_METADATA, None)
+        if observed_usage := observed_provider_usage(
+            response_data, adapter_name(active_provider),
+            default_currency=getattr(active_provider, "usage_cost_currency", None),
+        ):
+            assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
+        assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
+        assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
+        assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
+        rejection = None
+        if retain_tool_requests and tools:
+            calls = response_tool_calls(caller_response)
+            rejection = cutoff or tool_proposal_rejection(proposed, calls, validate_tool_proposal, tools=tools)
+            if rejection:
+                # Native Anthropic replay can contain the rejected tool_use blocks.
+                assistant.metadata.pop("anthropic_content", None)
+                assistant.metadata.update(rejection.metadata())
+            else:
+                assistant.tool_calls = calls
+        receipt = _completion_receipt.get()
+        if receipt is not None and receipt.session_id != chat_session.id:
+            receipt = None
+        observed = (
+            observed_tool_results(context_details, receipt.requested_buffered_results)
+            if receipt is not None and receipt.requested_buffered_results else None
+        )
+        if save_session:
+            if completion_key is not None and session_input_pin is not None and (
+                not tools or not response_message(response_data).get("tool_calls") or assistant.tool_calls or rejection
+            ):
+                seal_completion(
+                    chat_session, session_input_pin, completion_key, adapter_name(active_provider),
+                    buffered_reason=buffered_finish_reason(caller_response) if openrouter_quote is None else None,
+                    tool_results=observed,
+                )
+            await self._session_manager.save_session(chat_session)
+        if receipt is not None:
+            receipt.details = context_details
+            receipt.tool_results = observed or ()
+            receipt.raw = caller_response
+            receipt.provider_usage = observed_usage
+            receipt.configured_instance = active_instance
+            receipt.destination_revision = destination_revision
+            receipt.adapter_provider = adapter_name(active_provider)
+            receipt.assistant_message_id = assistant.id if save_session else None
+            if pool_member:
+                receipt.pool = pool_member.pool
+                receipt.spend_attempt_id = pool_member.spend_attempt_id
+        return full_content
+
 
     # =========================================================================
     # Routing helpers
