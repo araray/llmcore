@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from llmcore.agents.cognitive.phases.think import _parse_think_response
 
 
@@ -107,3 +109,35 @@ Action Input: {"value": "text"}
     assert output.proposed_action is not None
     assert output.proposed_action.name == "native_tool"
     assert output.proposed_action.arguments == {"value": "native"}
+
+
+@pytest.mark.parametrize("label", ["", "Action Input: ", "Action Input:\n"])
+def test_parse_think_response_accepts_one_adjacent_json_fence(label: str) -> None:
+    output = _parse_think_response(
+        response_text=(
+            f"Thought: Apply the exact edit.\nAction: patch_file\n{label}"
+            '```json\n{"path": "engine.cpp", "old_string": "a", "new_string": "b"}\n```\n'
+            "Expected: The source compiles."
+        ),
+        response_dict=None,
+        tool_manager=object(),
+    )
+    assert output.proposed_action is not None
+    assert output.proposed_action.name == "patch_file"
+    assert output.proposed_action.arguments == {"path": "engine.cpp", "old_string": "a", "new_string": "b"}
+
+
+@pytest.mark.parametrize("body", [
+    'Illustration only:\n```json\n{"path": "engine.cpp"}\n```',
+    '```json\n{"path": "engine.cpp"}\n```\nThe edit is settled.',
+    '```json\n["engine.cpp"]\n```',
+    '```json\n{"path": "engine.cpp"',
+])
+def test_parse_think_response_does_not_bind_ambiguous_fenced_input(body: str) -> None:
+    output = _parse_think_response(
+        response_text=f"Thought: Inspect the source.\nAction: patch_file\n{body}",
+        response_dict=None,
+        tool_manager=object(),
+    )
+    assert output.proposed_action is not None
+    assert output.proposed_action.arguments == {}

@@ -833,6 +833,25 @@ def _format_tools(tool_definitions: list[dict[str, Any]]) -> str:
     return "\n".join(lines) if lines else "No tools available."
 
 
+_ACTION_JSON_FENCE = re.compile(r"(?is)```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*")
+
+
+def _text_action_arguments(response_text: str, after_action: int) -> dict[str, Any]:
+    """Read an explicit Action Input or a JSON block immediately after Action."""
+    remainder = response_text[after_action:]
+    remainder = re.split(r"\r?\n[ \t]*Expected:", remainder, maxsplit=1, flags=re.IGNORECASE)[0]
+    labelled = re.match(r"\s*Action Input:\s*(.*)\Z", remainder, re.DOTALL | re.IGNORECASE)
+    raw = (labelled.group(1) if labelled else remainder).strip()
+    fenced = _ACTION_JSON_FENCE.fullmatch(raw)
+    if not labelled and not fenced:
+        return {}
+    try:
+        arguments = json.loads(fenced.group(1) if fenced else raw)
+    except json.JSONDecodeError:
+        return {"input": raw} if labelled else {}
+    return arguments if isinstance(arguments, dict) else ({"input": raw} if labelled else {})
+
+
 def _parse_think_response(
     response_text: str,
     response_dict: dict[str, Any] | None,
@@ -915,36 +934,14 @@ def _parse_think_response(
             # Extract Action
             action_match = re.search(r"Action:\s*(.+?)(?=\n|$)", response_text, re.IGNORECASE)
 
-            # Stop at the optional Expected line (2.6) so it is never
-            # swallowed into the JSON arguments.
-            action_input_match = re.search(
-                r"Action Input:\s*(.+?)(?=\nExpected:|\Z)",
-                response_text,
-                re.DOTALL | re.IGNORECASE,
-            )
-
             if action_match:
                 action_name = action_match.group(1).strip()
-                action_input = ""
-
-                if action_input_match:
-                    action_input = action_input_match.group(1).strip()
-                    # Try to parse as JSON
-                    try:
-                        action_args = json.loads(action_input)
-                    except json.JSONDecodeError:
-                        # Use as plain string
-                        action_args = {"input": action_input}
-                else:
-                    action_args = {}
-
-                # Create ToolCall
                 from ....models import ToolCall
 
                 proposed_action = ToolCall(
                     id=f"call_{len(thought)}",  # Simple ID generation
                     name=action_name,
-                    arguments=action_args,
+                    arguments=_text_action_arguments(response_text, action_match.end()),
                 )
 
             # Determine confidence from thought content
