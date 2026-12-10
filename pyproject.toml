@@ -56,21 +56,28 @@ dependencies = [
     # always loads (OpenRouter, Poe, vLLM) import it unconditionally, so
     # "import llmcore" fails without it. The vendor SDKs moved to httpx2 and
     # no longer install it, so it is a dependency of the core.
-    "httpx>=0.27.0",
-    "aiohttp>=3.11.0",
-    "aiofiles>=24.0.0",
-    "python-dotenv>=1.0.0",
-    "typing_extensions>=4.0.0",
+    # The floor is 0.28.1 and not 0.29: higgsfield-client 0.2.0 requires
+    # httpx<0.29, so a higher floor would make llmcore[higgsfield] and
+    # llmcore[all] impossible to install.
+    "httpx>=0.28.1",
+    "aiohttp>=3.14.5",
+    "aiofiles>=25.1.0",
+    "python-dotenv>=1.2.4",
+    "typing_extensions>=4.16.0",
     "toml>=0.10.2",
-    "pydantic>=2.0.0",
+    "pydantic>=2.14.4",
     "psutil>=7.2.2",
-    "tiktoken>=0.9.0",  # For token counting (Ollama, OpenAI)
-    "aiosqlite>=0.21.0",  # For SQLite session storage
-    "deepdiff>=8.5.0",  # For configuration diff/merge
-    "sqlalchemy[asyncio]>=2.0.40",  # For session storage (SQLite/Postgres backends)
+    "tiktoken>=0.14.0",  # For token counting (Ollama, OpenAI)
+    "aiosqlite>=0.22.1",  # For SQLite session storage
+    "deepdiff>=9.2.1",  # For configuration diff/merge
+    "sqlalchemy[asyncio]>=2.1.10",  # For session storage (SQLite/Postgres backends)
 ]
 
 [project.optional-dependencies]
+# The floors below were raised on 2026-12-09 to the newest release of each
+# package that the test suite passes with on Python 3.11, 3.12 and 3.13. An
+# upper bound (openai<4, friendli<0.17, ...) marks an SDK whose next major or
+# minor is known or expected to break the provider that uses it.
 # ----------------------------------------------------------------------------
 # LLM providers
 # ----------------------------------------------------------------------------
@@ -81,45 +88,45 @@ dependencies = [
 # `openai`. httpx2 also verifies TLS against the OS trust store rather than
 # certifi; see docs/CONFIG_REFERENCE.md if you deploy into minimal containers
 # or behind a TLS-inspecting proxy.
-openai = ["openai>=3.38,<4"]
-anthropic = ["anthropic>=2.8,<3"]
+openai = ["openai>=3.66,<4"]
+anthropic = ["anthropic>=2.19,<3"]
 # google-genai 3.x installs httpx2 only; the direct transport needs httpx.
 # google-api-core is no longer needed (google-genai raises its own errors).
-gemini = ["google-genai>=3.3,<4", "httpx>=0.27.0"]
-ollama = ["ollama>=0.6.3"]
+gemini = ["google-genai>=3.9,<4", "httpx>=0.28.1"]
+ollama = ["ollama>=0.6.5"]
 # DeepInfra reuses the OpenAI SDK (OpenAI-compatible API) plus httpx for the
 # native audio (/v1/audio/*) and model-discovery (/v1/models) endpoints.
-deepinfra = ["openai>=3.38,<4", "httpx>=0.27.0"]
+deepinfra = ["openai>=3.66,<4", "httpx>=0.28.1"]
 # Mistral: direct REST over httpx by default; `mistralai` 3.x is the optional
 # second transport (backend = "sdk") for chat, models and embeddings.
-mistral = ["httpx>=0.27.0", "mistralai>=3.7,<4"]
+mistral = ["httpx>=0.28.1", "mistralai>=3.11,<4"]
 # Kimi (Moonshot AI): OpenAI-compatible chat plus httpx for the Moonshot-only
 # REST endpoints (token estimate, balance, file upload) and tiktoken for the
 # local token-count fallback. Moonshot publishes no Python SDK.
-kimi = ["openai>=3.38,<4", "httpx>=0.27.0", "tiktoken>=0.9.0"]
+kimi = ["openai>=3.66,<4", "httpx>=0.28.1", "tiktoken>=0.14.0"]
 # Poe: OpenAI-compatible gateway plus httpx; the official `fastapi-poe` client
 # backs the optional native SSE backend (backend = "native").
-poe = ["openai>=3.38,<4", "httpx>=0.27.0", "fastapi-poe>=0.0.83"]
+poe = ["openai>=3.66,<4", "httpx>=0.28.1", "fastapi-poe>=0.0.83"]
 # OpenRouter: OpenAI-compatible gateway plus httpx; the official `openrouter`
 # SDK (1.x) backs the optional native backend (backend = "sdk").
-openrouter = ["openai>=3.38,<4", "httpx>=0.27.0", "openrouter>=1.3,<2"]
+openrouter = ["openai>=3.66,<4", "httpx>=0.28.1", "openrouter>=1.3.269,<2"]
 # vLLM (self-hosted server): OpenAI-compatible surface plus httpx for
 # /v1/models discovery of max_model_len. The `vllm` server itself is not a
 # client dependency.
-vllm = ["openai>=3.38,<4", "httpx>=0.27.0"]
+vllm = ["openai>=3.66,<4", "httpx>=0.28.1"]
 # Hugging Face Inference API / Inference Providers routing.
 # huggingface-hub 2.x moved to httpx2; 2.4 adds the router policies.
-huggingface = ["huggingface-hub>=2.4,<3"]
+huggingface = ["huggingface-hub>=2.6,<3"]
 # Deepgram is a real-time voice/audio provider.  The official deepgram-sdk is
 # WebSocket-native and pulls in the `websockets` library for streaming STT/TTS
 # and the Voice Agent.  Install with: pip install llmcore[deepgram]
 # deepgram-sdk 7.18 stopped retrying httpx RemoteProtocolError by default.
-deepgram = ["deepgram-sdk>=7.19,<8", "websockets>=12.0"]
+deepgram = ["deepgram-sdk>=7.22,<8", "websockets>=17.4"]
 # Z.ai (Zhipu AI / GLM). The provider prefers the official 'zai-sdk' (SDK
 # backend, default), and falls back to the 'openai' SDK (OpenAI-compatibility
 # mode) and/or direct 'httpx' calls (native media endpoints: image/audio/OCR/
 # video generation, web search). Install with: pip install llmcore[zai]
-zai = ["zai-sdk>=0.2.3", "openai>=3.38,<4", "httpx>=0.27.0"]
+zai = ["zai-sdk>=0.2.3", "openai>=3.66,<4", "httpx>=0.28.1"]
 # FriendliAI (Model APIs / Dedicated Endpoints / Container). The provider
 # prefers direct transports — the 'openai' SDK in OpenAI-compatibility mode
 # (default) or raw 'httpx' — because the official 'friendli' SDK's generated
@@ -130,65 +137,65 @@ zai = ["zai-sdk>=0.2.3", "openai>=3.38,<4", "httpx>=0.27.0"]
 # release on PyPI is 0.15.1 — keep the pin at what is installable.
 # friendli 0.16 removed chat.stream (streaming is complete(stream=True)); the
 # SDK is pre-1.0 and breaks across minors, so pin the minor.
-friendli = ["openai>=3.38,<4", "httpx>=0.27.0", "friendli>=0.16.6,<0.17"]
+friendli = ["openai>=3.66,<4", "httpx>=0.28.1", "friendli>=0.16.6,<0.17"]
 # fal.ai — generative-media marketplace (image/video/audio) behind one durable
 # queue. The provider talks to queue.fal.run over httpx directly (default); the
 # official 'fal-client' SDK is an optional second backend (backend = "sdk").
 # Install with: pip install llmcore[fal]
-fal = ["httpx>=0.27.0", "fal-client>=1.0.0"]
+fal = ["httpx>=0.28.1", "fal-client>=1.1.0"]
 # ElevenLabs — voice/audio (TTS, streaming TTS, STT, SFX, music, voice design).
 # The provider talks to api.elevenlabs.io over httpx directly (default); the
 # official 'elevenlabs' SDK is an optional second backend (backend = "sdk").
 # Install with: pip install llmcore[elevenlabs]
 # websockets: realtime Scribe (asr_stream) over the direct WebSocket.
-elevenlabs = ["httpx>=0.27.0", "elevenlabs>=2.78,<3", "websockets>=13"]
+elevenlabs = ["httpx>=0.28.1", "elevenlabs>=2.82,<3", "websockets>=17.4"]
 # Replicate — one generic prediction adapter for the whole catalog, driven by
 # each model's published OpenAPI schema rather than a class per model.
 # Install with: pip install llmcore[replicate]
-replicate = ["httpx>=0.27.0", "replicate>=1.0.7"]
+replicate = ["httpx>=0.28.1", "replicate>=1.0.7"]
 # Higgsfield — generative image/video (Soul, Kling, Hailuo) behind one async
 # request API. The provider talks to api.higgsfield.ai over httpx directly
 # (default); 'higgsfield-client' is the optional SDK fallback, whose AsyncClient
 # covers the whole submit/status/result/cancel lifecycle.
 # Install with: pip install llmcore[higgsfield]
-higgsfield = ["httpx>=0.27.0", "higgsfield-client>=0.2.0"]
+higgsfield = ["httpx>=0.28.1", "higgsfield-client>=0.2.0"]
 # TypeSafe.ai (System One typed judgments: noul/choice/score questions with
 # calibrated probabilities). NOT a chat API. The provider talks to the two REST
 # endpoints (/v1/systemone, /v1/models) directly over httpx — no vendor SDK is
 # required. Install with: pip install llmcore[typesafe]
 # typesafe-sdk 0.7.5: Box, image assets; request bodies zstd-compressed by default.
-typesafe = ["httpx>=0.27.0", "typesafe-sdk>=0.7.5,<0.8"]
+typesafe = ["httpx>=0.28.1", "typesafe-sdk>=0.7.6,<0.8"]
 # Command Code: a multi-protocol gateway. Claude goes over the Anthropic wire,
 # the other chat models over the OpenAI wire, and Jev over System One (httpx).
 # Direct HTTP is the default; the OpenAI / Anthropic SDKs are the "sdk" transport.
-commandcode = ["openai>=3.38,<4", "anthropic>=2.8,<3", "httpx>=0.27.0", "tiktoken>=0.9.0"]
+commandcode = ["openai>=3.66,<4", "anthropic>=2.19,<3", "httpx>=0.28.1", "tiktoken>=0.14.0"]
 
 # ----------------------------------------------------------------------------
 # Search providers (web / data search — optional, parallel to LLM providers)
 # ----------------------------------------------------------------------------
 # Bright Data search provider talks to the Bright Data REST API over httpx
 # directly (no vendor SDK). Install with: pip install llmcore[brightdata]
-brightdata = ["httpx>=0.27.0"]
-searxng = ["httpx>=0.27.0"]
+brightdata = ["httpx>=0.28.1"]
+searxng = ["httpx>=0.28.1"]
 
 # Serper.dev search provider talks to the Serper REST API over httpx directly
 # (no vendor SDK). Install with: pip install llmcore[serper]
-serper = ["httpx>=0.27.0"]
+serper = ["httpx>=0.28.1"]
 
 # SerpApi search provider talks to the SerpApi REST API over httpx directly
 # (no vendor SDK). Install with: pip install llmcore[serpapi]
-serpapi = ["httpx>=0.27.0"]
+serpapi = ["httpx>=0.28.1"]
 
 # Semantic Scholar search provider talks to the Semantic Scholar REST APIs over
 # httpx directly (no vendor SDK). Install with: pip install llmcore[semanticscholar]
-semanticscholar = ["httpx>=0.27.0"]
+semanticscholar = ["httpx>=0.28.1"]
 
-sentence_transformers = ["sentence-transformers>=5.2.0"]
+sentence_transformers = ["sentence-transformers>=6.3.0"]
 
 # Dependencies for specific storage backends
 sqlite = []  # sqlite3 is part of standard library
-postgres = ["psycopg[binary]>=3.0.0", "psycopg_pool>=3.0.0", "pgvector>=0.4.1"]
-chromadb = ["chromadb>=1.5.0"]
+postgres = ["psycopg[binary]>=3.3.10", "psycopg_pool>=3.3.4", "pgvector>=0.5.1"]
+chromadb = ["chromadb>=1.5.9"]
 
 # ============================================================================
 # SANDBOX DEPENDENCIES (introduced in v0.26.0)
@@ -198,18 +205,18 @@ chromadb = ["chromadb>=1.5.0"]
 
 # Docker sandbox support
 sandbox-docker = [
-    "docker>=7.0.0",  # Docker SDK for Python
+    "docker>=7.2.0",  # Docker SDK for Python
 ]
 
 # VM/SSH sandbox support
 sandbox-vm = [
-    "paramiko>=4.0.0",  # SSH client library
+    "paramiko>=5.1.0",  # SSH client library
 ]
 
 # Full sandbox support (both Docker and VM)
 sandbox = [
-    "docker>=7.0.0",
-    "paramiko>=4.0.0",
+    "docker>=7.2.0",
+    "paramiko>=5.1.0",
 ]
 
 # ============================================================================
@@ -219,43 +226,46 @@ sandbox = [
 # (C/C++/Rust/Go/TS). gRPC is the primary transport; HTTP+SSE is the secondary.
 # Install with: pip install llmcore[bridge]   then: llmcore-bridge serve
 bridge = [
-    "grpcio>=1.60.0",
-    "protobuf>=4.25.0",
-    "starlette>=0.37.0",
-    "uvicorn>=0.30.0",
-    "websockets>=12.0",
+    "grpcio>=1.86.0",
+    "protobuf>=7.37.0",
+    "starlette>=1.10.0",
+    "uvicorn>=0.56.0",
+    "websockets>=17.4",
 ]
 
 # Bridge development/codegen tooling (stubs + contract guard). NOTE: `buf` is a
 # standalone binary (https://buf.build) installed separately, not via pip.
 bridge-dev = [
     "llmcore[bridge]",
-    "grpcio-tools>=1.60.0",
-    "PyYAML>=6.0",
+    "grpcio-tools>=1.86.0",
+    "PyYAML>=6.0.2",
 ]
 
 # ============================================================================
 # Testing dependencies
 # ============================================================================
 test = [
-    "pytest>=7.0.0",
-    "pytest-asyncio>=0.21.0",
-    "pytest-cov>=4.0.0",
-    "pytest-mock>=3.10.0",
-    "respx>=0.20.0",  # For mocking HTTP requests
-    "ruff>=0.1.0",
+    # pytest 8.4 and 9.x both pass the suite and CI installs the newest. The
+    # floor stays at 8.4 so llmcore[test] installs next to a project that caps
+    # pytest below 9.
+    "pytest>=8.4.2",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "pytest-mock>=3.17.0",
+    "respx>=0.23.1",  # For mocking HTTP requests
+    "ruff>=0.17.6",
 ]
 
 # Development dependencies (includes testing and other tools)
 dev = [
     "llmcore[test]",
     "llmcore[sandbox]",  # Include sandbox deps for development
-    "ruff",  # Linter
-    "mypy>=1.0.0",  # Type checker
-    "pre-commit>=3.0.0",  # For git hooks
-    "tox>=4.0.0",  # For testing in different environments
-    "build",  # For building the package
-    "twine",  # For uploading to PyPI
+    "ruff>=0.17.6",  # Linter
+    "mypy>=2.4.1",  # Type checker
+    "pre-commit>=4.7.0",  # For git hooks
+    "tox>=4.68.2",  # For testing in different environments
+    "build>=1.6.1",  # For building the package
+    "twine>=7.0.0",  # For uploading to PyPI
 ]
 
 # Full installation with all optional dependencies
