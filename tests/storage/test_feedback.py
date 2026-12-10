@@ -15,9 +15,11 @@ References:
 """
 
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
@@ -330,6 +332,37 @@ class TestFeedbackManagerBasic:
         assert all(r.id is not None for r in records)
         assert records[0].relevance_score == 5.0
         assert records[4].relevance_score == 9.0
+
+
+    @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+    def test_aggregate_error_does_not_commit_feedback(self, feedback_manager, batch):
+        manager = feedback_manager
+        fields = {"collection": "project", "query": "source query", "relevance_score": 7.0}
+        manager.record_feedback(item_id="existing", **fields)
+        with closing(sqlite3.connect(manager.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TRIGGER reject_fixture_aggregate
+                BEFORE INSERT ON aggregated_feedback
+                WHEN new.item_id = 'blocked'
+                BEGIN
+                    SELECT RAISE(ABORT, 'fixture aggregate rejected');
+                END
+                """
+            )
+
+        with pytest.raises(sqlite3.IntegrityError, match="fixture aggregate rejected"):
+            if batch:
+                manager.record_batch([
+                    {"item_id": "existing", **fields},
+                    {"item_id": "blocked", **fields},
+                ])
+            else:
+                manager.record_feedback(item_id="blocked", **fields)
+
+        assert manager.get_collection_stats("project")["total_feedbacks"] == 1
+        assert manager.get_aggregated_feedback("existing", "project").total_feedback_count == 1
+        assert not manager.get_feedback_history("blocked", "project")
 
 
 # =============================================================================

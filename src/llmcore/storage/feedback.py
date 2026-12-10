@@ -59,6 +59,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -346,28 +347,7 @@ class FeedbackManager:
         if not self.enabled:
             return record
 
-        with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.execute(
-                    """INSERT INTO feedback_records
-                       (item_id, collection, query, relevance_score, feedback_type,
-                        provider_id, session_id, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        record.item_id,
-                        record.collection,
-                        record.query,
-                        record.relevance_score,
-                        record.feedback_type,
-                        record.provider_id,
-                        record.session_id,
-                        record.created_at.isoformat(),
-                    ),
-                )
-                record.id = cursor.lastrowid
-
-            # Update aggregates
-            self._update_aggregates(item_id, collection)
+        self._persist_feedback([record])
 
         logger.debug(
             f"Recorded feedback: item={item_id}, collection={collection}, "
@@ -393,60 +373,54 @@ class FeedbackManager:
         if not self.enabled:
             return []
 
-        records = []
-        affected_items: dict[str, set] = {}  # collection -> set of item_ids
-
-        with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                for fb in feedbacks:
-                    record = FeedbackRecord(
-                        item_id=fb["item_id"],
-                        collection=fb["collection"],
-                        query=fb["query"],
-                        relevance_score=max(0.0, min(10.0, fb["relevance_score"])),
-                        feedback_type=fb.get("feedback_type", "explicit"),
-                        provider_id=fb.get("provider_id", "user"),
-                        session_id=fb.get("session_id"),
-                    )
-
-                    cursor = conn.execute(
-                        """INSERT INTO feedback_records
-                           (item_id, collection, query, relevance_score, feedback_type,
-                            provider_id, session_id, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            record.item_id,
-                            record.collection,
-                            record.query,
-                            record.relevance_score,
-                            record.feedback_type,
-                            record.provider_id,
-                            record.session_id,
-                            record.created_at.isoformat(),
-                        ),
-                    )
-                    record.id = cursor.lastrowid
-                    records.append(record)
-
-                    # Track for aggregate update
-                    if record.collection not in affected_items:
-                        affected_items[record.collection] = set()
-                    affected_items[record.collection].add(record.item_id)
-
-            # Update aggregates for all affected items
-            for collection, item_ids in affected_items.items():
-                for item_id in item_ids:
-                    self._update_aggregates(item_id, collection)
-
+        records = [
+            FeedbackRecord(
+                item_id=fb["item_id"],
+                collection=fb["collection"],
+                query=fb["query"],
+                relevance_score=max(0.0, min(10.0, fb["relevance_score"])),
+                feedback_type=fb.get("feedback_type", "explicit"),
+                provider_id=fb.get("provider_id", "user"),
+                session_id=fb.get("session_id"),
+            )
+            for fb in feedbacks
+        ]
+        if records:
+            self._persist_feedback(records)
         logger.debug(f"Recorded {len(records)} feedback records in batch")
         return records
+
+    def _persist_feedback(self, records: list[FeedbackRecord]) -> None:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn, conn:
+            for record in records:
+                cursor = conn.execute(
+                    """INSERT INTO feedback_records
+                       (item_id, collection, query, relevance_score, feedback_type,
+                        provider_id, session_id, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        record.item_id,
+                        record.collection,
+                        record.query,
+                        record.relevance_score,
+                        record.feedback_type,
+                        record.provider_id,
+                        record.session_id,
+                        record.created_at.isoformat(),
+                    ),
+                )
+                record.id = cursor.lastrowid
+            for item_id, collection in dict.fromkeys(
+                (record.item_id, record.collection) for record in records
+            ):
+                self._update_aggregates(conn, item_id, collection)
 
     # -------------------------------------------------------------------------
     # Aggregate Computation
     # -------------------------------------------------------------------------
 
-    def _update_aggregates(self, item_id: str, collection: str) -> None:
-        """Update aggregated feedback for an item.
+    def _update_aggregates(self, conn: sqlite3.Connection, item_id: str, collection: str) -> None:
+        """Update aggregated feedback for an item in the write transaction.
 
         Computes:
         - Average score across all feedbacks
@@ -455,6 +429,7 @@ class FeedbackManager:
         - Trend direction
 
         Args:
+            conn: Connection holding the feedback write transaction.
             item_id: The item identifier.
             collection: The collection name.
         """
@@ -462,82 +437,81 @@ class FeedbackManager:
         positive_thresh = self._config.positive_threshold
         negative_thresh = self._config.negative_threshold
 
-        with sqlite3.connect(self.db_path) as conn:
-            # Get all feedbacks for this item, most recent first
-            rows = conn.execute(
-                """SELECT relevance_score, created_at FROM feedback_records
-                   WHERE item_id = ? AND collection = ?
-                   ORDER BY created_at DESC""",
-                (item_id, collection),
-            ).fetchall()
+        # Get all feedbacks for this item, most recent first
+        rows = conn.execute(
+            """SELECT relevance_score, created_at FROM feedback_records
+               WHERE item_id = ? AND collection = ?
+               ORDER BY created_at DESC""",
+            (item_id, collection),
+        ).fetchall()
 
-            if not rows:
-                return
+        if not rows:
+            return
 
-            scores = [row[0] for row in rows]
-            timestamps = [row[1] for row in rows]
-            total_count = len(scores)
-            average_score = sum(scores) / total_count
+        scores = [row[0] for row in rows]
+        timestamps = [row[1] for row in rows]
+        total_count = len(scores)
+        average_score = sum(scores) / total_count
 
-            # Compute recent score with exponential decay
-            # More recent feedbacks have higher weight
-            recent_score = 0.0
-            weight_sum = 0.0
-            for i, score in enumerate(scores[:10]):  # Use up to 10 most recent
-                weight = decay**i
-                recent_score += score * weight
-                weight_sum += weight
-            recent_score = recent_score / weight_sum if weight_sum > 0 else average_score
+        # Compute recent score with exponential decay
+        # More recent feedbacks have higher weight
+        recent_score = 0.0
+        weight_sum = 0.0
+        for i, score in enumerate(scores[:10]):  # Use up to 10 most recent
+            weight = decay**i
+            recent_score += score * weight
+            weight_sum += weight
+        recent_score = recent_score / weight_sum if weight_sum > 0 else average_score
 
-            # Count positive and negative
-            positive_count = sum(1 for s in scores if s >= positive_thresh)
-            negative_count = sum(1 for s in scores if s <= negative_thresh)
+        # Count positive and negative
+        positive_count = sum(1 for s in scores if s >= positive_thresh)
+        negative_count = sum(1 for s in scores if s <= negative_thresh)
 
-            # Determine trend (compare recent 5 vs previous 5)
-            trend = "stable"
-            if total_count >= 10:
-                recent_avg = sum(scores[:5]) / 5
-                older_avg = sum(scores[5:10]) / 5
-                if recent_avg > older_avg + 0.5:
-                    trend = "improving"
-                elif recent_avg < older_avg - 0.5:
-                    trend = "declining"
+        # Determine trend (compare recent 5 vs previous 5)
+        trend = "stable"
+        if total_count >= 10:
+            recent_avg = sum(scores[:5]) / 5
+            older_avg = sum(scores[5:10]) / 5
+            if recent_avg > older_avg + 0.5:
+                trend = "improving"
+            elif recent_avg < older_avg - 0.5:
+                trend = "declining"
 
-            # Get first and last timestamps
-            first_feedback_at = timestamps[-1] if timestamps else None
-            last_feedback_at = timestamps[0] if timestamps else None
+        # Get first and last timestamps
+        first_feedback_at = timestamps[-1] if timestamps else None
+        last_feedback_at = timestamps[0] if timestamps else None
 
-            # Upsert aggregates
-            conn.execute(
-                """INSERT INTO aggregated_feedback
-                   (item_id, collection, total_feedback_count, average_score,
-                    recent_score, positive_count, negative_count, trend,
-                    first_feedback_at, last_feedback_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(item_id, collection) DO UPDATE SET
-                       total_feedback_count = excluded.total_feedback_count,
-                       average_score = excluded.average_score,
-                       recent_score = excluded.recent_score,
-                       positive_count = excluded.positive_count,
-                       negative_count = excluded.negative_count,
-                       trend = excluded.trend,
-                       first_feedback_at = excluded.first_feedback_at,
-                       last_feedback_at = excluded.last_feedback_at,
-                       updated_at = excluded.updated_at""",
-                (
-                    item_id,
-                    collection,
-                    total_count,
-                    average_score,
-                    recent_score,
-                    positive_count,
-                    negative_count,
-                    trend,
-                    first_feedback_at,
-                    last_feedback_at,
-                    datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
-                ),
-            )
+        # Upsert aggregates
+        conn.execute(
+            """INSERT INTO aggregated_feedback
+               (item_id, collection, total_feedback_count, average_score,
+                recent_score, positive_count, negative_count, trend,
+                first_feedback_at, last_feedback_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(item_id, collection) DO UPDATE SET
+                   total_feedback_count = excluded.total_feedback_count,
+                   average_score = excluded.average_score,
+                   recent_score = excluded.recent_score,
+                   positive_count = excluded.positive_count,
+                   negative_count = excluded.negative_count,
+                   trend = excluded.trend,
+                   first_feedback_at = excluded.first_feedback_at,
+                   last_feedback_at = excluded.last_feedback_at,
+                   updated_at = excluded.updated_at""",
+            (
+                item_id,
+                collection,
+                total_count,
+                average_score,
+                recent_score,
+                positive_count,
+                negative_count,
+                trend,
+                first_feedback_at,
+                last_feedback_at,
+                datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+            ),
+        )
 
     # -------------------------------------------------------------------------
     # Score Adjustments for Reranking
