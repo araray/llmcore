@@ -479,6 +479,7 @@ class TestTerminationReasonPlumbing:
             "final_answer_text",
             "forced_finalize",
             "synthesis_fallback",
+            "progress_stall_finalized",
             "plan_complete",
             "update_stopped",
             "human_approval_required",
