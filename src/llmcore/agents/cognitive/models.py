@@ -1400,7 +1400,7 @@ class EnhancedAgentState(AgentState):
             if self.current_iteration is not None
             else self.iteration_count + 1
         )
-        signature = self.compute_action_signature(tool_call)
+        signature = self.action_cache_key(tool_call)
         entry = signatures.get(signature)
         if not isinstance(entry, dict):
             entry = {"count": 0, "iteration": iteration_number, "result_preview": None}
@@ -1412,12 +1412,16 @@ class EnhancedAgentState(AgentState):
             entry["result_preview"] = str(result_preview)
         return int(entry["count"])
 
+    def action_cache_key(self, tool_call: ToolCall) -> str:
+        """Get the redundancy key. Hosts can include the observed state that an action depends on."""
+        return self.compute_action_signature(tool_call)
+
     def lookup_action_signature(self, tool_call: ToolCall) -> dict[str, Any] | None:
         """Return the recorded entry for this tool call's signature, if any."""
         signatures = self.working_memory.get(ACTION_SIGNATURES_KEY)
         if not isinstance(signatures, dict):
             return None
-        entry = signatures.get(self.compute_action_signature(tool_call))
+        entry = signatures.get(self.action_cache_key(tool_call))
         return entry if isinstance(entry, dict) else None
 
     def get_working_memory(self, key: str, default: Any = None) -> Any:
