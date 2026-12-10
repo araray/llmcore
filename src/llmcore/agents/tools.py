@@ -30,7 +30,9 @@ import inspect
 import logging
 import math
 import operator
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from sqlalchemy import text
@@ -419,6 +421,8 @@ class ToolManager:
         self._memory_manager = memory_manager
         self._storage_manager = storage_manager
         self._tool_catalog = tool_catalog
+        self._catalog_scope: ContextVar[frozenset[str] | None] = ContextVar("tool_catalog_scope", default=None)
+        self.registered_activities_only = False
 
         # These will be populated dynamically per run
         self._tool_definitions: list[Tool] = []
@@ -672,6 +676,25 @@ class ToolManager:
 
         logger.info(f"Loaded {len(self._tool_definitions)} default tools")
 
+    @contextmanager
+    def restrict_tool_catalog(self, allowed_names: Iterable[str]) -> Iterator[None]:
+        """Limit discovery and dispatch for the current task without changing the registry.
+
+        Nested restrictions can narrow an existing scope. An empty scope
+        permits no tools. Exit restores the caller's scope.
+        """
+        requested = frozenset(allowed_names)
+        outer = self._catalog_scope.get()
+        token = self._catalog_scope.set(requested if outer is None else outer.intersection(requested))
+        try:
+            yield
+        finally:
+            self._catalog_scope.reset(token)
+
+    @property
+    def allows_legacy_activities(self) -> bool:
+        return not self.registered_activities_only and self._catalog_scope.get() is None
+
     def get_tool_definitions(self, tool_names: list[str] | None = None) -> list[Tool]:
         """
         Get loaded tool definitions for the current run.
@@ -683,11 +706,12 @@ class ToolManager:
         Returns:
             List of Tool definitions available for agent use.
         """
-        if tool_names is None:
-            return self._tool_definitions.copy()
-
-        selected = set(tool_names)
-        return [tool for tool in self._tool_definitions if tool.name in selected]
+        selected = set(tool_names) if tool_names is not None else None
+        scope = self._catalog_scope.get()
+        return [
+            tool for tool in self._tool_definitions
+            if (scope is None or tool.name in scope) and (selected is None or tool.name in selected)
+        ]
 
     def get_tool_inventory(
         self,
@@ -703,7 +727,7 @@ class ToolManager:
         """
         inventory = []
         max_chars = max(20, max_description_chars)
-        for tool in self._tool_definitions:
+        for tool in self.get_tool_definitions():
             description = tool.description or ""
             if len(description) > max_chars:
                 description = f"{description[: max_chars - 14]}...[truncated]"
@@ -770,8 +794,8 @@ class ToolManager:
                 error_type=error_type,
             )
 
-        if tool_name not in self._implementation_map:
-            available_tools = list(self._implementation_map.keys())
+        if not self.is_tool_loaded(tool_name):
+            available_tools = self.get_tool_names()
             error_msg = (
                 f"Tool '{tool_name}' not loaded for this run. Available tools: {available_tools}"
             )
@@ -844,11 +868,13 @@ class ToolManager:
 
     def get_tool_names(self) -> list[str]:
         """Get a list of all loaded tool names for the current run."""
-        return list(self._implementation_map.keys())
+        scope = self._catalog_scope.get()
+        return [name for name in self._implementation_map if scope is None or name in scope]
 
     def is_tool_loaded(self, tool_name: str) -> bool:
         """Check if a tool is loaded for this run."""
-        return tool_name in self._implementation_map
+        scope = self._catalog_scope.get()
+        return tool_name in self._implementation_map and (scope is None or tool_name in scope)
 
     def get_implementation_key(self, tool_name: str) -> str | None:
         """Get the implementation key for a tool."""

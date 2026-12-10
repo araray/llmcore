@@ -659,6 +659,10 @@ class CognitiveCycle:
                     and proposed_action is not None
                     and proposed_action.name
                     not in _finish_tool_names(_resolve_convergence(self.agents_config))
+                    and not (
+                        getattr(self.tool_manager, "allows_legacy_activities", True) is False
+                        and not self.tool_manager.is_tool_loaded(proposed_action.name)
+                    )
                 ):
                     repeated_entry = agent_state.lookup_action_signature(proposed_action)
 

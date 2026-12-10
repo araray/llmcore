@@ -418,7 +418,8 @@ async def _think_phase_with_activities(
     from ....tracing import add_span_attributes
     logger.info("Using activity fallback for think phase")
 
-    # Get built-in activity names plus runtime tools registered for this run.
+    # A governing host can restrict this protocol to its own registered tools.
+    registered_only = getattr(tool_manager, "allows_legacy_activities", True) is False
     available_activities = _activity_protocol_names(tool_manager)
 
     # Pre-formatted prompt sections; the spell interpolates them verbatim.
@@ -432,24 +433,24 @@ async def _think_phase_with_activities(
     history_section = f"\n\nRECENT HISTORY:\n{think_input.history}" if think_input.history else ""
     context_section = f"\n\nRELEVANT CONTEXT:\n{think_input.context}" if think_input.context else ""
 
-    system_messages = messages_from_registry(prompt_registry, "activity_system", {})
-    user_messages = messages_from_registry(
-        prompt_registry,
-        "activity_execute",
-        {
-            "goal": think_input.goal,
-            "current_step": think_input.current_step,
-            "activities_section": activities_section,
-            "history_section": history_section,
-            "context_section": context_section,
-        },
-    )
-
-    # Build messages with activity system prompt
-    messages = [
-        Message(role=Role.SYSTEM, content=system_messages[0].content),
-        *user_messages,
-    ]
+    variables = {
+        "goal": think_input.goal,
+        "current_step": think_input.current_step,
+        "activities_section": activities_section,
+        "history_section": history_section,
+        "context_section": context_section,
+    }
+    if registered_only:
+        admitted = set(available_activities)
+        inventory = [tool for tool in think_input.available_tools if _tool_name(tool) in admitted]
+        variables["activities_section"] = (
+            _format_tools(inventory) if inventory else ", ".join(available_activities) or "No tools available."
+        )
+        messages = messages_from_registry(prompt_registry, "activity_host_turn", variables)
+    else:
+        system_messages = messages_from_registry(prompt_registry, "activity_system", {})
+        user_messages = messages_from_registry(prompt_registry, "activity_execute", variables)
+        messages = [Message(role=Role.SYSTEM, content=system_messages[0].content), *user_messages]
 
     # Call LLM without tools
     if callable(getattr(type(provider_manager), "chat_completion_with_retry", None)):
@@ -491,11 +492,12 @@ async def _think_phase_with_activities(
     # normal ToolManager ACT path.
     proposed_action = None
     protocol_tool_call = _tool_call_from_activity_request(parse_result.requests, tool_manager)
-    if protocol_tool_call is not None and not is_final:
+    if registered_only or (protocol_tool_call is not None and not is_final):
         agent_state.set_working_memory("using_activity_fallback", False)
         agent_state.set_working_memory("pending_activities_text", None)
         agent_state.set_working_memory("parsed_activity_requests", None)
-        proposed_action = protocol_tool_call
+        if not is_final:
+            proposed_action = protocol_tool_call
     else:
         # Store built-in activity state in working memory for act_phase.
         agent_state.set_working_memory("using_activity_fallback", True)
@@ -539,7 +541,7 @@ async def _think_phase_with_activities(
         final_answer=final_answer_text,
         final_answer_source="activity" if is_final else None,
         confidence=ConfidenceLevel.MEDIUM,
-        using_activity_fallback=True,
+        using_activity_fallback=not registered_only,
     )
 
 
@@ -667,6 +669,8 @@ def _tool_parameter_names(tool: Any) -> list[str]:
 
 def _activity_protocol_names(tool_manager: "ToolManager") -> list[str]:
     """Return built-in activity names plus loaded ToolManager tool names."""
+    if getattr(tool_manager, "allows_legacy_activities", True) is False:
+        return _loaded_tool_names(tool_manager)
     names: list[str] = []
     seen: set[str] = set()
 
@@ -688,7 +692,10 @@ def _tool_call_from_activity_request(requests: list[Any], tool_manager: "ToolMan
     loaded_tools = set(_loaded_tool_names(tool_manager))
     if not loaded_tools:
         return None
-    built_in_activities = set(_built_in_activity_names())
+    built_in_activities = (
+        set() if getattr(tool_manager, "allows_legacy_activities", True) is False
+        else set(_built_in_activity_names())
+    )
 
     for request in requests:
         activity_name = str(getattr(request, "activity", "") or "")

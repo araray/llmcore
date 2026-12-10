@@ -135,6 +135,13 @@ REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
     ),
     RequiredSpell("activity_system", {}),
     RequiredSpell(
+        "activity_host_turn",
+        {
+            "goal": "Sample goal", "current_step": "Answer",
+            "activities_section": "No tools available.", "history_section": "", "context_section": "",
+        },
+    ),
+    RequiredSpell(
         "activity_execute",
         {
             "goal": "Sample goal",

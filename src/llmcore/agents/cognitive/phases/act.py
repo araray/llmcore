@@ -98,7 +98,7 @@ async def act_phase(
                 "using_activity_fallback", False
             )
 
-            if using_activity_fallback:
+            if using_activity_fallback and getattr(tool_manager, "allows_legacy_activities", True) is not False:
                 return await _act_phase_with_activities(
                     agent_state=agent_state,
                     tool_manager=tool_manager,
@@ -106,6 +106,10 @@ async def act_phase(
                     tracer=tracer,
                     span=span,
                 )
+            if using_activity_fallback:
+                agent_state.set_working_memory("using_activity_fallback", False)
+                agent_state.set_working_memory("pending_activities_text", None)
+                agent_state.set_working_memory("parsed_activity_requests", None)
 
             # =================================================================
             # Convergence defense-in-depth: a finish-named call reaching ACT
