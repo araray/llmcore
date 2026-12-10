@@ -15,6 +15,8 @@ exercised end to end without a network.
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
+from hashlib import sha256
 from time import monotonic_ns
 from typing import Any
 
@@ -547,7 +549,7 @@ class TestChatLane:
 
 
 class TestMessagesLane:
-    @pytest.mark.parametrize("mode", ["complete", "cutoff", "missing-stop"])
+    @pytest.mark.parametrize("mode", ["complete", "cutoff", "missing-stop", "redirect"])
     async def test_recorded_messages_keep_signed_tool_feedback(self, tmp_path, gateway, mode):
         model = "claude-haiku-5-5"
         target = f"commandcode:{model}#commandcode"
@@ -580,9 +582,20 @@ class TestMessagesLane:
         ]
         if mode != "missing-stop":
             events.append({"type": "message_stop"})
-        route = gateway.post(f"{V1}/messages").mock(return_value=httpx.Response(
+        response = httpx.Response(
             200, content=_sse(*events, done=False), headers={"content-type": "text/event-stream"},
-        ))
+        )
+        if mode == "redirect":
+            response = httpx.Response(307, headers={"location": f"{ROOT}/unapproved/v1/messages"})
+        route = gateway.post(f"{V1}/messages").mock(return_value=response)
+        redirected = gateway.post(f"{ROOT}/unapproved/v1/messages").mock(return_value=httpx.Response(500))
+
+        class Schedule:
+            @asynccontextmanager
+            async def slot(self, instance, selected):
+                assert (instance, selected) == ("commandcode", model)
+                yield
+
         client = await LLMCore.create(config_overrides={
             "llmcore": {"default_provider": "commandcode"},
             "providers": {"commandcode": {"api_key": KEY, "default_model": model, "max_retries": 0}},
@@ -590,24 +603,32 @@ class TestMessagesLane:
             "embedding": {"enabled": False},
         }, load_dotenv_file=False, env_prefix=None)
         try:
-            assert client.can_record_tool_stream(target=target)
+            assert client.can_observe_scheduled_stream_results(target)
+            assert not client.can_observe_scheduled_stream_results("commandcode:deepseek/deepseek-v4-flash#commandcode")
+            revision = client.preview_chat_destination(target).revision
+            assert revision and len(revision) == 64
             pin = await client.get_session_input_pin("command-messages")
             key = "4" * 32
             kwargs = dict(
                 target=target, stream=True, session_id=pin.session_id, tools=[tool], retain_tool_requests=True,
                 session_input_pin=pin, completion_key=key, accept_truncated_tool_stream=True,
+                request_schedule=Schedule(), expected_destinations={target: revision},
             )
-            if mode == "missing-stop":
-                with pytest.raises(StreamCompletionUnconfirmed):
+            if mode in {"missing-stop", "redirect"}:
+                failure = ProviderError if mode == "redirect" else StreamCompletionUnconfirmed
+                with pytest.raises(failure):
                     stream = await client.chat("Read the case.", **kwargs)
                     assert [text async for text in stream] == []
                 assert await client.get_saved_chat_completion(pin, key) is None
+                assert route.call_count == 1 and redirected.call_count == 0
                 return
 
             stream = await client.chat("Read the case.", **kwargs)
+            assert route.call_count == 0
             assert [text async for text in stream] == []
             saved = await client.get_saved_chat_completion(pin, key)
             assert saved.usage.completion_tokens == 21
+            assert saved.usage.destination_revision == revision
             if mode == "cutoff":
                 assert saved.stream_finish_reason == "length"
                 assert saved.assistant.metadata["llmcore_truncated_native_tool_stream"] is True
@@ -618,10 +639,30 @@ class TestMessagesLane:
             blocks = [signed, redacted, native_call]
             assert saved.assistant.metadata["anthropic_content"] == blocks
             assert saved.assistant.tool_calls[0]["function"]["arguments"] == raw
-            route.mock(return_value=httpx.Response(200, json=_messages_body("Read completed.")))
+            final = [
+                {"type": "message_start", "message": {**events[0]["message"], "id": "msg_2"}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Read completed."}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}},
+                {"type": "message_stop"},
+            ]
+            route.mock(return_value=httpx.Response(
+                200, content=_sse(*final, done=False), headers={"content-type": "text/event-stream"},
+            ))
             feedback = Message(role=Role.TOOL, content="fixture evidence", tool_call_id="toolu_read")
-            assert await client.chat("Summarize.", target=target, session_id=pin.session_id,
-                                     extra_messages=[feedback], retain_tool_requests=True) == "Read completed."
+            current = await client.get_session_input_pin(pin.session_id)
+            second_key = "5" * 32
+            stream = await client.chat(
+                "Summarize.", **{**kwargs, "session_input_pin": current, "completion_key": second_key},
+                extra_messages=[feedback], required_tool_result_ids=(feedback.id,),
+                observe_tool_results=(feedback.id, "omitted"),
+            )
+            assert [text async for text in stream] == ["Read completed."]
+            finished = await client.get_saved_chat_completion(current, second_key)
+            [observed] = finished.usage.tool_results
+            assert observed.message_id == feedback.id and observed.request_id == saved.assistant.id
+            assert observed.call_id == "toolu_read"
+            assert observed.content_sha256 == sha256(feedback.content.encode()).hexdigest()
             messages = json.loads(route.calls.last.request.content)["messages"]
             assistant = messages.index({"role": "assistant", "content": blocks})
             assert {"type": "tool_result", "tool_use_id": "toolu_read", "content": "fixture evidence"} in (

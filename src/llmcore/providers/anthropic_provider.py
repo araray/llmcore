@@ -443,7 +443,7 @@ class AnthropicProvider(BaseProvider):
 
     async def _direct_message_events(
         self, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
-        http_capture: HttpCapture | None = None,
+        http_capture: HttpCapture | None = None, timeout: float | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield raw Messages-API stream events as dicts.
 
@@ -456,8 +456,9 @@ class AnthropicProvider(BaseProvider):
             with http_scope(http_capture):
                 resp = await stack.enter_async_context(client.stream(
                     "POST", "/v1/messages", json={**body, "stream": True},
+                    follow_redirects=False, **({"timeout": timeout} if timeout is not None else {}),
                 ))
-            if resp.status_code >= 400:
+            if not resp.is_success:
                 await resp.aread()
                 self._raise_direct_status(resp.status_code, resp.text, model_name)
             if verify_stream_terminal:
@@ -1441,12 +1442,12 @@ class AnthropicProvider(BaseProvider):
         """
         model_name = model or self.default_model
         scheduled = has_scheduled_chat_request()
+        if context_recovery is not None and not self.supports_native_context_recovery:
+            context_recovery.refuse_configuration("Anthropic recovery requires the direct Messages SDK route")
+        if scheduled and (not stream or self.chat_destination_revision() is None):
+            raise ConfigError("Scheduled Anthropic streaming requires a verified Messages destination")
         if context_recovery is None and not scheduled:
             await self._ensure_capabilities()
-        elif not self.supports_native_context_recovery and context_recovery is not None:
-            context_recovery.refuse_configuration("Anthropic recovery requires the direct Messages SDK route")
-        elif not self.supports_native_context_recovery:
-            raise ConfigError("Scheduled Anthropic streaming requires the direct Messages SDK route")
         dropped = [k for k in ("temperature", "top_p", "top_k") if kwargs.pop(k, None) is not None]
         if dropped and not AnthropicProvider._warned_sampling:
             AnthropicProvider._warned_sampling = True
@@ -1732,13 +1733,10 @@ class AnthropicProvider(BaseProvider):
             logger.error(f"Unexpected error during Anthropic chat: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"An unexpected error occurred: {e}")
 
-    async def _send_fenced_messages(
-        self, model: str, messages: list[dict], params: dict, recovery: ContextRecoveryDispatch | None, *, stream: bool,
-    ) -> Any:
-        from anthropic import AsyncStream
-        from anthropic.types import Message as AnthropicMessage
-        from anthropic.types import RawMessageStreamEvent
-
+    @staticmethod
+    def _fenced_message_body(
+        model: str, messages: list[dict], params: dict, recovery: ContextRecoveryDispatch | None, *, stream: bool,
+    ) -> dict:
         if params.keys() - (_RECOVERY_MESSAGE_FIELDS | {"system", "timeout"}):
             reason = "Fenced Anthropic requests require a complete local Messages request"
             if recovery is not None:
@@ -1746,6 +1744,16 @@ class AnthropicProvider(BaseProvider):
             raise ConfigError(reason)
         body = {key: value for key, value in params.items() if key != "timeout"}
         body.update(model=model, messages=messages, stream=stream)
+        return body
+
+    async def _send_fenced_messages(
+        self, model: str, messages: list[dict], params: dict, recovery: ContextRecoveryDispatch | None, *, stream: bool,
+    ) -> Any:
+        from anthropic import AsyncStream
+        from anthropic.types import Message as AnthropicMessage
+        from anthropic.types import RawMessageStreamEvent
+
+        body = self._fenced_message_body(model, messages, params, recovery, stream=stream)
         evidence = recovery.check(body, api=ANTHROPIC_MESSAGES_API) if recovery is not None else None
         options = {"follow_redirects": False}
         if "timeout" in params:
@@ -1912,31 +1920,31 @@ class AnthropicProvider(BaseProvider):
         Handles text deltas, thinking deltas, tool call streaming
         (``input_json_delta``), and message-level events.
         """
+        params = dict(api_kwargs)
+        if system_prompt is not None:
+            params["system"] = system_prompt
+        scheduled = has_scheduled_chat_request()
         if self._backend == "httpx":
-            body: dict[str, Any] = {"model": model_name, "messages": messages_payload}
-            if system_prompt is not None:
-                body["system"] = system_prompt
-            body.update(api_kwargs)
+            body = (
+                self._fenced_message_body(model_name, messages_payload, params, None, stream=True)
+                if scheduled else {"model": model_name, "messages": messages_payload, **params}
+            )
             event_source = self._direct_message_events(
                 body, model_name, verify_stream_terminal=verify_stream_terminal, http_capture=http_capture,
+                **({"timeout": params["timeout"]} if scheduled and "timeout" in params else {}),
             )
         else:
-            # Omitted when absent, for the same reason as the non-streaming
-            # path: an explicit None becomes `"system": null` and is rejected.
-            sdk_kwargs: dict[str, Any] = dict(api_kwargs)
-            if system_prompt is not None:
-                sdk_kwargs["system"] = system_prompt
             with http_scope(http_capture):
-                if context_recovery is not None or has_scheduled_chat_request():
+                if context_recovery is not None or scheduled:
                     raw_stream = await self._send_fenced_messages(
-                        model_name, messages_payload, sdk_kwargs, context_recovery, stream=True,
+                        model_name, messages_payload, params, context_recovery, stream=True,
                     )
                 else:
                     raw_stream = await self._client.messages.create(  # type: ignore[union-attr]
                         model=model_name,
                         messages=messages_payload,  # type: ignore[arg-type]
                         stream=True,
-                        **sdk_kwargs,
+                        **params,
                     )
 
             event_source = self._sdk_message_events(

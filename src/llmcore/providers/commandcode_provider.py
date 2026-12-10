@@ -98,8 +98,10 @@ except ImportError:  # pragma: no cover - httpx is a dependency of the extra
     httpx_available = False
 
 from .._tiktoken_cache import cached_encoding
+from ..context.native_input import ANTHROPIC_MESSAGES_API
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..models import Message, ModelDetails, Tool, ToolCall
+from ..routing.destination import native_chat_revision
 from ..routing.http_observation import HttpCapture, http_scope
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload
@@ -1183,6 +1185,10 @@ if _anthropic_lane_available:
                 client.headers[key] = value
             return client
 
+        def chat_destination_revision(self) -> str | None:
+            client = self._get_http() if self._backend == "httpx" else self._client
+            return native_chat_revision(client, api=ANTHROPIC_MESSAGES_API)
+
         def _raise_direct_status(self, status: int, body: str, model_name: str) -> None:
             raise build_commandcode_error(
                 self.get_name(), status, body, model=model_name, route=ROUTE_MESSAGES
@@ -1363,6 +1369,15 @@ class CommandCodeProvider(BaseProvider):
         if route == ROUTE_MESSAGES:
             return _MessagesLane is not None
         return self.transport == "httpx" and route == ROUTE_CHAT
+
+    def chat_destination_for_model(self, model: str) -> str | None:
+        try:
+            route = self.route_for(model)
+        except (ConfigError, ProviderError):
+            return None
+        if route != ROUTE_MESSAGES or _MessagesLane is None:
+            return None
+        return self._lane(route, self.zdr).chat_destination_revision()
 
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True}
