@@ -171,8 +171,10 @@ class VMSandboxProvider(SandboxProvider):
         if not key_path.exists():
             raise SandboxInitializationError(f"Private key file not found: {key_path}")
 
-        # Try different key types
-        key_types = [paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey, paramiko.DSSKey]
+        # Try the key types paramiko has. It removed DSA keys (DSSKey) in 4.0,
+        # the oldest release llmcore installs, so naming that class here made
+        # every key file fail with AttributeError.
+        key_types = [paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey]
 
         for key_class in key_types:
             try:
@@ -181,7 +183,7 @@ class VMSandboxProvider(SandboxProvider):
                 continue
 
         raise SandboxInitializationError(
-            f"Could not load private key from {key_path}. Supported types: Ed25519, RSA, ECDSA, DSS"
+            f"Could not load private key from {key_path}. Supported types: Ed25519, RSA, ECDSA"
         )
 
     async def initialize(self, config: SandboxConfig) -> None:
