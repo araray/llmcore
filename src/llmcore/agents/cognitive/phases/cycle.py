@@ -420,6 +420,7 @@ class CognitiveCycle:
     supports_act_resume = True
     supports_native_decision_resume = True
     supports_observe_resume = True
+    supports_unregistered_observe_resume = True
 
     def __init__(
         self,
@@ -601,7 +602,8 @@ class CognitiveCycle:
         if (resume.session_id != session_id or state.session_id != session_id
                 or resume.iteration != state.iteration_count + 1 or state.final_answer
                 or resume.action.name in _finish_tool_names(_resolve_convergence(self.agents_config))
-                or not self.tool_manager.is_tool_loaded(resume.action.name)):
+                or (type(resume) is not ObserveResumeCheckpoint
+                    and not self.tool_manager.is_tool_loaded(resume.action.name))):
             raise ActResumeError("Saved native action does not match this session, iteration or tool catalog.")
         if type(resume) is ActResumeCheckpoint and (
             not skip_validation or self.agents_config.validation.deterministic_guards

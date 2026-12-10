@@ -119,7 +119,10 @@ def test_incomplete_buffered_decision_cannot_create_a_resume_checkpoint():
 
 
 @pytest.mark.parametrize("is_error", [False, True])
-async def test_native_result_is_observed_in_the_original_iteration(monkeypatch, bundled_prompt_registry, is_error):
+@pytest.mark.parametrize("registered", [False, True])
+async def test_native_result_is_observed_in_the_original_iteration(
+    monkeypatch, bundled_prompt_registry, is_error, registered,
+):
     state = EnhancedAgentState(goal="Run the check and report", session_id="saved-exit")
     state.update_plan(["Run the check", "Report the evidence"])
     action = ToolCall(id="original-command", name="run_command", arguments={"command": "make check"})
@@ -131,7 +134,7 @@ async def test_native_result_is_observed_in_the_original_iteration(monkeypatch, 
 
     cfg = AgentsConfig()
     cfg.reflection.mode = "on_failure"
-    tools = SimpleNamespace(is_tool_loaded=Mock(return_value=True), execute_tool=AsyncMock())
+    tools = SimpleNamespace(is_tool_loaded=Mock(return_value=registered), execute_tool=AsyncMock())
     cycle = CognitiveCycle(Mock(), Mock(), Mock(), tools, bundled_prompt_registry, agents_config=cfg)
     prepare = AsyncMock(side_effect=AssertionError("The saved command was proposed again"))
     validate = AsyncMock(side_effect=AssertionError("The settled command was validated again"))
@@ -144,6 +147,7 @@ async def test_native_result_is_observed_in_the_original_iteration(monkeypatch, 
     prepare.assert_not_awaited()
     validate.assert_not_awaited()
     tools.execute_tool.assert_not_awaited()
+    tools.is_tool_loaded.assert_not_called()
     assert reflect.await_count == int(is_error)
     assert state.current_plan_step_index == 1 and state.iteration_count == state.total_tool_calls == 1
     iteration = state.iterations[0]
