@@ -135,6 +135,7 @@ embedding_warm_up_strict = false
 #               and then moves to the next one.
 #               A provider's own max_retries applies only to code that calls
 #               the provider object directly.
+#               A pinned call with an explicit HTTP read timeout sends once.
 # Possible Options: true, false
 # Default Value: true
 # Environment Variable: LLMCORE_LLMCORE__PROVIDER_RETRY_ENABLED

@@ -1865,6 +1865,7 @@ class LLMCore:
                 supply the complete map. Native dispatch rechecks the selected SDK destination.
             http_read_timeout: Per-request HTTP read timeout in seconds for a supported
                 direct unguarded route. The provider instance and model must be explicit.
+                The call dispatches once and leaves automatic retries to the caller.
             **provider_kwargs: Additional provider-specific parameters (e.g., temperature=0.7,
                 max_tokens=1000). These vary by provider - see provider documentation.
 
@@ -2230,6 +2231,7 @@ class LLMCore:
 
             if all(owner is None for owner in (
                 request_schedule, completion_key, context_recovery, guarded_attempt, rendered_context_window,
+                http_read_timeout,
             )):
                 response_data = await self._provider_manager._run_chat_attempts(
                     active_provider, actual_model, stream, dispatch, raise_unexpected=True,
@@ -3727,7 +3729,7 @@ class LLMCore:
                 silent no-op otherwise. Defaults to ``False``.
             spend_guard: The admission and settlement contract used by :meth:`chat`.
             expected_destinations: Require the specified native SDK destinations, as in :meth:`chat`.
-            http_read_timeout: Per-request HTTP read timeout for a direct route, as in :meth:`chat`.
+            http_read_timeout: Per-request HTTP read timeout for one direct attempt, as in :meth:`chat`.
             stream: Drain a guarded native text stream into one result. This
                 requires an exact target or explicit pool, and a spending guard.
                 Text remains local until the stream has drained and usage is settled.
