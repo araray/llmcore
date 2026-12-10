@@ -2197,6 +2197,14 @@ async def test_messages_recovery_pins_signed_feedback_and_api(native, monkeypatc
         ))
 
     monkeypatch.setattr(http.AsyncHTTPTransport, "handle_async_request", serve)
+    if adapter == "anthropic" and transport == "httpx":
+        sdk_http = pytest.importorskip("httpx2")
+
+        async def count_tokens(_transport, request):
+            assert request.method == "POST" and request.url.path == "/v1/messages/count_tokens"
+            return sdk_http.Response(200, json={"input_tokens": (len(await request.aread()) + 3) // 4})
+
+        monkeypatch.setattr(sdk_http.AsyncHTTPTransport, "handle_async_request", count_tokens)
 
     class Schedule:
         @asynccontextmanager
