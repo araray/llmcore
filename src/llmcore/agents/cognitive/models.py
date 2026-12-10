@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 # Import existing models from llmcore
 from ...models import AgentState, ToolCall, ToolResult
@@ -499,6 +499,33 @@ class ValidateOutput(BaseModel):
     usage: PhaseUsage | None = Field(
         default=None, description="Typed provider usage for this phase's LLM call (2.7)"
     )
+
+
+class ActResumeCheckpoint(BaseModel):
+    """A host-owned, validated native proposal at the boundary before execution."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: str
+    iteration: int = Field(ge=1)
+    action: ToolCall
+    expected_outcome: str | None = None
+
+    @classmethod
+    def capture(cls, state: "EnhancedAgentState") -> "ActResumeCheckpoint":
+        current = state.current_iteration
+        if (current is None or current.act_output is not None or current.think_output is None
+                or current.think_output.using_activity_fallback or current.think_output.is_final_answer
+                or current.think_output.proposed_action is None or current.validate_output is None
+                or current.validate_output.result != ValidationResult.APPROVED
+                or current.validate_output.requires_human_approval):
+            raise ValueError("No validated native action is ready for ACT.")
+        return cls(
+            session_id=state.session_id,
+            iteration=current.iteration_number,
+            action=current.think_output.proposed_action.model_copy(deep=True),
+            expected_outcome=current.think_output.expected_outcome,
+        )
 
 
 class ActInput(BaseModel):

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from ..models import (
     ActInput,
+    ActResumeCheckpoint,
     ConfidenceLevel,
     CycleIteration,
     EnhancedAgentState,
@@ -38,6 +39,7 @@ from ..models import (
     # Enums
     TerminationReason,
     ThinkInput,
+    ThinkOutput,
     UpdateInput,
     ValidateInput,
     ValidateOutput,
@@ -72,6 +74,10 @@ if TYPE_CHECKING:
 from ...resilience.circuit_breaker import AgentCircuitBreaker, TripReason
 
 logger = logging.getLogger(__name__)
+
+
+class ActResumeError(ValueError):
+    """A saved proposal could not be admitted to the current iteration."""
 
 
 # =============================================================================
@@ -408,6 +414,7 @@ class CognitiveCycle:
 
     supports_initial_context_in_decisions = True
     supports_progress_stall_finalization = True
+    supports_act_resume = True
 
     def __init__(
         self,
@@ -478,6 +485,123 @@ class CognitiveCycle:
         self.compact_observation_actions = compact_observation_actions
         self._reflection_skip_reason = reflection_skip_reason
 
+    async def _prepare_iteration(
+        self, agent_state, iteration, *, sandbox, provider_name, model_name, remaining_iterations, convergence,
+    ):
+        """Populate PERCEIVE, PLAN and THINK for a fresh iteration."""
+        iteration_number = iteration.iteration_number
+        # ============================================================
+        # Phase 1: PERCEIVE
+        # ============================================================
+        perceive_input = PerceiveInput(goal=agent_state.goal, force_refresh=False)
+
+        iteration.perceive_output = await perceive_phase(
+            agent_state=agent_state,
+            perceive_input=perceive_input,
+            memory_manager=self.memory_manager,
+            sandbox=sandbox,
+            context_synthesizer=self.context_synthesizer,
+            tracer=self.tracer,
+        )
+
+        retrieved = iteration.perceive_output.retrieved_context
+        initial_context = agent_state.context
+        if initial_context and initial_context not in retrieved:
+            retrieved = [initial_context, *retrieved]
+        decision_context = "\n".join(retrieved)
+
+        # ============================================================
+        # Phase 2: PLAN (gated by PlanningConfig.mode, 2.5)
+        # ============================================================
+        if _should_plan(agent_state, iteration_number, self.agents_config):
+            plan_input = PlanInput(
+                goal=agent_state.goal,
+                context=decision_context,
+                existing_plan=agent_state.plan if len(agent_state.plan) > 0 else None,
+            )
+
+            iteration.plan_output = await plan_phase(
+                agent_state=agent_state,
+                plan_input=plan_input,
+                provider_manager=self.provider_manager,
+                prompt_registry=self.prompt_registry,
+                tracer=self.tracer,
+                provider_name=provider_name,
+                model_name=model_name,
+            )
+
+            # Replan-budget baseline (2.5): the version after the
+            # FIRST plan anchors update_phase's max_replans cap.
+            if agent_state.get_working_memory("initial_plan_version") is None:
+                agent_state.set_working_memory(
+                    "initial_plan_version", agent_state.plan_version
+                )
+
+        # ============================================================
+        # Phase 3: THINK
+        # ============================================================
+        current_step = (
+            agent_state.plan[agent_state.current_plan_step_index]
+            if agent_state.current_plan_step_index < len(agent_state.plan)
+            else "Complete the goal"
+        )
+        current_step_spec = _current_plan_step_spec(agent_state)
+        if (
+            convergence.require_final_answer
+            and agent_state.plan_steps_status
+            and all(status == "completed" for status in agent_state.plan_steps_status)
+        ):
+            current_step = "Compare the evidence to the assignment. Finish if verified or address any remaining work."
+            current_step_spec = None
+
+        tool_inventory_config = self.agents_config.tool_inventory
+        if (
+            tool_inventory_config.enabled
+            and callable(getattr(type(self.tool_manager), "get_tool_inventory", None))
+        ):
+            available_tools = self.tool_manager.get_tool_inventory(
+                max_description_chars=tool_inventory_config.max_description_chars,
+                include_parameters=tool_inventory_config.include_parameters,
+            )
+        else:
+            available_tools = [
+                t.model_dump() if hasattr(t, "model_dump") else t
+                for t in self.tool_manager.get_tool_definitions()
+            ]
+
+        think_input = ThinkInput(
+            goal=agent_state.goal,
+            current_step=current_step,
+            current_step_spec=current_step_spec,
+            history=self._build_history(agent_state),
+            context=decision_context,
+            available_tools=available_tools,
+            remaining_steps=remaining_iterations,
+        )
+
+        iteration.think_output = await think_phase(
+            agent_state=agent_state,
+            think_input=think_input,
+            provider_manager=self.provider_manager,
+            memory_manager=self.memory_manager,
+            tool_manager=self.tool_manager,
+            prompt_registry=self.prompt_registry,
+            tracer=self.tracer,
+            provider_name=provider_name,
+            model_name=model_name,
+            agents_config=self.agents_config,
+        )
+
+    def _check_act_resume(self, state, session_id, resume, skip_validation):
+        if (resume.session_id != session_id or state.session_id != session_id
+                or resume.iteration != state.iteration_count + 1 or state.final_answer
+                or resume.action.name in _finish_tool_names(_resolve_convergence(self.agents_config))
+                or not self.tool_manager.is_tool_loaded(resume.action.name)):
+            raise ActResumeError("Saved native action does not match this session, iteration or tool catalog.")
+        if (not skip_validation or self.agents_config.validation.deterministic_guards):
+            if deterministic_precheck(resume.action, self.tool_manager, goal=state.goal) is not None:
+                raise ActResumeError("Saved native action did not pass the current deterministic guards.")
+
     async def run_iteration(
         self,
         agent_state: EnhancedAgentState,
@@ -488,6 +612,7 @@ class CognitiveCycle:
         skip_validation: bool = False,
         approval_callback: Callable[[str], bool] | None = None,
         remaining_iterations: int | None = None,
+        act_resume: ActResumeCheckpoint | None = None,
     ) -> CycleIteration:
         """
         Run a single complete cognitive iteration.
@@ -521,6 +646,8 @@ class CognitiveCycle:
 
         convergence = _resolve_convergence(self.agents_config)
         agent_state.set_completion_policy(require_final_answer=convergence.require_final_answer)
+        if act_resume is not None:
+            self._check_act_resume(agent_state, session_id, act_resume, skip_validation)
         with create_span(self.tracer, "cognitive.iteration") as span:
             # Start new iteration
             iteration_number = agent_state.iteration_count + 1
@@ -535,107 +662,18 @@ class CognitiveCycle:
                 # Store approval_callback in working memory for activity fallback HITL
                 agent_state.set_working_memory("approval_callback", approval_callback)
 
-                # ============================================================
-                # Phase 1: PERCEIVE
-                # ============================================================
-                perceive_input = PerceiveInput(goal=agent_state.goal, force_refresh=False)
-
-                iteration.perceive_output = await perceive_phase(
-                    agent_state=agent_state,
-                    perceive_input=perceive_input,
-                    memory_manager=self.memory_manager,
-                    sandbox=sandbox,
-                    context_synthesizer=self.context_synthesizer,
-                    tracer=self.tracer,
-                )
-
-                retrieved = iteration.perceive_output.retrieved_context
-                initial_context = agent_state.context
-                if initial_context and initial_context not in retrieved:
-                    retrieved = [initial_context, *retrieved]
-                decision_context = "\n".join(retrieved)
-
-                # ============================================================
-                # Phase 2: PLAN (gated by PlanningConfig.mode, 2.5)
-                # ============================================================
-                if _should_plan(agent_state, iteration_number, self.agents_config):
-                    plan_input = PlanInput(
-                        goal=agent_state.goal,
-                        context=decision_context,
-                        existing_plan=agent_state.plan if len(agent_state.plan) > 0 else None,
-                    )
-
-                    iteration.plan_output = await plan_phase(
-                        agent_state=agent_state,
-                        plan_input=plan_input,
-                        provider_manager=self.provider_manager,
-                        prompt_registry=self.prompt_registry,
-                        tracer=self.tracer,
-                        provider_name=provider_name,
-                        model_name=model_name,
-                    )
-
-                    # Replan-budget baseline (2.5): the version after the
-                    # FIRST plan anchors update_phase's max_replans cap.
-                    if agent_state.get_working_memory("initial_plan_version") is None:
-                        agent_state.set_working_memory(
-                            "initial_plan_version", agent_state.plan_version
-                        )
-
-                # ============================================================
-                # Phase 3: THINK
-                # ============================================================
-                current_step = (
-                    agent_state.plan[agent_state.current_plan_step_index]
-                    if agent_state.current_plan_step_index < len(agent_state.plan)
-                    else "Complete the goal"
-                )
-                current_step_spec = _current_plan_step_spec(agent_state)
-                if (
-                    convergence.require_final_answer
-                    and agent_state.plan_steps_status
-                    and all(status == "completed" for status in agent_state.plan_steps_status)
-                ):
-                    current_step = "Compare the evidence to the assignment. Finish if verified or address any remaining work."
-                    current_step_spec = None
-
-                tool_inventory_config = self.agents_config.tool_inventory
-                if (
-                    tool_inventory_config.enabled
-                    and callable(getattr(type(self.tool_manager), "get_tool_inventory", None))
-                ):
-                    available_tools = self.tool_manager.get_tool_inventory(
-                        max_description_chars=tool_inventory_config.max_description_chars,
-                        include_parameters=tool_inventory_config.include_parameters,
+                if act_resume is None:
+                    await self._prepare_iteration(
+                        agent_state, iteration, sandbox=sandbox, provider_name=provider_name,
+                        model_name=model_name, remaining_iterations=remaining_iterations, convergence=convergence,
                     )
                 else:
-                    available_tools = [
-                        t.model_dump() if hasattr(t, "model_dump") else t
-                        for t in self.tool_manager.get_tool_definitions()
-                    ]
-
-                think_input = ThinkInput(
-                    goal=agent_state.goal,
-                    current_step=current_step,
-                    current_step_spec=current_step_spec,
-                    history=self._build_history(agent_state),
-                    context=decision_context,
-                    available_tools=available_tools,
-                    remaining_steps=remaining_iterations,
-                )
-
-                iteration.think_output = await think_phase(
-                    agent_state=agent_state,
-                    think_input=think_input,
-                    provider_manager=self.provider_manager,
-                    memory_manager=self.memory_manager,
-                    tool_manager=self.tool_manager,
-                    prompt_registry=self.prompt_registry,
-                    tracer=self.tracer,
-                    provider_name=provider_name,
-                    model_name=model_name,
-                    agents_config=self.agents_config,
-                )
+                    agent_state.pending_tool_call = act_resume.action
+                    iteration.think_output = ThinkOutput(
+                        thought="Continuing the host's saved native proposal.",
+                        proposed_action=act_resume.action,
+                        expected_outcome=act_resume.expected_outcome,
+                    )
 
                 # If final answer, skip remaining phases
                 if iteration.think_output.is_final_answer:
@@ -690,7 +728,11 @@ class CognitiveCycle:
                 # Phase 4: VALIDATE
                 # ============================================================
                 elif iteration.think_output.proposed_action:
-                    if skip_validation:
+                    if act_resume is not None:
+                        iteration.validate_output = ValidateOutput(
+                            result=ValidationResult.APPROVED, confidence=ConfidenceLevel.HIGH,
+                        )
+                    elif skip_validation:
                         # skip_validation skips only the LLM judge (2.3): the
                         # deterministic guards (registry membership + dangerous
                         # patterns) still run unless explicitly disabled.
@@ -1236,6 +1278,7 @@ class CognitiveCycle:
         skip_validation: bool = False,
         agents_config: Optional["AgentsConfig"] = None,
         approval_callback: Callable[[str], bool] | None = None,
+        act_resume: ActResumeCheckpoint | None = None,
     ) -> AsyncIterator[StreamingIterationResult]:
         """
         Run cognitive iterations with streaming updates after each iteration.
@@ -1253,6 +1296,7 @@ class CognitiveCycle:
             skip_validation: If True, auto-approve all actions
             agents_config: Optional agents configuration
             approval_callback: Optional callback for approval
+            act_resume: Validated native proposal for the first iteration of this segment.
 
         Yields:
             StreamingIterationResult after each iteration
@@ -1302,8 +1346,9 @@ class CognitiveCycle:
         accumulated_cost = 0.0
 
         for iteration_num in range(max_iterations):
+            saved_action = act_resume if iteration_num == 0 else None
             # Check if already finished before starting iteration
-            if agent_state.is_finished:
+            if agent_state.is_finished and saved_action is None:
                 logger.info(f"Task completed in {iteration_num} iterations")
                 yield StreamingIterationResult(
                     iteration=iteration_num,
@@ -1326,6 +1371,7 @@ class CognitiveCycle:
                 convergence_active
                 and convergence.forced_finalize_enabled
                 and not finalize_attempted
+                and saved_action is None
                 and convergence.finalize_when_remaining > 0
                 and remaining_iterations <= convergence.finalize_when_remaining
             ):
@@ -1371,6 +1417,7 @@ class CognitiveCycle:
                     skip_validation=skip_validation,
                     approval_callback=approval_callback,
                     remaining_iterations=remaining_iterations,
+                    **({"act_resume": saved_action} if saved_action is not None else {}),
                 )
 
                 # Track cost (2.7): per-iteration delta for the breaker,
@@ -1380,6 +1427,8 @@ class CognitiveCycle:
                 )
                 accumulated_cost += iteration_cost
 
+            except ActResumeError:
+                raise
             except Exception as e:
                 logger.error(f"Iteration {iteration_num + 1} failed: {e}")
                 error_msg = str(e)
