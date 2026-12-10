@@ -55,8 +55,8 @@ jobs:
         run: |
           # confy is not published on PyPI (the PyPI 'confy' is an unrelated
           # package capped at 0.3.8); install it from its public GitHub repo
-          # first so the llmcore resolve below finds confy>=0.4.2 satisfied.
-          pip install "confy @ git+https://github.com/araray/confy.git@v0.4.2"
+          # first so the llmcore resolve below finds confy>=0.4.3 satisfied.
+          pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
           # grimoire (the control plane) likewise: the PyPI 'grimoire' is an
           # unrelated package (0.0.2), so it is installed from GitHub too.
           pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"

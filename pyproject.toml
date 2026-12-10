@@ -34,7 +34,7 @@ classifiers = [
 # Core dependencies for llmcore - LIBRARY MODE ONLY
 dependencies = [
     # confy and grimoire are installed from GitHub, BEFORE llmcore:
-    #   pip install "confy @ git+https://github.com/araray/confy.git@v0.4.2"
+    #   pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
     #   pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
     # Both names exist on PyPI and belong to other projects (confy 0.3.8, a
     # different configuration library; grimoire 0.0.2, sequence analysis
@@ -45,7 +45,9 @@ dependencies = [
     # at released tags and install from GitHub first. They are written as
     # names and not as "name @ git+https://..." because a direct reference
     # makes pip replace an editable checkout of the sibling repository.
-    "confy>=0.4.2",
+    # confy 0.4.3 is the first release that keeps load_dotenv_file=False for
+    # nested tables; LLMCore.create(load_dotenv_file=False) relies on it.
+    "confy>=0.4.3",
     # The prompt/tool/skill control plane. Hard dependency (0.52.0+): ALL
     # agent prompts are grimoire spells (bundled pack in llmcore/grimoire_pack).
     "grimoire>=0.4.0",

@@ -118,10 +118,10 @@ async def test_settings_in_the_environment_still_apply_without_the_file(project,
         assert int(llm.config.get("llmcore.provider_retry_max_attempts")) == 7
 
 
-# confy before 0.4.3 builds a new Config, which searches for a .env file, for
+# confy before 0.4.3 built a new Config, which searches for a .env file, for
 # every nested table: at construction, and later when a section is read or a
-# value is set. The switch has to hold through all of them. CI installs such a
-# release, so these run against the real thing there.
+# value is set. The switch has to hold through all of them, which is why
+# llmcore requires confy 0.4.3. These tests fail with an older confy.
 
 
 @pytest.mark.asyncio

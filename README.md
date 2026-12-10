@@ -460,7 +460,7 @@ environment: that name on PyPI belongs to a different project, and so do
 first, then llmcore:
 
 ```bash
-pip install "confy @ git+https://github.com/araray/confy.git@v0.4.2"
+pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
 pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
 pip install "llmcore @ git+https://github.com/araray/llmcore.git"
 ```
