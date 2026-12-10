@@ -371,6 +371,7 @@ class LLMCore:
     supports_guarded_chat_pools = True
     supports_saved_stream_tool_results = True
     supports_saved_buffered_tool_results = True
+    supports_single_attempt_chat_read_timeout = True
     supports_tool_proposal_validation = True
     supports_tool_proposal_issues = True
     supports_tool_proposal_schema_limits = True
