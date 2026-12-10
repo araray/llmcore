@@ -51,14 +51,7 @@ except ImportError:
     httpx_available = False
     httpx = None  # type: ignore
 
-try:
-    import tiktoken
-
-    tiktoken_available = True
-except ImportError:
-    tiktoken_available = False
-    tiktoken = None  # type: ignore
-
+from .._tiktoken_cache import cached_encoding
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
@@ -471,15 +464,7 @@ class MistralProvider(LegacyMediaBridge, BaseProvider):
         Mistral uses Tekken / SentencePiece tokenizers natively, but tiktoken's
         ``cl100k_base`` provides a reasonable approximation for token counting.
         """
-        if not tiktoken_available:
-            self._encoding = None
-            return
-        try:
-            # Mistral models are not in tiktoken's model map, so use fallback.
-            self._encoding = tiktoken.get_encoding("cl100k_base")
-        except Exception as e:
-            logger.warning("Failed to load tiktoken encoding: %s", e)
-            self._encoding = None
+        self._encoding = cached_encoding("cl100k_base")
 
     # ------------------------------------------------------------------
     # BaseProvider interface

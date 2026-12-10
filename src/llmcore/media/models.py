@@ -538,6 +538,9 @@ class MediaUsage:
         estimated_cost_usd: Best-effort cost estimate.
         pricing_as_of: Date stamp of the pricing used for the estimate.
         raw: Untouched vendor usage payload.
+        input_audio_tokens: Audio portion of the reported input tokens.
+        input_text_tokens: Text portion of the reported input tokens.
+        total_tokens: Total tokens as reported by the vendor.
     """
 
     provider: str
@@ -554,6 +557,9 @@ class MediaUsage:
     estimated_cost_usd: float | None = None
     pricing_as_of: str | None = None
     raw: Mapping[str, Any] = field(default_factory=dict)
+    input_audio_tokens: int | None = None
+    input_text_tokens: int | None = None
+    total_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-compatible view."""

@@ -5780,6 +5780,24 @@
           }
         },
         {
+          "key": "context_management.model_catalog_ttl_ms",
+          "title": "Model Catalog TTL",
+          "type": "integer",
+          "required": false,
+          "description": "Reuse generic context-window discovery per provider instance. Zero disables reuse.",
+          "default": 15000,
+          "validation": {"min": 0}
+        },
+        {
+          "key": "context_management.model_catalog_timeout_ms",
+          "title": "Model Catalog Timeout",
+          "type": "integer",
+          "required": false,
+          "description": "Maximum time in milliseconds for generic context-window discovery before using the adapter limit.",
+          "default": 1500,
+          "validation": {"min": 1}
+        },
+        {
           "key": "context_management.reserved_response_tokens",
           "title": "Reserved Response Tokens",
           "type": "integer",

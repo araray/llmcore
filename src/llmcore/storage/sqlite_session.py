@@ -12,11 +12,13 @@ The logic for Context Presets and Episodes has been moved to
 `sqlite_preset_helpers.py` and `sqlite_episode_helpers.py` respectively.
 """
 
+import asyncio
 import json
 import logging
 import os
 import pathlib
 from datetime import UTC, datetime
+from functools import wraps
 from typing import Any, Optional
 
 try:
@@ -55,6 +57,27 @@ DEFAULT_CONTEXT_PRESET_ITEMS_TABLE = "context_preset_items"
 DEFAULT_EPISODES_TABLE = "episodes"
 
 
+def _connection_operation(method):
+    """Keep an entire operation exclusive on the shared SQLite connection."""
+    @wraps(method)
+    async def run(self, *args, **kwargs):
+        async with self._connection_lock:
+            try:
+                return await method(self, *args, **kwargs)
+            except BaseException:
+                # aiosqlite queues individual statements. Even if the caller
+                # was cancelled, rollback must queue after its last statement
+                # and before the next operation is allowed on the connection.
+                if self._conn is not None:
+                    try:
+                        await self._conn.rollback()
+                    except Exception:
+                        logger.exception("Could not roll back SQLite session operation")
+                raise
+
+    return run
+
+
 class SqliteSessionStorage(BaseSessionStorage):
     """
     Manages persistence of ChatSession, ContextPreset, and Episode objects in a
@@ -70,6 +93,10 @@ class SqliteSessionStorage(BaseSessionStorage):
     _context_preset_items_table_name: str
     _episodes_table_name: str
 
+    def __init__(self) -> None:
+        self._connection_lock = asyncio.Lock()
+
+    @_connection_operation
     async def initialize(self, config: dict[str, Any]) -> None:
         """
         Initialize the SQLite database and create all necessary tables.
@@ -176,6 +203,7 @@ class SqliteSessionStorage(BaseSessionStorage):
 
     # --- Session Management ---
 
+    @_connection_operation
     async def save_session(self, session: ChatSession) -> None:
         """Saves or updates a session, its messages, and context items."""
         if not self._conn:
@@ -245,9 +273,9 @@ class SqliteSessionStorage(BaseSessionStorage):
                 )
             await self._conn.commit()
         except aiosqlite.Error as e:
-            await self._conn.rollback()
             raise SessionStorageError(f"Database error saving session '{session.id}': {e}")
 
+    @_connection_operation
     async def get_session(self, session_id: str) -> ChatSession | None:
         """Retrieves a complete session from SQLite."""
         if not self._conn:
@@ -305,6 +333,7 @@ class SqliteSessionStorage(BaseSessionStorage):
         except aiosqlite.Error as e:
             raise SessionStorageError(f"Database error retrieving session '{session_id}': {e}")
 
+    @_connection_operation
     async def list_sessions(self) -> list[dict[str, Any]]:
         """Lists session metadata from SQLite."""
         if not self._conn:
@@ -322,6 +351,7 @@ class SqliteSessionStorage(BaseSessionStorage):
         except aiosqlite.Error as e:
             raise SessionStorageError(f"Database error listing sessions: {e}")
 
+    @_connection_operation
     async def delete_session(self, session_id: str) -> bool:
         """Deletes a session and its associated data from SQLite."""
         if not self._conn:
@@ -333,9 +363,9 @@ class SqliteSessionStorage(BaseSessionStorage):
             await self._conn.commit()
             return cursor.rowcount > 0
         except aiosqlite.Error as e:
-            await self._conn.rollback()
             raise SessionStorageError(f"Database error deleting session '{session_id}': {e}")
 
+    @_connection_operation
     async def update_session_name(self, session_id: str, new_name: str) -> bool:
         """Updates the name for a specific session in SQLite."""
         if not self._conn:
@@ -348,13 +378,13 @@ class SqliteSessionStorage(BaseSessionStorage):
             await self._conn.commit()
             return cursor.rowcount > 0
         except aiosqlite.Error as e:
-            await self._conn.rollback()
             raise SessionStorageError(
                 f"Database error updating session name for '{session_id}': {e}"
             )
 
     # --- Context Preset Management (Delegated) ---
 
+    @_connection_operation
     async def save_context_preset(self, preset: ContextPreset) -> None:
         if not self._conn:
             raise StorageError("Database connection not initialized.")
@@ -365,6 +395,7 @@ class SqliteSessionStorage(BaseSessionStorage):
             self._context_preset_items_table_name,
         )
 
+    @_connection_operation
     async def get_context_preset(self, preset_name: str) -> ContextPreset | None:
         if not self._conn:
             raise StorageError("Database connection not initialized.")
@@ -375,6 +406,7 @@ class SqliteSessionStorage(BaseSessionStorage):
             self._context_preset_items_table_name,
         )
 
+    @_connection_operation
     async def list_context_presets(self) -> list[dict[str, Any]]:
         if not self._conn:
             raise StorageError("Database connection not initialized.")
@@ -382,6 +414,7 @@ class SqliteSessionStorage(BaseSessionStorage):
             self._conn, self._context_presets_table_name, self._context_preset_items_table_name
         )
 
+    @_connection_operation
     async def delete_context_preset(self, preset_name: str) -> bool:
         if not self._conn:
             raise StorageError("Database connection not initialized.")
@@ -389,6 +422,7 @@ class SqliteSessionStorage(BaseSessionStorage):
             self._conn, preset_name, self._context_presets_table_name
         )
 
+    @_connection_operation
     async def rename_context_preset(self, old_name: str, new_name: str) -> bool:
         if not self._conn:
             raise StorageError("Database connection not initialized.")
@@ -402,11 +436,13 @@ class SqliteSessionStorage(BaseSessionStorage):
 
     # --- Episodic Memory Management (Delegated) ---
 
+    @_connection_operation
     async def add_episode(self, episode: Episode) -> None:
         if not self._conn:
             raise StorageError("Database connection not initialized.")
         await sqlite_episode_helpers.add_episode(self._conn, episode, self._episodes_table_name)
 
+    @_connection_operation
     async def get_episodes(
         self, session_id: str, limit: int = 100, offset: int = 0
     ) -> list[Episode]:
@@ -418,7 +454,8 @@ class SqliteSessionStorage(BaseSessionStorage):
 
     async def close(self) -> None:
         """Close the database connection."""
-        if self._conn:
-            await self._conn.close()
-            self._conn = None
-            logger.info("aiosqlite storage connection closed.")
+        async with self._connection_lock:
+            if self._conn:
+                await self._conn.close()
+                self._conn = None
+                logger.info("aiosqlite storage connection closed.")

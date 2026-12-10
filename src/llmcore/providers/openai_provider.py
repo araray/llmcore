@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover
     httpx_available = False
     httpx = None  # type: ignore
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import urlsplit
 
@@ -87,6 +87,7 @@ from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
+from ..tokens import cached_model_encoding
 from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
@@ -96,7 +97,7 @@ from .retry_scope import retry_aware
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import AsyncIterator
 
-    from ..media.models import MediaCapability, MediaExecution, MediaRef, MediaResult
+    from ..media.models import MediaCapability, MediaExecution, MediaRef, MediaResult, MediaUsage
 
 logger = logging.getLogger(__name__)
 
@@ -804,28 +805,9 @@ class OpenAIProvider(BaseProvider):
             raise ProviderError(self.get_name(), f"Connection error: {e}") from e
 
     def _load_tokenizer(self, model_name: str):
-        if not tiktoken:
-            self._encoding = None
-            return
         # Gateways prefix the vendor ("openai/gpt-5.4-mini"); tiktoken knows
         # the bare name.
-        model_name = model_name.rsplit("/", 1)[-1]
-        try:
-            self._encoding = tiktoken.encoding_for_model(model_name)
-        except KeyError:
-            fallback = (
-                "o200k_base"
-                if any(s in model_name for s in ("4o", "gpt-5", "gpt-6", "gpt-7", "gpt-4.1", "o1", "o3", "o4"))
-                else "cl100k_base"
-            )
-            logger.warning(f"No tiktoken encoding for '{model_name}'. Using '{fallback}'.")
-            try:
-                self._encoding = tiktoken.get_encoding(fallback)
-            except Exception:
-                self._encoding = tiktoken.get_encoding("cl100k_base")
-        except Exception as e:
-            logger.error(f"Failed to load tiktoken: {e}", exc_info=True)
-            self._encoding = None
+        self._encoding = cached_model_encoding(model_name.rsplit("/", 1)[-1])
 
     def get_name(self) -> str:
         return self._provider_instance_name or "openai"
@@ -1719,14 +1701,17 @@ class OpenAIProvider(BaseProvider):
 
                 async def stream_wrapper():
                     try:
-                        async for chunk in resp:  # type: ignore
-                            if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
-                                logger.debug(
-                                    "RAW STREAM CHUNK (%s): %s",
-                                    self.get_name(),
-                                    chunk.model_dump_json(),
-                                )
-                            yield chunk.model_dump(exclude_none=True)
+                        # The SDK closes on exhaustion, but a caller can stop
+                        # before an additional read advances the SDK iterator.
+                        async with resp if isinstance(resp, openai.AsyncStream) else nullcontext():
+                            async for chunk in resp:  # type: ignore
+                                if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
+                                    logger.debug(
+                                        "RAW STREAM CHUNK (%s): %s",
+                                        self.get_name(),
+                                        chunk.model_dump_json(),
+                                    )
+                                yield chunk.model_dump(exclude_none=True)
                     except OpenAIError as e:
                         # The SDK raises from inside iteration; without this a
                         # raw openai exception reached the caller mid-stream.
@@ -2231,10 +2216,6 @@ class OpenAIProvider(BaseProvider):
         try:
             response = await self._client.audio.transcriptions.create(**api_kwargs)
 
-            # Close file handle if we opened one
-            if isinstance(audio_data, str) and hasattr(file_obj, "close"):
-                file_obj.close()
-
             # Parse response — structure depends on format
             if hasattr(response, "text"):
                 text = response.text
@@ -2289,6 +2270,7 @@ class OpenAIProvider(BaseProvider):
                 segments=segments,
                 model=stt_model,
                 metadata={},
+                usage=_transcription_usage(_field(response, "usage"), self.get_name(), stt_model),
             )
 
         except OpenAIAPIStatusError as e:
@@ -2304,6 +2286,9 @@ class OpenAIProvider(BaseProvider):
         except Exception as e:
             logger.error(f"Unexpected STT error: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"STT unexpected error: {e}")
+        finally:
+            if isinstance(audio_data, str):
+                file_obj.close()
 
     # ------------------------------------------------------------------
     # Multimodal: Image Generation
@@ -2812,7 +2797,7 @@ class OpenAIProvider(BaseProvider):
             provider=self.get_name(),
             model=transcript.model,
             artifacts=(transcript.to_artifact(),),
-            usage=MediaUsage(
+            usage=transcript.usage or MediaUsage(
                 provider=self.get_name(),
                 model=transcript.model,
                 basis="per_audio_minute",
@@ -2972,6 +2957,36 @@ class OpenAIProvider(BaseProvider):
         except Exception as e:
             logger.error(f"Unexpected image error: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"Image unexpected error: {e}")
+
+
+def _transcription_usage(native: Any, provider: str, model: str) -> "MediaUsage | None":
+    """Normalize the tagged OpenAI ASR billing report."""
+    from ..media.models import MediaUsage
+
+    def field(value: Any, key: str) -> Any:
+        return value.get(key) if isinstance(value, Mapping) else getattr(value, key, None)
+
+    def count(value: Any, key: str) -> int | None:
+        number = field(value, key)
+        return number if type(number) is int and 0 <= number < 2**63 else None
+
+    basis = field(native, "type")
+    if basis == "tokens":
+        details = field(native, "input_token_details")
+        counts = {
+            "input_tokens": count(native, "input_tokens"),
+            "output_tokens": count(native, "output_tokens"),
+            "total_tokens": count(native, "total_tokens"),
+            "input_audio_tokens": count(details, "audio_tokens"),
+            "input_text_tokens": count(details, "text_tokens"),
+        }
+        if any(value is not None for value in counts.values()):
+            return MediaUsage(provider, model, basis="tokens", **counts)
+    if basis == "duration":
+        seconds = field(native, "seconds")
+        if type(seconds) in (int, float) and 0 <= seconds < 2**63:
+            return MediaUsage(provider, model, basis="per_second", seconds=seconds, audio_minutes=seconds / 60)
+    return None
 
 
 def _audio_filename_for(ref: "MediaRef") -> str:

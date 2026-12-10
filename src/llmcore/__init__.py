@@ -190,6 +190,7 @@ from .exceptions import (
     ContextError,
     ContextLengthError,
     EmbeddingError,
+    InitializationError,
     LLMCoreError,
     ProviderError,
     SearchProviderError,
@@ -430,6 +431,7 @@ __all__ = [  # noqa: RUF022 - grouped by domain.
     # -- Exceptions --
     "LLMCoreError",
     "ConfigError",
+    "InitializationError",
     "ProviderError",
     "SearchProviderError",
     "ToolExecutionError",

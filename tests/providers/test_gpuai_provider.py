@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
 
 from llmcore.providers.gpuai_provider import (
@@ -101,6 +102,49 @@ class TestIdentityAndDefaults:
         assert provider.base_url == DEFAULT_GPUAI_BASE_URL
         assert provider.default_model == DEFAULT_GPUAI_MODEL
 
+    async def test_named_instance_inherits_only_its_own_shared_token_tariff(self, tmp_path, monkeypatch):
+        from llmcore import LLMCore
+        from llmcore.model_cards import ModelCardRegistry
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("GPUAI_API_KEY", "test-key")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+        options = {"base_url": "http://127.0.0.1:1/v1", "transport": "httpx", "api_key": "test-key"}
+        config = {
+            "llmcore": {"default_provider": "gpuai-review"},
+            "providers": {
+                "gpuai-review": {"type": "gpuai", **options},
+                "unrelated": {"type": "openai", **options},
+            },
+            "embedding": {"enabled": False},
+            "storage": {"vector": {"type": ""}, "session": {"type": "json", "path": str(tmp_path / "sessions")}},
+        }
+        model = "gpuai/qwen3.8-flash"
+        async with await LLMCore.create(config_overrides=config, env_prefix=None) as client:
+            ordinary = client.estimate_cost("gpuai", model, 1200, 600)
+            alias = client.estimate_cost("gpuai-review", model, 1200, 600)
+            assert ordinary.total_cost > 0
+            assert alias.total_cost == pytest.approx(ordinary.total_cost)
+            selected = client.get_provider("gpuai-review")
+            assert alias.provider == selected.get_name() == "gpuai-review"
+            for name, identifier in (("unrelated", model), ("missing", model), ("gpuai-review", model + ":unknown")):
+                assert client.estimate_cost(name, identifier, 1200, 600).pricing_source == "unavailable"
+
+            get_card = ModelCardRegistry.get
+            vendor_card = get_card(ModelCardRegistry(), "gpuai", model)
+            assert selected.get_max_context_length(model) == vendor_card.get_context_length() > 4096
+
+            def lookup(registry, name, identifier):
+                if (name, identifier) == ("gpuai-review", model):
+                    context = vendor_card.context.model_copy(update={"max_input_tokens": 8192})
+                    return vendor_card.model_copy(update={"pricing": None, "context": context})
+                return get_card(registry, name, identifier)
+
+            monkeypatch.setattr(ModelCardRegistry, "get", lookup)
+            assert client.estimate_cost("gpuai-review", model, 1200, 600).pricing_source == "unavailable"
+            assert selected.get_max_context_length(model) == 8192
+
     def test_the_key_is_read_from_the_environment(self, monkeypatch):
         monkeypatch.delenv("GPUAI_API_KEY", raising=False)
         monkeypatch.setenv("GPU_AI_API_KEY", "alternate")
@@ -178,6 +222,62 @@ class TestCatalogue:
             await provider.get_models_details()
 
 
+class TestAccountBalance:
+    @pytest.mark.parametrize(
+        ("payload", "balance_usd", "burn"),
+        [
+            ({"balance_cents": 464, "balance_dollars": 5, "burn_cents_per_hour": 0}, 4.64, 0.0),
+            ({"balance_dollars": -0.25, "burn_cents_per_hour": None}, -0.25, None),
+            ({"balance_cents": "NaN", "burn_cents_per_hour": True}, None, None),
+        ],
+    )
+    async def test_balance_uses_the_native_route_and_preserves_unknowns(self, monkeypatch, payload, balance_usd, burn):
+        requests = []
+
+        async def respond(_transport, request):
+            requests.append(request)
+            return httpx.Response(200, json={**payload, "auto_pay_enabled": False, "secret": "private-fixture"})
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+        provider = GpuAiProvider({
+            "_instance_name": "gpuai-review", "api_key": "fixture-wallet-key",
+            "base_url": "https://gpu-fixture.example/staging/v1",
+        })
+        try:
+            view = await provider.get_balance()
+            assert view.balance_usd == balance_usd
+            assert view.burn_usd_per_hour == burn
+            assert view.auto_pay is False
+            assert "private-fixture" not in str(view)
+            [request] = requests
+            assert request.method == "GET"
+            assert str(request.url) == "https://gpu-fixture.example/staging/v1/billing/balance"
+            assert request.headers["Authorization"] == "Bearer fixture-wallet-key"
+            assert request.content == b""
+        finally:
+            await provider.close()
+
+    @pytest.mark.parametrize("status", [302, 403])
+    async def test_wallet_errors_preserve_status_and_hide_the_body(self, provider, monkeypatch, status):
+        from llmcore.exceptions import ProviderError
+
+        requests = []
+
+        async def respond(_transport, request):
+            requests.append(request)
+            return httpx.Response(status, text="private-body", headers={"Location": "https://fixture.example/"})
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+        try:
+            with pytest.raises(ProviderError) as err:
+                await provider.get_balance()
+            assert err.value.status_code == status
+            assert "private-body" not in str(err.value)
+            assert len(requests) == 1
+        finally:
+            await provider.close()
+
+
 class TestContextLookup:
     @pytest.mark.asyncio
     async def test_discovery_populates_the_lookup_including_aliases(
@@ -190,8 +290,8 @@ class TestContextLookup:
 
     def test_an_unknown_model_falls_back_to_the_configured_default(self, monkeypatch):
         monkeypatch.setenv("GPUAI_API_KEY", "k")
-        p = GpuAiProvider({"default_context_length": 4096})
-        assert p.get_max_context_length("gpuai/never-seen") == 4096
+        p = GpuAiProvider({"default_context_length": 16000})
+        assert p.get_max_context_length("gpuai/never-seen") == 16000
 
     def test_a_bad_configured_default_does_not_raise(self, monkeypatch):
         monkeypatch.setenv("GPUAI_API_KEY", "k")

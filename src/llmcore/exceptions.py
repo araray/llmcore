@@ -52,8 +52,19 @@ class LLMCoreError(Exception):
 class ConfigError(LLMCoreError):
     """Raised for errors related to configuration loading or validation."""
 
-    def __init__(self, message: str = "Configuration error."):
+    def __init__(self, message: str = "Configuration error.", *, fields: tuple[str, ...] = ()):
         super().__init__(message)
+        self.fields = fields
+
+
+class InitializationError(ConfigError):
+    """A component failed to start. Hosts can report the stage and field names."""
+
+    def __init__(self, stage: str, cause: Exception):
+        super().__init__(
+            f"Initialization failed: {cause}", fields=cause.fields if isinstance(cause, ConfigError) else (),
+        )
+        self.stage = stage
 
 
 # =============================================================================

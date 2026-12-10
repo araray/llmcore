@@ -125,14 +125,6 @@ except ImportError:
     OpenAIAPITimeoutError = Exception  # type: ignore
 
 try:
-    import tiktoken
-
-    tiktoken_available = True
-except ImportError:
-    tiktoken_available = False
-    tiktoken = None  # type: ignore
-
-try:
     import httpx
 
     httpx_available = True
@@ -151,6 +143,7 @@ from ..models_multimodal import (
     SpeechResult,
     TranscriptionResult,
 )
+from .._tiktoken_cache import cached_encoding
 from ..tokens import EstimateCounter as _EstimateCounter
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
@@ -381,12 +374,7 @@ class ZaiProvider(ZaiVideoJobs, LegacyMediaBridge, BaseProvider):
             raise ConfigError(f"Z.ai client initialization failed: {e}")
 
         # --- Tokenizer ---
-        self._encoding = None
-        if tiktoken_available:
-            try:
-                self._encoding = tiktoken.get_encoding("cl100k_base")
-            except Exception as e:
-                logger.warning("Failed to load tiktoken for Z.ai: %s", e)
+        self._encoding = cached_encoding("cl100k_base")
 
     # =========================================================================
     # Backend resolution and SDK bridging

@@ -133,14 +133,6 @@ except ImportError:  # pragma: no cover - httpx is a hard dep of openai
     httpx_available = False
     httpx = None  # type: ignore
 
-try:
-    import tiktoken
-
-    tiktoken_available = True
-except ImportError:
-    tiktoken_available = False
-    tiktoken = None  # type: ignore
-
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
@@ -150,6 +142,7 @@ from ..models_multimodal import (
     ImageGenerationResult,
     TranscriptionResult,
 )
+from .._tiktoken_cache import cached_encoding
 from ..tokens import EstimateCounter as _EstimateCounter
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 from .openai_provider import nearest_effort
@@ -448,12 +441,7 @@ class FriendliProvider(BaseProvider):
             raise ConfigError(f"Friendli client initialization failed: {e}")
 
         # --- Tokenizer fallback (the native /tokenize endpoint is preferred) ---
-        self._encoding = None
-        if tiktoken_available:
-            try:
-                self._encoding = tiktoken.get_encoding("cl100k_base")
-            except Exception as e:
-                logger.warning("Failed to load tiktoken for Friendli: %s", e)
+        self._encoding = cached_encoding("cl100k_base")
 
     # =========================================================================
     # Configuration helpers

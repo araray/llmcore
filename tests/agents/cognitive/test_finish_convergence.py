@@ -485,6 +485,7 @@ class TestTerminationReasonPlumbing:
             "circuit_breaker",
             "tool_attempt_limit",
             "max_iterations",
+            "tool_attempt_limit",
             "error",
         }
 

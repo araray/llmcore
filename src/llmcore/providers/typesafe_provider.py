@@ -83,6 +83,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from .._tiktoken_cache import cached_encoding
 from ..exceptions import ConfigError, ProviderError
 from ..models import Message, ModelDetails, Tool
 from .base import BaseProvider, ContextPayload, flatten_tool_messages_for_text_protocol
@@ -95,14 +96,6 @@ try:  # httpx is the only transport dependency (``pip install llmcore[typesafe]`
 except ImportError:  # pragma: no cover - exercised via the ImportError test
     httpx = None  # type: ignore[assignment]
     httpx_available = False
-
-try:  # Optional: tiktoken gives a closer token estimate than the char heuristic.
-    import tiktoken
-
-    tiktoken_available = True
-except ImportError:  # pragma: no cover
-    tiktoken = None  # type: ignore[assignment]
-    tiktoken_available = False
 
 try:
     import typesafe_sdk
@@ -703,12 +696,7 @@ class TypeSafeProvider(BaseProvider):
         self.supports_tools: bool = False
 
         self._http: Any | None = None
-        self._encoding: Any | None = None
-        if tiktoken_available:
-            try:
-                self._encoding = tiktoken.get_encoding("cl100k_base")
-            except Exception as exc:  # pragma: no cover - encoding download issues
-                logger.debug("tiktoken unavailable for TypeSafe token estimates: %s", exc)
+        self._encoding = cached_encoding("cl100k_base")
 
         if self._backend == "sdk":
             self._sdk = typesafe_sdk.AsyncTypeSafeClient(

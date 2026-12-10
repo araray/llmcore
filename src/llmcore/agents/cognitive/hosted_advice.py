@@ -65,9 +65,12 @@ def _prompt_identity(registry, template_id):
     return digest
 
 
-def describe_hosted_darwin_advice(registry) -> dict:
+def describe_hosted_darwin_advice(registry, *, replayable: bool = False) -> dict:
     """Describe the available advice surface without constructing a runner."""
-    return _describe_hosted(registry, _PROMPTS)
+    descriptor = _describe_hosted(registry, _PROMPTS)
+    if replayable:
+        descriptor.update(protocol="llmcore.hosted-darwin-advice.v2", recovery="phase_prefix")
+    return descriptor
 
 
 def _describe_hosted(registry, prompts) -> dict:
@@ -282,12 +285,14 @@ async def run_hosted_darwin_advice(
     planning_mode: str = "complex_only",
 ) -> HostedAdviceResult:
     """Run the cognitive cycle without shared storage, tools, or provider access."""
-    if descriptor != describe_hosted_darwin_advice(registry):
+    replayable = descriptor.get("protocol") == "llmcore.hosted-darwin-advice.v2"
+    if descriptor != describe_hosted_darwin_advice(registry, replayable=replayable):
         return HostedAdviceResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
     adapter = _HostModel(provider, model, request_model, max_model_attempts)
     status, text, _ = await _run_hosted_cycle(
         registry=registry, descriptor=descriptor, question=question, context=context, provider=provider, model=model,
         max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=_AdviceTools(),
+        replayable=replayable,
     )
     return HostedAdviceResult(status, text, adapter.requests)

@@ -523,7 +523,7 @@ create_enhanced_agent_manager(
     context_synthesizer: Any | None = None,
     memory_backend: Any | None = None,
 ) -> Any
-describe_hosted_advice_engine(engine: str) -> dict
+describe_hosted_advice_engine(engine: str, *, replayable: bool = False) -> dict
 async run_hosted_advice_engine(engine: str, **admission: Any) -> Any
 describe_hosted_tool_engine(
     engine: str,
@@ -1305,6 +1305,7 @@ All in `src/llmcore/exceptions.py`; every one derives from `LLMCoreError`. Catch
 
 - `LLMCoreError`: Base class for all LLMCore specific errors.
   - `ConfigError`: Raised for errors related to configuration loading or validation.
+    - `InitializationError`: A component failed to start. Hosts can report the stage and field names.
   - `ProviderError`: Raised for errors originating from an LLM provider.
   - `SearchProviderError`: Raised for errors originating from a web/data **search** provider.
   - `ToolExecutionError`: Raised by an agent tool that could not do what it was asked.
@@ -1341,7 +1342,8 @@ Constructor arguments, which are also the attributes each error carries:
 
 ```python
 LLMCoreError(message: str = "An unspecified error occurred in LLMCore.")
-ConfigError(message: str = "Configuration error.")
+ConfigError(message: str = "Configuration error.", *, fields: tuple[str, ...] = ())
+InitializationError(stage: str, cause: Exception)
 ProviderError(
     provider_name: str = "Unknown",
     message: str = "Provider error.",
@@ -1507,7 +1509,7 @@ SandboxCleanupError(
 
 ## Everything `from llmcore import ...` offers
 
-207 names, grouped by the subpackage they come from. A name not listed here is imported from its subpackage, for example `from llmcore.media import MediaRef`.
+208 names, grouped by the subpackage they come from. A name not listed here is imported from its subpackage, for example `from llmcore.media import MediaRef`.
 
 | Area | Defined in | Names |
 |---|---|---|
@@ -1516,7 +1518,7 @@ SandboxCleanupError(
 | Context | `llmcore.context` | `ContentPrioritizer`, `ContextChunk`, `ContextCompressor`, `ContextSource`, `ContextSynthesizer`, `EstimateCounter`, `SynthesizedContext`, `TiktokenCounter`, `TokenCounter` |
 | Data models | `llmcore.models` | `AgentState`, `AgentTask`, `ChatSession`, `ContextDocument`, `ContextItem`, `ContextItemType`, `ContextLengthInfo`, `ContextPreparationDetails`, `ContextPreset`, `ContextPresetItem`, `CostEstimate`, `Episode`, `EpisodeType`, `Message`, `ModelDetails`, `ModelValidationResult`, `PullProgress`, `PullResult`, `Role`, `SessionTokenStats`, `Tool`, `ToolCall`, `ToolFailure`, `ToolResult` |
 | Embedding | `llmcore.embedding` | `BaseEmbeddingModel`, `create_embedding_cache`, `EmbeddingCache`, `EmbeddingCacheConfig`, `EmbeddingManager`, `SentenceTransformerEmbedding` |
-| Exceptions | `llmcore.exceptions` | `AgentModeNotAvailableError`, `ConfigError`, `ContextError`, `ContextLengthError`, `EmbeddingError`, `LLMCoreError`, `ProviderError`, `SearchProviderError`, `SessionNotFoundError`, `SessionStorageError`, `StorageError`, `ToolExecutionError`, `VectorStorageError` |
+| Exceptions | `llmcore.exceptions` | `AgentModeNotAvailableError`, `ConfigError`, `ContextError`, `ContextLengthError`, `EmbeddingError`, `InitializationError`, `LLMCoreError`, `ProviderError`, `SearchProviderError`, `SessionNotFoundError`, `SessionStorageError`, `StorageError`, `ToolExecutionError`, `VectorStorageError` |
 | Facade | `llmcore.api` | `LLMCore` |
 | Ingestion and chunking | `llmcore.ingestion` | `Chunk`, `ChunkingConfig`, `ChunkingStrategy`, `FixedSizeChunker`, `RecursiveTextChunker`, `SentenceChunker` |
 | Integration | `llmcore.integration` | `LLMCoreVectorClient`, `LLMCoreVectorClientConfig`, `VectorClientProtocol` |

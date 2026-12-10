@@ -44,6 +44,7 @@ from .accounts import (
     UsageBucket,
     UsageReport,
     _dollars,
+    _gpuai_account_balance,
     _parse_ts,
     check_public_key,
 )
@@ -1253,27 +1254,7 @@ class GpuAiRuntime:
         kept as ``None`` -- unknown, never zero.
         """
         try:
-            payload = await self._call("GET", "/billing/balance") or {}
-            burn_cents = payload.get("burn_cents_per_hour")
-            notes: list[str] = []
-            if burn_cents is None:
-                notes.append(
-                    "gpu.ai could not determine the burn rate: unknown, not zero"
-                )
-            balance = _dollars(payload.get("balance_cents"))
-            if balance is None and payload.get("balance_dollars") is not None:
-                balance = float(payload["balance_dollars"])
-            return AccountBalance(
-                provider=self.name,
-                balance_usd=balance,
-                burn_usd_per_hour=_dollars(burn_cents),
-                auto_pay=(
-                    bool(payload["auto_pay_enabled"])
-                    if payload.get("auto_pay_enabled") is not None
-                    else None
-                ),
-                notes=tuple(notes),
-            )
+            return _gpuai_account_balance(await self._call("GET", "/billing/balance"))
         except Exception as exc:
             logger.debug("gpu.ai: balance read failed: %s", exc)
             return AccountBalance.failed(self.name, exc)

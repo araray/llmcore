@@ -32,6 +32,7 @@ from ..models import Role as LLMCoreRole
 from ..providers.manager import ProviderManager
 from ..storage.manager import StorageManager
 from . import context_builder, rag_utils
+from .context_catalog import ContextCatalog
 
 if TYPE_CHECKING:
     try:
@@ -74,6 +75,7 @@ class MemoryManager:
 
         # Load and cache context management configurations
         self._cm_config = self._load_and_parse_cm_config()
+        self._context_catalog = ContextCatalog(self._config.get("context_management", {}))
 
         logger.debug("MemoryManager initialized as orchestrator.")
         logger.debug(f"Inclusion priority: {self._cm_config['inclusion_priority_order']}")
@@ -142,33 +144,11 @@ class MemoryManager:
         return ordered_priorities or list(valid_items)
 
     async def _get_precise_context_length(self, provider, model: str) -> int:
-        """Gets precise context length for a model using dynamic introspection."""
-        try:
-            models_details = await provider.get_models_details()
-            for detail in models_details:
-                if detail.id == model:
-                    # A listing may now say "unknown" rather than quote a
-                    # number nobody stated. That is not an answer this method
-                    # can return -- it promises an int and callers size a
-                    # context budget with it -- so fall through to the
-                    # provider's own fallback instead of propagating None.
-                    if detail.context_length is None:
-                        logger.debug(
-                            f"{model} states no context length; using provider fallback."
-                        )
-                        break
-                    logger.debug(
-                        f"Found precise context length for {model}: {detail.context_length} tokens"
-                    )
-                    return detail.context_length
-            else:
-                logger.debug(f"Model {model} not in details, using provider fallback.")
-            return provider.get_max_context_length(model)
-        except Exception as e:
-            logger.warning(
-                f"Dynamic model introspection failed for {model}: {e}. Using provider fallback."
-            )
-            return provider.get_max_context_length(model)
+        """Prefer an advertised window, with bounded discovery on the chat path."""
+        windows, _ = await self._context_catalog.windows(provider)
+        if windows is not None and (window := windows.get(model)) is not None:
+            return window
+        return provider.get_max_context_length(model)
 
     async def retrieve_relevant_context(self, goal: str) -> list[ContextItem]:
         """

@@ -110,14 +110,7 @@ except ImportError:  # pragma: no cover - httpx is a dependency of the extra
     httpx = None  # type: ignore[assignment]
     httpx_available = False
 
-try:
-    import tiktoken
-
-    tiktoken_available = True
-except ImportError:  # pragma: no cover
-    tiktoken = None  # type: ignore[assignment]
-    tiktoken_available = False
-
+from .._tiktoken_cache import cached_encoding
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..models import Message, ModelDetails, Tool, ToolCall
 from . import openai_responses as rsp
@@ -1449,12 +1442,7 @@ class CommandCodeProvider(BaseProvider):
             transport=config.get("_catalog_transport"),
         )
         self._lanes: dict[tuple[str, bool], BaseProvider] = {}
-        self._encoding: Any = None
-        if tiktoken_available:
-            try:
-                self._encoding = tiktoken.get_encoding("o200k_base")
-            except Exception:  # pragma: no cover - offline tiktoken cache
-                self._encoding = None
+        self._encoding = cached_encoding("o200k_base")
 
     # -- identity --------------------------------------------------------
 

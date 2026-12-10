@@ -49,8 +49,11 @@ import logging
 import os
 from typing import Any
 
+import httpx
+
 from ..exceptions import ProviderError
 from ..models import ModelDetails
+from ..runtimes.accounts import AccountBalance, _gpuai_account_balance
 from .openai_provider import OpenAIProvider
 
 logger = logging.getLogger(__name__)
@@ -86,6 +89,8 @@ MIN_REASONING_MAX_TOKENS = 256
 
 class GpuAiProvider(OpenAIProvider):
     """gpu.ai serverless text inference (chat + embeddings)."""
+
+    shared_token_tariff_namespace = "gpuai"
 
     #: Image and video generation live on gpu.ai but are not served here;
     #: they need media adapters and the non-token pricing the schema only
@@ -126,11 +131,10 @@ class GpuAiProvider(OpenAIProvider):
         super().__init__(cfg, log_raw_payloads=log_raw_payloads)
 
         try:
-            self._default_context_length = int(
-                config.get("default_context_length", DEFAULT_GPUAI_CONTEXT_LENGTH)
-            )
+            window = int(config.get("default_context_length", DEFAULT_GPUAI_CONTEXT_LENGTH))
         except (TypeError, ValueError):
-            self._default_context_length = DEFAULT_GPUAI_CONTEXT_LENGTH
+            window = 0
+        self._default_context_length = window if window > 0 else DEFAULT_GPUAI_CONTEXT_LENGTH
 
         #: model id (and alias) -> context window, from the catalogue.
         self._catalogue_context: dict[str, int] = {}
@@ -144,6 +148,22 @@ class GpuAiProvider(OpenAIProvider):
     def get_name(self) -> str:
         """Return the provider instance name (``"gpuai"`` by default)."""
         return self._provider_instance_name or "gpuai"
+
+    async def get_balance(self) -> AccountBalance:
+        """Read the organization wallet using this instance's URL and credential."""
+        try:
+            response = await self._get_http().get("/billing/balance", follow_redirects=False)
+        except httpx.RequestError:
+            raise ProviderError(self.get_name(), "GPU.ai wallet request failed.") from None
+        if not response.is_success:
+            raise ProviderError(self.get_name(), "GPU.ai wallet lookup failed.", status_code=response.status_code)
+        try:
+            balance = _gpuai_account_balance(response.json())
+        except (ValueError, OverflowError):
+            raise ProviderError(self.get_name(), "Invalid GPU.ai wallet response.") from None
+        if not balance.ok:
+            raise ProviderError(self.get_name(), "Invalid GPU.ai wallet response.")
+        return balance
 
     # ------------------------------------------------------------------
     # Discovery
@@ -243,18 +263,18 @@ class GpuAiProvider(OpenAIProvider):
     def get_max_context_length(self, model: str | None = None) -> int:
         """Context window for *model*, preferring what the catalogue said.
 
-        Order: the live catalogue (if discovery has run), then the parent's
-        card-registry lookup, then the configured default. The catalogue is
-        preferred because it is the vendor describing its own endpoint.
+        After live discovery, use the instance or shared GPU.ai card and then
+        the configured default when the model has no known window.
         """
         target = model or self.default_model
         if cached := self._catalogue_context.get(str(target)):
             return cached
-        try:
-            inherited = super().get_max_context_length(target)
-        except Exception:  # pragma: no cover - defensive
-            inherited = 0
-        return inherited or self._assume_context_length(self._default_context_length)
+        from ..model_cards import get_model_card_registry
+
+        cards = get_model_card_registry()
+        card = cards.get(self.get_name(), target) or cards.get(self.shared_token_tariff_namespace, target)
+        known = card.get_context_length() if card is not None else 0
+        return known or self._assume_context_length(self._default_context_length)
 
     # ------------------------------------------------------------------
     # Chat payload

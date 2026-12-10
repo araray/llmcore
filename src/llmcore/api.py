@@ -31,6 +31,7 @@ from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
 from .embedding.manager import EmbeddingManager
 from .exceptions import (
     ConfigError,
+    InitializationError,
     LLMCoreError,
     ProviderError,
     SessionNotFoundError,
@@ -434,7 +435,7 @@ class LLMCore:
         )
         return instance
 
-    def describe_hosted_advice_engine(self, engine: str) -> dict:
+    def describe_hosted_advice_engine(self, engine: str, *, replayable: bool = False) -> dict:
         """Describe a host-governed advice engine using the effective prompt registry."""
         from .agents.cognitive.hosted_advice import describe_hosted_darwin_advice
 
@@ -442,7 +443,7 @@ class LLMCore:
             raise ValueError(f"Unknown hosted advice engine {engine!r}")
         if getattr(self, "_prompt_registry", None) is None:
             raise ValueError("Hosted Darwin requires an active Grimoire prompt registry")
-        return describe_hosted_darwin_advice(self._prompt_registry)
+        return describe_hosted_darwin_advice(self._prompt_registry, replayable=replayable)
 
     async def run_hosted_advice_engine(self, engine: str, **admission: Any) -> Any:
         """Execute advice with a caller-provided model dispatcher and pinned descriptor."""
@@ -632,6 +633,7 @@ class LLMCore:
             observability: Optional observability object for lifecycle telemetry
         """
         logger.debug("Initializing LLMCore components from configuration...")
+        stage = "configuration"
         try:
             from confy.loader import Config as ActualConfyConfig
 
@@ -720,10 +722,12 @@ class LLMCore:
             event_logger = self._resolve_observability_event_logger(self._observability)
 
             # Initialize managers
+            stage = "storage"
             logger.debug("Initializing StorageManager...")
             self._storage_manager = StorageManager(self.config)
             await self._storage_manager.initialize_storages()
 
+            stage = "providers"
             logger.debug("Initializing ProviderManager...")
             self._provider_manager = ProviderManager(
                 self.config,
@@ -732,6 +736,7 @@ class LLMCore:
             )
             await self._provider_manager.initialize()
 
+            stage = "search"
             logger.debug("Initializing SearchProviderManager...")
             # Search is an optional capability: the manager loads zero or more
             # providers from [search_providers] and never fails when the section
@@ -741,6 +746,7 @@ class LLMCore:
             )
             await self._search_provider_manager.initialize()
 
+            stage = "media"
             logger.debug("Initializing MediaManager...")
             # Media is an optional capability layered on the SAME provider
             # instances as chat: any provider implementing the media protocols
@@ -756,6 +762,7 @@ class LLMCore:
             # existing, so construction deliberately only builds the manager:
             # no backend is contacted, nothing is provisioned, and the whole
             # thing stays inert unless [runtimes] enabled = true.
+            stage = "runtimes"
             from llmcore.runtimes import RuntimeManager
 
             self._runtime_manager = RuntimeManager(
@@ -767,6 +774,7 @@ class LLMCore:
             # classifier chain: with none of those, every call resolves exactly
             # as it did before. Constructing it is free -- it reads config and
             # contacts nothing.
+            stage = "routing"
             from llmcore.routing import RoutingManager
 
             self._routing_manager = RoutingManager(
@@ -776,9 +784,11 @@ class LLMCore:
             )
             self._routing = RoutingFacade(self)
 
+            stage = "sessions"
             logger.debug("Initializing SessionManager...")
             self._session_manager = SessionManager(self._storage_manager.session_storage)
 
+            stage = "embedding"
             logger.debug("Initializing EmbeddingManager...")
             self._embedding_manager = EmbeddingManager(
                 self.config,
@@ -787,6 +797,7 @@ class LLMCore:
             )
             await self._embedding_manager.initialize()
 
+            stage = "memory"
             logger.debug("Initializing MemoryManager...")
             self._memory_manager = MemoryManager(
                 config=self.config,
@@ -801,6 +812,7 @@ class LLMCore:
             # overlays; a host (wairu) may inject its own layered instance.
             # Fail-loud: a configured overlay that breaks a required template
             # aborts init here — never a silent fallback.
+            stage = "grimoire"
             logger.debug("Initializing Grimoire control plane...")
             from llmcore.config.grimoire_config import load_grimoire_config
             from llmcore.grimoire_runtime import (
@@ -832,9 +844,9 @@ class LLMCore:
             logger.debug("LLMCore initialization complete")
 
         except Exception as e:
-            logger.error(f"Failed to initialize LLMCore: {e}", exc_info=True)
+            logger.error("LLMCore initialization failed during %s (%s)", stage, type(e).__name__)
             await self._abort_initialization()
-            raise ConfigError(f"Initialization failed: {e}") from e
+            raise InitializationError(stage, e) from e
 
     async def _abort_initialization(self) -> None:
         """Release whatever initialization opened, before the error propagates.
@@ -2847,9 +2859,9 @@ class LLMCore:
         """
         Estimate cost for given token counts.
 
-        Uses the model card library for pricing data. If pricing is not
-        available (e.g., local Ollama models), returns an estimate with
-        pricing_source="unavailable".
+        Uses the model card library for pricing data. A configured instance
+        can inherit its adapter's shared tariff when it has no card of its
+        own. If pricing is unavailable, returns pricing_source="unavailable".
 
         Args:
             provider_name: Provider name (e.g., "anthropic", "openai").
@@ -2884,6 +2896,11 @@ class LLMCore:
 
         registry = get_model_card_registry()
         card = registry.get(provider_name, model_name)
+        if card is None and provider_name.lower() in self._provider_manager.get_available_providers():
+            provider = self._provider_manager.get_provider(provider_name)
+            namespace = provider.shared_token_tariff_namespace
+            if namespace and namespace != provider_name.lower():
+                card = registry.get(namespace, model_name)
 
         # Initialize result with token counts
         result = CostEstimate(

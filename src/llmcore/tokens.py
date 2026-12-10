@@ -2,8 +2,8 @@
 
 LLMCore owns model-aware token accounting because providers, model names,
 context windows, and agent budgeting all live in this package. The public
-``count_tokens`` helper prefers tiktoken when available and falls back to a
-deterministic character-ratio estimate for offline or minimal environments.
+``count_tokens`` helper uses cached tiktoken encodings where available and
+otherwise falls back to a deterministic character-ratio estimate.
 """
 
 from __future__ import annotations
@@ -12,12 +12,14 @@ import importlib
 import logging
 from typing import Any, Protocol
 
+from ._tiktoken_cache import cached_encoding
+
 logger = logging.getLogger(__name__)
 
 _CHARS_PER_TOKEN = 4
 _DEFAULT_ENCODING = "cl100k_base"
 _FRONTIER_ENCODING = "o200k_base"
-_O200K_MODEL_SUBSTRINGS = ("gpt-5", "gpt-4.1", "4o", "o1", "o3", "o4")
+_O200K_MODEL_SUBSTRINGS = ("gpt-5", "gpt-6", "gpt-7", "gpt-4.1", "4o", "o1", "o3", "o4")
 _warned_keys: set[str] = set()
 
 
@@ -47,9 +49,9 @@ class TiktokenCounter:
     """Token counter backed by a tiktoken encoding."""
 
     def __init__(self, model: str | None = None) -> None:
-        encoding = _load_encoding(model)
+        encoding = cached_model_encoding(model)
         if encoding is None:
-            raise RuntimeError("tiktoken is not available; use EstimateCounter instead")
+            raise RuntimeError("tiktoken is not available with a cached vocabulary; use EstimateCounter instead")
         self.model = model
         self._encoding = encoding
 
@@ -63,13 +65,13 @@ class TiktokenCounter:
 def count_tokens(text: str | None, model: str | None = None) -> int:
     """Count tokens for ``text`` with precise and approximate fallbacks."""
 
-    return get_counter(model).count(text)
+    return get_counter(model).count(text) if text else 0
 
 
 def get_counter(model: str | None = None) -> TokenCounter:
     """Return the best available counter for ``model``."""
 
-    encoding = _load_encoding(model)
+    encoding = cached_model_encoding(model)
     if encoding is None:
         return EstimateCounter()
 
@@ -79,7 +81,7 @@ def get_counter(model: str | None = None) -> TokenCounter:
     return counter
 
 
-def _load_encoding(model: str | None) -> Any | None:
+def cached_model_encoding(model: str | None) -> Any | None:
     tiktoken = _load_tiktoken()
     if tiktoken is None:
         _warn_once(
@@ -88,18 +90,18 @@ def _load_encoding(model: str | None) -> Any | None:
         )
         return None
 
+    name = _DEFAULT_ENCODING
     if model:
         try:
-            return tiktoken.encoding_for_model(model)
+            name = tiktoken.encoding_name_for_model(model)
         except KeyError:
-            fallback_name = _fallback_encoding_name(model)
+            name = _fallback_encoding_name(model)
             _warn_once(
-                f"unknown-model:{model}:{fallback_name}",
+                f"unknown-model:{model}:{name}",
                 "No tiktoken encoding for model %r; using %s",
                 model,
-                fallback_name,
+                name,
             )
-            return _get_encoding_or_none(tiktoken, fallback_name)
         except Exception as exc:  # pragma: no cover - defensive around third-party code
             _warn_once(
                 f"model-load-failed:{model}",
@@ -109,20 +111,14 @@ def _load_encoding(model: str | None) -> Any | None:
             )
             return None
 
-    return _get_encoding_or_none(tiktoken, _DEFAULT_ENCODING)
-
-
-def _get_encoding_or_none(tiktoken: Any, encoding_name: str) -> Any | None:
-    try:
-        return tiktoken.get_encoding(encoding_name)
-    except Exception as exc:  # pragma: no cover - defensive around third-party code
+    encoding = cached_encoding(name)
+    if encoding is None:
         _warn_once(
-            f"encoding-load-failed:{encoding_name}",
-            "Failed to load tiktoken encoding %r (%s); using estimate",
-            encoding_name,
-            exc,
+            f"encoding-cache-miss:{name}",
+            "No cached tiktoken vocabulary for %r; using character-based token estimation",
+            name,
         )
-        return None
+    return encoding
 
 
 def _load_tiktoken() -> Any | None:

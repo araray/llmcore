@@ -231,6 +231,13 @@ and every figure `None`, so a panel showing three vendors shows "could not
 read" for one instead of failing. `None` always means unknown: gpu.ai reports
 a `null` burn rate when it cannot tell, and that is never shown as zero.
 
+Text inference clients can read the same wallet with
+`await llm.get_provider("gpuai").get_balance()`. Use a configured alias
+to read with that instance's URL and key. It returns the same
+`AccountBalance` value as the runtime on success and raises
+`ProviderError` for an unsuccessful balance request.
+[GPU.ai balance reference](https://gpu.ai/docs/cli/gpu_billing_balance)
+
 ### Shared accounts: whose instance is it?
 
 `status()` reports any instance the state store does not know as an **orphan**

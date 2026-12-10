@@ -18,7 +18,9 @@ Two properties are therefore load-bearing:
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import aclosing
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -62,6 +64,42 @@ def _sse(*chunks: dict[str, Any], done: bool = True) -> bytes:
     if done:
         body += "data: [DONE]\n\n"
     return body.encode()
+
+
+@pytest.mark.asyncio
+async def test_sdk_closes_response_when_consumer_stops(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    frame = _sse({
+        "id": "response", "model": "gpt-4o-mini", "object": "chat.completion.chunk", "created": 1,
+        "choices": [{"index": 0, "delta": {"content": "First"}}],
+    }, done=False)
+    disconnected = asyncio.Event()
+
+    async def peer(reader, writer):
+        try:
+            headers = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n")
+            fields = dict(line.lower().split(b":", 1) for line in headers[1:] if b":" in line)
+            await reader.readexactly(int(fields[b"content-length"]))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                         + f"Content-Length: {len(frame) + 14}\r\n\r\n".encode() + frame)
+            await writer.drain()
+            assert await reader.read(1) == b""
+            disconnected.set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        provider = OpenAIProvider({**CONFIG, "base_url": f"http://127.0.0.1:{port}/v1"})
+        try:
+            async with aclosing(await provider.chat_completion(CTX, stream=True)) as stream:
+                chunk = await anext(stream)
+                assert chunk["choices"][0]["delta"]["content"] == "First"
+            await asyncio.wait_for(disconnected.wait(), 5)
+        finally:
+            await provider.close()
 
 
 # ---------------------------------------------------------------------------

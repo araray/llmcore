@@ -73,6 +73,8 @@ class BaseProvider(abc.ABC):
     """
 
     log_raw_payloads_enabled: bool
+    # Card namespace for token estimates when an instance has no card of its own.
+    shared_token_tariff_namespace: str | None = None
 
     #: Set while ``get_max_context_length`` runs, by ``_assume_context_length``.
     _context_length_assumed: bool = False

@@ -3327,6 +3327,11 @@ affinity = "session"
 # decides what to TRUNCATE if the model's token limit is exceeded.
 [context_management]
 
+  # Reuse model window discovery per provider instance. Zero disables reuse.
+  model_catalog_ttl_ms = 15000
+  # Fall back to the adapter limit when generic catalog discovery takes longer.
+  model_catalog_timeout_ms = 1500
+
   # --- Inclusion Priority ---
   # What it does: A comma-separated list defining the order in which context
   #               components are added to the prompt.
