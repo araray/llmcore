@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed — dependency floors raised to current releases (2026-12-09)
+
+Upgrading llmcore now upgrades these packages too. Nothing in llmcore's API
+changes.
+
+- **Every floor in `pyproject.toml` is at the newest release the test suite
+  passes with** on Python 3.11, 3.12 and 3.13: 46 requirements move up, 7 were
+  already at their newest release. Upper bounds are unchanged.
+
+  | Group | New floors |
+  |---|---|
+  | Core | `httpx>=0.28.1`, `aiohttp>=3.14.5`, `aiofiles>=25.1.0`, `python-dotenv>=1.2.4`, `typing_extensions>=4.16.0`, `pydantic>=2.14.4`, `tiktoken>=0.14.0`, `aiosqlite>=0.22.1`, `deepdiff>=9.2.1`, `sqlalchemy[asyncio]>=2.1.10` |
+  | Provider SDKs | `openai>=3.66,<4`, `anthropic>=2.19,<3`, `google-genai>=3.9,<4`, `mistralai>=3.11,<4`, `huggingface-hub>=2.6,<3`, `deepgram-sdk>=7.22,<8`, `elevenlabs>=2.82,<3`, `openrouter>=1.3.269,<2`, `typesafe-sdk>=0.7.6,<0.8`, `fal-client>=1.1.0`, `ollama>=0.6.5`, `websockets>=17.4` |
+  | Storage, embeddings | `psycopg[binary]>=3.3.10`, `psycopg_pool>=3.3.4`, `pgvector>=0.5.1`, `chromadb>=1.5.9`, `sentence-transformers>=6.3.0` |
+  | Sandbox, bridge | `docker>=7.2.0`, `paramiko>=5.1.0`, `grpcio>=1.86.0`, `grpcio-tools>=1.86.0`, `protobuf>=7.37.0`, `starlette>=1.10.0`, `uvicorn>=0.56.0`, `PyYAML>=6.0.2` |
+  | Test, dev | `pytest>=8.4.2`, `pytest-asyncio>=1.5.0`, `pytest-cov>=7.1.0`, `pytest-mock>=3.17.0`, `respx>=0.23.1`, `ruff>=0.17.6`, `mypy>=2.4.1`, `pre-commit>=4.7.0`, `tox>=4.68.2`, `build>=1.6.1`, `twine>=7.0.0` |
+
+- **Three floors are below the newest release on purpose.** `httpx` stays at
+  0.28.1 because `higgsfield-client` 0.2.0 requires `httpx<0.29`; `pytest`
+  stays at 8.4.2 so `llmcore[test]` installs next to a project that caps
+  pytest below 9 (CI runs 9.x); `PyYAML` stays at 6.0.2, which other toolkits
+  pin exactly.
+- **Major versions that the old floors allowed and the new ones require:**
+  paramiko 5, protobuf 7, sentence-transformers 6, websockets 17, starlette 1,
+  mypy 2, pre-commit 4, twine 7 and deepdiff 9.
+- CI uses `actions/checkout@v7` and `actions/setup-python@v7`.
+
+#### Fixed
+
+- **The VM sandbox could not load any SSH key file.**
+  `VMSandboxProvider(private_key_path=...)` failed with
+  `module 'paramiko' has no attribute 'DSSKey'`: paramiko removed DSA keys in
+  4.0, the oldest release llmcore allowed, and the provider still named the
+  class. Ed25519, RSA and ECDSA key files load now. DSA key files are not
+  supported by paramiko 4 or later.
+
 ### Security, fixes and enforced gates from a review of the code (2026-12-09)
 
 Read **Changed behaviour** before upgrading: five items can change what an
