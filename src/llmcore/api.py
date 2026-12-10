@@ -4172,11 +4172,13 @@ class LLMCore:
         observed: dict | None,
         prompt_estimate: int,
         completion_estimate: int,
+        *,
+        timestamp: datetime | None = None,
     ) -> None:
         """Record the same verified counters used by the session's reply receipt."""
         try:
             record: dict[str, Any] = {
-                "timestamp": datetime.now(UTC).isoformat(),
+                "timestamp": (timestamp or datetime.now(UTC)).isoformat(),
                 "provider": provider.get_name(),
                 "model": model,
                 "source": "chat",
@@ -5158,9 +5160,21 @@ class LLMCore:
         prior = await self._session_manager.get_session_if_exists(input_pin.session_id)
         if saved := read_completion(prior, input_pin, completion_key):
             return saved
-        session, saved = restore_payload(
+        session, tool_results = restore_payload(
             pending, prior, input_pin, completion_key, quote, destination_revision, receipt,
         )
+        assistant = session.messages[-1]
+        usage = assistant.metadata[PROVIDER_USAGE_METADATA]
+        self._record_chat_interaction(
+            session, provider, quote.model, usage, usage["prompt_tokens"], usage["completion_tokens"],
+            timestamp=assistant.timestamp,
+        )
+        seal_completion(
+            session, input_pin, completion_key, "openrouter", stream_finish_reason=pending["finish_reason"],
+            guarded=True, tool_results=tool_results,
+            openrouter_spend=managed_spend_proof({**receipt, "attempt": completion_key}),
+        )
+        saved = read_completion(session, input_pin, completion_key)
         await self._session_manager.save_session(session)
         await self._discard_pending_openrouter_reply(spend_guard, completion_key)
         return saved

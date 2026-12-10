@@ -5,11 +5,11 @@ from typing import Any
 
 from ..exceptions import SessionInputChanged
 from ..models import ChatSession, Role
-from ..providers.openrouter_spending import generation_fingerprint, managed_spend_proof
+from ..providers.openrouter_spending import generation_fingerprint
 from ..routing.reservations import SpendUnconfirmed
 from ..usage import ObservedToolResult
-from .completion import read_completion, seal_completion
 from .input_pin import SessionInputPin
+from .usage_observation import PROVIDER_USAGE_METADATA, observed_provider_usage
 
 
 @dataclass(slots=True)
@@ -48,6 +48,7 @@ def stage_payload(session, prior, pin, key, quote, terminal, finish_reason, tool
 
 
 def restore_payload(pending: dict[str, Any], prior, pin, key, quote, destination, receipt):
+    """Restore the staged reply and its usage before the host seals the session."""
     if (
         pending.get("version") != 1 or pending.get("pin") != asdict(pin) or pending.get("key") != key
         or pending.get("quote") != quote.record() or pending.get("destination") != destination
@@ -73,10 +74,8 @@ def restore_payload(pending: dict[str, Any], prior, pin, key, quote, destination
         raise SessionInputChanged()
     usage = receipt["usage"]
     assistant.metadata.update(**usage, total_tokens=sum(usage.values()), token_usage_source="provider")
-    seal_completion(
-        session, pin, key, "openrouter", stream_finish_reason=pending["finish_reason"], guarded=True,
-        tool_results=tuple(ObservedToolResult(**row) for row in pending["tool_results"]),
-        openrouter_spend=managed_spend_proof({**receipt, "attempt": key}),
-    )
-    # The ordinary reader validates the proposal, exact usage, and final session marker.
-    return session, read_completion(session, pin, key)
+    observation = observed_provider_usage({"usage": usage, "provider": quote.serving_provider}, "openrouter")
+    if observation is None:
+        raise SpendUnconfirmed("The settled OpenRouter reply has invalid usage counters")
+    assistant.metadata[PROVIDER_USAGE_METADATA] = observation
+    return session, tuple(ObservedToolResult(**row) for row in pending["tool_results"])
