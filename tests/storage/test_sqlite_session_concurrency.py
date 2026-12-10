@@ -1,10 +1,12 @@
 """Shared SQLite session storage under overlapping worker operations."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from llmcore.models import ChatSession, Message
+from llmcore.exceptions import SessionStorageError
+from llmcore.models import ChatSession, ContextItem, Episode, Message
 from llmcore.storage.sqlite_session import SqliteSessionStorage
 
 pytest.importorskip("aiosqlite")
@@ -12,6 +14,129 @@ pytest.importorskip("aiosqlite")
 
 def _session(name, reply):
     return ChatSession(id=name, messages=[Message(role="assistant", content=reply)])
+
+
+@pytest.mark.asyncio
+async def test_saved_session_reuses_unchanged_rows_and_keeps_episodes(tmp_path):
+    storage = SqliteSessionStorage()
+    profile = {"path": str(tmp_path / "existing.db"), "sessions_table_name": "chat_snapshots"}
+    await storage.initialize(profile)
+    try:
+        session = _session("worker", "first reply")
+        session.context_items.append(ContextItem(type="user_text", content="pinned evidence"))
+        episode = Episode(session_id=session.id, event_type="observation", data={"file": "a.py"})
+        await storage.save_session(session)
+        await storage.add_episode(episode)
+        await storage.close()
+        await storage.initialize(profile)
+
+        before = storage._conn.total_changes
+        await storage.save_session(session)
+        assert await storage.get_episodes(session.id) == [episode]
+        assert storage._conn.total_changes == before
+
+        session.name = "renamed"
+        await storage.save_session(session)
+        assert storage._conn.total_changes == before + 1
+
+        reply = Message(role="tool", content="file contents", tool_call_id="read-1")
+        session.messages.append(reply)
+        await storage.save_session(session)
+        assert storage._conn.total_changes == before + 2
+        await storage.close()
+        await storage.initialize(profile)
+        restored = await storage.get_session(session.id)
+        assert restored.name == "renamed"
+        assert [message.id for message in restored.messages] == [session.messages[0].id, reply.id]
+        assert restored.messages[-1].tool_call_id == "read-1"
+        assert restored.context_items == session.context_items
+        assert await storage.get_episodes(session.id) == [episode]
+
+        assert await storage.delete_session(session.id)
+        assert await storage.get_episodes(session.id) == []
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_replace_snapshot_preserves_timestamp_ties_and_updates_payloads(tmp_path):
+    storage = SqliteSessionStorage()
+    await storage.initialize({"path": str(tmp_path / "sessions.db")})
+    try:
+        start = datetime(2025, 1, 1, tzinfo=UTC)
+        later = start + timedelta(seconds=1)
+        first = Message(role="user", content="question", timestamp=start)
+        second = Message(role="assistant", content="answer", timestamp=start)
+        third = Message(role="user", content="discarded", timestamp=later)
+        context = ContextItem(type="user_text", content="original", timestamp=start)
+        other = ContextItem(type="user_text", content="discarded", timestamp=start)
+        session = ChatSession(messages=[first, second, third], context_items=[context, other])
+        await storage.save_session(session)
+
+        second.timestamp = later
+        second.tool_calls = [
+            {
+                "id": "check",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }
+        ]
+        second.metadata = {"source": "revised"}
+        reply = Message(role="tool", content="ok", tool_call_id="check", timestamp=later)
+        context.content = "revised"
+        context.tokens = 4
+        context.original_tokens = 8
+        context.is_truncated = True
+        session.messages = [second, reply, first]  # Sorted by time, then by snapshot order.
+        session.context_items = [context]
+        await storage.save_session(session)
+
+        extra = Message(role="assistant", content="next", timestamp=later)
+        session.messages = [reply, extra, second, first]  # Reorder the existing timestamp tie.
+        await storage.save_session(session)
+        restored = await storage.get_session(session.id)
+        assert [message.id for message in restored.messages] == [
+            first.id,
+            reply.id,
+            extra.id,
+            second.id,
+        ]
+        assert restored.messages[-1].tool_calls == second.tool_calls
+        assert restored.messages[-1].metadata == {"source": "revised"}
+        assert restored.messages[1].tool_call_id == "check"
+        assert restored.context_items == [context]
+
+        session.messages.clear()
+        session.context_items.clear()
+        await storage.save_session(session)
+        restored = await storage.get_session(session.id)
+        assert restored.messages == []
+        assert restored.context_items == []
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_snapshot_replacement_rolls_back_parent_and_children(tmp_path):
+    storage = SqliteSessionStorage()
+    await storage.initialize({"path": str(tmp_path / "sessions.db")})
+    try:
+        original = _session("target", "retained")
+        sibling = _session("sibling", "separately owned")
+        await storage.save_session(original)
+        await storage.save_session(sibling)
+        candidate = original.model_copy(deep=True)
+        candidate.name = "uncommitted"
+        for invalid in [sibling.messages[0], candidate.messages[0]]:
+            candidate.messages = [original.messages[0], invalid]
+            with pytest.raises(SessionStorageError, match="UNIQUE constraint failed"):
+                await storage.save_session(candidate)
+            restored = await storage.get_session(original.id)
+            assert restored.name == original.name
+            assert [message.id for message in restored.messages] == [original.messages[0].id]
+            assert (await storage.get_session(sibling.id)).messages[0].content == "separately owned"
+    finally:
+        await storage.close()
 
 
 @pytest.mark.asyncio
@@ -33,7 +158,9 @@ async def test_parallel_saves_keep_every_worker_reply(tmp_path, monkeypatch):
     pending = [asyncio.create_task(storage.save_session(sessions[0]))]
     try:
         await asyncio.wait_for(started.wait(), 5)
-        pending.extend(asyncio.create_task(storage.save_session(session)) for session in sessions[1:])
+        pending.extend(
+            asyncio.create_task(storage.save_session(session)) for session in sessions[1:]
+        )
         await asyncio.sleep(0)  # Put the remaining operations on the shared connection.
         release.set()
         await asyncio.wait_for(asyncio.gather(*pending), 60)

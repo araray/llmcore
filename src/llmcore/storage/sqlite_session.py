@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import pathlib
+from collections import defaultdict
 from datetime import UTC, datetime
 from functools import wraps
 from typing import Any, Optional
@@ -212,8 +213,17 @@ class SqliteSessionStorage(BaseSessionStorage):
             await self._conn.execute("BEGIN;")
             await self._conn.execute(
                 f"""
-                INSERT OR REPLACE INTO {self._sessions_table_name} (id, name, created_at, updated_at, metadata)
+                INSERT INTO {self._sessions_table_name} (id, name, created_at, updated_at, metadata)
                 VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET
+                    name = excluded.name,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at,
+                    metadata = excluded.metadata
+                WHERE name IS NOT excluded.name
+                   OR created_at IS NOT excluded.created_at
+                   OR updated_at IS NOT excluded.updated_at
+                   OR metadata IS NOT excluded.metadata
             """,
                 (
                     session.id,
@@ -224,56 +234,96 @@ class SqliteSessionStorage(BaseSessionStorage):
                 ),
             )
 
-            await self._conn.execute(
-                f"DELETE FROM {self._messages_table_name} WHERE session_id = ?", (session.id,)
-            )
-            if session.messages:
-                messages_data = [
+            await self._save_session_rows(
+                self._messages_table_name,
+                ("role", "content", "tokens", "metadata"),
+                session.id,
+                [
                     (
-                        msg.id,
-                        session.id,
-                        str(msg.role),
-                        msg.content,
-                        msg.timestamp.isoformat(),
-                        msg.tokens,
-                        # No tool_call_id/tool_calls columns — fold into
-                        # metadata so the fields round-trip (R-2).
-                        json.dumps(embed_tool_fields_in_metadata(msg)),
+                        message.id,
+                        message.timestamp.isoformat(),
+                        str(message.role),
+                        message.content,
+                        message.tokens,
+                        # The SQLite schema stores tool protocol fields in metadata.
+                        json.dumps(embed_tool_fields_in_metadata(message)),
                     )
-                    for msg in session.messages
-                ]
-                await self._conn.executemany(
-                    f"INSERT INTO {self._messages_table_name} (id, session_id, role, content, timestamp, tokens, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    messages_data,
-                )
-
-            await self._conn.execute(
-                f"DELETE FROM {self._session_context_items_table_name} WHERE session_id = ?",
-                (session.id,),
+                    for message in session.messages
+                ],
             )
-            if session.context_items:
-                context_items_data = [
+            await self._save_session_rows(
+                self._session_context_items_table_name,
+                (
+                    "item_type",
+                    "source_id",
+                    "content",
+                    "tokens",
+                    "metadata",
+                    "is_truncated",
+                    "original_tokens",
+                ),
+                session.id,
+                [
                     (
                         item.id,
-                        session.id,
+                        item.timestamp.isoformat(),
                         str(item.type),
                         item.source_id,
                         item.content,
                         item.tokens,
                         json.dumps(item.metadata or {}),
-                        item.timestamp.isoformat(),
-                        1 if item.is_truncated else 0,
+                        int(item.is_truncated),
                         item.original_tokens,
                     )
                     for item in session.context_items
-                ]
-                await self._conn.executemany(
-                    f"INSERT INTO {self._session_context_items_table_name} (id, session_id, item_type, source_id, content, tokens, metadata, timestamp, is_truncated, original_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    context_items_data,
-                )
+                ],
+            )
             await self._conn.commit()
         except aiosqlite.Error as e:
             raise SessionStorageError(f"Database error saving session '{session.id}': {e}")
+
+    async def _save_session_rows(
+        self,
+        table: str,
+        payload_columns: tuple[str, ...],
+        session_id: str,
+        rows: list[tuple[Any, ...]],
+    ) -> None:
+        """Apply changed timestamp groups in the caller's transaction.
+
+        Reading a snapshot orders rows by timestamp and breaks ties in snapshot
+        order. Replacing just the changed groups preserves that order without
+        modifying identical rows. Delete first so a row can move between groups.
+        """
+        columns = ", ".join(("id", "timestamp", *payload_columns))
+        saved = defaultdict(list)
+        async with self._conn.execute(
+            f"SELECT {columns} FROM {table} WHERE session_id = ? ORDER BY timestamp, rowid",
+            (session_id,),
+        ) as cursor:
+            for row in await cursor.fetchall():
+                saved[row["timestamp"]].append(tuple(row))
+
+        desired = defaultdict(list)
+        for row in rows:
+            desired[row[1]].append(row)
+        changed = [
+            timestamp
+            for timestamp in saved.keys() | desired.keys()
+            if saved.get(timestamp) != desired.get(timestamp)
+        ]
+        if not changed:
+            return
+
+        await self._conn.executemany(
+            f"DELETE FROM {table} WHERE session_id = ? AND id = ?",
+            [(session_id, row[0]) for timestamp in changed for row in saved.get(timestamp, ())],
+        )
+        placeholders = ", ".join("?" for _ in range(len(payload_columns) + 3))
+        await self._conn.executemany(
+            f"INSERT INTO {table} (session_id, {columns}) VALUES ({placeholders})",
+            [(session_id, *row) for timestamp in changed for row in desired.get(timestamp, ())],
+        )
 
     @_connection_operation
     async def get_session(self, session_id: str) -> ChatSession | None:
@@ -299,7 +349,7 @@ class SqliteSessionStorage(BaseSessionStorage):
 
             messages: list[Message] = []
             async with self._conn.execute(
-                f"SELECT * FROM {self._messages_table_name} WHERE session_id = ? ORDER BY timestamp ASC",
+                f"SELECT * FROM {self._messages_table_name} WHERE session_id = ? ORDER BY timestamp, rowid",
                 (session_id,),
             ) as cursor:
                 async for row in cursor:
@@ -315,7 +365,7 @@ class SqliteSessionStorage(BaseSessionStorage):
 
             context_items: list[ContextItem] = []
             async with self._conn.execute(
-                f"SELECT * FROM {self._session_context_items_table_name} WHERE session_id = ? ORDER BY timestamp ASC",
+                f"SELECT * FROM {self._session_context_items_table_name} WHERE session_id = ? ORDER BY timestamp, rowid",
                 (session_id,),
             ) as cursor:
                 async for row in cursor:

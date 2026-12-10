@@ -97,6 +97,50 @@ async def test_vllm_read_timeout_is_local_to_one_native_request(stream):
 
 
 @pytest.mark.asyncio
+async def test_chat_read_timeout_disables_automatic_retries_for_that_request(tmp_path):
+    import httpx
+
+    from llmcore import LLMCore
+
+    requests = []
+
+    def receive(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "reviewer", "max_model_len": 32768}]})
+        assert request.url.path.endswith("/chat/completions")
+        requests.append(request.extensions["timeout"]["read"])
+        if len(requests) < 3:
+            raise httpx.ReadTimeout("Fixture did not answer", request=request)
+        return httpx.Response(200, json={
+            "model": "reviewer", "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        })
+
+    core = await LLMCore.create(config_overrides={
+        "llmcore": {"default_provider": "vllm", "provider_retry_enabled": True,
+                    "provider_retry_max_attempts": 3, "provider_retry_base_delay_seconds": 0},
+        "providers": {"vllm": {"base_url": VLLM_BASE_URL, "transport": "httpx",
+                               "default_model": "reviewer", "timeout": 3}},
+        "storage": {"session": {"type": "json", "path": str(tmp_path)}, "vector": {"type": ""}},
+        "embedding": {"enabled": False},
+    })
+    provider = core.get_provider("vllm")
+    try:
+        async with httpx.AsyncClient(
+            base_url=VLLM_BASE_URL, transport=httpx.MockTransport(receive), timeout=3,
+        ) as client:
+            provider._http = client
+            options = {"target": "vllm:reviewer#vllm", "save_session": False, "enable_rag": False}
+            with pytest.raises(ProviderError, match="Timeout"):
+                await core.chat_with_usage("Review the patch", http_read_timeout=8, **options)
+            assert requests == [8]
+            reply = await core.chat("Review the patch", **options)
+            assert reply == "ok"
+            assert requests == [8, 3, 3]
+    finally:
+        await core.close()
+
+
+@pytest.mark.asyncio
 async def test_rendered_tokenizer_uses_chat_template_and_proxy_prefix():
     import httpx
 
