@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from ..models import (
     ActInput,
+    ActOutput,
     ActResumeCheckpoint,
     ConfidenceLevel,
     CycleIteration,
@@ -32,6 +33,7 @@ from ..models import (
     NativeDecisionCheckpoint,
     ObserveInput,
     ObserveOutput,
+    ObserveResumeCheckpoint,
     # Phase inputs
     PerceiveInput,
     PlanInput,
@@ -417,6 +419,7 @@ class CognitiveCycle:
     supports_progress_stall_finalization = True
     supports_act_resume = True
     supports_native_decision_resume = True
+    supports_observe_resume = True
 
     def __init__(
         self,
@@ -600,7 +603,7 @@ class CognitiveCycle:
                 or resume.action.name in _finish_tool_names(_resolve_convergence(self.agents_config))
                 or not self.tool_manager.is_tool_loaded(resume.action.name)):
             raise ActResumeError("Saved native action does not match this session, iteration or tool catalog.")
-        if isinstance(resume, ActResumeCheckpoint) and (
+        if type(resume) is ActResumeCheckpoint and (
             not skip_validation or self.agents_config.validation.deterministic_guards
         ):
             if deterministic_precheck(resume.action, self.tool_manager, goal=state.goal) is not None:
@@ -618,6 +621,7 @@ class CognitiveCycle:
         remaining_iterations: int | None = None,
         act_resume: ActResumeCheckpoint | None = None,
         decision_resume: NativeDecisionCheckpoint | None = None,
+        observe_resume: ObserveResumeCheckpoint | None = None,
     ) -> CycleIteration:
         """
         Run a single complete cognitive iteration.
@@ -642,6 +646,7 @@ class CognitiveCycle:
                 to THINK as ``remaining_steps`` (None = unlimited/unknown)
             act_resume: Saved action at the validated execution boundary.
             decision_resume: Saved buffered native decision requiring normal validation.
+            observe_resume: Saved native result for OBSERVE in the original iteration.
 
         Returns:
             Completed CycleIteration with all phase outputs
@@ -653,11 +658,16 @@ class CognitiveCycle:
 
         convergence = _resolve_convergence(self.agents_config)
         agent_state.set_completion_policy(require_final_answer=convergence.require_final_answer)
-        if act_resume is not None and (decision_resume is not None or not isinstance(act_resume, ActResumeCheckpoint)):
+        boundaries = [item for item in (act_resume, decision_resume, observe_resume) if item is not None]
+        if (len(boundaries) > 1
+                or (act_resume is not None and type(act_resume) is not ActResumeCheckpoint)
+                or (observe_resume is not None and type(observe_resume) is not ObserveResumeCheckpoint)):
             raise ActResumeError("Choose one valid saved native action boundary.")
-        saved = act_resume or decision_resume
+        saved = boundaries[0] if boundaries else None
         if saved is not None:
             self._check_native_resume(agent_state, session_id, saved, skip_validation)
+        if observe_resume is not None and observe_resume.action.id != observe_resume.result.tool_call_id:
+            raise ActResumeError("The saved native result belongs to a different tool call.")
         with create_span(self.tracer, "cognitive.iteration") as span:
             # Start new iteration
             iteration_number = agent_state.iteration_count + 1
@@ -682,7 +692,7 @@ class CognitiveCycle:
                     iteration.think_output = ThinkOutput(
                         thought="Continuing the host's saved native proposal.",
                         proposed_action=saved.action,
-                        expected_outcome=act_resume.expected_outcome if act_resume is not None else None,
+                        expected_outcome=saved.expected_outcome if isinstance(saved, ActResumeCheckpoint) else None,
                     )
 
                 # If final answer, skip remaining phases
@@ -703,7 +713,8 @@ class CognitiveCycle:
                 proposed_action = iteration.think_output.proposed_action
                 repeated_entry = None
                 if (
-                    redundancy.enabled
+                    observe_resume is None
+                    and redundancy.enabled
                     and proposed_action is not None
                     and proposed_action.name
                     not in _finish_tool_names(_resolve_convergence(self.agents_config))
@@ -738,7 +749,7 @@ class CognitiveCycle:
                 # Phase 4: VALIDATE
                 # ============================================================
                 elif iteration.think_output.proposed_action:
-                    if act_resume is not None:
+                    if act_resume is not None or observe_resume is not None:
                         iteration.validate_output = ValidateOutput(
                             result=ValidationResult.APPROVED, confidence=ConfidenceLevel.HIGH,
                         )
@@ -811,18 +822,23 @@ class CognitiveCycle:
                     # ========================================================
                     # Phase 5: ACT
                     # ========================================================
-                    act_input = ActInput(
-                        tool_call=iteration.think_output.proposed_action,
-                        validation_result=iteration.validate_output.result,
-                    )
-
-                    iteration.act_output = await act_phase(
-                        agent_state=agent_state,
-                        act_input=act_input,
-                        tool_manager=self.tool_manager,
-                        tracer=self.tracer,
-                        agents_config=self.agents_config,
-                    )
+                    if observe_resume is not None:
+                        iteration.act_output = ActOutput(
+                            tool_result=observe_resume.result,
+                            success=not observe_resume.result.is_error,
+                        )
+                    else:
+                        act_input = ActInput(
+                            tool_call=iteration.think_output.proposed_action,
+                            validation_result=iteration.validate_output.result,
+                        )
+                        iteration.act_output = await act_phase(
+                            agent_state=agent_state,
+                            act_input=act_input,
+                            tool_manager=self.tool_manager,
+                            tracer=self.tracer,
+                            agents_config=self.agents_config,
+                        )
 
                     # ========================================================
                     # Phase 6: OBSERVE
@@ -1290,6 +1306,7 @@ class CognitiveCycle:
         approval_callback: Callable[[str], bool] | None = None,
         act_resume: ActResumeCheckpoint | None = None,
         decision_resume: NativeDecisionCheckpoint | None = None,
+        observe_resume: ObserveResumeCheckpoint | None = None,
     ) -> AsyncIterator[StreamingIterationResult]:
         """
         Run cognitive iterations with streaming updates after each iteration.
@@ -1309,6 +1326,7 @@ class CognitiveCycle:
             approval_callback: Optional callback for approval
             act_resume: Validated native proposal for the first iteration of this segment.
             decision_resume: Buffered native decision validated during the first iteration.
+            observe_resume: Settled native result observed during the first iteration.
 
         Yields:
             StreamingIterationResult after each iteration
@@ -1358,11 +1376,13 @@ class CognitiveCycle:
         accumulated_cost = 0.0
 
         for iteration_num in range(max_iterations):
-            saved_action = act_resume if iteration_num == 0 else None
-            saved_decision = decision_resume if iteration_num == 0 else None
-            has_saved_action = saved_action is not None or saved_decision is not None
+            saved_boundary = {
+                key: value for key, value in (
+                    ("act_resume", act_resume), ("decision_resume", decision_resume), ("observe_resume", observe_resume),
+                ) if iteration_num == 0 and value is not None
+            }
             # Check if already finished before starting iteration
-            if agent_state.is_finished and not has_saved_action:
+            if agent_state.is_finished and not saved_boundary:
                 logger.info(f"Task completed in {iteration_num} iterations")
                 yield StreamingIterationResult(
                     iteration=iteration_num,
@@ -1385,7 +1405,7 @@ class CognitiveCycle:
                 convergence_active
                 and convergence.forced_finalize_enabled
                 and not finalize_attempted
-                and not has_saved_action
+                and not saved_boundary
                 and convergence.finalize_when_remaining > 0
                 and remaining_iterations <= convergence.finalize_when_remaining
             ):
@@ -1431,8 +1451,7 @@ class CognitiveCycle:
                     skip_validation=skip_validation,
                     approval_callback=approval_callback,
                     remaining_iterations=remaining_iterations,
-                    **({"act_resume": saved_action} if saved_action is not None else {}),
-                    **({"decision_resume": saved_decision} if saved_decision is not None else {}),
+                    **saved_boundary,
                 )
 
                 # Track cost (2.7): per-iteration delta for the breaker,

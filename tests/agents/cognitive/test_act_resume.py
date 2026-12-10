@@ -10,6 +10,8 @@ from llmcore.agents.cognitive.models import (
     ConfidenceLevel,
     EnhancedAgentState,
     NativeDecisionCheckpoint,
+    ObserveResumeCheckpoint,
+    ReflectOutput,
     ThinkOutput,
     UpdateOutput,
     ValidateOutput,
@@ -114,3 +116,36 @@ def test_incomplete_buffered_decision_cannot_create_a_resume_checkpoint():
             "message": {"tool_calls": [{"id": "cutoff", "name": "patch_file", "arguments": {}}]},
         }],
     }) is None
+
+
+@pytest.mark.parametrize("is_error", [False, True])
+async def test_native_result_is_observed_in_the_original_iteration(monkeypatch, bundled_prompt_registry, is_error):
+    state = EnhancedAgentState(goal="Run the check and report", session_id="saved-exit")
+    state.update_plan(["Run the check", "Report the evidence"])
+    action = ToolCall(id="original-command", name="run_command", arguments={"command": "make check"})
+    result = ToolResult(tool_call_id=action.id, content="Saved check exit", is_error=is_error)
+    saved = ObserveResumeCheckpoint(session_id=state.session_id, iteration=1, action=action, result=result)
+    with pytest.raises(ValueError, match="different tool call"):
+        ObserveResumeCheckpoint(session_id=state.session_id, iteration=1, action=action,
+                                result=result.model_copy(update={"tool_call_id": "different-command"}))
+
+    cfg = AgentsConfig()
+    cfg.reflection.mode = "on_failure"
+    tools = SimpleNamespace(is_tool_loaded=Mock(return_value=True), execute_tool=AsyncMock())
+    cycle = CognitiveCycle(Mock(), Mock(), Mock(), tools, bundled_prompt_registry, agents_config=cfg)
+    prepare = AsyncMock(side_effect=AssertionError("The saved command was proposed again"))
+    validate = AsyncMock(side_effect=AssertionError("The settled command was validated again"))
+    reflect = AsyncMock(return_value=ReflectOutput(evaluation="Use existing diagnostic", step_completed=True))
+    monkeypatch.setattr(cycle, "_prepare_iteration", prepare)
+    monkeypatch.setattr("llmcore.agents.cognitive.phases.cycle.validate_phase", validate)
+    monkeypatch.setattr("llmcore.agents.cognitive.phases.cycle.reflect_phase", reflect)
+    updates = [row async for row in cycle.run_streaming(state, state.session_id, max_iterations=1, observe_resume=saved)]
+    assert any(update.action_name == "run_command" for update in updates)
+    prepare.assert_not_awaited()
+    validate.assert_not_awaited()
+    tools.execute_tool.assert_not_awaited()
+    assert reflect.await_count == int(is_error)
+    assert state.current_plan_step_index == 1 and state.iteration_count == state.total_tool_calls == 1
+    iteration = state.iterations[0]
+    assert iteration.act_output.tool_result == result
+    assert "Saved check exit" in iteration.observe_output.observation

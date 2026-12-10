@@ -553,6 +553,18 @@ class ActResumeCheckpoint(NativeDecisionCheckpoint):
         )
 
 
+class ObserveResumeCheckpoint(ActResumeCheckpoint):
+    """A host-attested native result ready for the original iteration's OBSERVE phase."""
+
+    result: ToolResult
+
+    @model_validator(mode="after")
+    def _matches_action(self) -> "ObserveResumeCheckpoint":
+        if self.result.tool_call_id != self.action.id:
+            raise ValueError("The saved native result belongs to a different tool call.")
+        return self
+
+
 class ActInput(BaseModel):
     """Input to the ACT phase."""
 
