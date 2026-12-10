@@ -447,7 +447,9 @@ class TestChatLane:
             await provider.chat_completion(CTX, "kimi-k3", stream=True)
         assert info.value.failure_kind == "rate_limit"
 
-    @pytest.mark.parametrize("mode", ["complete", "missing-done", "malformed-event", "changed-route", "duplicate-id"])
+    @pytest.mark.parametrize("mode", [
+        "complete", "missing-done", "malformed-event", "changed-responses", "changed-messages", "duplicate-id",
+    ])
     async def test_recorded_chat_stream_binds_model_and_preserves_feedback(self, tmp_path, gateway, mode):
         model = "deepseek/deepseek-v4-flash"
         target = f"commandcode:{model}#commandcode"
@@ -484,12 +486,14 @@ class TestChatLane:
         if mode == "malformed-event":
             data += b"data: {broken}\n\ndata: [DONE]\n\n"
         response = httpx.Response(200, content=data, headers={"content-type": "text/event-stream"})
-        if mode == "changed-route":
+        new_route = {"changed-responses": "responses", "changed-messages": "messages"}.get(mode)
+        if new_route:
             response = httpx.Response(400, json={"error": {
-                "code": "unsupported_model", "message": "This model is only served on /provider/v1/responses",
+                "code": "unsupported_model", "message": f"This model is only served on /provider/v1/{new_route}",
             }})
         chat = gateway.post(f"{V1}/chat/completions").mock(return_value=response)
-        other = gateway.post(f"{V1}/responses").mock(return_value=httpx.Response(500))
+        other = [gateway.post(f"{V1}/{route}").mock(return_value=httpx.Response(500))
+                 for route in ("responses", "messages")]
         client = await LLMCore.create(config_file_path=str(config), load_dotenv_file=False, env_prefix=None)
         try:
             provider = client.get_provider("commandcode")
@@ -497,11 +501,11 @@ class TestChatLane:
             assert client.can_record_tool_stream("commandcode") is False
             assert client.can_record_tool_stream("commandcode", model_name=model) is True
             assert client.can_record_tool_stream(target=target) is True
-            assert client.can_record_tool_stream(target="commandcode:claude-haiku-5-5#commandcode") is False
+            assert client.can_record_tool_stream(target="commandcode:claude-haiku-5-5#commandcode") is True
             assert client.can_record_tool_stream(target="commandcode:gpt-6-luna#commandcode") is False
-            if mode == "changed-route":
+            if new_route:
                 catalog = [row for row in CATALOG if row["id"] != model]
-                catalog.append({"id": model, "supported_endpoints": ["/responses"]})
+                catalog.append({"id": model, "supported_endpoints": [f"/{new_route}"]})
                 gateway.get(f"{V1}/models").mock(return_value=httpx.Response(200, json={"data": catalog}))
             pin = await client.get_session_input_pin("recorded-fixture")
             key = "a" * 32
@@ -530,11 +534,11 @@ class TestChatLane:
                     _ = [piece async for piece in stream]
                 assert await client.get_saved_chat_completion(pin, key) is None
                 assert chat.call_count == 1
-                if mode == "changed-route":
-                    assert provider.route_for(model) == "responses"
+                if new_route:
+                    assert provider.route_for(model) == new_route
         finally:
             await client.close()
-        assert other.call_count == 0
+        assert all(route.call_count == 0 for route in other)
 
 
 # ---------------------------------------------------------------------------
@@ -543,6 +547,89 @@ class TestChatLane:
 
 
 class TestMessagesLane:
+    @pytest.mark.parametrize("mode", ["complete", "cutoff", "missing-stop"])
+    async def test_recorded_messages_keep_signed_tool_feedback(self, tmp_path, gateway, mode):
+        model = "claude-haiku-5-5"
+        target = f"commandcode:{model}#commandcode"
+        tool = Tool(name="read", description="Read the named case.", parameters={"type": "object"})
+        argument = {"case": "local"}
+        signed = {"type": "thinking", "thinking": "Read the case.", "signature": "fixture-signature"}
+        redacted = {"type": "redacted_thinking", "data": "fixture-redacted"}
+        native_call = {"type": "tool_use", "id": "toolu_read", "name": tool.name, "input": argument}
+        raw = json.dumps(argument)
+        events = [
+            {"type": "message_start", "message": {
+                "id": "msg_1", "role": "assistant", "model": model, "content": [],
+                "stop_reason": None, "usage": {"input_tokens": 13, "output_tokens": 1},
+            }},
+            {"type": "content_block_start", "index": 0, "content_block": {
+                "type": "thinking", "thinking": "", "signature": "",
+            }},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": signed["thinking"]}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": signed["signature"]}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": redacted},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "content_block_start", "index": 2, "content_block": {**native_call, "input": {}}},
+            {"type": "content_block_delta", "index": 2, "delta": {
+                "type": "input_json_delta", "partial_json": raw[:8] if mode == "cutoff" else raw,
+            }},
+            {"type": "content_block_stop", "index": 2},
+            {"type": "message_delta", "delta": {"stop_reason": "max_tokens" if mode == "cutoff" else "tool_use"},
+             "usage": {"output_tokens": 21}},
+        ]
+        if mode != "missing-stop":
+            events.append({"type": "message_stop"})
+        route = gateway.post(f"{V1}/messages").mock(return_value=httpx.Response(
+            200, content=_sse(*events, done=False), headers={"content-type": "text/event-stream"},
+        ))
+        client = await LLMCore.create(config_overrides={
+            "llmcore": {"default_provider": "commandcode"},
+            "providers": {"commandcode": {"api_key": KEY, "default_model": model, "max_retries": 0}},
+            "storage": {"vector": {"type": ""}, "session": {"type": "json", "path": str(tmp_path / "sessions")}},
+            "embedding": {"enabled": False},
+        }, load_dotenv_file=False, env_prefix=None)
+        try:
+            assert client.can_record_tool_stream(target=target)
+            pin = await client.get_session_input_pin("command-messages")
+            key = "4" * 32
+            kwargs = dict(
+                target=target, stream=True, session_id=pin.session_id, tools=[tool], retain_tool_requests=True,
+                session_input_pin=pin, completion_key=key, accept_truncated_tool_stream=True,
+            )
+            if mode == "missing-stop":
+                with pytest.raises(StreamCompletionUnconfirmed):
+                    stream = await client.chat("Read the case.", **kwargs)
+                    assert [text async for text in stream] == []
+                assert await client.get_saved_chat_completion(pin, key) is None
+                return
+
+            stream = await client.chat("Read the case.", **kwargs)
+            assert [text async for text in stream] == []
+            saved = await client.get_saved_chat_completion(pin, key)
+            assert saved.usage.completion_tokens == 21
+            if mode == "cutoff":
+                assert saved.stream_finish_reason == "length"
+                assert saved.assistant.metadata["llmcore_truncated_native_tool_stream"] is True
+                assert not saved.assistant.tool_calls and "anthropic_content" not in saved.assistant.metadata
+                return
+
+            assert saved.stream_finish_reason == "tool_calls"
+            blocks = [signed, redacted, native_call]
+            assert saved.assistant.metadata["anthropic_content"] == blocks
+            assert saved.assistant.tool_calls[0]["function"]["arguments"] == raw
+            route.mock(return_value=httpx.Response(200, json=_messages_body("Read completed.")))
+            feedback = Message(role=Role.TOOL, content="fixture evidence", tool_call_id="toolu_read")
+            assert await client.chat("Summarize.", target=target, session_id=pin.session_id,
+                                     extra_messages=[feedback], retain_tool_requests=True) == "Read completed."
+            messages = json.loads(route.calls.last.request.content)["messages"]
+            assistant = messages.index({"role": "assistant", "content": blocks})
+            assert {"type": "tool_result", "tool_use_id": "toolu_read", "content": "fixture evidence"} in (
+                messages[assistant + 1]["content"]
+            )
+        finally:
+            await client.close()
+
     async def test_request_shape_and_parsing(self, provider, gateway):
         route = gateway.post(f"{V1}/messages").mock(
             return_value=httpx.Response(200, json=_messages_body(), headers=TRACE)

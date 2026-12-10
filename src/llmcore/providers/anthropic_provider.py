@@ -2139,7 +2139,8 @@ class AnthropicProvider(BaseProvider):
     # Response Extraction
     # ------------------------------------------------------------------
 
-    def assistant_replay_metadata(self, response: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def assistant_replay_metadata(response: dict[str, Any]) -> dict[str, Any]:
         """Metadata to attach to the next assistant ``Message`` for a faithful replay.
 
         Thinking blocks (with signatures), redacted thinking and server-tool

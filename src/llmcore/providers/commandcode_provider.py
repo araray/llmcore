@@ -11,7 +11,7 @@ endpoint, and each model answers on only some of them:
 =========================  ===========================  =======================
 route                      wire shape                   served models
 =========================  ===========================  =======================
-``POST /messages``         Anthropic Messages           Claude only
+``POST /messages``         Anthropic Messages           Claude, some open
 ``POST /chat/completions`` OpenAI Chat Completions      everything but Claude
 ``POST /responses``        OpenAI Responses             most non-Claude models
 ``POST /systemone``        TypeSafe System One          ``typesafe/jev`` only
@@ -1164,15 +1164,12 @@ if _anthropic_lane_available:
         def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False) -> None:
             self._owner_context: Any = config.pop("_context_lookup", None)
             self._extra_headers: dict[str, str] = dict(config.pop("default_headers", None) or {})
+            max_retries = int(config.pop("max_retries"))
             super().__init__(config, log_raw_payloads)
-            if self._extra_headers:
-                from anthropic import AsyncAnthropic
-
-                self._client = AsyncAnthropic(
-                    api_key=self.api_key,
-                    base_url=self.base_url,
-                    timeout=self.timeout,
+            if self._backend == "sdk":
+                self._client = self._client.with_options(
                     default_headers=self._extra_headers,
+                    max_retries=max_retries,
                 )
 
         def get_max_context_length(self, model: str | None = None) -> int:
@@ -1285,6 +1282,7 @@ class CommandCodeProvider(BaseProvider):
     #: Command Code serves chat only; media stays with the media providers.
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
     supports_chat_http_observation = True
+    supports_native_tool_cutoff_receipts = True
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         super().__init__(config, log_raw_payloads)
@@ -1355,11 +1353,16 @@ class CommandCodeProvider(BaseProvider):
         return self._provider_instance_name or PROVIDER_NAME
 
     def supports_recorded_stream(self, model: str | None = None) -> bool:
-        """Check the local model route for terminal Chat Completions receipts."""
+        """Check the local model route for terminal streaming receipts."""
         try:
-            return self.transport == "httpx" and self.route_for(model) == ROUTE_CHAT
+            return self._can_record_stream_route(self.route_for(model))
         except (ConfigError, ProviderError):
             return False
+
+    def _can_record_stream_route(self, route: str) -> bool:
+        if route == ROUTE_MESSAGES:
+            return _MessagesLane is not None
+        return self.transport == "httpx" and route == ROUTE_CHAT
 
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True}
@@ -1514,6 +1517,7 @@ class CommandCodeProvider(BaseProvider):
                     "base_url": self.base_url,
                     "default_model": msg_default,
                     "backend": self.transport,
+                    "max_retries": self.max_retries,
                     "default_headers": headers,
                     "_context_lookup": self._context_for,
                     # The gateway's /models carries no capabilities; the
@@ -1552,6 +1556,7 @@ class CommandCodeProvider(BaseProvider):
         *,
         http_capture: HttpCapture | None = None,
         verify_stream_terminal: bool = False,
+        accept_truncated_native_tools: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request to whichever route serves ``model``.
@@ -1565,22 +1570,27 @@ class CommandCodeProvider(BaseProvider):
           Overrides ``responses_api`` for this call.
 
         A stale catalog heals itself. If the gateway answers that the model is
-        served on another route, the catalog is re-read and the call is retried
-        once on the right lane.
+        served on another route, the catalog is re-read. Unrecorded requests
+        may retry once on the new lane. Recorded streams keep the admitted lane.
         """
         kwargs.pop("native_search", None)  # no native search surface here
         prefer_responses = kwargs.pop("responses", None)
         zdr_arg = kwargs.pop("zdr", None)
         zdr = self.zdr if zdr_arg is None else _truthy(zdr_arg)
+        admitted_model = self.resolve_model(model) if verify_stream_terminal else None
+        admitted_route = self.route_for(admitted_model) if verify_stream_terminal else None
         await self.catalog.ensure()
         model_id = self.resolve_model(model)
         _LAST_CALL.set({})
 
         for attempt in (0, 1):
             route = self.route_for(model_id, responses=prefer_responses)
-            if verify_stream_terminal and (not stream or self.transport != "httpx" or route != ROUTE_CHAT):
+            if verify_stream_terminal and (
+                not stream or model_id != admitted_model or route != admitted_route or not self._can_record_stream_route(route)
+            ):
                 raise ProviderError(
-                    self.get_name(), "Command Code stream receipts require direct HTTPX Chat Completions",
+                    self.get_name(),
+                    "Command Code requires the admitted model on Messages or direct HTTPX Chat Completions",
                     model_name=model_id,
                 )
             if route == ROUTE_SYSTEM_ONE:
@@ -1594,8 +1604,11 @@ class CommandCodeProvider(BaseProvider):
             options = dict(kwargs)
             if verify_stream_terminal:
                 options["verify_stream_terminal"] = True
-            if route == ROUTE_MESSAGES and http_capture is not None:
-                options["http_capture"] = http_capture
+            if route == ROUTE_MESSAGES:
+                if http_capture is not None:
+                    options["http_capture"] = http_capture
+                if verify_stream_terminal and accept_truncated_native_tools:
+                    options["accept_truncated_native_tools"] = True
             try:
                 with http_scope(http_capture):
                     result = await lane.chat_completion(
@@ -1886,6 +1899,8 @@ class CommandCodeProvider(BaseProvider):
     def assistant_replay_metadata(self, response: dict[str, Any]) -> dict[str, Any]:
         from .openai_provider import _compatible_replay_metadata
 
+        if _anthropic_lane_available and (blocks := AnthropicProvider.assistant_replay_metadata(response)):
+            return blocks
         if items := self.extract_reasoning_items(response):
             return {"reasoning_items": items}
         return _compatible_replay_metadata(response)
