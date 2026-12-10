@@ -548,6 +548,7 @@ class LLMCore:
         *,
         provider_api_key_resolver: ProviderAPIKeyResolver | None = None,
         load_dotenv_file: bool = True,
+        validate_config: Callable[[ConfyConfig], None] | None = None,
     ) -> "LLMCore":
         """
         Asynchronously creates and initializes an LLMCore instance.
@@ -578,6 +579,8 @@ class LLMCore:
             load_dotenv_file: Whether to discover dotenv files during construction and
                 subsequent configuration reloads. The inherited environment remains available.
                 get_dotenv_file_path() reports the file that was loaded.
+            validate_config: Optional host check of the effective startup configuration.
+                Raise ConfigError to stop before storage, providers or warm-up start.
 
         Returns:
             Fully initialized LLMCore instance
@@ -600,6 +603,7 @@ class LLMCore:
             observability=observability,
             grimoire_instance=grimoire_instance,
             defer_grimoire_rune_requirement=defer_grimoire_rune_requirement,
+            validate_config=validate_config,
         )
         return instance
 
@@ -839,6 +843,7 @@ class LLMCore:
         observability: Any | None = None,
         grimoire_instance: Any | None = None,
         defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
+        validate_config: Callable[[ConfyConfig], None] | None = None,
     ) -> None:
         """
         Initializes or re-initializes all components from a configuration.
@@ -877,6 +882,8 @@ class LLMCore:
                 **sources, prefix=env_prefix, overrides_dict=config_overrides,
                 load_dotenv_file=self._load_dotenv_file,
             )
+            if validate_config is not None:
+                validate_config(self.config)
             self._ignored_environment_variables = self._find_ignored_environment_variables(
                 ActualConfyConfig, env_prefix, **sources,
             )

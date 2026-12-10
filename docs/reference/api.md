@@ -51,6 +51,7 @@ async create(
     *,
     provider_api_key_resolver: ProviderAPIKeyResolver | None = None,
     load_dotenv_file: bool = True,
+    validate_config: Callable[[ConfyConfig], None] | None = None,
 ) -> "LLMCore"
 async close() -> None
 async reload_config() -> None
