@@ -575,7 +575,7 @@ class OpenAIProvider(BaseProvider):
         return {"verify_stream_terminal": True}
 
     @property
-    def supports_responses_tool_cutoff_receipts(self) -> bool:
+    def supports_native_tool_cutoff_receipts(self) -> bool:
         return type(self) is OpenAIProvider
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
@@ -1230,7 +1230,7 @@ class OpenAIProvider(BaseProvider):
         tool_choice: str | None = None,
         native_search: bool = False,
         verify_stream_terminal: bool = False,
-        accept_truncated_responses_tools: bool = False,
+        accept_truncated_native_tools: bool = False,
         http_capture: HttpCapture | None = None,
         disable_sdk_retries: bool = False,
         http_read_timeout: int | None = None,
@@ -1339,7 +1339,7 @@ class OpenAIProvider(BaseProvider):
                         result = await self._responses_completion(
                             context, model_name, stream, tools, tool_choice, native_search,
                             **({"accept_truncated_tools": True}
-                               if verify_stream_terminal and accept_truncated_responses_tools else {}),
+                               if verify_stream_terminal and accept_truncated_native_tools else {}),
                             **stream_options, **call_kwargs,
                         )
                     else:

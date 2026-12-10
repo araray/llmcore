@@ -33,6 +33,7 @@ class _ContentBlock:
     body: dict
     fragments: list[str] = field(default_factory=list)
     arguments: str = ""
+    incomplete_input: bool = False
 
     @property
     def kind(self) -> str:
@@ -65,7 +66,7 @@ class _ContentBlock:
             return ""
         raise _unconfirmed("has a delta that does not match its content block")
 
-    def seal(self) -> None:
+    def seal(self, *, accept_truncated_tools: bool) -> None:
         if self.kind in _TEXT_FIELDS:
             _, text_key = _TEXT_FIELDS[self.kind]
             self.body[text_key] += "".join(self.fragments)
@@ -77,7 +78,17 @@ class _ContentBlock:
             if not isinstance(initial, dict) or (initial and partial):
                 raise _unconfirmed("has conflicting tool input")
             try:
-                decoded = json.loads(partial) if partial else initial
+                try:
+                    decoded = json.loads(partial) if partial else initial
+                except json.JSONDecodeError:
+                    if not accept_truncated_tools or self.kind != "tool_use":
+                        raise
+                    # Keep the fragments for cutoff accounting. Only a matching
+                    # message-level stop may turn them into a discard receipt.
+                    self.incomplete_input = True
+                    self.arguments = partial
+                    self.fragments.clear()
+                    return
                 if not isinstance(decoded, dict):
                     raise ValueError
                 encoded = json.dumps(decoded, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -89,7 +100,8 @@ class _ContentBlock:
 
 
 class _MessageEvidence:
-    def __init__(self) -> None:
+    def __init__(self, *, accept_truncated_tools: bool) -> None:
+        self.accept_truncated_tools = accept_truncated_tools
         self.message = None
         self.blocks: list[_ContentBlock] = []
         self.open_blocks: set[int] = set()
@@ -152,7 +164,7 @@ class _MessageEvidence:
         if kind == "content_block_delta" and isinstance(delta := event.get("delta"), dict):
             return self.blocks[index].delta(delta)
         if kind == "content_block_stop":
-            self.blocks[index].seal()
+            self.blocks[index].seal(accept_truncated_tools=self.accept_truncated_tools)
             self.open_blocks.remove(index)
             return ""
         raise _unconfirmed("has an unsupported content block event")
@@ -174,6 +186,9 @@ class _MessageEvidence:
     def terminal(self, normalize_usage: Callable[[dict], dict]) -> dict:
         if not self.stopped or self.message is None or self.reason is None:
             raise _unconfirmed("ended without message_stop")
+        incomplete = [index for index, block in enumerate(self.blocks) if block.incomplete_input]
+        if incomplete and (self.reason != "max_tokens" or incomplete != [len(self.blocks) - 1]):
+            raise _unconfirmed("did not confirm an output limit for the final partial tool block")
         calls = []
         for block in self.blocks:
             if block.kind == "tool_use":
@@ -181,10 +196,13 @@ class _MessageEvidence:
                     "index": len(calls), "id": block.body["id"], "type": "function",
                     "function": {"name": block.body["name"], "arguments": block.arguments},
                 })
+        if calls and self.accept_truncated_tools and self.reason == "model_context_window_exceeded":
+            raise _unconfirmed("reached the context window during tool use")
+        cut_tools = calls and self.accept_truncated_tools and self.reason == "max_tokens"
         delta: dict = {}
         if calls:
             delta["tool_calls"] = calls
-        if calls or any(block.kind != "text" or block.body.get("citations") for block in self.blocks):
+        if not cut_tools and (calls or any(block.kind != "text" or block.body.get("citations") for block in self.blocks)):
             delta["anthropic_content"] = [block.body for block in self.blocks]
         result = {
             "id": self.message["id"], "model": self.message["model"],
@@ -199,8 +217,9 @@ class _MessageEvidence:
 
 async def verified_message_chunks(
     events: AsyncGenerator[dict, None], normalize_usage: Callable[[dict], dict],
+    *, accept_truncated_tools: bool = False,
 ) -> AsyncGenerator[dict, None]:
-    evidence = _MessageEvidence()
+    evidence = _MessageEvidence(accept_truncated_tools=accept_truncated_tools)
     async with aclosing(events):
         async for event in events:
             if not isinstance(event, dict):

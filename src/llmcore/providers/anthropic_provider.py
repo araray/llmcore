@@ -215,6 +215,10 @@ class AnthropicProvider(BaseProvider):
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True}
 
+    @property
+    def supports_native_tool_cutoff_receipts(self) -> bool:
+        return type(self) is AnthropicProvider
+
     _client: AsyncAnthropic | None = None
     _api_key_env_var: str | None = None
     _discovered_context_lengths: dict[str, int] | None = None
@@ -1541,6 +1545,7 @@ class AnthropicProvider(BaseProvider):
         tool_choice: str | None = None,
         *,
         verify_stream_terminal: bool = False,
+        accept_truncated_native_tools: bool = False,
         http_capture: HttpCapture | None = None,
         context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
@@ -1672,6 +1677,7 @@ class AnthropicProvider(BaseProvider):
                 return await self._handle_streaming(
                     model_name, messages_payload, system_prompt, api_kwargs,
                     verify_stream_terminal=verify_stream_terminal, http_capture=http_capture,
+                    accept_truncated_native_tools=accept_truncated_native_tools,
                     context_recovery=context_recovery,
                 )
             else:
@@ -1893,6 +1899,7 @@ class AnthropicProvider(BaseProvider):
         api_kwargs: dict[str, Any],
         *,
         verify_stream_terminal: bool = False,
+        accept_truncated_native_tools: bool = False,
         http_capture: HttpCapture | None = None,
         context_recovery: ContextRecoveryDispatch | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
@@ -1937,7 +1944,9 @@ class AnthropicProvider(BaseProvider):
                 close_stream=verify_stream_terminal or http_capture is not None,
             )
         if verify_stream_terminal:
-            return verified_message_chunks(event_source, self._normalize_usage)
+            return verified_message_chunks(
+                event_source, self._normalize_usage, accept_truncated_tools=accept_truncated_native_tools,
+            )
 
         # Track state for streaming tool calls
         current_tool_id: str | None = None
