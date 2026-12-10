@@ -186,7 +186,7 @@ class TestRouting:
         p = CommandCodeProvider({"api_key": KEY, "messages_api": "all"})
         p.catalog.load_rows(CATALOG)
         assert p.route_for("deepseek-v4-flash") == "messages"
-        assert p.supports_recorded_stream("deepseek-v4-flash") is False
+        assert p.supports_recorded_stream("deepseek-v4-flash") is True
         assert p.route_for("deepseek-v4-flash", responses=False) == "chat"
         assert p.route_for("claude-haiku-5-5", responses=False) == "messages"
 
