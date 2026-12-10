@@ -90,6 +90,7 @@ from ..routing.http_observation import HttpCapture, has_scheduled_chat_request, 
 from ..tokens import EstimateCounter as _EstimateCounter
 from .anthropic_stream_receipt import verified_message_chunks, verified_sse_events
 from .base import BaseProvider, ContextPayload
+from .retry_scope import retry_aware
 
 # ---------------------------------------------------------------------------
 # What each model accepts, as Anthropic's Models API states it.
@@ -273,7 +274,7 @@ class AnthropicProvider(BaseProvider):
         try:
             import httpx2
 
-            self._client = AsyncAnthropic(
+            self._client = retry_aware(AsyncAnthropic)(
                 api_key=self.api_key,
                 base_url=self.base_url,
                 timeout=self.timeout,
@@ -366,7 +367,12 @@ class AnthropicProvider(BaseProvider):
             "context" in lowered and ("too long" in lowered or "exceed" in lowered)
         )
 
-    def _raise_direct_status(self, status: int, body: str, model_name: str) -> None:
+    def _on_direct_response(self, response: Any) -> None:
+        """Observe an HTTP response before status handling."""
+
+    def _raise_direct_status(
+        self, status: int, body: str, model_name: str, *, headers: Any = None,
+    ) -> None:
         """Map a direct-transport failure onto the same errors the SDK path uses.
 
         Raises:
@@ -401,6 +407,7 @@ class AnthropicProvider(BaseProvider):
                 model_name=model_name,
                 status_code=status,
                 retryable=True,
+                retry_after_seconds=ProviderError._parse_retry_after(headers),
             )
         raise ProviderError(
             self.get_name(),
@@ -408,6 +415,7 @@ class AnthropicProvider(BaseProvider):
             model_name=model_name,
             status_code=status,
             retryable=status >= 500,
+            retry_after_seconds=ProviderError._parse_retry_after(headers) if status == 503 else None,
         )
 
     @staticmethod
@@ -444,9 +452,10 @@ class AnthropicProvider(BaseProvider):
             raise ProviderError(self.get_name(), f"Timeout: {e}") from e
         except httpx.HTTPError as e:
             raise ProviderError(self.get_name(), f"Connection error: {e}") from e
+        self._on_direct_response(resp)
         if not resp.is_success:
             self._check_native_http_rejection(resp, input_evidence)
-            self._raise_direct_status(resp.status_code, resp.text, model_name)
+            self._raise_direct_status(resp.status_code, resp.text, model_name, headers=getattr(resp, "headers", None))
         return self._drop_none(resp.json())
 
     async def _direct_message_events(
@@ -467,10 +476,11 @@ class AnthropicProvider(BaseProvider):
                     "POST", "/v1/messages", json={**body, "stream": True},
                     follow_redirects=False, **({"timeout": timeout} if timeout is not None else {}),
                 ))
+            self._on_direct_response(resp)
             if not resp.is_success:
                 await resp.aread()
                 self._check_native_http_rejection(resp, input_evidence)
-                self._raise_direct_status(resp.status_code, resp.text, model_name)
+                self._raise_direct_status(resp.status_code, resp.text, model_name, headers=getattr(resp, "headers", None))
             if verify_stream_terminal:
                 async for event in verified_sse_events(resp.aiter_lines()):
                     yield event
@@ -1008,7 +1018,7 @@ class AnthropicProvider(BaseProvider):
             model_name,
             fallback,
         )
-        return fallback
+        return self._assume_context_length(fallback)
 
     # ------------------------------------------------------------------
     # Message Conversion

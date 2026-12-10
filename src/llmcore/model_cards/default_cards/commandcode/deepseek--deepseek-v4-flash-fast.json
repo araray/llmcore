@@ -50,6 +50,7 @@
     "routes": [
       "/chat/completions"
     ],
+    "route": "/chat/completions",
     "upstream_org": "deepseek",
     "capabilities_from": "family-defaults",
     "off_peak": "none published (one rate all day)"

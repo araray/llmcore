@@ -1,6 +1,6 @@
 {
-  "model_id": "thinkingmachines/inkling-2-small:free",
-  "display_name": "Inkling 2 Small",
+  "model_id": "thinkingmachines/inkling-2-mini",
+  "display_name": "Inkling 2 Mini",
   "provider": "commandcode",
   "model_type": "chat",
   "architecture": null,
@@ -32,9 +32,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.0,
-      "output": 0.0,
-      "cached_input": 0.0
+      "input": 0.075,
+      "output": 0.3,
+      "cached_input": 0.015
     }
   },
   "lifecycle": {
@@ -43,18 +43,15 @@
   "license": null,
   "open_weights": false,
   "aliases": [],
-  "description": "Inkling 2 Small via Command Code's Provider API (/chat/completions).",
-  "tags": [
-    "free"
-  ],
+  "description": "Inkling 2 Mini via Command Code's Provider API (/chat/completions).",
+  "tags": [],
   "source": "generated",
   "provider_extension": {
     "routes": [
       "/chat/completions"
     ],
+    "route": "/chat/completions",
     "upstream_org": "thinkingmachines",
-    "capabilities_from": "family-defaults",
-    "daily_request_cap": 200,
-    "note": "Free while the free tier lasts; excluded from ZDR sessions; may run under different provider terms."
+    "capabilities_from": "family-defaults"
   }
 }

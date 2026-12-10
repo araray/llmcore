@@ -832,11 +832,14 @@ class ReplicateProvider(BaseProvider):
         """
         import mimetypes
 
-        guessed, _ = mimetypes.guess_type(uri.split("?")[0])
+        # strict=False: ".webp" is not in the standard table before Python 3.13.
+        guessed, _ = mimetypes.guess_type(uri.split("?")[0], strict=False)
         if guessed:
             return guessed
         if requested_format:
-            guessed, _ = mimetypes.guess_type(f"x.{str(requested_format).lstrip('.')}")
+            guessed, _ = mimetypes.guess_type(
+                f"x.{str(requested_format).lstrip('.')}", strict=False
+            )
             return guessed
         return None
 

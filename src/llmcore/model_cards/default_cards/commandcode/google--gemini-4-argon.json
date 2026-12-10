@@ -3,15 +3,18 @@
   "display_name": "Gemini 4 Argon",
   "provider": "commandcode",
   "model_type": "chat",
-  "architecture": null,
+  "architecture": {
+    "family": "gemini"
+  },
   "context": {
-    "max_input_tokens": 1000000
+    "max_input_tokens": 1000000,
+    "max_output_tokens": 32768
   },
   "capabilities": {
     "streaming": true,
     "function_calling": true,
     "tool_use": true,
-    "json_mode": false,
+    "json_mode": true,
     "structured_output": false,
     "vision": true,
     "audio_input": false,
@@ -51,7 +54,9 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "google",
-    "capabilities_from": "family-defaults"
+    "inherits_from": "google/gemini-4-argon",
+    "capabilities_from": "google/gemini-4-argon"
   }
 }

@@ -214,7 +214,7 @@ user_cards_path = "/path/to/custom/model_cards"
 Or via environment:
 
 ```bash
-export LLMCORE_MODEL_CARDS_USER_PATH="/path/to/custom/model_cards"
+export LLMCORE_MODEL_CARDS__USER_CARDS_PATH="/path/to/custom/model_cards"
 ```
 
 ---
@@ -1130,11 +1130,11 @@ print(f"Saved to: {saved_path}")
 `cardctl` discovers models from each provider's API and writes/updates cards.
 
 ```bash
-venv/bin/python -m tools.cardctl doctor            # coverage audit — run this first
-venv/bin/python -m tools.cardctl generate <provider>
-venv/bin/python -m tools.cardctl validate
-venv/bin/python -m tools.cardctl diff <provider>   # read-only
-venv/bin/python -m tools.cardctl stats
+python -m tools.cardctl doctor            # coverage audit — run this first
+python -m tools.cardctl generate <provider>
+python -m tools.cardctl validate
+python -m tools.cardctl diff <provider>   # read-only
+python -m tools.cardctl stats
 ```
 
 ### `doctor` — why it exists
@@ -1250,16 +1250,6 @@ from llmcore.model_cards import get_model_card_registry
 
 registry = get_model_card_registry()
 registry.load(force_reload=True)  # Watch debug output for errors
-```
-
-Or via environment:
-
-```bash
-LLMCORE_LOG_LEVEL=DEBUG python -c "
-from llmcore.model_cards import get_model_card_registry
-r = get_model_card_registry()
-r.load(force_reload=True)
-"
 ```
 
 ### Check Registry Stats

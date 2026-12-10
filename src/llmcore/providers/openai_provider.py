@@ -105,6 +105,7 @@ from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail, is_openai_api_endpoint
+from .retry_scope import retry_aware
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import AsyncIterator
@@ -620,6 +621,8 @@ class OpenAIProvider(BaseProvider):
             alternative = f"Set {variable} or configure api_key or api_key_env_var." if variable else (
                 "Configure api_key or api_key_env_var for this endpoint."
             )
+            if not openai_key_applies:
+                alternative += " OPENAI_API_KEY is used only for OpenAI and is not sent to this endpoint."
             raise ConfigError(f"No API key for provider '{name}'. {alternative}")
 
         try:
@@ -648,7 +651,7 @@ class OpenAIProvider(BaseProvider):
                 client_kwargs["default_headers"] = dict(headers)
             if self.supports_chat_http_observation:
                 client_kwargs["http_client"] = native_chat_http_client(self.timeout, observe_responses=True)
-            self._client = AsyncOpenAI(**client_kwargs)
+            self._client = retry_aware(AsyncOpenAI)(**client_kwargs)
             logger.debug("AsyncOpenAI client initialized.")
         except Exception as e:
             raise ConfigError(f"OpenAI client initialization failed: {e}")
@@ -771,7 +774,7 @@ class OpenAIProvider(BaseProvider):
             or "exceed the configured limit" in lowered
         )
 
-    def _raise_direct_status(self, status: int, body: str, model_name: str) -> None:
+    def _raise_direct_status(self, status: int, body: str, model_name: str, *, headers: Any = None) -> None:
         """Map a direct-transport HTTP failure onto llmcore's exceptions.
 
         Deliberately mirrors the SDK branch below, including the
@@ -809,6 +812,7 @@ class OpenAIProvider(BaseProvider):
             model_name=model_name,
             status_code=status,
             retryable=status == 429 or status >= 500,
+            retry_after_seconds=ProviderError._parse_retry_after(headers) if status in (429, 503) else None,
         )
 
     async def _chat_via_httpx(
@@ -1143,14 +1147,14 @@ class OpenAIProvider(BaseProvider):
                                 limit = ctx
                                 break
                         if limit is None:
-                            limit = 4096
+                            limit = self._assume_context_length(4096)
                             if model_name not in _warned_unknown_models:
                                 _warned_unknown_models.add(model_name)
                                 logger.warning(
                                     "Unknown context for '%s'. Fallback: %d.", model_name, limit
                                 )
                 except Exception as e:
-                    limit = 4096
+                    limit = self._assume_context_length(4096)
                     if model_name not in _warned_unknown_models:
                         _warned_unknown_models.add(model_name)
                         logger.warning(
@@ -1620,7 +1624,9 @@ class OpenAIProvider(BaseProvider):
 
     def _raise_http_error(self, response: Any, model_name: str) -> None:
         """Hook: raise the error for a failed direct-transport response."""
-        self._raise_direct_status(response.status_code, response.text, model_name)
+        self._raise_direct_status(
+            response.status_code, response.text, model_name, headers=getattr(response, "headers", None),
+        )
 
     def _sdk_rate_limit_error(self, error: OpenAIAPIStatusError, model_name: str) -> ProviderError | None:
         """Hook: interpret vendor-specific metadata on an SDK HTTP 429."""

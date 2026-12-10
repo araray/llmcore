@@ -640,40 +640,36 @@ class HITLConfig(BaseModel):
 
 
 class RoutingTiersConfig(BaseModel):
-    """Model tiers for routing."""
+    """Model tiers of ``[agents.routing]``. Not applied: nothing reads them.
 
-    fast: list[str] = Field(
-        default_factory=lambda: ["gpt-4o-mini", "claude-3-haiku", "gemma3:1b"],
-        description="Fast/cheap models",
-    )
-    balanced: list[str] = Field(
-        default_factory=lambda: ["gpt-4o", "claude-3-5-sonnet", "llama3.3:70b"],
-        description="Balanced models",
-    )
-    capable: list[str] = Field(
-        default_factory=lambda: ["gpt-4-turbo", "claude-3-opus"],
-        description="Most capable models",
-    )
+    The defaults are empty. They used to name models, all since retired, and a
+    list of names that nothing uses only goes stale.
+    """
+
+    fast: list[str] = Field(default_factory=list, description="Not applied.")
+    balanced: list[str] = Field(default_factory=list, description="Not applied.")
+    capable: list[str] = Field(default_factory=list, description="Not applied.")
 
 
 class RoutingConfig(BaseModel):
     """
-    Configuration for model routing.
+    The ``[agents.routing]`` table. Not applied.
 
-    Model routing selects the appropriate model based on task complexity
-    and configured optimization strategy.
+    No agent loop chooses its model from these settings, and
+    ``llmcore.agents.routing.ModelRouter`` does not read them. The model for
+    ``chat()`` and for an agent's model calls is chosen by the top-level
+    ``[routing]`` section (``llmcore.routing``: pools, lanes, failover). The
+    model is kept so that a configuration file that has the table still loads.
     """
 
-    enabled: bool = Field(default=True, description="Enable model routing")
+    enabled: bool = Field(default=True, description="Not applied.")
     strategy: RoutingStrategy = Field(
         default=RoutingStrategy.COST_OPTIMIZED,
-        description="Routing optimization strategy",
+        description="Not applied.",
     )
-    fallback_enabled: bool = Field(
-        default=True, description="Enable fallback to alternative models"
-    )
+    fallback_enabled: bool = Field(default=True, description="Not applied.")
     tiers: RoutingTiersConfig = Field(
-        default_factory=RoutingTiersConfig, description="Model tier configuration"
+        default_factory=RoutingTiersConfig, description="Not applied."
     )
 
 

@@ -52,6 +52,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "Qwen",
     "inherits_from": "deepinfra/Qwen/Qwen3.7-Max",
     "capabilities_from": "deepinfra/Qwen/Qwen3.7-Max"

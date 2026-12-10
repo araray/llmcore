@@ -3,16 +3,19 @@
   "display_name": "Claude Fable 5.2",
   "provider": "commandcode",
   "model_type": "chat",
-  "architecture": null,
+  "architecture": {
+    "family": "claude"
+  },
   "context": {
-    "max_input_tokens": 1000000
+    "max_input_tokens": 1000000,
+    "max_output_tokens": 128000
   },
   "capabilities": {
     "streaming": true,
     "function_calling": true,
     "tool_use": true,
-    "json_mode": false,
-    "structured_output": false,
+    "json_mode": true,
+    "structured_output": true,
     "vision": true,
     "audio_input": false,
     "audio_output": false,
@@ -51,6 +54,8 @@
     "routes": [
       "/messages"
     ],
-    "capabilities_from": "family-defaults"
+    "route": "/messages",
+    "inherits_from": "anthropic/claude-fable-5-2",
+    "capabilities_from": "anthropic/claude-fable-5-2"
   }
 }

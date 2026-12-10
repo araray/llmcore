@@ -46,8 +46,16 @@ class DeepInfraEmbedding(OpenAIEmbedding):
     defaults differ.
     """
 
-    _allows_openai_key = False
-    _credential_hint = "Set DEEPINFRA_TOKEN or DEEPINFRA_API_KEY, or configure api_key or api_key_env_var."
+    # DeepInfra is not OpenAI: its endpoint is never given OPENAI_API_KEY.
+    _openai_key_fallback = False
+
+    def _missing_key_message(self) -> str:
+        return (
+            "No API key for DeepInfra embeddings. Set "
+            f"{' or '.join(_DEEPINFRA_API_KEY_ENV_VARS)}, or configure api_key or "
+            "api_key_env_var under [embedding.deepinfra]. OPENAI_API_KEY is used only "
+            "for OpenAI and is not sent to this endpoint."
+        )
 
     def __init__(self, config: dict[str, Any]):
         """Initialise the DeepInfra embedding backend.

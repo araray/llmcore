@@ -1,21 +1,21 @@
 # src/llmcore/agents/routing/model_router.py
 """
-Model Router for Intelligent Model Selection.
+A standalone helper that picks a model from a tier table.
 
-Routes tasks to optimal models based on complexity, capabilities, and cost.
-Implements tier-based routing with fallback chains for resilience.
+WHAT THIS IS NOT. It is not the routing subsystem and no agent loop calls it.
+The model for ``LLMCore.chat()`` and for an agent's model calls is chosen by
+:mod:`llmcore.routing` from the ``[routing]`` configuration: pools, lanes,
+failover and cooldowns. ``ModelRouter`` reads no configuration, and the
+``[agents.routing]`` table is read by nothing. Nothing here sends a request
+or observes one: the fallback chain and the rate-limit bookkeeping act only on
+what the caller reports to this object.
 
-Key Features:
-    - Three-tier model classification (FAST, BALANCED, CAPABLE)
-    - Capability-aware routing (tools, vision, context size)
-    - Cost optimization (35-85% savings on simple tasks)
-    - Fallback chains for availability issues
-    - Rate limit awareness
-
-Research:
-    - Not all tasks need GPT-4
-    - Simple tasks: use GPT-4-mini/Haiku (0.05x cost)
-    - Complex reasoning: use Opus/GPT-4 (1.0x cost)
+WHAT IT IS. A host that wants a suggestion ("which model for a goal of this
+complexity, with these capabilities, under this cost limit") can call
+``select_model()`` and pass the result to ``chat(model=...)`` itself. The
+table is :data:`_DEFAULT_SPECS`: three tiers (FAST, BALANCED, CAPABLE) of
+model ids. Prices, context windows and capabilities come from the bundled
+model cards, not from this file.
 
 Usage:
     from llmcore.agents.routing import ModelRouter, ModelTier
@@ -276,13 +276,15 @@ class RoutingContext:
 
 class ModelRouter:
     """
-    Routes tasks to optimal models based on complexity and requirements.
+    Suggests a model for a goal from a tier table. Standalone: no agent loop
+    and no ``chat()`` call uses it; see the module docstring and
+    :mod:`llmcore.routing` for the routing that is applied.
 
     Implements:
-    - Tier-based routing (FAST → BALANCED → CAPABLE)
+    - Tier-based selection (FAST → BALANCED → CAPABLE)
     - Capability-aware model selection
-    - Cost optimization
-    - Fallback chains for availability
+    - A cost limit and a preference for cheaper models
+    - A fallback order among the models in its table
 
     Args:
         models: Custom model registry (uses defaults if None)

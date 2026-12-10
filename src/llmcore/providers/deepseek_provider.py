@@ -92,6 +92,7 @@ from llmcore.routing.destination import native_chat_revision
 from llmcore.routing.http_observation import HttpCapture, http_scope, native_chat_http_client
 from llmcore.routing.reservations import GuardedAttempt, SpendError
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
+from .retry_scope import retry_aware
 
 logger = logging.getLogger(__name__)
 
@@ -271,14 +272,14 @@ class DeepSeekProvider(BaseProvider):
         # --- Clients ---
         base_url = config.get("base_url", _BASE_URL_STABLE)
         try:
-            self._client = AsyncOpenAI(
+            self._client = retry_aware(AsyncOpenAI)(
                 api_key=api_key,
                 base_url=base_url,
                 timeout=timeout,
                 http_client=native_chat_http_client(timeout),
             )
             # Separate client for beta endpoint
-            self._beta_client = AsyncOpenAI(
+            self._beta_client = retry_aware(AsyncOpenAI)(
                 api_key=api_key,
                 base_url=config.get("beta_base_url", _BASE_URL_BETA),
                 timeout=timeout,
@@ -432,7 +433,7 @@ class DeepSeekProvider(BaseProvider):
             "Unknown context length for DeepSeek model '%s'. Falling back to 131072.",
             model_name,
         )
-        return 131_072
+        return self._assume_context_length(131_072)
 
     # =========================================================================
     # Chat completion

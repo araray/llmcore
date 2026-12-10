@@ -3,7 +3,9 @@
   "display_name": "GPT-6.1 Terra",
   "provider": "commandcode",
   "model_type": "chat",
-  "architecture": null,
+  "architecture": {
+    "family": "gpt"
+  },
   "context": {
     "max_input_tokens": 1050000
   },
@@ -11,8 +13,8 @@
     "streaming": true,
     "function_calling": true,
     "tool_use": true,
-    "json_mode": false,
-    "structured_output": false,
+    "json_mode": true,
+    "structured_output": true,
     "vision": true,
     "audio_input": false,
     "audio_output": false,
@@ -44,7 +46,7 @@
   "license": null,
   "open_weights": false,
   "aliases": [],
-  "description": "GPT-6.1 Terra via Command Code's Provider API (/chat/completions).",
+  "description": "GPT-6.1 Terra via Command Code's Provider API (/responses).",
   "tags": [],
   "source": "generated",
   "provider_extension": {
@@ -52,6 +54,8 @@
       "/chat/completions",
       "/responses"
     ],
-    "capabilities_from": "family-defaults"
+    "route": "/responses",
+    "inherits_from": "openai/gpt-6.1-terra",
+    "capabilities_from": "openai/gpt-6.1-terra"
   }
 }

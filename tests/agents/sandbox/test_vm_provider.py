@@ -103,7 +103,9 @@ def mock_paramiko_module():
     mock_paramiko.Ed25519Key = MagicMock()
     mock_paramiko.RSAKey = MagicMock()
     mock_paramiko.ECDSAKey = MagicMock()
-    mock_paramiko.DSSKey = MagicMock()
+    # No DSSKey: paramiko removed it in 4.0. A mock that offered it hid the
+    # failure that tests/agents/sandbox/test_vm_private_key_loading.py covers.
+    del mock_paramiko.DSSKey
 
     # Store original if exists
     original_paramiko = sys.modules.get("paramiko")

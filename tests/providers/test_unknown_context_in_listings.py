@@ -121,9 +121,8 @@ class TestConsumersHandleUnknown:
             def get_max_context_length(self, model=None):
                 return 8192
 
-        got = await MemoryManager._get_precise_context_length(
-            object.__new__(MemoryManager), Provider(), "m"
-        )
+        manager = MemoryManager({}, None, None, None)
+        got = await manager._get_precise_context_length(Provider(), "m")
         assert got == 8192
 
     @pytest.mark.asyncio
@@ -137,9 +136,8 @@ class TestConsumersHandleUnknown:
             def get_max_context_length(self, model=None):
                 return 8192
 
-        got = await MemoryManager._get_precise_context_length(
-            object.__new__(MemoryManager), Provider(), "m"
-        )
+        manager = MemoryManager({}, None, None, None)
+        got = await manager._get_precise_context_length(Provider(), "m")
         assert got == 262_144
 
     def test_the_grpc_bridge_sends_zero_for_unknown(self):

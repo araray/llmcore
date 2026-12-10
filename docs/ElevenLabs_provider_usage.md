@@ -19,7 +19,7 @@ reaches. In llmcore it is a **media-only provider** — it serves no chat API, a
 ## 1. Install and configure
 
 ```bash
-pip install "llmcore[elevenlabs]"   # httpx, elevenlabs>=2.78, websockets (realtime STT)
+pip install "llmcore[elevenlabs]"   # httpx, elevenlabs>=2.82, websockets (realtime STT)
 ```
 
 ```toml

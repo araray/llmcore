@@ -974,7 +974,7 @@ class DeepgramProvider(BaseProvider):
                     return card.context.max_input_tokens
             except Exception as exc:  # best-effort
                 logger.debug("Deepgram context-length lookup failed: %s", exc)
-        return self.fallback_context_length
+        return self._assume_context_length(self.fallback_context_length)
 
     # ------------------------------------------------------------------
     # BaseProvider: text-completion surface (intentionally unsupported)

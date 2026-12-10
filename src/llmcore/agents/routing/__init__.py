@@ -1,16 +1,15 @@
 # src/llmcore/agents/routing/__init__.py
 """
-Model routing and capability checking module.
+Capability checking for agents, and a standalone model-selection helper.
 
-Provides intelligent model selection, capability verification,
-fallback chains, and cost-optimized routing for agent execution.
+``CapabilityChecker`` is used by the agent loop: it checks before a run that
+the chosen model supports what the run needs (tools, vision).
 
-Features:
-    - Three-tier model routing (FAST/BALANCED/CAPABLE)
-    - Capability-aware model selection
-    - Fallback chains with retry logic
-    - Rate limit tracking and availability management
-    - 35-85% cost savings on simple tasks
+``ModelRouter`` is NOT the routing that llmcore applies. No agent loop calls
+it and it reads no configuration. The model for ``chat()`` and for an agent's
+model calls is chosen by :mod:`llmcore.routing` from the ``[routing]``
+section. ``ModelRouter`` is a helper a host may call for a suggestion from a
+three-tier table (FAST/BALANCED/CAPABLE) built from the bundled model cards.
 
 Usage:
     from llmcore.agents.routing import ModelRouter, CapabilityChecker

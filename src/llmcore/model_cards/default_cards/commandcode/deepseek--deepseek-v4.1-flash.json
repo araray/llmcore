@@ -49,8 +49,10 @@
   "provider_extension": {
     "routes": [
       "/chat/completions",
-      "/responses"
+      "/responses",
+      "/messages"
     ],
+    "route": "/chat/completions",
     "upstream_org": "deepseek",
     "capabilities_from": "family-defaults",
     "off_peak": {

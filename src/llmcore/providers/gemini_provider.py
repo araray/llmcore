@@ -783,7 +783,7 @@ class GeminiProvider(BaseProvider):
             f"Unknown context length for Gemini model '{model_name}'. "
             f"Using fallback: {self.fallback_context_length}."
         )
-        return self.fallback_context_length
+        return self._assume_context_length(self.fallback_context_length)
 
     # ------------------------------------------------------------------
     # Multimodal Content Building

@@ -7,6 +7,322 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed — dependency floors raised to current releases (2026-12-09)
+
+Upgrading llmcore now upgrades these packages too. Nothing in llmcore's API
+changes.
+
+- **Every floor in `pyproject.toml` is at the newest release the test suite
+  passes with** on Python 3.11, 3.12 and 3.13: 46 requirements move up, 7 were
+  already at their newest release. Upper bounds are unchanged.
+
+  | Group | New floors |
+  |---|---|
+  | Core | `httpx>=0.28.1`, `aiohttp>=3.14.5`, `aiofiles>=25.1.0`, `python-dotenv>=1.2.4`, `typing_extensions>=4.16.0`, `pydantic>=2.14.4`, `tiktoken>=0.14.0`, `aiosqlite>=0.22.1`, `deepdiff>=9.2.1`, `sqlalchemy[asyncio]>=2.1.10` |
+  | Provider SDKs | `openai>=3.66,<4`, `anthropic>=2.19,<3`, `google-genai>=3.9,<4`, `mistralai>=3.11,<4`, `huggingface-hub>=2.6,<3`, `deepgram-sdk>=7.22,<8`, `elevenlabs>=2.82,<3`, `openrouter>=1.3.269,<2`, `typesafe-sdk>=0.7.6,<0.8`, `fal-client>=1.1.0`, `ollama>=0.6.5`, `websockets>=17.4` |
+  | Storage, embeddings | `psycopg[binary]>=3.3.10`, `psycopg_pool>=3.3.4`, `pgvector>=0.5.1`, `chromadb>=1.5.9`, `sentence-transformers>=6.3.0` |
+  | Sandbox, bridge | `docker>=7.2.0`, `paramiko>=5.1.0`, `grpcio>=1.86.0`, `grpcio-tools>=1.86.0`, `protobuf>=7.37.0`, `starlette>=1.10.0`, `uvicorn>=0.56.0`, `PyYAML>=6.0.2` |
+  | Test, dev | `pytest>=8.4.2`, `pytest-asyncio>=1.5.0`, `pytest-cov>=7.1.0`, `pytest-mock>=3.17.0`, `respx>=0.23.1`, `ruff>=0.17.6`, `mypy>=2.4.1`, `pre-commit>=4.7.0`, `tox>=4.68.2`, `build>=1.6.1`, `twine>=7.0.0` |
+
+- **Three floors are below the newest release on purpose.** `httpx` stays at
+  0.28.1 because `higgsfield-client` 0.2.0 requires `httpx<0.29`; `pytest`
+  stays at 8.4.2 so `llmcore[test]` installs next to a project that caps
+  pytest below 9 (CI runs 9.x); `PyYAML` stays at 6.0.2, which other toolkits
+  pin exactly.
+- **Major versions that the old floors allowed and the new ones require:**
+  paramiko 5, protobuf 7, sentence-transformers 6, websockets 17, starlette 1,
+  mypy 2, pre-commit 4, twine 7 and deepdiff 9.
+- CI uses `actions/checkout@v7` and `actions/setup-python@v7`.
+
+#### Fixed
+
+- **The VM sandbox could not load any SSH key file.**
+  `VMSandboxProvider(private_key_path=...)` failed with
+  `module 'paramiko' has no attribute 'DSSKey'`: paramiko removed DSA keys in
+  4.0, the oldest release llmcore allowed, and the provider still named the
+  class. Ed25519, RSA and ECDSA key files load now. DSA key files are not
+  supported by paramiko 4 or later.
+
+### Security, fixes and enforced gates from a review of the code (2026-12-09)
+
+Read **Changed behaviour** before upgrading: five items can change what an
+existing program does.
+
+#### Security
+
+- **The OpenAI key is sent to OpenAI only.** `OpenAIProvider` is also the
+  class behind xAI, Groq, Together, gpu.ai and DeepInfra, and it fell back to
+  `OPENAI_API_KEY` for any instance that had no key of its own. With only
+  that variable set, llmcore built five clients that would send the OpenAI
+  key to another company. The variable is now read for OpenAI's address and
+  for the instance named `openai`; every other instance needs its own key,
+  and the error names the variable to set. The DeepInfra embedding model had
+  the same fallback and no longer has it.
+- **The calculator tool does not call `eval()`.** It filtered its input and
+  evaluated the rest; the filter could be made to produce `__class__`, which
+  reaches every loaded class of the host process. The expression is now
+  parsed and its syntax tree computed: numbers, arithmetic, comparisons, `pi`,
+  `e` and thirteen functions. A power that would need more than 10,000 bits
+  is refused before it is computed.
+- **A host's tool stays with the manager it was given to.**
+  `ToolManager.register_runtime_tool` wrote the callable into a registry the
+  whole process shares, so a second manager could run or replace it.
+
+#### Changed behaviour
+
+- **Providers that borrowed `OPENAI_API_KEY` now need their own key** (see
+  Security). A section typed as a compatible vendor, such as
+  `[providers.fast]` with `type = "groq"`, now gets that vendor's endpoint and
+  key variable; it used to send Groq's model names to OpenAI.
+- **Retries have one owner.** The vendor SDK, the `provider_retry_*` policy
+  and the router each retried the same request: a pool sent six requests to a
+  target that kept answering 503 before it tried the next one. The layer that
+  retries now owns the retries of its call, and the SDK underneath makes none
+  for that call. Measured against a stub that always answers 503: a pool
+  target gets 2 requests, was 6.
+- **`llm.chat()` follows `[llmcore] provider_retry_*`**, which it ignored.
+  The default `provider_retry_max_attempts` goes from 2 to 3, the number of
+  requests a direct chat made before through the SDK.
+- **A pool skips a member that has no key.** It raised `ConfigError` out of
+  the whole call. The member is now marked ineligible with the variable to
+  set, and the next member is chosen. A pool with no usable member raises
+  `NoTargetAvailableError` with each reason. A target named by the caller
+  still raises `ConfigError`.
+- **A failed tool is a failure.** `ToolManager.execute_tool` never set
+  `ToolResult.is_error`, so the Darwin loop treated an unknown tool, bad
+  arguments and a raising tool as successes. A failure is now a `ToolResult`
+  with `is_error=True` and an `error_type` (`unknown_tool`,
+  `invalid_arguments`, `execution_failed`, `tool_reported`). A tool signals a
+  failure by raising `ToolExecutionError` or returning a `ToolFailure`; the
+  search tools and the sandbox tools do. A plain string is a success whatever
+  it says. See section 8.6 of `docs/Agentic_System_Guide.md`.
+- **`AgentMode.MULTI` is refused when it is chosen**, with
+  `AgentModeNotAvailableError` (an `LLMCoreError` and a `NotImplementedError`),
+  not at some later point of the run. No multi-agent loop exists.
+- **`estimate_session_cost` prices each call with the model that served it**
+  and adds them up. It priced the whole session with one model. Sessions
+  recorded before this release have no per-call records and are estimated as
+  before.
+- **`httpx` is a core dependency** (new dependency, `httpx>=0.27.0`). See
+  Fixed.
+
+#### Added
+
+- `LLMCore.create(load_dotenv_file=False)` turns off the search for a `.env`
+  file in the working directory and its parents;
+  `llm.get_dotenv_file_path()` returns the file that was loaded, or `None`.
+  This needs confy 0.4.3, which llmcore now requires: confy 0.4.2 loads the
+  file again for every nested table of a configuration, whatever the switch
+  says. A configuration that the host builds for itself still loads its file.
+- `llm.get_model_context_length_info(model, provider)` returns the context
+  window together with its source: `model_card`, `provider` or `default`. A
+  window that is only an assumption (4,096 tokens for an unknown model) is
+  reported as one, logged once per model, and carried in
+  `ContextPreparationDetails.max_context_length_source`.
+  `get_model_context_length` returns `None` for a model that has no token
+  window, such as an image model.
+- Every `chat()` call, streamed or not, appends a record to
+  `session.metadata["interactions"]`: provider, model, prompt, completion,
+  cached and cache-write tokens, cost, and whether the counts came from the
+  vendor or from llmcore's estimate. `SessionTokenStats` gains `total_cost`
+  and `estimated_interactions`.
+- `llm.get_ignored_environment_variables()` lists the `LLMCORE_*` variables
+  that are set and change no setting, each with the spelling that would work
+  when there is one. The same list is logged as warnings by `create()`.
+  Values are never printed.
+- `ToolFailure`, `ToolExecutionError`, `AgentModeNotAvailableError` and
+  `ContextLengthInfo` are exported from `llmcore`.
+
+#### Fixed
+
+- **`import llmcore` failed after an install without extras**, and after
+  `pip install "llmcore[openai]"`. Three provider modules that are always
+  loaded (OpenRouter, Poe, vLLM) import `httpx` unconditionally; it was
+  declared only in extras, and the vendor SDKs no longer install it. CI
+  installs every extra and did not notice.
+- **`CognitiveCycle.run_until_complete()` raised `ModuleNotFoundError`** when
+  no agents configuration was passed: a relative import had one dot too few.
+  Two more such imports sat under `TYPE_CHECKING`.
+- **A WebP file had no MIME type on Python 3.11 and 3.12** unless the host's
+  `/etc/mime.types` listed it (Replicate and Higgsfield artifacts,
+  `MediaRef.from_url`, `MediaRef.from_path`).
+- **`estimate_session_cost` raised `AttributeError`** for a session that had
+  no provider recorded.
+- **Four tests failed on `main`.** Three spend-ledger tests depended on the
+  current date, and one enum test had not followed a new termination reason.
+
+#### Documentation and configuration that now say what the code does
+
+- **Installing.** The names `llmcore`, `confy` and `grimoire` on PyPI belong
+  to other projects, and `pip install llmcore` in a fresh environment installs
+  one of them. `README.md`, `docs/MANUAL.md` and `AGENTS.md` give the GitHub
+  commands, which were run in a fresh environment. The comment in
+  `pyproject.toml` that said grimoire is "not on PyPI" is corrected.
+- **`[agents.routing]` is marked "not applied".** Nothing reads the table, and
+  `agents.routing.ModelRouter` is called by no agent loop. The model is
+  chosen by the top-level `[routing]` section. The table's tier lists, which
+  named retired models, are now empty.
+- **`[moderation]`** says who applies it: the host application through
+  `build_moderation_gateway` and `build_moderation_policy`, not `chat()`.
+
+#### Gates that are now enforced
+
+- **Coverage.** `fail_under` was 85 and nothing checked it; the suite measures
+  72.9%. The floor is now 72 and CI fails below it.
+- **Complexity.** `C901` was ignored. It is now part of the blocking lint
+  command, `ruff check src/ tests/ --select E9,F63,F7,C901`, with the ceiling
+  at the most complex function in the tree (46). An exception is a
+  `# noqa: C901` on the function, with the reason.
+- **Missing imports in the type checker.** `ignore_missing_imports` was set
+  for every module, which also hid imports of llmcore's own modules that do
+  not exist. It is now set for a list of third-party modules.
+- **New tests that guard the above without the network:** the package imports
+  when only core dependencies can be imported; every import of one of
+  llmcore's own modules names a module that exists; every key of
+  `[moderation]` changes what is built; no module uses `ModelRouter` or reads
+  `[agents.routing]`.
+
+### Added — a manual, how-to guides and a generated reference (2026-12-08)
+
+The documentation is now organised by kind and indexed in `docs/README.md`.
+No runtime behaviour changes; the only edit under `src/` is to comments in
+`default_config.toml`.
+
+- **Manual** (`docs/MANUAL.md`): install, configure, chat, stream, sessions,
+  tokens and cost, tools, structured output, model cards, errors, logging.
+  Its examples were run against a live model and show the output they
+  produced.
+- **How-to guides** (`docs/howto/`): fail over between providers, debug a
+  failing call, add a custom model card, add a provider, refresh model cards,
+  keep the docs current.
+- **Reference generated from the code** (`docs/reference/`), by
+  `python -m tools.docgen`:
+  - `api.md`: every public `LLMCore` method grouped by task with its exact
+    signature, the `llm.media`, `llm.routing` and `llm.runtimes` objects, the
+    provider interface, data models, exceptions and all exported names.
+  - `providers.md`: every provider name with aliases, class, key variables,
+    extra, default model and media capabilities; search providers, embedding
+    models, storage backends.
+  - `cli.md`: every command, argument and option.
+  - `cheatsheet.md` (by hand): the most-used calls on one page.
+- **New guides**: `Hosted_engines_usage.md`, `Research_usage.md`,
+  `Local_servers_usage.md`. `Search_providers_usage.md` gains SearXNG.
+- **For AI agents**: `llms.txt` lists every page with a one-line description,
+  and `AGENTS.md` holds the layout, commands and rules for changing the
+  repository.
+- **`CONFIG_REFERENCE.md` and `tools/llmcore.confy-schema.json`** brought up to
+  the packaged configuration.
+- **Tests that keep it true** (`tests/docs/`, no network): generated pages
+  match a fresh build; every public `LLMCore` method, provider and command is
+  listed; links and anchors resolve; every page is indexed; every
+  `llm.<method>(...)` in an example exists and accepts the keywords shown;
+  every documented `LLMCORE_*` variable sets a real key; the README's provider,
+  alias, extra and media-capability counts match the code.
+
+### Fixed — environment variables the docs named but llmcore ignored (2026-12-08)
+
+`LLMCORE_<SECTION>__<KEY>` only reaches keys that have a value in the packaged
+defaults. The comments in `default_config.toml` and several guides named
+variables that were accepted and set nothing. 30 of the 108 variables named in
+`default_config.toml` were wrong. The documentation now gives the form that
+works:
+
+- Keys of the `[llmcore]` section repeat the section name:
+  `LLMCORE_LLMCORE__LOG_LEVEL`, `LLMCORE_LLMCORE__DEFAULT_PROVIDER`.
+  `LLMCORE_LOG_LEVEL` and `LLMCORE_DEFAULT_PROVIDER` set nothing.
+- Provider keys use the vendor's variable (`OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY`, ...). `LLMCORE_PROVIDERS__OPENAI__API_KEY` sets nothing.
+- Search provider keys use `SERPER_API_KEY`, `BRIGHTDATA_API_TOKEN`,
+  `SERPAPI_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`.
+- The user card directory is `LLMCORE_MODEL_CARDS__USER_CARDS_PATH`, not
+  `LLMCORE_MODEL_CARDS_USER_PATH`.
+
+Comments in `default_config.toml` that contradicted the code now say what the
+code does. No value changed.
+
+- The remote Docker daemon key is `agents.sandbox.docker.host`. The comment
+  showed `docker_host`, which nothing reads.
+- `runtimes.defaults.supervise_seconds = 0` and
+  `runtimes.colab.keepalive_seconds = 0` are read as the default, 60. Only a
+  negative value disables them.
+- `default_search_provider` ships as `"brightdata"`, and the Semantic Scholar
+  section ships enabled; the comments said unset and commented out.
+- `providers.openai.default_headers` reach both transports.
+- `[llmcore] provider_retry_*` covers the agent system's model calls. A direct
+  `llm.chat()` does not go through it.
+
+Behaviour that was undocumented and is now in the manual: a `.env` file in the
+current directory or a parent is loaded at `LLMCore.create()`; `xai`, `groq`,
+`together`, `gpuai` and `deepinfra` load with `OPENAI_API_KEY` when their own
+variable is unset; session token totals are exact only for usage the caller
+records.
+
+Also corrected: `llm.list_models()` and `llm.__version__` in examples (neither
+exists; use `get_provider_model_details()` and `llmcore.__version__`), the
+README's counts (25 providers, 2,786 cards, 37 extras, 8,140 tests, 72%
+coverage), and a retired model id in the agent guide.
+
+### Changed — Command Code refreshed against the live gateway (2026-12-08)
+
+Audited against Command Code's current docs and the live API, with both
+transports. The provider worked, with four things out of date.
+
+- **Open models that also answer on `/messages` stay on their OpenAI wire.**
+  Kimi K3, GLM-5.3 Flash, DeepSeek V4 Flash, DeepSeek V4.1 Flash and Ergo 1.0
+  now list `/messages` next to `/chat/completions` and `/responses`. llmcore
+  treated `/messages` as Claude's only wire, so these five had silently moved
+  to the Anthropic lane, where `reasoning_effort` drew an "unsupported
+  parameter" warning, `responses=` was ignored and no reasoning tokens were
+  reported. `/messages` is now the default only for models served nowhere else
+  (Claude). The vendor's docs name Chat Completions as the open models' home
+  and give `/messages` an outage of its own (`503 overloaded_error`).
+- **New: `route=` per call and `messages_api` in config.**
+  `route="messages" | "chat" | "responses"` names the wire for one call, wins
+  over `responses=`, and is refused before the request when the model does not
+  list it. `messages_api = "all"` (default `"exclusive"`) sends every model
+  that lists `/messages` there. `route_for(model, route=...)` answers the same
+  question without a call.
+- **Error mapping follows the current error table.**
+  - `403 upgrade_required` is now `insufficient_credit`, not `auth`. The Go
+    plan has API access paid from credits, so this status means "out of
+    credits", and the key works again once credits are added. The message no
+    longer says the Go plan is CLI-only.
+  - `/messages` errors carry no code (Anthropic's envelope). The wording is
+    read instead, so `error_code` is `unsupported_model` on every route and the
+    stale-catalog retry also works from the Anthropic lane.
+  - `404` with `type: model_not_found` (a model the catalog lists whose
+    upstream is gone) is `model_not_found`, so routing fails over. It was
+    reported as "route not found".
+  - `422 cmd_zdr_unsupported_tool`, `503 overloaded_error`, a refused
+    `previous_response_id` and a refused audio/file/document part each get a
+    message that says what to do.
+- **Trace ids on streamed Claude calls.** The Anthropic lane's streaming path
+  kept no `x-trace-id`, on success or on error. It does now.
+- **Usage:** `reasoning_tokens_estimated` is passed through when the gateway
+  had to estimate a reasoning count. Cache writes are read from the new
+  top-level `cache_creation_input_tokens` as well as the old place.
+- **Cards: 118 (was 100).** 20 models added (GPT-6.2 Sol and Astra, GLM-5.4,
+  Qwen 4 Max, MiniMax M4, Step 5, Hy4 and Hy4 Flash, Gemini 4 Neon, Inkling 2
+  Small and Mini, Muse Ember 1.1, Ergo 1.0, SubQ Savant 1.4 and six free rows),
+  2 retired (Step 5 Preview, the free Inkling 2 Small). Prices are transcribed
+  from Command Code's pricing page; every existing row was checked again and
+  none had moved. Cards no longer claim audio or video input, which the
+  gateway's schema refuses, and record the default wire
+  (`provider_extension.route`). Existing cards also picked up the capability
+  data their vendor cards gained in PR #60.
+- **Fixed:** the lanes' `_raise_direct_status` did not accept the `headers`
+  argument `OpenAIProvider` has passed since 2026-12-07. Not reached today,
+  because the lanes override the callers, but one refactor away from a
+  `TypeError` on every HTTP error.
+- **Live tests** no longer depend on a free model that was retired after three
+  weeks. The free model is configurable (`COMMANDCODE_TEST_FREE_MODEL`) and a
+  retired one skips. 34 live tests pass on both transports.
+- **Found and documented, not fixable here:** `/responses` is stateless through
+  the gateway (its `gen_...` ids are refused as `previous_response_id`, and
+  there is no retrieval); `web_search` is still accepted and still does not
+  run; responses no longer name the upstream that served them; successful
+  calls over `transport = "sdk"` carry no trace id.
+
 ### Fixed — review findings on PR #60
 
 - **Anthropic cards lost their new capability fields on load.**

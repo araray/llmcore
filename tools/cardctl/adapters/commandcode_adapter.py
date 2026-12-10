@@ -22,8 +22,15 @@ The rest is filled from sources that actually state it:
   rules the official pi provider uses (Claude, GPT and Gemini take images).
   Anything else is left off rather than guessed.
 
+- **Audio and video input are never claimed**, whatever the vendor card says.
+  The gateway's message schema takes text and images only, and rejects audio,
+  file and document parts before any upstream sees them (docs, and a live 400
+  on 2026-12-08).
+
 ``routes`` (the endpoints) are recorded in ``provider_extension`` because
 llmcore's provider routes from them when the live catalog is unreachable.
+``route`` next to them is the lane llmcore uses by default. A few open models
+list ``/messages`` as a second wire; their home stays Chat Completions.
 
 The two Jev decision models are served on ``/systemone`` but missing from
 ``/models``, so they are added here as curated entries.
@@ -54,6 +61,7 @@ _ORG_SIBLINGS: dict[str, tuple[str, ...]] = {
     "xai": ("xai",),
     "mistral": ("mistral",),
     "minimaxai": ("friendli", "deepinfra"),
+    "minimax": ("friendli", "deepinfra"),
     "nvidia": ("deepinfra", "friendli"),
 }
 
@@ -74,6 +82,24 @@ _JEV_MODELS: tuple[dict[str, Any], ...] = (
         "supported_endpoints": ["/systemone"],
     },
 )
+
+
+def default_route(model_id: str, endpoints: list[str], is_decision: bool = False) -> str:
+    """The wire llmcore uses for a model by default, as a path.
+
+    The same rule as the provider's ``route_for_endpoints``: ``/messages`` only
+    when the model has no OpenAI wire (Claude), ``/responses`` for GPT models
+    that offer it, Chat Completions otherwise.
+    """
+    if is_decision or "/systemone" in endpoints:
+        return "/systemone"
+    has_chat = "/chat/completions" in endpoints
+    has_responses = "/responses" in endpoints
+    if "/messages" in endpoints and not (has_chat or has_responses):
+        return "/messages"
+    if has_responses and (model_id.startswith("gpt-") or not has_chat):
+        return "/responses"
+    return "/chat/completions"
 
 
 def _registry() -> Any:
@@ -204,19 +230,13 @@ class CommandCodeAdapter(BaseAdapter):
             supports_tools=not is_decision,
             raw_api_data=dict(row),
         )
-        route = (
-            "/systemone"
-            if is_decision
-            else "/messages"
-            if "/messages" in endpoints
-            else "/chat/completions"
-        )
+        route = default_route(model_id, endpoints, is_decision)
         model.description = (
             f"{model.display_name} via Command Code's Provider API ({route})."
             if not is_decision
             else None
         )
-        extension: dict[str, Any] = {"routes": endpoints}
+        extension: dict[str, Any] = {"routes": endpoints, "route": route}
         if "/" in model_id:
             extension["upstream_org"] = model_id.split("/", 1)[0]
 
@@ -236,8 +256,8 @@ class CommandCodeAdapter(BaseAdapter):
             model.supports_reasoning = bool(caps.reasoning)
             model.supports_json_mode = bool(caps.json_mode)
             model.supports_structured_output = bool(caps.structured_output)
-            model.supports_audio_input = bool(caps.audio_input)
-            model.supports_video_input = bool(caps.video_input)
+            # Not inherited: audio_input and video_input. The gateway's schema
+            # takes text and images only, whatever the model can do elsewhere.
             extension["capabilities_from"] = extension["inherits_from"]
         elif not is_decision:
             model.supports_vision = any(p.search(model_id) for p in _VISION_FAMILIES) or bool(

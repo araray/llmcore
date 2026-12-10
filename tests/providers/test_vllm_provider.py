@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -42,7 +42,7 @@ import pytest
 # entirely. ``tiktoken`` is likewise a hard dependency of
 # ``OpenAIProvider`` in this repo. If either becomes optional again, a
 # cleaner approach is a conftest fixture that runs before collection.
-from llmcore.exceptions import ConfigError, ProviderError
+from llmcore.exceptions import ConfigError, ContextLengthError, ProviderError
 from llmcore.models import Message, Tool
 from llmcore.models import Role as LLMCoreRole
 from llmcore.providers.vllm_provider import (
@@ -255,6 +255,7 @@ def provider_no_init(minimal_config):
     # VLLMProvider-specific
     p._vllm_model_cache = {}
     p._fallback_context_length = None
+    p._chat_tokenizer = "vllm"
     p._supports_thinking_token_budget = True
     return p
 
@@ -873,8 +874,11 @@ class TestGetModelsDetails:
 
         with _patch_httpx_client(mock_client):
             result = await provider_no_init.get_models_details()
-            prepared_window = await MemoryManager._get_precise_context_length(
-                None, provider_no_init, "some/ancient-vllm-model"
+            # The method reads the manager's own model catalogue, so it needs
+            # a manager; it used to be callable with no instance.
+            manager = MemoryManager({}, None, None, None)
+            prepared_window = await manager._get_precise_context_length(
+                provider_no_init, "some/ancient-vllm-model"
             )
 
         assert result[0].context_length is None
@@ -1062,6 +1066,97 @@ class TestGetSupportedParameters:
 
 
 class TestChatCompletionRepackaging:
+    def test_llama_cpp_context_rejection_preserves_serving_counts(self, provider_no_init):
+        import httpx
+
+        response = httpx.Response(400, json={"error": {
+            "code": 400, "type": "exceed_context_size_error",
+            "n_prompt_tokens": 17617, "n_ctx": 16384,
+        }})
+        with pytest.raises(ContextLengthError) as error:
+            provider_no_init._raise_http_error(response, "qwen")
+        assert (error.value.actual, error.value.limit) == (17617, 16384)
+
+    def test_vllm_prompt_rejection_preserves_serving_counts(self, provider_no_init):
+        import httpx
+
+        response = httpx.Response(400, json={"error": {
+            "message": "This model's maximum context length is 32768 tokens. However, your prompt contains 35974 "
+                       "input tokens, which exceeds this limit even without any output tokens. Please reduce the "
+                       "length of the input prompt.",
+            "type": "BadRequestError", "param": "input_tokens", "code": 400,
+        }})
+        with pytest.raises(ContextLengthError) as error:
+            provider_no_init._raise_http_error(response, "qwen")
+        assert (error.value.actual, error.value.limit) == (35974, 32768)
+
+    @pytest.mark.parametrize("change", [
+        {"type": "invalid_request_error"}, {"n_prompt_tokens": True}, {"n_prompt_tokens": 16384},
+    ])
+    def test_other_http_rejections_keep_the_provider_error(self, provider_no_init, change):
+        import httpx
+
+        response = httpx.Response(400, json={"error": {
+            "type": "exceed_context_size_error", "n_prompt_tokens": 17617, "n_ctx": 16384, **change,
+        }})
+        with pytest.raises(ProviderError) as error:
+            provider_no_init._raise_http_error(response, "qwen")
+        assert error.value.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_tokenizer_counts_the_rendered_chat_and_tools(self, provider_no_init, monkeypatch):
+        import httpx
+
+        response = httpx.Response(200, json={"count": 174, "max_model_len": 16384, "tokens": []})
+        client = MagicMock(post=AsyncMock(return_value=response))
+        monkeypatch.setattr(provider_no_init, "_get_http", lambda: client)
+        messages = [Message(role=LLMCoreRole.USER, content="Decide the release gate.")]
+        tool = Tool(name="read", description="Read evidence", parameters={"type": "object"})
+
+        count = await provider_no_init.count_rendered_chat_tokens(
+            messages, "qwen", tools=[tool], chat_template_kwargs={"enable_thinking": False}, near_limit=True,
+        )
+
+        assert (count.input_tokens, count.context_window) == (174, 16384)
+        client.post.assert_awaited_once_with(
+            "http://localhost:8000/tokenize", json={"model": "qwen", "messages": [
+                {"role": "user", "content": "Decide the release gate."},
+            ], "tools": [{"type": "function", "function": tool.model_dump()}],
+                "chat_template_kwargs": {"enable_thinking": False}, "return_token_strs": False},
+            follow_redirects=False,
+        )
+        client.post.return_value = httpx.Response(404)
+        assert await provider_no_init.count_rendered_chat_tokens(messages, "qwen", near_limit=True) is None
+
+    @pytest.mark.asyncio
+    async def test_llama_cpp_counts_the_template_on_the_same_server(self, provider_no_init, monkeypatch):
+        import httpx
+
+        provider_no_init._chat_tokenizer = "llama_cpp"
+        provider_no_init._fallback_context_length = 32768
+        client = MagicMock(post=AsyncMock(side_effect=[
+            httpx.Response(200, json={"prompt": "<|start|> text and tool schema"}),
+            httpx.Response(200, json={"tokens": list(range(179))}),
+        ]))
+        monkeypatch.setattr(provider_no_init, "_get_http", lambda: client)
+        messages = [Message(role=LLMCoreRole.USER, content="Read evidence.")]
+        tool = Tool(name="read", description="Read evidence", parameters={"type": "object"})
+        kwargs = {"enable_thinking": False}
+        tokens = await provider_no_init.count_rendered_chat_tokens(
+            messages, "qwen", tools=[tool], chat_template_kwargs=kwargs, near_limit=True,
+        )
+        assert (tokens.input_tokens, tokens.context_window) == (179, 32768)
+        assert client.post.await_args_list == [
+            call("http://localhost:8000/apply-template", json={
+                "model": "qwen", "messages": [{"role": "user", "content": "Read evidence."}],
+                "tools": [{"type": "function", "function": tool.model_dump()}],
+                "chat_template_kwargs": kwargs, "tool_choice": "auto", "add_generation_prompt": True,
+            }, follow_redirects=False),
+            call("http://localhost:8000/tokenize", json={
+                "content": "<|start|> text and tool schema", "add_special": True, "parse_special": True,
+            }, follow_redirects=False),
+        ]
+
     @pytest.mark.asyncio
     async def test_instance_template_defaults_are_overridden_per_request(self):
         provider = VLLMProvider({

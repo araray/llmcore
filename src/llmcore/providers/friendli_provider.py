@@ -146,6 +146,7 @@ from .._tiktoken_cache import cached_encoding
 from ..tokens import EstimateCounter as _EstimateCounter
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 from .openai_provider import nearest_effort
+from .retry_scope import retry_aware
 
 logger = logging.getLogger(__name__)
 
@@ -413,7 +414,7 @@ class FriendliProvider(BaseProvider):
 
         try:
             if self._backend == "openai":
-                self._client = AsyncOpenAI(
+                self._client = retry_aware(AsyncOpenAI)(
                     api_key=self._api_key,
                     base_url=self._base_url,
                     timeout=self._timeout,
@@ -837,7 +838,7 @@ class FriendliProvider(BaseProvider):
             model_name,
             self._fallback_context_length,
         )
-        return self._fallback_context_length
+        return self._assume_context_length(self._fallback_context_length)
 
     # =========================================================================
     # Request construction

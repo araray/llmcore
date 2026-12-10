@@ -276,7 +276,9 @@ class GpuAiProvider(OpenAIProvider):
         if cached := self._catalogue_context.get(str(target)):
             return cached
         card = self._chat_model_card(target)
-        return (card.get_context_length() if card is not None else 0) or self._default_context_length
+        return (card.get_context_length() if card is not None else 0) or self._assume_context_length(
+            self._default_context_length
+        )
 
     # ------------------------------------------------------------------
     # Chat payload

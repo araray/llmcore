@@ -595,7 +595,7 @@ class OpenRouterProvider(OpenAIProvider):
             return window
 
         # 3. Fallback
-        return 128000
+        return self._assume_context_length(128000)
 
     # ------------------------------------------------------------------
     # Chat Completion (extends OpenAIProvider with OpenRouter features)

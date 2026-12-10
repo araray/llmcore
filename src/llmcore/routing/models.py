@@ -692,8 +692,8 @@ def classify_failure(exc: BaseException) -> tuple[FailureKind, float | None]:
     # A provider that knows exactly why a call failed says so, and that beats
     # any inference from status and text. Command Code needs this: its 403s
     # mean anything from "this model is not served in your region" (fail over)
-    # to "your plan has no API access" (do not), and status alone cannot tell
-    # them apart.
+    # to "this account has no credits left" (cool down for minutes), and status
+    # alone cannot tell them apart.
     hinted = getattr(exc, "failure_kind", None)
     if hinted:
         try:

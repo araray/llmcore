@@ -331,8 +331,14 @@ class MediaRef:
 
 
 def _guess_mime(name: str) -> str | None:
-    """Best-effort media type from a filename or URL."""
-    return mimetypes.guess_type(name)[0]
+    """Best-effort media type from a filename or URL.
+
+    ``strict=False``: before Python 3.13 the standard table has no ``.webp``.
+    It is then known only if the host's ``/etc/mime.types`` lists it, so the
+    answer for a WebP file depended on the machine. The non-strict table has
+    it on every supported version.
+    """
+    return mimetypes.guess_type(name, strict=False)[0]
 
 
 # ---------------------------------------------------------------------------

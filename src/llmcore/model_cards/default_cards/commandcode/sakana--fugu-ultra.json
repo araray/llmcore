@@ -51,6 +51,7 @@
       "/chat/completions",
       "/responses"
     ],
+    "route": "/chat/completions",
     "upstream_org": "sakana",
     "capabilities_from": "family-defaults"
   }

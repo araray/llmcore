@@ -12,6 +12,7 @@ accepting pre-constructed context via explicitly_staged_items parameter.
 import importlib.resources
 import inspect
 import logging
+import os
 import pathlib
 import re
 import time
@@ -80,6 +81,7 @@ from .models import (
     ContextDocument,
     ContextItem,
     ContextItemType,
+    ContextLengthInfo,
     ContextPreparationDetails,
     ContextPreset,
     CostEstimate,
@@ -239,6 +241,10 @@ except ImportError:
     DeepDiff = None  # type: ignore [assignment]
 
 logger = logging.getLogger(__name__)
+
+# What a model's context window is taken to be when no model card and no
+# provider can say. An assumption: see get_model_context_length_info().
+_ASSUMED_CONTEXT_LENGTH = 4096
 
 
 # ==============================================================================
@@ -400,6 +406,17 @@ class LLMCore:
         self._config_file_path = None
         self._runtime_config_dirty = False
         self._original_config_dict = {}
+        # Whether a .env file is looked for when configuration is loaded, and
+        # the one that was found.
+        self._load_dotenv_file = True
+        self._dotenv_file_path: str | None = None
+        # LLMCORE_* variables that were accepted and changed no setting.
+        self._ignored_environment_variables: list[Any] = []
+        # Models whose context window nobody knew, so the warning is logged once.
+        self._unknown_context_reported: set[tuple[str, str]] = set()
+        # (provider, model, window) -> where chat() found the window it sized a
+        # prompt against. Keyed by the window too, so a provider that learns a
+        # model's real limit later is asked again.
         self._observability = None
         self._provider_api_key_resolver: ProviderAPIKeyResolver | None = None
         self._load_dotenv_file = True
@@ -559,6 +576,7 @@ class LLMCore:
                 provider instance and is absent from the exported configuration.
             load_dotenv_file: Whether to discover dotenv files during construction and
                 subsequent configuration reloads. The inherited environment remains available.
+                get_dotenv_file_path() reports the file that was loaded.
 
         Returns:
             Fully initialized LLMCore instance
@@ -767,10 +785,16 @@ class LLMCore:
         """
         from confy.loader import Config as ActualConfyConfig
 
-        if not tomllib:
-            raise ImportError("tomli (for Python < 3.11) or tomllib is required.")
+        return ActualConfyConfig(
+            **cls._config_sources(config_file_path),
+            prefix=env_prefix,
+            overrides_dict=config_overrides,
+            load_dotenv_file=load_dotenv_file,
+        )
 
-        # --- Load package defaults ---
+    @classmethod
+    def _config_sources(cls, config_file_path: str | None) -> dict[str, Any]:
+        """Return the same configuration layers for loading and diagnostics."""
         default_config_dict = cls._load_package_defaults()
 
         # --- Build ordered file paths list ---
@@ -799,20 +823,12 @@ class LLMCore:
         except ImportError:
             pass  # semantiscan not installed — fine
 
-        # --- Build unified Config ---
-        # CRITICAL: Parameter names must match confy.Config.__init__ exactly:
-        #   file_paths  (multi-file list, Phase 1)
-        #   prefix      (env var prefix)
-        #   overrides_dict (highest-precedence overrides)
-        return ActualConfyConfig(
-            defaults=default_config_dict,
-            file_paths=effective_file_paths if effective_file_paths else None,
-            prefix=env_prefix,
-            overrides_dict=config_overrides,
-            load_dotenv_file=load_dotenv_file,
-            app_defaults=app_defaults if app_defaults else None,
-            app_prefixes=app_prefixes if app_prefixes else None,
-        )
+        return {
+            "defaults": default_config_dict,
+            "file_paths": effective_file_paths or None,
+            "app_defaults": app_defaults,
+            "app_prefixes": app_prefixes or None,
+        }
 
     async def _initialize_from_config(
         self,
@@ -850,10 +866,21 @@ class LLMCore:
         logger.debug("Initializing LLMCore components from configuration...")
         stage = "configuration"
         try:
-            self.config = self.load_config(
-                config_file_path, config_overrides=config_overrides, env_prefix=env_prefix,
+            from confy.loader import Config as ActualConfyConfig
+
+            sources = self._config_sources(config_file_path)
+            self._dotenv_file_path = self._find_dotenv_file() if self._load_dotenv_file else None
+            if self._dotenv_file_path:
+                logger.info("Loading environment variables from %s", self._dotenv_file_path)
+            self.config = ActualConfyConfig(
+                **sources, prefix=env_prefix, overrides_dict=config_overrides,
                 load_dotenv_file=self._load_dotenv_file,
             )
+            self._ignored_environment_variables = self._find_ignored_environment_variables(
+                ActualConfyConfig, env_prefix, **sources,
+            )
+            for ignored in self._ignored_environment_variables:
+                logger.warning("%s", ignored.describe())
 
             # Phase 7: Track configuration state for diff/sync operations
             self._config_file_path = config_file_path
@@ -2182,8 +2209,8 @@ class LLMCore:
                 **prepared.options,
             )
         else:
-            response_data = await call_provider(
-                active_provider, schedule=request_schedule, instance=active_instance,
+            dispatch = partial(
+                call_provider, active_provider, schedule=request_schedule, instance=active_instance,
                 observations=observations, observed_context=context_details,
                 **({"before_dispatch": verify_rendered_context} if rendered_context_window is not None else {}),
                 **({"deferred_stream_open": True} if scheduled_recorded_stream else {}),
@@ -2200,6 +2227,15 @@ class LLMCore:
                 **native_search_call_kwargs,
                 **provider_kwargs,
             )
+
+            if all(owner is None for owner in (
+                request_schedule, completion_key, context_recovery, guarded_attempt, rendered_context_window,
+            )):
+                response_data = await self._provider_manager._run_chat_attempts(
+                    active_provider, actual_model, stream, dispatch, raise_unexpected=True,
+                )
+            else:
+                response_data = await dispatch()
 
         # Handle response
         if stream:
@@ -2764,6 +2800,10 @@ class LLMCore:
             context_details.max_tokens_for_model
             or active_provider.get_max_context_length(actual_model)
         )
+        if context_details.max_context_length_source is None:
+            context_details.max_context_length_source = self._context_window_source(
+                active_provider, actual_model, context_details.max_context_length,
+            )
         context_details.tool_schema_tokens = tool_schema_tokens
         context_details.prompt_tokens = context_details.final_token_count + tool_schema_tokens
 
@@ -2902,11 +2942,16 @@ class LLMCore:
                 assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
 
         assistant_metadata.pop(PROVIDER_USAGE_METADATA, None)
-        if observed_usage := observed_provider_usage(
+        observed_usage = observed_provider_usage(
             response_data, adapter_name(active_provider),
             default_currency=getattr(active_provider, "usage_cost_currency", None),
-        ):
+        )
+        if observed_usage is not None:
             assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
+        self._record_chat_interaction(
+            chat_session, active_provider, actual_model, observed_usage,
+            context_details.prompt_tokens, completion_tokens,
+        )
         assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
         assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
         assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
@@ -3528,6 +3573,10 @@ class LLMCore:
                 getattr(details, "max_tokens_for_model", None)
                 or final_provider.get_max_context_length(final_model)
             )
+            if context_details.max_context_length_source is None:
+                context_details.max_context_length_source = self._context_window_source(
+                    final_provider, final_model, context_details.max_context_length,
+                )
         return result.value, final_provider, final_model, runner_state["instance"]
 
     async def _routing_ask(self, prompt: str, *, target: str | None = None) -> str:
@@ -4002,6 +4051,15 @@ class LLMCore:
                 # Cache the updated context details
                 self._transient_last_interaction_info_cache[session.id] = context_details
 
+                self._record_chat_interaction(
+                    session,
+                    provider,
+                    model,
+                    (usage_observation.latest or stream_usage) if drained else None,
+                    context_details.prompt_tokens,
+                    completion_tokens,
+                )
+
                 # Build assistant message metadata (Issue 3 fix: track provider/model)
                 assistant_metadata: dict[str, Any] = {
                     **replay_metadata,
@@ -4105,6 +4163,43 @@ class LLMCore:
                 await discard(key)
             except Exception:
                 logger.warning("Could not discard an already published OpenRouter draft")
+
+    def _record_chat_interaction(
+        self,
+        session: ChatSession,
+        provider: BaseProvider,
+        model: str,
+        observed: dict | None,
+        prompt_estimate: int,
+        completion_estimate: int,
+    ) -> None:
+        """Record the same verified counters used by the session's reply receipt."""
+        try:
+            record: dict[str, Any] = {
+                "timestamp": datetime.now(UTC).isoformat(),
+                "provider": provider.get_name(),
+                "model": model,
+                "source": "chat",
+                "usage_source": "provider" if observed is not None else "estimated",
+                "prompt_tokens": max(0, int(prompt_estimate or 0)),
+                "completion_tokens": max(0, int(completion_estimate or 0)),
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+            }
+            if observed is not None:
+                record.update({name: count for name, count in observed.items() if name != "version"})
+            record["total_tokens"] = record["prompt_tokens"] + record["completion_tokens"]
+            record["cost"] = None
+            try:
+                estimate = self._estimate_recorded_interaction(record, record["provider"])
+            except Exception:
+                logger.debug("Could not price usage for session %s", session.id, exc_info=True)
+            else:
+                if estimate.pricing_source != "unavailable":
+                    record["cost"] = estimate.total_cost
+            session.metadata.setdefault("interactions", []).append(record)
+        except Exception:
+            logger.debug("Could not record usage for session %s", session.id, exc_info=True)
 
     def _extract_full_content(self, response_data: dict[str, Any], provider: BaseProvider) -> str:
         """
@@ -4328,7 +4423,9 @@ class LLMCore:
         to provide summary statistics useful for monitoring and cost estimation.
 
         The method uses two data sources:
-        1. Session metadata's "interactions" list (preferred, contains detailed data)
+        1. Session metadata's "interactions" list (preferred, contains detailed data).
+           ``chat()`` appends one record for each call, with the counts the
+           vendor reported; ``record_agent_usage`` appends agent runs.
         2. Message token counts (fallback for sessions without interaction tracking)
 
         Args:
@@ -4376,6 +4473,11 @@ class LLMCore:
                 stats.total_cached_tokens += cached_tokens
                 stats.total_cache_write_tokens += cache_write_tokens
                 stats.interaction_count += 1
+                if interaction.get("usage_source") == "estimated":
+                    stats.estimated_interactions += 1
+                recorded_cost = interaction.get("cost")
+                if isinstance(recorded_cost, (int, float)) and not isinstance(recorded_cost, bool):
+                    stats.total_cost = (stats.total_cost or 0.0) + float(recorded_cost)
 
                 # Track max values
                 stats.max_prompt_tokens = max(stats.max_prompt_tokens, prompt_tokens)
@@ -4580,12 +4682,49 @@ class LLMCore:
 
         return result
 
+    def _estimate_recorded_interaction(self, item: dict[str, Any], default_provider: str) -> CostEstimate:
+        """Price one request while preserving the provider's cache-write semantics."""
+        def count(name: str) -> int:
+            try:
+                return max(0, int(item.get(name) or 0))
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
+        provider = str(item.get("provider") or default_provider)
+        model = str(item.get("model") or "unknown")
+        prompt, output = count("prompt_tokens"), count("completion_tokens")
+        cached = min(count("cached_tokens"), prompt)
+        writes = count("cache_write_tokens")
+        inside = item.get("cache_write_in_prompt")
+        if writes and item.get("source") == "chat" and type(inside) is not bool:
+            return CostEstimate(
+                provider=provider, model_id=model, pricing_source="unavailable",
+                prompt_tokens=prompt, completion_tokens=output, cached_tokens=cached, cache_write_tokens=writes,
+            )
+        billed_input = max(cached, prompt - writes) if inside is True else prompt
+        estimate = self.estimate_cost(
+            provider_name=provider, model_name=model, prompt_tokens=billed_input, completion_tokens=output,
+            cached_tokens=cached, cache_write_tokens=writes,
+            cache_write_12h_tokens=min(count("cache_write_12h_tokens"), writes),
+            reasoning_tokens=min(count("reasoning_tokens"), output),
+        )
+        # The estimate's rate calculation uses the billable token categories.
+        # For the session totals, retain the original prompt count.
+        estimate.prompt_tokens = prompt
+        return estimate
+
     async def estimate_session_cost(self, session_id: str) -> CostEstimate:
         """
         Estimate total cost for all interactions in a session.
 
         Uses recorded interaction data and model card pricing to calculate
-        cumulative session costs.
+        cumulative session costs. Each recorded call is priced with the model
+        that answered it and the results are added, so a session that used
+        several models is costed correctly. ``model_id`` and ``provider`` on
+        the result name the model that used the most tokens, and
+        ``pricing_source`` is ``"partial"`` when some calls have no price.
+        A session with no recorded calls is estimated from its message token
+        counts at one model's rates, as before.
 
         Args:
             session_id: Session to estimate cost for.
@@ -4610,29 +4749,67 @@ class LLMCore:
         if session is None:
             raise SessionNotFoundError(f"Session not found: {session_id}")
 
-        # Determine primary model used (model with most interactions)
-        primary_model = "unknown"
-        if stats.by_model:
-            primary_model = max(stats.by_model.items(), key=lambda x: x[1].get("count", 0))[0]
-
-        # Get provider from session metadata or use default
-        provider = session.metadata.get("provider")
-        if not provider:
+        fallback_provider = session.metadata.get("provider")
+        if not fallback_provider:
             # Try to get from context info cache
             context_info = self._transient_last_interaction_info_cache.get(session_id)
-            if context_info:
-                provider = context_info.provider
-            else:
-                provider = self._default_provider
+            fallback_provider = (context_info.provider if context_info else None) or str(
+                self.config.get("llmcore.default_provider", "ollama")
+            )
 
-        # Calculate cost using the estimate_cost method
-        return self.estimate_cost(
-            provider_name=provider,
-            model_name=primary_model,
-            prompt_tokens=stats.total_prompt_tokens,
-            completion_tokens=stats.total_completion_tokens,
-            cached_tokens=stats.total_cached_tokens,
+        interactions = [
+            item for item in session.metadata.get("interactions", []) if isinstance(item, dict)
+        ]
+        if not interactions:
+            # Nothing was recorded call by call: one estimate over the totals.
+            primary_model = "unknown"
+            if stats.by_model:
+                primary_model = max(stats.by_model.items(), key=lambda x: x[1].get("count", 0))[0]
+            return self.estimate_cost(
+                provider_name=fallback_provider,
+                model_name=primary_model,
+                prompt_tokens=stats.total_prompt_tokens,
+                completion_tokens=stats.total_completion_tokens,
+                cached_tokens=stats.total_cached_tokens,
+            )
+
+        # A session can mix models and per-request context pricing tiers.
+        parts = [self._estimate_recorded_interaction(item, fallback_provider) for item in interactions]
+        priced = [part for part in parts if part.pricing_source != "unavailable"]
+        served = {(part.provider, part.model_id) for part in parts}
+        heaviest = max(parts, key=lambda part: part.prompt_tokens + part.completion_tokens)
+
+        total = CostEstimate(
+            input_cost=sum(part.input_cost for part in parts),
+            output_cost=sum(part.output_cost for part in parts),
+            cached_discount=sum(part.cached_discount for part in parts),
+            reasoning_cost=sum(part.reasoning_cost for part in parts),
+            cache_write_cost=sum(part.cache_write_cost for part in parts),
+            total_cost=sum(part.total_cost for part in parts),
+            prompt_tokens=sum(part.prompt_tokens for part in parts),
+            completion_tokens=sum(part.completion_tokens for part in parts),
+            cached_tokens=sum(part.cached_tokens for part in parts),
+            cache_write_tokens=sum(part.cache_write_tokens for part in parts),
+            cache_write_12h_tokens=sum(part.cache_write_12h_tokens for part in parts),
+            reasoning_tokens=sum(part.reasoning_tokens for part in parts),
+            provider=heaviest.provider,
+            model_id=heaviest.model_id,
         )
+        if not priced:
+            total.pricing_source = "unavailable"
+        elif len(priced) < len(parts):
+            total.pricing_source = "partial"
+        else:
+            total.pricing_source = "model_card"
+        if priced:
+            total.currency = priced[0].currency
+        if len(served) == 1:
+            # One model throughout: its rates describe the whole total.
+            total.input_price_per_million = heaviest.input_price_per_million
+            total.output_price_per_million = heaviest.output_price_per_million
+            total.cached_price_per_million = heaviest.cached_price_per_million
+            total.cache_write_price_per_million = heaviest.cache_write_price_per_million
+        return total
 
     @property
     def default_response_token_reserve(self) -> int:
@@ -6009,7 +6186,7 @@ class LLMCore:
         model_id: str,
         *,
         fallback_to_provider: bool = True,
-    ) -> int:
+    ) -> int | None:
         """
         Get context length for a model.
 
@@ -6018,32 +6195,148 @@ class LLMCore:
         2. Provider's get_max_context_length() (if fallback_to_provider=True)
         3. Default (4096)
 
+        A provider asked about a model nothing describes answers with its own
+        default, and step 3 is a default too. Those are assumptions, not
+        limits read from anywhere, and this method cannot tell you that you
+        got one. :meth:`get_model_context_length_info` returns the number with
+        its source. A warning is logged the first time an assumed number is
+        returned for a model.
+
         Args:
             provider_name: Provider name
             model_id: Model identifier
             fallback_to_provider: Query provider if not in card
 
         Returns:
-            Maximum input context length in tokens
+            Maximum input context length in tokens. ``None`` for a model whose
+            card says it has no token window (image, audio and video models).
 
         Example:
             >>> context_len = llm.get_model_context_length("openai", "gpt-4o")
             >>> print(f"Max context: {context_len:,} tokens")
         """
-        # Try model card first
+        return self._context_length_info(
+            provider_name, model_id, fallback_to_provider=fallback_to_provider
+        ).tokens
+
+    def get_model_context_length_info(
+        self,
+        provider_name: str,
+        model_id: str,
+        *,
+        fallback_to_provider: bool = True,
+    ) -> ContextLengthInfo:
+        """
+        Get a model's context window together with where the number came from.
+
+        The lookup is the one :meth:`get_model_context_length` does. ``source``
+        on the result is ``"model_card"``, ``"provider"`` or ``"default"``.
+        With ``"default"`` nothing describes the model: ``tokens`` is the
+        number the provider assumes for a model it does not know (4096 when no
+        provider could be asked), ``is_known`` is false and ``detail`` says
+        what was tried. Check it before you size a prompt against the number.
+
+        Args:
+            provider_name: Provider name
+            model_id: Model identifier
+            fallback_to_provider: Query provider if not in card
+
+        Returns:
+            A ``ContextLengthInfo`` with ``tokens``, ``source`` and ``detail``.
+
+        Example:
+            >>> info = llm.get_model_context_length_info("openai", "gpt-5.4-mini")
+            >>> info.tokens, info.source, info.is_known
+            (272000, 'model_card', True)
+        """
+        return self._context_length_info(
+            provider_name, model_id, fallback_to_provider=fallback_to_provider
+        )
+
+    def _context_length_info(
+        self,
+        provider_name: str,
+        model_id: str,
+        *,
+        fallback_to_provider: bool = True,
+        warn: bool = True,
+    ) -> ContextLengthInfo:
+        """The lookup behind the two public methods; ``warn=False`` for listings."""
         card = self.get_model_card(provider_name, model_id)
         if card:
-            return card.get_context_length()
+            return ContextLengthInfo(tokens=card.get_context_length(), source="model_card")
 
-        # Fallback to provider
+        tokens = _ASSUMED_CONTEXT_LENGTH
+        detail = "no model card"
         if fallback_to_provider:
             try:
                 provider = self._provider_manager.get_provider(provider_name)
-                return provider.get_max_context_length(model_id)
-            except Exception:
-                pass
+                describe = getattr(provider, "describe_max_context_length", None)
+                if callable(describe):
+                    answer, known = describe(model_id)
+                else:
+                    answer, known = provider.get_max_context_length(model_id), True
+            except Exception as exc:
+                detail = f"no model card, and provider '{provider_name}' could not say: {exc}"
+            else:
+                if known:
+                    return ContextLengthInfo(tokens=answer, source="provider")
+                tokens = answer
+                detail = f"no model card, and provider '{provider_name}' does not know the model"
 
-        return 4096  # Default
+        if warn:
+            self._report_assumed_context(provider_name, model_id, tokens, detail)
+        return ContextLengthInfo(tokens=tokens, source="default", detail=detail)
+
+    def _report_assumed_context(
+        self, provider_name: str, model_id: str, tokens: int, detail: str
+    ) -> None:
+        """Log, once for each model, that its context window is an assumption."""
+        if (provider_name, model_id) in self._unknown_context_reported:
+            return
+        self._unknown_context_reported.add((provider_name, model_id))
+        logger.warning(
+            "The context window of %s:%s is not known (%s). Assuming %d tokens; "
+            "add a model card to state the real limit.",
+            provider_name,
+            model_id,
+            detail,
+            tokens,
+        )
+
+    def _context_window_source(self, provider: Any, model: str, window: int) -> str | None:
+        """Where the window a prompt was sized against came from.
+
+        ``"model_card"``, ``"provider"`` or ``"default"``; ``None`` when it
+        cannot be worked out. Introspection only: it never fails a call.
+        """
+        try:
+            name = provider.get_name()
+            measured = getattr(type(provider), "get_context_window_evidence", None)
+            evidence = measured(provider, model) if measured is not None else None
+            if isinstance(evidence, ContextWindowEvidence) and evidence.tokens == window:
+                source = {
+                    "model_card": "model_card", "default_fallback": "default", "configured_fallback": "default",
+                }.get(evidence.source, "provider")
+            else:
+                card = self.get_model_card(name, model)
+                if card is not None and card.get_context_length() == window:
+                    source = "model_card"
+                else:
+                    describe = getattr(provider, "describe_max_context_length", None)
+                    answer, known = describe(model) if callable(describe) else (window, True)
+                    assumed = known is False and answer == window
+                    source = "default" if assumed else "provider"
+            if source == "default":
+                self._report_assumed_context(
+                    name,
+                    model,
+                    window,
+                    f"no model card, and provider '{name}' does not know the model",
+                )
+            return source
+        except Exception:
+            return None
 
     def get_model_pricing(
         self,
@@ -6275,12 +6568,16 @@ class LLMCore:
                 for model_id in config_models:
                     if model_id not in existing_ids:
                         # Create basic ModelDetails for config-only models
+                        window = self._context_length_info(prov_name, model_id, warn=False)
                         models.append(
                             ModelDetails(
                                 id=model_id,
                                 provider_name=prov_name,
-                                context_length=self.get_model_context_length(prov_name, model_id),
-                                metadata={"source": "config"},
+                                context_length=window.tokens,
+                                metadata={
+                                    "source": "config",
+                                    "context_length_source": window.source,
+                                },
                             )
                         )
             except Exception as e:
@@ -6387,7 +6684,8 @@ class LLMCore:
                 continue
 
             # Try to get context length from model cards first
-            context_length = self.get_model_context_length(provider_name, name)
+            window = self._context_length_info(provider_name, name, warn=False)
+            context_length = window.tokens
 
             model = ModelDetails(
                 id=name,
@@ -6405,6 +6703,7 @@ class LLMCore:
                     "modified_at": str(modified_at) if modified_at else None,
                     "format": format_str,
                     "source": "ollama_api",
+                    "context_length_source": window.source,
                 },
             )
             models.append(model)
@@ -7741,6 +8040,8 @@ class LLMCore:
                 file_path=None,  # Don't reload from file
                 prefix=None,  # Don't re-apply env vars
                 overrides_dict=None,
+                # A rebuild must not load a .env file the caller turned off.
+                load_dotenv_file=self._load_dotenv_file,
             )
 
             # Mark config as dirty (modified since last file sync)
@@ -8042,6 +8343,89 @@ class LLMCore:
         except Exception as e:
             logger.error(f"Error reloading config from file: {e}", exc_info=True)
             raise ConfigError(f"Failed to reload configuration: {e}")
+
+    @staticmethod
+    def _find_dotenv_file() -> str | None:
+        """The ``.env`` file the configuration loader will pick up, if any.
+
+        The same search the loader runs: the current directory, then each
+        parent, first match wins.
+        """
+        try:
+            from dotenv import find_dotenv
+        except ImportError:  # pragma: no cover - confy depends on python-dotenv
+            return None
+        return find_dotenv(usecwd=True) or None
+
+    @staticmethod
+    def _find_ignored_environment_variables(
+        config_class: Any, env_prefix: str | None, **sources: Any
+    ) -> list[Any]:
+        """Variables carrying ``env_prefix`` that were stored under a key nothing reads.
+
+        The configuration is built twice more, with and without the
+        environment, and only when such variables exist. A failure here is
+        logged and reported as "none found": it must not stop startup.
+        """
+        if not env_prefix:
+            return []
+        from .config.environment import find_ignored_variables, is_read_directly
+
+        marker = env_prefix.rstrip("_").upper() + "_"
+        names = [
+            name
+            for name in os.environ
+            if name.upper().startswith(marker) and not is_read_directly(name)
+        ]
+        if not names:
+            return []
+        try:
+            # The .env file, if any, is already in the environment.
+            loaded = config_class(prefix=env_prefix, load_dotenv_file=False, **sources)
+            bare = config_class(prefix=None, load_dotenv_file=False, **sources)
+            return find_ignored_variables(
+                loaded.as_dict(), bare.as_dict(), names, prefix=env_prefix
+            )
+        except Exception:
+            logger.debug("Could not check environment variables", exc_info=True)
+            return []
+
+    def get_ignored_environment_variables(self) -> list[str]:
+        """Return the ``LLMCORE_*`` variables that are set and changed no setting.
+
+        The loader maps a variable onto a key by its name, and a name that
+        maps onto nothing is not an error: the value is stored under a key
+        nothing reads. ``LLMCORE_LOG_LEVEL`` is one (the setting is
+        ``llmcore.log_level``, spelled ``LLMCORE_LLMCORE__LOG_LEVEL``). Each
+        variable returned here was also reported in a warning when the
+        instance was configured, with the spelling that works when there is
+        exactly one setting it resembles.
+
+        A variable is not listed when it set a real key, when it repeats a
+        value already in effect, or when it is one the code reads itself.
+
+        Returns:
+            The variable names, sorted. Names only, never values.
+
+        Example:
+            >>> llm.get_ignored_environment_variables()
+            ['LLMCORE_LOG_LEVEL']
+        """
+        return [ignored.name for ignored in self._ignored_environment_variables]
+
+    def get_dotenv_file_path(self) -> str | None:
+        """Return the ``.env`` file that was loaded when this instance was configured.
+
+        ``None`` when no such file was found, or when the instance was created
+        with ``load_dotenv_file=False``. A provider that has a key you did not
+        set usually got it from this file.
+
+        Example:
+            >>> llm = await LLMCore.create()
+            >>> llm.get_dotenv_file_path()
+            '/home/me/projects/app/.env'
+        """
+        return self._dotenv_file_path
 
     def get_config_file_path(self) -> str | None:
         """

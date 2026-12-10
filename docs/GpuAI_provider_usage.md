@@ -13,8 +13,8 @@ a model you choose on it. DeepInfra's rental half is now supported the same
 way.
 
 The media surface is still not served. The 20 image and 14 video models are
-priced and carded but have no adapter, so `llm.generate_image(...)` cannot
-reach gpu.ai yet. The cards exist so the cost of those models is known before
+priced and carded but have no adapter, so `llm.media.images.generate(...)`
+cannot reach gpu.ai yet. The cards exist so the cost of those models is known before
 an adapter is written, not to suggest one already exists.
 
 ## Setup

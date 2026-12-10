@@ -12,7 +12,8 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from functools import partial
 from types import MappingProxyType
 from typing import Any
 
@@ -46,6 +47,7 @@ from .openai_provider import OpenAIProvider
 from .openrouter_provider import OpenRouterProvider
 from .poe_provider import PoeProvider
 from .replicate_provider import ReplicateProvider
+from .retry_scope import owns_retries
 from .typesafe_provider import TypeSafeProvider
 from .vllm_provider import VLLMProvider
 from .zai_provider import ZaiProvider
@@ -92,7 +94,7 @@ PROVIDER_MAP: dict[str, type[BaseProvider]] = {
     "higgsfield": HiggsfieldProvider,
     # Deepgram: speech/audio provider (STT/TTS/Voice Agent) — native SDK.
     "deepgram": DeepgramProvider,
-    # Command Code: one key for 98+ models over three wire protocols, routed
+    # Command Code: one key for 110+ models over three wire protocols, routed
     # per model from the live catalog (see commandcode_provider).
     "commandcode": CommandCodeProvider,
     "command_code": CommandCodeProvider,
@@ -367,20 +369,54 @@ class ProviderManager:
         tool_choice: str | None = None,
         tracer: Any | None = None,
         operation: str = "chat_completion",
+        raise_unexpected: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Call a provider with config-driven retry for transient failures.
 
         ``ProviderError.retryable`` is the contract boundary: providers can set
         it explicitly, while legacy providers benefit from the inference in
-        :class:`ProviderError`.  The default policy is deliberately small: one
-        retry for 429/5xx/timeout-like failures and no retry for auth, config,
-        context, or model errors.
+        :class:`ProviderError`.  The policy is ``[llmcore] provider_retry_*``:
+        three attempts in total by default for 429/5xx/timeout-like failures,
+        and no retry for auth, config, context, or model errors.
+
+        This method owns the retries of the call: while it runs, the vendor SDK
+        underneath makes one attempt per request (see
+        :mod:`llmcore.providers.retry_scope`), so the number of requests is the
+        number of attempts configured here and not a multiple of it.
+
+        Args:
+            raise_unexpected: When true, an exception that is not a
+                ``ProviderError`` (a ``ValueError`` for an unsupported
+                parameter, a ``ContextLengthError``) is raised unchanged and
+                not retried. When false it is wrapped in a ``ProviderError``.
         """
+        target_model = model or getattr(provider, "default_model", None)
+        invoke = partial(
+            provider.chat_completion, context=context, model=target_model,
+            stream=stream, tools=tools, tool_choice=tool_choice, **kwargs,
+        )
+        return await self._run_chat_attempts(
+            provider, target_model, stream, invoke,
+            tracer=tracer, operation=operation, raise_unexpected=raise_unexpected,
+        )
+
+    @owns_retries
+    async def _run_chat_attempts(
+        self,
+        provider: BaseProvider,
+        target_model: str | None,
+        stream: bool,
+        invoke: Callable[[], Awaitable[dict[str, Any] | AsyncGenerator[dict[str, Any], None]]],
+        *,
+        tracer: Any | None = None,
+        operation: str = "chat_completion",
+        raise_unexpected: bool = False,
+    ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
+        """Apply the same retry policy to direct and host-admitted dispatch."""
         from ..tracing import add_span_attributes, create_span, record_span_exception
 
         retry_config = self._get_retry_policy()
-        target_model = model or getattr(provider, "default_model", None)
         provider_name = provider.get_name()
         call_started_at = time.perf_counter()
 
@@ -401,14 +437,7 @@ class ProviderManager:
             while attempts < retry_config["max_attempts"]:
                 attempts += 1
                 try:
-                    response = await provider.chat_completion(
-                        context=context,
-                        model=target_model,
-                        stream=stream,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        **kwargs,
-                    )
+                    response = await invoke()
                     if span:
                         add_span_attributes(
                             span,
@@ -439,6 +468,8 @@ class ProviderManager:
                     error = exc
                     self._complete_provider_error_context(error, provider_name, target_model)
                 except Exception as exc:
+                    if raise_unexpected:
+                        raise
                     error = ProviderError(
                         provider_name,
                         str(exc),
@@ -596,8 +627,8 @@ class ProviderManager:
     def _get_retry_policy(self) -> dict[str, Any]:
         enabled = bool(self._config.get("llmcore.provider_retry_enabled", True))
         max_attempts = self._coerce_int(
-            self._config.get("llmcore.provider_retry_max_attempts", 2),
-            default=2,
+            self._config.get("llmcore.provider_retry_max_attempts", 3),
+            default=3,
             minimum=1,
         )
         if not enabled:
@@ -1038,6 +1069,51 @@ class ProviderManager:
         # 2. Autoprovision.
         built = self._autoprovision(provider_type, spec, cache=cache)
         return built
+
+    def resolution_problem(self, target: Any, *, autoprovision: bool = True) -> str | None:
+        """Say why :meth:`resolve_target` would refuse *target*, without building anything.
+
+        The router asks this while it plans, so a pool member with no key is
+        marked unusable and the next member is chosen, where resolving it
+        would raise in the middle of the call.
+
+        Returns:
+            ``None`` when the target can be resolved, otherwise the reason,
+            worded like the ``ConfigError`` that ``resolve_target`` raises.
+        """
+        from ..routing.models import Target
+
+        spec = Target.parse(target) if not isinstance(target, Target) else target
+        requested = (spec.instance or spec.provider).lower()
+        if requested in self._providers:
+            return None
+        alias = _PROVIDER_INSTANCE_ALIASES.get(requested)
+        if alias and alias in self._providers:
+            return None
+        if spec.instance:
+            return f"instance '{spec.instance}' is not configured"
+
+        provider_type = _PROVIDER_INSTANCE_ALIASES.get(
+            spec.provider.lower(), spec.provider.lower()
+        )
+        if provider_type not in PROVIDER_MAP:
+            return f"unknown provider '{spec.provider}'"
+        if not autoprovision:
+            return (
+                f"provider '{spec.provider}' has no [providers.{spec.provider}] section "
+                f"and routing.autoprovision is false"
+            )
+        if provider_type == "ollama":
+            return None
+        api_key, env_tried = self._discover_credential(
+            provider_type, _OPENAI_COMPATIBLE_DEFAULTS.get(provider_type)
+        )
+        if api_key:
+            return None
+        return (
+            f"provider '{spec.provider}' is not configured and no credential was found; "
+            f"set one of: {', '.join(env_tried)}"
+        )
 
     def _autoprovision(self, provider_type: str, spec: Any, *, cache: bool) -> BaseProvider:
         """Build an ephemeral instance for *provider_type*.

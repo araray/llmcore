@@ -17,6 +17,8 @@ from ._tiktoken_cache import cached_encoding
 if TYPE_CHECKING:
     from llmcore.models import Message
 
+from ._tiktoken_cache import cached_encoding
+
 logger = logging.getLogger(__name__)
 
 _CHARS_PER_TOKEN = 4
