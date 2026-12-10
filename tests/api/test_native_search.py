@@ -74,24 +74,31 @@ class _NativeSearchFakeProvider(BaseProvider):
         return chunk.get("content", "")
 
 
-async def _make_llm(tmp_path, supports: bool):
+async def _make_llm(tmp_path, monkeypatch, supports: bool):
+    from llmcore.providers.manager import ProviderManager
+
+    fake = _NativeSearchFakeProvider(supports=supports)
+
+    def configure(manager):
+        manager._providers["fake"] = fake
+        manager._default_provider_name = "fake"
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", configure)
     llm = await LLMCore.create(
         config_overrides={
             "storage": {
                 "vector": {"type": ""},
                 "session": {"type": "json", "path": str(tmp_path / "sessions")},
             }
-        }
+        },
+        load_dotenv_file=False,
     )
-    fake = _NativeSearchFakeProvider(supports=supports)
-    llm._provider_manager._providers["fake"] = fake
-    llm._provider_manager._default_provider_name = "fake"
     return llm, fake
 
 
 class TestNativeSearchGating:
-    async def test_forwarded_when_provider_supports(self, tmp_path):
-        llm, fake = await _make_llm(tmp_path, supports=True)
+    async def test_forwarded_when_provider_supports(self, tmp_path, monkeypatch):
+        llm, fake = await _make_llm(tmp_path, monkeypatch, supports=True)
         try:
             await llm.chat(
                 message="latest news?",
@@ -103,8 +110,8 @@ class TestNativeSearchGating:
         finally:
             await llm.close()
 
-    async def test_noop_when_provider_unsupported(self, tmp_path):
-        llm, fake = await _make_llm(tmp_path, supports=False)
+    async def test_noop_when_provider_unsupported(self, tmp_path, monkeypatch):
+        llm, fake = await _make_llm(tmp_path, monkeypatch, supports=False)
         try:
             await llm.chat(
                 message="latest news?",
@@ -117,8 +124,8 @@ class TestNativeSearchGating:
         finally:
             await llm.close()
 
-    async def test_default_off_not_forwarded(self, tmp_path):
-        llm, fake = await _make_llm(tmp_path, supports=True)
+    async def test_default_off_not_forwarded(self, tmp_path, monkeypatch):
+        llm, fake = await _make_llm(tmp_path, monkeypatch, supports=True)
         try:
             await llm.chat(
                 message="hi",
@@ -129,8 +136,8 @@ class TestNativeSearchGating:
         finally:
             await llm.close()
 
-    async def test_chat_with_usage_threads_native_search(self, tmp_path):
-        llm, fake = await _make_llm(tmp_path, supports=True)
+    async def test_chat_with_usage_threads_native_search(self, tmp_path, monkeypatch):
+        llm, fake = await _make_llm(tmp_path, monkeypatch, supports=True)
         try:
             await llm.chat_with_usage(
                 message="latest news?",

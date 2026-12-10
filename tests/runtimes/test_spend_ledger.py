@@ -35,6 +35,16 @@ def ledger(tmp_path):
     return SpendLedger(tmp_path / "spend.jsonl")
 
 
+@pytest.fixture
+def ledger_clock(monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr("llmcore.runtimes.ledger.datetime", FixedDateTime)
+
+
 class TestRecordingAndTotals:
     def test_an_empty_ledger_totals_zero_without_a_file(self, ledger):
         total = ledger.total(CostUnit.USD, now=NOW)
@@ -148,6 +158,7 @@ class TestRobustness:
         assert ledger.prune(keep_days=90, now=NOW) == 0
 
 
+@pytest.mark.usefixtures("ledger_clock")
 class TestTheCap:
     """Enforced before ``up()``, because a cap applied afterwards is not one."""
 
@@ -291,6 +302,7 @@ class TestTheCapStopsProvisioningForReal:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("ledger_clock")
     async def test_the_backend_is_never_asked_when_the_budget_is_spent(self, tmp_path):
         from llmcore.runtimes.manager import DailyBudgetExceededError
         from llmcore.runtimes.testing import FakeRuntime
@@ -308,6 +320,7 @@ class TestTheCapStopsProvisioningForReal:
         assert backend.running == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("ledger_clock")
     async def test_provisioning_proceeds_under_the_cap(self, tmp_path):
         from llmcore.runtimes.testing import FakeRuntime
 
