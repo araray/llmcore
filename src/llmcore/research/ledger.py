@@ -396,6 +396,9 @@ class ResearchLedger:
         with closing(self._connect()) as db:
             self._check_lease(db, lease)
 
+    def _lease_time_left(self, expires_at: float) -> float:
+        return max(0.0, expires_at - self._clock())
+
     def finish(
         self,
         lease: TaskLease,

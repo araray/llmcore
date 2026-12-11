@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1061,13 +1062,27 @@ class ResearchClient:
             interval = self.ledger.lease_s / 3
             loop = asyncio.get_running_loop()
             renew_at = loop.time() + interval
+            expires_at = lease.expires_at
+            delay = min(interval, self._cancel_poll_s)
             while True:
-                await asyncio.sleep(max(0, min(renew_at - loop.time(), self._cancel_poll_s)))
-                if loop.time() >= renew_at:
-                    await asyncio.to_thread(self.ledger.heartbeat, lease)
-                    renew_at = loop.time() + interval
+                await asyncio.sleep(min(delay, self.ledger._lease_time_left(expires_at)))
+                if not self.ledger._lease_time_left(expires_at):
+                    raise LeaseLostError("Research lease expired before its next observation")
+                try:
+                    if loop.time() >= renew_at:
+                        expires_at = await asyncio.to_thread(self.ledger.heartbeat, lease)
+                        renew_at = loop.time() + interval
+                    else:
+                        await asyncio.to_thread(self.ledger.check_lease, lease)
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                    if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                    # A failed read or heartbeat leaves the last confirmed
+                    # expiry in force. An overdue heartbeat retries at poll speed.
+                    delay = self._cancel_poll_s
                 else:
-                    await asyncio.to_thread(self.ledger.check_lease, lease)
+                    delay = max(0.0, min(renew_at - loop.time(), self._cancel_poll_s))
 
         operation = asyncio.create_task(self._execute(lease, broker, policy, binding))
         watcher = asyncio.create_task(watch_lease())

@@ -18,6 +18,7 @@ from llmcore.research import (
     ClaimEvidence,
     EntityBinding,
     FetchBroker,
+    FetchPolicy,
     FetchRequest,
     ReportApproval,
     ResearchClient,
@@ -25,7 +26,7 @@ from llmcore.research import (
     render_report_markdown,
 )
 from llmcore.research.errors import ResearchIntegrityError, SearchRouteNotPermitted
-from llmcore.research.ledger import JobStateError
+from llmcore.research.ledger import JobStateError, ResearchLedger
 from llmcore.research.transport import TransportRequest, TransportResponse
 
 HOST = "source.example"
@@ -1010,6 +1011,113 @@ async def test_cancel_aborts_inflight_fetch_and_prevents_the_next_one(tmp_path, 
     assert transport.stopped.is_set()
     assert transport.requests == ["/robots.txt", "/guide"]
     assert [event.kind for event in client.ledger.events(job)].count("fetch.attempted") == 1
+
+
+@pytest.mark.parametrize("outcome", ["complete", "renew", "cancel", "expire"])
+async def test_research_lease_observation_survives_a_real_sqlite_lock(tmp_path, monkeypatch, outcome):
+    class HeldSite(ResearchSite):
+        def __init__(self):
+            super().__init__()
+            self.started, self.release, self.stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def request(self, request: TransportRequest) -> TransportResponse:
+            if request.url.path == "/robots.txt":
+                return await super().request(request)
+            self.started.set()
+            try:
+                await self.release.wait()
+                return await super().request(request)
+            finally:
+                self.stopped.set()
+
+    transport = HeldSite()
+    lease_s = 0.18 if outcome == "renew" else 10.0
+    client = ResearchClient(
+        tmp_path, transport=transport, parallelism=1,
+        fetch_policy=FetchPolicy(allowed_hosts=(HOST,), min_origin_interval_s=0),
+        lease_s=lease_s, cancel_poll_s=0.02, sqlite_timeout_s=0.025,
+    )
+    control = ResearchLedger(tmp_path) if outcome == "cancel" else None
+    now = 100.0
+    monkeypatch.setattr(client.ledger, "_clock", lambda: now)
+    observed_busy, verified_again = asyncio.Event(), asyncio.Event()
+    renewal_busy, renewed = asyncio.Event(), asyncio.Event()
+    errors = []
+    loop = asyncio.get_running_loop()
+    check = client.ledger.check_lease
+    heartbeat = client.ledger.heartbeat
+
+    def observe(lease):
+        try:
+            check(lease)
+        except sqlite3.OperationalError as exc:
+            errors.append(exc.sqlite_errorcode)
+            loop.call_soon_threadsafe(observed_busy.set)
+            raise
+        else:
+            if errors:
+                loop.call_soon_threadsafe(verified_again.set)
+
+    monkeypatch.setattr(client.ledger, "check_lease", observe)
+
+    def renew(lease):
+        try:
+            expires_at = heartbeat(lease)
+        except sqlite3.OperationalError as exc:
+            errors.append(exc.sqlite_errorcode)
+            loop.call_soon_threadsafe(observed_busy.set)
+            loop.call_soon_threadsafe(renewal_busy.set)
+            raise
+        loop.call_soon_threadsafe(renewed.set)
+        return expires_at
+
+    monkeypatch.setattr(client.ledger, "heartbeat", renew)
+    job = client.create_job((TaskSpec("fetch", SITE + "/guide"),))
+    run = asyncio.create_task(client.run(job))
+    try:
+        await asyncio.wait_for(transport.started.wait(), 15)
+        with closing(sqlite3.connect(client.ledger.path)) as lock:
+            lock.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
+            lock.execute("BEGIN EXCLUSIVE")
+            await asyncio.wait_for(observed_busy.wait(), 5)
+            assert errors[0] & 0xFF == sqlite3.SQLITE_BUSY
+            if outcome == "expire":
+                now += 11.0
+                await asyncio.wait_for(transport.stopped.wait(), 5)
+            elif outcome == "renew":
+                await asyncio.wait_for(renewal_busy.wait(), 5)
+                renewed.clear()
+                now += lease_s / 2
+        if outcome == "complete":
+            confirmed = asyncio.create_task(verified_again.wait())
+            try:
+                done, _ = await asyncio.wait((run, confirmed), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+                if run in done:
+                    await run
+                assert confirmed in done
+            finally:
+                confirmed.cancel()
+                await asyncio.gather(confirmed, return_exceptions=True)
+            transport.release.set()
+        elif outcome == "renew":
+            await asyncio.wait_for(renewed.wait(), 5)
+            now += 0.75 * lease_s
+            transport.release.set()
+        elif outcome == "cancel":
+            await asyncio.to_thread(control.cancel, job)
+        state = await asyncio.wait_for(run, 15)
+        assert state == {"complete": "completed", "renew": "completed", "cancel": "cancelled", "expire": "running"}[outcome]
+        assert transport.stopped.is_set()
+        expected = ["/robots.txt", "/guide"] if outcome in {"complete", "renew"} else ["/robots.txt"]
+        assert transport.requests == expected
+        events = [event.kind for event in client.ledger.events(job)]
+        assert events.count("fetch.attempted") == 1
+        if outcome == "expire":
+            assert (await client.job_progress(job)).task_counts["expired_leases"] == 1
+    finally:
+        transport.release.set()
+        await asyncio.gather(run, return_exceptions=True)
+        await client.aclose()
 
 
 @pytest.mark.parametrize("cancel_initiator", [False, True])

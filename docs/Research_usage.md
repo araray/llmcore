@@ -549,12 +549,20 @@ cancelled
   `client.ledger.resume(job_id)` only sets the status back to `running`; call
   `run()` to continue.
 - `await client.cancel(job_id)` marks every unfinished task cancelled and
-  aborts the requests this client has in flight for the job. A `run()` in
-  another process notices within `cancel_poll_s` (default 0.5 s) and aborts
-  its own.
+  aborts the requests this client has in flight for the job. Workers in
+  another process check for cancellation every `cancel_poll_s` (default
+  0.5 s) between database operations and abort their own requests when
+  the ledger reports cancellation.
 - Pausing or resuming a job that is `completed`, `failed` or `cancelled`
   raises `JobStateError`. So does cancelling one that is `completed` or
   `failed`. Cancelling a cancelled job does nothing.
+
+A busy or locked SQLite lease check is retried at the cancellation poll
+interval while the last confirmed lease is valid. A successful heartbeat
+advances that expiry. Once a worker observes cancellation or expiry, it
+stops the active attempt. Each SQLite operation uses the configured busy
+timeout, and final settlement still verifies the token and expiry in the
+ledger.
 
 ### A job keeps the policy it was created with
 
