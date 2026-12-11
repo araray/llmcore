@@ -15,10 +15,78 @@ message pointed at storage.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from llmcore import LLMCore
 from llmcore.exceptions import ConfigError
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["once", "during-cleanup"])
+async def test_cancelled_startup_releases_the_open_sqlite_store(tmp_path, monkeypatch, repeat):
+    from llmcore.storage.manager import StorageManager
+
+    initializing_providers = asyncio.Event()
+    closing_providers = asyncio.Event()
+    finish_closing = asyncio.Event()
+    stores = []
+
+    class TrackedStorage(StorageManager):
+        async def initialize_storages(self):
+            await super().initialize_storages()
+            stores.append(self)
+
+    class HeldProviders:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def initialize(self):
+            initializing_providers.set()
+            await asyncio.Future()
+
+        async def close_all(self):
+            closing_providers.set()
+            await finish_closing.wait()
+
+    monkeypatch.setattr("llmcore.api.StorageManager", TrackedStorage)
+    monkeypatch.setattr("llmcore.api.ProviderManager", HeldProviders)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    startup = asyncio.create_task(LLMCore.create(
+        config_overrides={
+            "storage.session.type": "sqlite", "storage.session.path": str(tmp_path / "sessions.db"),
+            "storage.vector.type": "",
+        },
+        env_prefix=None, load_dotenv_file=False,
+    ))
+    try:
+        await asyncio.wait_for(initializing_providers.wait(), timeout=5)
+        [manager] = stores
+        storage = manager.session_storage
+        assert storage._conn is not None
+        monitor = manager.health_manager._monitors["session_sqlite"]._task
+        assert monitor is not None and not monitor.done()
+        startup.cancel("profile reload cancelled")
+        await asyncio.wait_for(closing_providers.wait(), timeout=5)
+        if repeat:
+            startup.cancel("second cancellation")
+            await asyncio.sleep(0)
+            assert not startup.done()
+            assert storage._conn is not None
+        finish_closing.set()
+        with pytest.raises(asyncio.CancelledError, match="profile reload cancelled"):
+            await startup
+        assert storage._conn is None
+        assert monitor.done()
+    finally:
+        finish_closing.set()
+        if not startup.done():
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
+        for manager in stores:
+            if manager.session_storage._conn is not None:
+                await manager.close()
 
 
 class _Spy:

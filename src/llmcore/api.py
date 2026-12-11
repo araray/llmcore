@@ -9,6 +9,7 @@ UPDATED: Enhanced chat() method to support external RAG engines (like semantisca
 accepting pre-constructed context via explicitly_staged_items parameter.
 """
 
+import asyncio
 import importlib.resources
 import inspect
 import logging
@@ -596,15 +597,27 @@ class LLMCore:
         instance = cls()
         instance._provider_api_key_resolver = provider_api_key_resolver
         instance._load_dotenv_file = load_dotenv_file
-        await instance._initialize_from_config(
-            config_overrides,
-            config_file_path,
-            env_prefix,
-            observability=observability,
-            grimoire_instance=grimoire_instance,
-            defer_grimoire_rune_requirement=defer_grimoire_rune_requirement,
-            validate_config=validate_config,
-        )
+        try:
+            await instance._initialize_from_config(
+                config_overrides,
+                config_file_path,
+                env_prefix,
+                observability=observability,
+                grimoire_instance=grimoire_instance,
+                defer_grimoire_rune_requirement=defer_grimoire_rune_requirement,
+                validate_config=validate_config,
+            )
+        except asyncio.CancelledError:
+            # The caller does not own a client yet. Finish releasing its
+            # resources even if a second cancellation arrives during cleanup.
+            cleanup = asyncio.create_task(instance._abort_initialization())
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    continue
+            cleanup.result()
+            raise
         return instance
 
     def describe_hosted_advice_engine(
@@ -1058,13 +1071,13 @@ class LLMCore:
         produced its answer and then hung until killed — with the work done and
         stdout never flushed.
 
-        Every close here is best-effort, and nothing raised during cleanup is
-        allowed to replace the original failure, which is the one worth
-        reporting.
+        Cancellation also goes through this path. Finish each best-effort
+        close before returning the startup error or cancellation to the caller.
         """
         for attribute, method in (
             ("_media_manager", "close"),
             ("_runtime_manager", "close"),
+            ("_embedding_manager", "close"),
             ("_provider_manager", "close_all"),
             ("_search_provider_manager", "close_all"),
             ("_storage_manager", "close"),
