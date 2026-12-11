@@ -6,7 +6,7 @@
   "architecture": null,
   "context": {
     "max_input_tokens": 1048576,
-    "max_output_tokens": 943718
+    "max_output_tokens": 65536
   },
   "capabilities": {
     "streaming": true,
@@ -33,9 +33,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.834,
-      "output": 2.501,
-      "cached_input": 0.042
+      "input": 0.417,
+      "output": 1.2505,
+      "cached_input": 0.021
     }
   },
   "lifecycle": {
@@ -54,13 +54,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/tencent/hy4",
     "match": "exact key match",
-    "fetched_at": "2026-12-09T03:17:02+00:00",
+    "fetched_at": "2026-12-11T03:17:25+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/tencent/hy4",
-      "fetched_at": "2026-12-09T03:17:15+00:00"
+      "fetched_at": "2026-12-11T03:17:34+00:00"
     }
   }
 }
