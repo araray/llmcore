@@ -21,6 +21,7 @@ from typing import Any
 import aiofiles
 import aiofiles.os as aios
 
+from .._cleanup import finish_cleanup
 from ..exceptions import ConfigError, SessionStorageError, StorageError
 from ..models import (
     ChatSession,
@@ -131,7 +132,7 @@ class JsonSessionStorage(BaseSessionStorage):
         session_file_path = self._get_session_path(session.id)
         try:
             session_json = session.model_dump_json(indent=2)
-            await asyncio.to_thread(self._replace_session_file, session_file_path, session_json)
+            await asyncio.to_thread(self._replace_json_file, session_file_path, session_json)
             logger.debug(
                 f"Session '{session.id}' with {len(session.messages)} messages and {len(session.context_items)} context items saved to {session_file_path}"
             )
@@ -149,7 +150,7 @@ class JsonSessionStorage(BaseSessionStorage):
             raise SessionStorageError(f"Unexpected error saving session '{session.id}': {e}")
 
     @staticmethod
-    def _replace_session_file(path: pathlib.Path, content: str) -> None:
+    def _replace_json_file(path: pathlib.Path, content: str) -> None:
         # Readers and a successor process see the previous or complete new file.
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
@@ -362,8 +363,7 @@ class JsonSessionStorage(BaseSessionStorage):
         preset_file_path = self._get_preset_path(preset.name)
         try:
             preset_json = preset.model_dump_json(indent=2)
-            async with aiofiles.open(preset_file_path, mode="w", encoding="utf-8") as f:
-                await f.write(preset_json)
+            await finish_cleanup(asyncio.to_thread(self._replace_json_file, preset_file_path, preset_json))
             logger.info(f"Context preset '{preset.name}' saved to {preset_file_path}")
         except TypeError as e:
             logger.error(f"Error serializing context preset '{preset.name}' to JSON: {e}")
