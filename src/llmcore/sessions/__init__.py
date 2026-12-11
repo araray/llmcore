@@ -10,11 +10,15 @@ Components:
     - SessionRecovery: Checkpoint-based crash recovery
 """
 
+from .completion import SavedChatCompletion
+from .input_pin import SessionInputPin
 from .manager import SessionManager
 from .recovery import CheckpointStatus, RecoveryCheckpoint, SessionRecovery
 
 __all__ = [
     "SessionManager",
+    "SessionInputPin",
+    "SavedChatCompletion",
     "SessionRecovery",
     "RecoveryCheckpoint",
     "CheckpointStatus",

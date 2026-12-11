@@ -20,6 +20,7 @@ All tests use mocking — no live API calls.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -50,6 +51,7 @@ from llmcore.providers.vllm_provider import (
     DEFAULT_VLLM_MODEL,
     VLLMProvider,
 )
+from llmcore.routing.reservations import DestinationChanged, GuardedAttempt, SpendError, SpendQuote, SpendUnconfirmed
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -58,10 +60,208 @@ from llmcore.providers.vllm_provider import (
 VLLM_BASE_URL = "http://localhost:8000/v1"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_vllm_read_timeout_is_local_to_one_native_request(stream):
+    import httpx
+
+    sent = []
+
+    def receive(request):
+        sent.append((request.extensions["timeout"], json.loads(request.content)))
+        if stream:
+            frame = {"model": "reviewer", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}
+            return httpx.Response(200, text=f"data: {json.dumps(frame)}\n\ndata: [DONE]\n\n",
+                                  headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+    provider = VLLMProvider({"base_url": VLLM_BASE_URL, "transport": "httpx", "default_model": "reviewer"})
+    original = {"connect": 7, "read": 3, "write": 5, "pool": 2}
+    try:
+        async with httpx.AsyncClient(
+            base_url=VLLM_BASE_URL, transport=httpx.MockTransport(receive), timeout=httpx.Timeout(**original),
+        ) as client:
+            provider._http = client
+            context = [Message(role=LLMCoreRole.USER, content="review")]
+            for options in ({"http_read_timeout": 75}, {}):
+                reply = await provider.chat_completion(context, stream=stream, **options)
+                if stream:
+                    assert [frame async for frame in reply]
+                else:
+                    assert reply["choices"]
+    finally:
+        await provider.close()
+    assert [timeout for timeout, _ in sent] == [{**original, "read": 75}, original]
+    assert sent[0][1] == sent[1][1]
+    assert "http_read_timeout" not in sent[0][1]
+
+
+@pytest.mark.asyncio
+async def test_chat_read_timeout_disables_automatic_retries_for_that_request(tmp_path):
+    import httpx
+
+    from llmcore import LLMCore
+
+    requests = []
+
+    def receive(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "reviewer", "max_model_len": 32768}]})
+        assert request.url.path.endswith("/chat/completions")
+        requests.append(request.extensions["timeout"]["read"])
+        if len(requests) < 3:
+            raise httpx.ReadTimeout("Fixture did not answer", request=request)
+        return httpx.Response(200, json={
+            "model": "reviewer", "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        })
+
+    core = await LLMCore.create(config_overrides={
+        "llmcore": {"default_provider": "vllm", "provider_retry_enabled": True,
+                    "provider_retry_max_attempts": 3, "provider_retry_base_delay_seconds": 0},
+        "providers": {"vllm": {"base_url": VLLM_BASE_URL, "transport": "httpx",
+                               "default_model": "reviewer", "timeout": 3}},
+        "storage": {"session": {"type": "json", "path": str(tmp_path)}, "vector": {"type": ""}},
+        "embedding": {"enabled": False},
+    })
+    provider = core.get_provider("vllm")
+    try:
+        async with httpx.AsyncClient(
+            base_url=VLLM_BASE_URL, transport=httpx.MockTransport(receive), timeout=3,
+        ) as client:
+            provider._http = client
+            options = {"target": "vllm:reviewer#vllm", "save_session": False, "enable_rag": False}
+            with pytest.raises(ProviderError, match="Timeout"):
+                await core.chat_with_usage("Review the patch", http_read_timeout=8, **options)
+            assert requests == [8]
+            reply = await core.chat("Review the patch", **options)
+            assert reply == "ok"
+            assert requests == [8, 3, 3]
+    finally:
+        await core.close()
+
+
+@pytest.mark.asyncio
+async def test_rendered_tokenizer_uses_chat_template_and_proxy_prefix():
+    import httpx
+
+    sent = []
+    provider = VLLMProvider({
+        "base_url": "https://fixture.test/deployment/v1",
+        "api_key": "fixture-token",
+        "default_model": "qwen",
+        "rendered_chat_tokenizer": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+    })
+
+    def respond(request):
+        sent.append((request.url.path, request.headers.get("authorization"), json.loads(request.content)))
+        return httpx.Response(200, json={"count": 36, "max_model_len": 32768, "tokens": [1, 2]})
+
+    messages = [Message(role=LLMCoreRole.USER, content="Inspect the fixture")]
+    tool = Tool(name="read_file", description="Read the fixture", parameters={})
+    output = {"type": "json_object"}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond),
+                                 headers={"Authorization": "Bearer fixture-token"}) as client:
+        provider._http = client
+        assert await provider.count_rendered_chat_tokens(messages, reasoning_effort="high") is None
+        assert sent == []
+        measured = await provider.count_rendered_chat_tokens(messages, tools=[tool], response_format=output)
+    assert (measured.input_tokens, measured.context_window) == (36, 32768)
+    assert sent == [("/deployment/tokenize", "Bearer fixture-token", {
+        "model": "qwen", "messages": [{"role": "user", "content": "Inspect the fixture"}],
+        "return_token_strs": False, "chat_template_kwargs": {"enable_thinking": False},
+        "tools": [{"type": "function", "function": tool.model_dump()}], "response_format": output,
+    })]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("enabled", "status", "body", "error"), [
+    (False, 200, {}, None),
+    (True, 404, {}, None),
+    (True, 307, {}, "HTTP 307"),
+    (True, 200, {"count": True, "max_model_len": 100}, "Invalid vLLM chat tokenizer counts"),
+])
+async def test_rendered_tokenizer_fallback_and_bad_results(enabled, status, body, error):
+    import httpx
+
+    sent = []
+    provider = VLLMProvider({"base_url": VLLM_BASE_URL, "rendered_chat_tokenizer": enabled})
+
+    def respond(request):
+        sent.append(str(request.url))
+        return httpx.Response(status, headers={"Location": "https://unrelated.test"}, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True) as client:
+        provider._http = client
+        messages = [Message(role=LLMCoreRole.USER, content="fixture")]
+        if error:
+            with pytest.raises(ProviderError, match=error):
+                await provider.count_rendered_chat_tokens(messages)
+        else:
+            assert await provider.count_rendered_chat_tokens(messages) is None
+    assert sent == (["http://localhost:8000/tokenize"] if enabled else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "tight_context", "expected"), [
+    (None, False, False), (None, True, True), ("auto", True, True),
+    (True, False, True), (False, True, False),
+])
+async def test_rendered_tokenizer_policy_for_tight_context(mode, tight_context, expected):
+    import httpx
+
+    config = {"base_url": VLLM_BASE_URL}
+    if mode is not None:
+        config["rendered_chat_tokenizer"] = mode
+    provider = VLLMProvider(config)
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, json={"count": 42, "max_model_len": 8192})
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            provider._http = client
+            messages = [Message(role=LLMCoreRole.USER, content="Fixture")]
+            measurement = await provider.count_rendered_chat_tokens(messages, near_limit=tight_context)
+    finally:
+        await provider.close()
+    assert paths == (["/tokenize"] if expected else [])
+    assert (measurement.input_tokens if measurement else None) == (42 if expected else None)
+
+
 @pytest.fixture
 def minimal_config() -> dict[str, Any]:
     """The smallest config that should construct a VLLMProvider."""
     return {"base_url": VLLM_BASE_URL}
+
+
+def test_chat_response_schema_capability_distinguishes_json_only_and_instance_overrides(provider_no_init):
+    from types import SimpleNamespace
+
+    from llmcore.model_cards.schema import ModelCapabilities
+    from llmcore.providers.deepseek_provider import DeepSeekProvider
+
+    def card(**capabilities):
+        return SimpleNamespace(capabilities=ModelCapabilities(**capabilities))
+
+    deployment = provider_no_init
+    deployment._provider_instance_name = "private-ready"
+    cards = {("vllm", "custom-model"): card(vision=True)}
+    deployment._model_card_lookup = lambda provider, model: cards.get((provider, model))
+    assert deployment.supports_chat_response_schema("custom-model") is True
+    cards[("private-ready", "custom-model")] = card(structured_output=False)
+    assert deployment.supports_chat_response_schema("custom-model") is False
+
+    json_only = DeepSeekProvider.__new__(DeepSeekProvider)
+    json_only._provider_instance_name = "json-only"
+    json_only._model_card_lookup = deployment._model_card_lookup
+    cards[("json-only", "custom-model")] = card(json_mode=True)
+    assert "response_format" in json_only.get_supported_parameters("custom-model")
+    assert json_only.supports_chat_response_schema("custom-model") is False
+    cards[("json-only", "custom-model")] = card(structured_output=True)
+    assert json_only.supports_chat_response_schema("custom-model") is True
 
 
 @pytest.fixture
@@ -102,6 +302,213 @@ def provider_no_init(minimal_config):
     p._chat_tokenizer = "vllm"
     p._supports_thinking_token_budget = True
     return p
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "reply", "denied", "destination", "redirect", "wrong_model", "extra",
+    "thinking-default", "thinking-override", "thinking-string", "thinking-extra",
+])
+async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
+    import httpx
+
+    config = {"base_url": VLLM_BASE_URL, "transport": "httpx", "default_model": "reviewer"}
+    if outcome.startswith("thinking-"):
+        config["chat_template_kwargs"] = {"enable_thinking": False}
+    provider = VLLMProvider(config)
+    usage = {"prompt_tokens": 4, "completion_tokens": 7}
+    traffic = []
+    guard = AsyncMock()
+    if outcome == "denied":
+        guard.admit.side_effect = ValueError("ceiling reached")
+
+    def receive(request):
+        traffic.append(request)
+        guard.admit.assert_awaited_once()
+        if outcome == "redirect":
+            return httpx.Response(307, headers={"location": "http://unapproved.invalid/v1/chat/completions"})
+        return httpx.Response(200, json={"model": "other" if outcome == "wrong_model" else "reviewer",
+                                         "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                                         "usage": usage})
+
+    try:
+        async with httpx.AsyncClient(base_url=VLLM_BASE_URL, transport=httpx.MockTransport(receive),
+                                     follow_redirects=True) as http:
+            provider._http = http
+            pin = provider.chat_destination_revision()
+            assert pin
+            if outcome == "destination":
+                http.base_url = "http://localhost:8001/other/v1"
+            quote = SpendQuote("vllm", "reviewer", "cost", 2048, 30, 1, 1)
+            attempt = GuardedAttempt(guard, quote, expected_destination_revision=pin, completion_key="test-attempt")
+            params = {"thinking_token_budget": 12, "response_format": {"type": "json_object"}}
+            if outcome == "extra":
+                params["chat_template"] = "unpriced"
+            if outcome == "thinking-override":
+                params["chat_template_kwargs"] = {"enable_thinking": True}
+            elif outcome == "thinking-string":
+                params["chat_template_kwargs"] = {"enable_thinking": "false"}
+            elif outcome == "thinking-extra":
+                params["chat_template_kwargs"] = {"enable_thinking": False, "clear_thinking": True}
+
+            async def request():
+                return await provider.chat_completion([Message(role=LLMCoreRole.USER, content="hi")],
+                                                       guarded_attempt=attempt, max_tokens=100, **params)
+
+            preflight = {"denied": SpendError, "destination": DestinationChanged, "extra": SpendError,
+                         "thinking-string": SpendError, "thinking-extra": SpendError}
+            errors = {**preflight, "redirect": ProviderError, "wrong_model": SpendUnconfirmed}
+            if outcome in errors:
+                with pytest.raises(errors[outcome]):
+                    await request()
+            else:
+                assert (await request())["usage"] == usage
+            if outcome in preflight:
+                assert not traffic
+                guard.finish.assert_not_called()
+                if outcome != "denied":
+                    guard.admit.assert_not_called()
+                return
+            [sent] = traffic
+            assert str(sent.url) == VLLM_BASE_URL + "/chat/completions"
+            body = json.loads(sent.content)
+            assert body["model"] == "reviewer" and body["stream"] is False
+            assert body["max_tokens"] == 30 and body["thinking_token_budget"] == 12
+            assert body["response_format"] == {"type": "json_object"}
+            if outcome.startswith("thinking-"):
+                assert body["chat_template_kwargs"] == {"enable_thinking": outcome == "thinking-override"}
+            model = None if outcome == "redirect" else "other" if outcome == "wrong_model" else "reviewer"
+            guard.finish.assert_awaited_once_with("test-attempt", usage=usage if outcome not in errors else None, model=model)
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "text", "tools", "named-stop", "denied", "destination", "redirect", "wrong-model", "extra", "thinking-off",
+    "no-usage", "no-done", "invalid-event", "late-frame", "disconnect", "close",
+])
+async def test_guarded_vllm_stream_admits_once_and_verifies_usage(outcome):
+    import httpx
+
+    provider = VLLMProvider({"base_url": VLLM_BASE_URL, "transport": "httpx", "default_model": "reviewer"})
+    sent = []
+    guard = AsyncMock()
+    if outcome == "denied":
+        guard.admit.side_effect = ValueError("consumer withdrew approval")
+    counts = {"prompt_tokens": 11, "completion_tokens": 7}
+    tool_stream = outcome in {"tools", "named-stop"}
+    tools = [Tool(name="read_file", description="Read a file", parameters={})] if tool_stream else None
+    first = {"role": "assistant", "reasoning_content": "Check the source."}
+    finish = "tool_calls" if outcome == "tools" else "stop"
+    if tool_stream:
+        first["tool_calls"] = [{
+            "index": 0, "id": "call-1", "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path":"item.txt"}'},
+        }]
+    else:
+        first["content"] = "Check complete."
+    frames = [
+        {"choices": [{"index": 0, "delta": first, "finish_reason": None}], "usage": None},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+    ]
+    if outcome != "no-usage":
+        frames.append({"choices": [], "usage": dict(counts, total_tokens=18)})
+    if outcome == "late-frame":
+        frames.append({"choices": [{"index": 0, "delta": {"content": "Unexpected text"}}]})
+    for frame in frames:
+        frame.update(id="chatcmpl-local", model="wrong" if outcome == "wrong-model" else "reviewer")
+
+    class WireStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            for index, frame in enumerate(frames):
+                if index == 1 and outcome == "disconnect":
+                    raise httpx.ReadError("fixture disconnected")
+                yield f"data: {json.dumps(frame)}\n\n".encode()
+            if outcome == "invalid-event":
+                yield b"data: broken JSON\n\n"
+            if outcome != "no-done":
+                yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            self.closed = True
+
+    wire = WireStream()
+
+    def receive(request):
+        sent.append(request)
+        guard.admit.assert_awaited_once()
+        if outcome == "redirect":
+            return httpx.Response(307, headers={"location": "http://unapproved.invalid/v1/chat/completions"})
+        return httpx.Response(200, stream=wire, headers={"content-type": "text/event-stream"})
+
+    try:
+        async with httpx.AsyncClient(base_url=VLLM_BASE_URL, transport=httpx.MockTransport(receive),
+                                     follow_redirects=True) as http:
+            provider._http = http
+            pin = provider.chat_destination_revision()
+            assert pin and provider.supports_guarded_chat_stream
+            quote = SpendQuote("vllm", "reviewer", "cost", 2048, 30, 1, 1)
+            attempt = GuardedAttempt(guard, quote, expected_destination_revision=pin, completion_key="native-turn")
+            options = {"thinking_token_budget": 12}
+            if outcome == "extra":
+                options["chat_template"] = "unpriced"
+            if outcome == "thinking-off":
+                options["chat_template_kwargs"] = {"enable_thinking": False}
+            if outcome == "named-stop":
+                options["tool_choice"] = {"type": "function", "function": {"name": "read_file"}}
+
+            async def collect():
+                result = await provider.chat_completion(
+                    [Message(role=LLMCoreRole.USER, content="Review")], stream=True,
+                    guarded_attempt=attempt, tools=tools, max_tokens=100, **options,
+                )
+                assert not sent
+                if outcome == "destination":
+                    http.base_url = "http://localhost:8000/elsewhere/v1"
+                if outcome == "close":
+                    await anext(result)
+                    await result.aclose()
+                    return []
+                return [frame async for frame in result]
+
+            preflight = {"denied": SpendError, "destination": DestinationChanged, "extra": SpendError}
+            if outcome in preflight:
+                with pytest.raises(preflight[outcome]):
+                    await collect()
+                assert not sent
+                guard.finish.assert_not_awaited()
+                if outcome != "denied":
+                    guard.admit.assert_not_awaited()
+                return
+            success = outcome in {"text", "tools", "named-stop", "thinking-off"}
+            if success or outcome == "close":
+                replies = await collect()
+                if success:
+                    assert replies[-1]["choices"] == [] and replies[-1]["usage"]["total_tokens"] == 18
+                    assert replies[-2]["choices"][0]["delta"]["replay_reasoning_content"] == "Check the source."
+            else:
+                with pytest.raises(SpendUnconfirmed):
+                    await collect()
+
+            [request] = sent
+            assert str(request.url) == VLLM_BASE_URL + "/chat/completions"
+            body = json.loads(request.content)
+            assert body["model"] == "reviewer" and body["stream"] is True
+            assert body["max_tokens"] == 30 and body["thinking_token_budget"] == 12
+            assert body["stream_options"] == {"include_usage": True}
+            if outcome == "thinking-off":
+                assert body["chat_template_kwargs"] == {"enable_thinking": False}
+            assert bool(body.get("tools")) is tool_stream
+            guard.finish.assert_awaited_once_with(
+                "native-turn", usage=counts if success else None, model="reviewer" if success else None,
+            )
+            if outcome != "redirect":
+                assert wire.closed
+    finally:
+        await provider.close()
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +790,78 @@ def _patch_httpx_client(async_client_mock: MagicMock):
 
 
 class TestGetModelsDetails:
+    @pytest.mark.asyncio
+    async def test_preparation_shares_one_refresh_and_expires_the_snapshot(self, provider_no_init):
+        import asyncio
+
+        model = "shared/qwen"
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def respond(*_args):
+            started.set()
+            await release.wait()
+            return _mock_httpx_response({"data": [{"id": model, "max_model_len": 32768}]})
+
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(side_effect=respond)
+        with _patch_httpx_client(mock_client):
+            requests = [asyncio.create_task(provider_no_init.discover_context_window(model)) for _ in range(60)]
+            await started.wait()
+            requests[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await requests[0]
+            assert mock_client.get.await_count == 1
+            release.set()
+            evidence = await asyncio.gather(*requests[1:])
+            assert {(row.tokens, row.source, row.discovery) for row in evidence} == {
+                (32768, "provider_catalog", "advertised"),
+            }
+            cached = await provider_no_init.discover_context_window(model)
+            assert (cached.tokens, cached.source) == (32768, "provider_cache")
+            assert mock_client.get.await_count == 1
+
+            provider_no_init._catalog_checked_at -= 16
+            mock_client.get.side_effect = None
+            mock_client.get.return_value = _mock_httpx_response({"data": [{"id": model, "max_model_len": 8192}]})
+            assert (await provider_no_init.discover_context_window(model)).tokens == 8192
+            assert mock_client.get.await_count == 2
+
+            mock_client.get.return_value = _mock_httpx_response({"data": [{"id": model}]})
+            await provider_no_init.get_models_details()
+            assert mock_client.get.await_count == 3
+            provider_no_init._fallback_context_length = 4096
+            missing = await provider_no_init.discover_context_window(model)
+            assert (missing.tokens, missing.source, missing.discovery) == (4096, "configured_fallback", "missing_window")
+            assert mock_client.get.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_model_catalog_timeout_keeps_last_success_and_allows_new_refresh(self, provider_no_init):
+        import asyncio
+
+        cancelled = asyncio.Event()
+
+        async def stall(*_args):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        model = "shared/qwen"
+        provider_no_init._catalog_timeout_ms = 25
+        provider_no_init._vllm_model_cache[model] = 8192
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(side_effect=stall)
+        with _patch_httpx_client(mock_client):
+            with pytest.raises(ProviderError, match="Timed out listing vLLM models"):
+                await provider_no_init.discover_context_window(model)
+            assert cancelled.is_set()
+            assert provider_no_init.get_max_context_length(model) == 8192
+            mock_client.get.side_effect = None
+            mock_client.get.return_value = _mock_httpx_response({"data": [{"id": model, "max_model_len": 16384}]})
+            assert (await provider_no_init.discover_context_window(model)).tokens == 16384
+            assert mock_client.get.await_count == 2
+
     @pytest.mark.asyncio
     async def test_parses_max_model_len(self, provider_no_init):
         payload = {
@@ -679,7 +1158,7 @@ class TestChatCompletionRepackaging:
         tool = Tool(name="read", description="Read evidence", parameters={"type": "object"})
 
         count = await provider_no_init.count_rendered_chat_tokens(
-            messages, "qwen", tools=[tool], chat_template_kwargs={"enable_thinking": False},
+            messages, "qwen", tools=[tool], chat_template_kwargs={"enable_thinking": False}, near_limit=True,
         )
 
         assert (count.input_tokens, count.context_window) == (174, 16384)
@@ -687,10 +1166,11 @@ class TestChatCompletionRepackaging:
             "http://localhost:8000/tokenize", json={"model": "qwen", "messages": [
                 {"role": "user", "content": "Decide the release gate."},
             ], "tools": [{"type": "function", "function": tool.model_dump()}],
-                "chat_template_kwargs": {"enable_thinking": False}},
+                "chat_template_kwargs": {"enable_thinking": False}, "return_token_strs": False},
+            follow_redirects=False,
         )
         client.post.return_value = httpx.Response(404)
-        assert await provider_no_init.count_rendered_chat_tokens(messages, "qwen") is None
+        assert await provider_no_init.count_rendered_chat_tokens(messages, "qwen", near_limit=True) is None
 
     @pytest.mark.asyncio
     async def test_llama_cpp_counts_the_template_on_the_same_server(self, provider_no_init, monkeypatch):
@@ -707,7 +1187,7 @@ class TestChatCompletionRepackaging:
         tool = Tool(name="read", description="Read evidence", parameters={"type": "object"})
         kwargs = {"enable_thinking": False}
         tokens = await provider_no_init.count_rendered_chat_tokens(
-            messages, "qwen", tools=[tool], chat_template_kwargs=kwargs,
+            messages, "qwen", tools=[tool], chat_template_kwargs=kwargs, near_limit=True,
         )
         assert (tokens.input_tokens, tokens.context_window) == (179, 32768)
         assert client.post.await_args_list == [
@@ -715,11 +1195,56 @@ class TestChatCompletionRepackaging:
                 "model": "qwen", "messages": [{"role": "user", "content": "Read evidence."}],
                 "tools": [{"type": "function", "function": tool.model_dump()}],
                 "chat_template_kwargs": kwargs, "tool_choice": "auto", "add_generation_prompt": True,
-            }),
+            }, follow_redirects=False),
             call("http://localhost:8000/tokenize", json={
                 "content": "<|start|> text and tool schema", "add_special": True, "parse_special": True,
-            }),
+            }, follow_redirects=False),
         ]
+
+    @pytest.mark.asyncio
+    async def test_instance_template_defaults_are_overridden_per_request(self):
+        provider = VLLMProvider({
+            "base_url": VLLM_BASE_URL,
+            "chat_template_kwargs": {"enable_thinking": False, "clear_thinking": True},
+        })
+        messages = [Message(role=LLMCoreRole.USER, content="hi")]
+        parent = AsyncMock()
+        with patch("llmcore.providers.vllm_provider.OpenAIProvider.chat_completion", parent):
+            await provider.chat_completion(messages, chat_template_kwargs={"enable_thinking": True})
+            await provider.chat_completion(messages, extra_body={"chat_template_kwargs": {"clear_thinking": False}})
+            await provider.chat_completion(messages, chat_template_kwargs=None)
+            await provider.chat_completion(messages)
+        observed = [call.kwargs["extra_body"]["chat_template_kwargs"] for call in parent.await_args_list]
+        assert observed == [
+            {"enable_thinking": True, "clear_thinking": True},
+            {"enable_thinking": False, "clear_thinking": False},
+            None,
+            {"enable_thinking": False, "clear_thinking": True},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stream", "configured", "options", "expected"),
+        [
+            (True, None, None, {"include_usage": True}),
+            (True, False, None, None),
+            (True, True, {"include_usage": False}, {"include_usage": False}),
+            (True, False, {"include_usage": True}, {"include_usage": True}),
+            (False, True, None, None),
+        ],
+    )
+    async def test_stream_usage_request_overrides(self, stream, configured, options, expected):
+        config = {"base_url": VLLM_BASE_URL}
+        if configured is not None:
+            config["stream_include_usage"] = configured
+        provider = VLLMProvider(config)
+        explicit = {"stream_options": options} if options is not None else {}
+        parent = AsyncMock()
+        with patch("llmcore.providers.vllm_provider.OpenAIProvider.chat_completion", parent):
+            await provider.chat_completion(
+                [Message(role=LLMCoreRole.USER, content="hi")], stream=stream, **explicit,
+            )
+        assert parent.await_args.kwargs.get("stream_options") == expected
 
     @pytest.mark.asyncio
     async def test_vllm_keys_moved_to_extra_body(self, provider_no_init):

@@ -20,9 +20,10 @@ import httpx
 import pytest
 import respx
 
-from llmcore.exceptions import ContextLengthError, ProviderError
+from llmcore.exceptions import ContextLengthError, ProviderError, StreamCompletionUnconfirmed
 from llmcore.models import Message, Role, Tool
 from llmcore.providers.anthropic_provider import AnthropicProvider
+from llmcore.providers.anthropic_stream_receipt import verified_message_chunks
 
 URL = "https://api.anthropic.com/v1/messages"
 CTX = [Message(role=Role.USER, content="hi")]
@@ -207,3 +208,65 @@ class TestErrorsAndRules:
     )
     def test_generation_parsing(self, model, generation):
         assert AnthropicProvider._model_generation(model) == generation
+
+
+@pytest.mark.parametrize("scenario", [
+    "cutoff", "no-opt-in", "missing-stop", "open-block", "late-output",
+    "different-reason", "window-stop", "invalid-input", "earlier-incomplete",
+    "provider-tool", "conflicting-input",
+])
+async def test_verified_messages_require_a_complete_terminal_for_tool_cutoffs(scenario):
+    def tool_block(index, arguments, *, kind="tool_use", initial=None):
+        return [
+            {"type": "content_block_start", "index": index, "content_block": {
+                "type": kind, "id": f"toolu_{index}", "name": WEATHER.name, "input": initial or {},
+            }},
+            {"type": "content_block_delta", "index": index, "delta": {
+                "type": "input_json_delta", "partial_json": arguments,
+            }},
+            {"type": "content_block_stop", "index": index},
+        ]
+
+    start = _message()
+    start.update(content=[], stop_reason=None)
+    partial = '{"city":"Lis'
+    first = tool_block(0, partial if scenario == "earlier-incomplete" else '{"city":"Paris"}')
+    last = tool_block(
+        1, '{"city":"Lisbon"}' if scenario == "window-stop" else '[]' if scenario == "invalid-input" else partial,
+        kind="server_tool_use" if scenario == "provider-tool" else "tool_use",
+        initial={"city": "London"} if scenario == "conflicting-input" else None,
+    )
+    reason = "tool_use" if scenario == "different-reason" else (
+        "model_context_window_exceeded" if scenario == "window-stop" else "max_tokens"
+    )
+    events = [
+        {"type": "message_start", "message": start}, *first, *last,
+        {"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 19}},
+        {"type": "message_stop"},
+    ]
+    if scenario == "missing-stop":
+        events.pop()
+    elif scenario == "open-block":
+        events.pop(-3)
+    elif scenario == "late-output":
+        events.append(last[1])
+
+    async def stream():
+        for event in events:
+            yield event
+
+    chunks = verified_message_chunks(
+        stream(), AnthropicProvider._normalize_usage, accept_truncated_tools=scenario != "no-opt-in",
+    )
+    if scenario == "cutoff":
+        [terminal] = [chunk async for chunk in chunks]
+        [choice] = terminal["choices"]
+        assert choice["finish_reason"] == "length"
+        assert terminal["usage"]["completion_tokens"] == 19
+        assert "anthropic_content" not in choice["delta"]
+        assert [call["function"]["arguments"] for call in choice["delta"]["tool_calls"]] == [
+            '{"city":"Paris"}', partial,
+        ]
+    else:
+        with pytest.raises(StreamCompletionUnconfirmed):
+            assert [chunk async for chunk in chunks] == []

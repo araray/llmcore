@@ -15,9 +15,13 @@ and coordinate the context preparation process.
 
 import logging
 import os
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..context.budgeting import ContextReserves, ContextWindowEvidence, build_context_budget
+from ..context.history_handoff import ResolvedHistoryHandoff
 from ..embedding.manager import EmbeddingManager
 from ..exceptions import ConfigError, ContextError
 from ..models import (
@@ -31,6 +35,7 @@ from ..models import (
 from ..models import Role as LLMCoreRole
 from ..providers.manager import ProviderManager
 from ..storage.manager import StorageManager
+from ..tokens import LocalMessageCounter
 from . import context_builder, rag_utils
 from .context_catalog import ContextCatalog
 
@@ -41,6 +46,16 @@ if TYPE_CHECKING:
         ConfyConfig = dict[str, Any]
 
 logger = logging.getLogger(__name__)
+
+
+def adapter_context_window(provider, model: str) -> ContextWindowEvidence:
+    """Read the adapter's current window and any provenance it exposes."""
+    describe = getattr(provider, "get_context_window_evidence", None)
+    if callable(describe):
+        evidence = describe(model)
+        if isinstance(evidence, ContextWindowEvidence):
+            return evidence
+    return ContextWindowEvidence(provider.get_max_context_length(model), "adapter_limit")
 
 
 class MemoryManager:
@@ -126,6 +141,7 @@ class MemoryManager:
 
         return {
             "reserved_response_tokens": cm_config_raw.get("reserved_response_tokens", 500),
+            "safety_margin_tokens": cm_config_raw.get("safety_margin_tokens", 0),
             "inclusion_priority_order": inclusion_priority,
             "truncation_priority_order": truncation_priority,
             "user_retained_messages_count": cm_config_raw.get("user_retained_messages_count", 5),
@@ -143,12 +159,35 @@ class MemoryManager:
             logger.warning(f"Invalid items in priority config: {invalid}. Ignoring.")
         return ordered_priorities or list(valid_items)
 
-    async def _get_precise_context_length(self, provider, model: str) -> int:
-        """Prefer an advertised window, with bounded discovery on the chat path."""
-        windows, _ = await self._context_catalog.windows(provider)
-        if windows is not None and (window := windows.get(model)) is not None:
-            return window
-        return provider.get_max_context_length(model)
+    async def _get_precise_context_length(
+        self, provider, model: str, *, observe: Callable[[ContextWindowEvidence], None] | None = None,
+    ) -> int:
+        """Resolve the budget once, optionally reporting the same selection to the caller."""
+        discovery = "unavailable"
+        evidence = None
+        if (discover := getattr(type(provider), "discover_context_window", None)) is not None:
+            try:
+                evidence = await discover(provider, model)
+            except Exception as exc:
+                logger.debug("Adapter context discovery unavailable (%s)", type(exc).__name__)
+        else:
+            catalog, reused = await self._context_catalog.windows(provider)
+            if catalog is not None:
+                if (window := catalog.get(model)) is not None:
+                    evidence = ContextWindowEvidence(
+                        window, "provider_cache" if reused else "provider_catalog", "advertised",
+                    )
+                else:
+                    discovery = "missing_window" if model in catalog else "missing_model"
+        if evidence is not None:
+            if observe is not None:
+                observe(evidence)
+            return evidence.tokens
+        if observe is None:
+            return provider.get_max_context_length(model)
+        evidence = replace(adapter_context_window(provider, model), discovery=discovery)
+        observe(evidence)
+        return evidence.tokens
 
     async def retrieve_relevant_context(self, goal: str) -> list[ContextItem]:
         """
@@ -202,6 +241,18 @@ class MemoryManager:
         logger.info(f"Retrieved {len(context_items)} total context items for goal")
         return context_items
 
+    @property
+    def default_response_token_reserve(self) -> int:
+        return self.default_context_reserves.reserved_response_tokens
+
+    @property
+    def default_context_reserves(self) -> ContextReserves:
+        budget = build_context_budget(
+            context_window_tokens=0, reserved_output_tokens=self._cm_config["reserved_response_tokens"],
+            safety_margin_tokens=self._cm_config["safety_margin_tokens"],
+        )
+        return ContextReserves(budget.reserved_output_tokens, budget.safety_margin_tokens)
+
     async def prepare_context(
         self,
         session: ChatSession,
@@ -216,6 +267,18 @@ class MemoryManager:
         rag_metadata_filter: dict[str, Any] | None = None,
         prompt_template_values: dict[str, str] | None = None,
         tool_schema_tokens: int = 0,
+        local_context_limit: int | None = None,
+        observe_preparation: bool = False,
+        required_tool_result_ids: tuple[str, ...] = (),
+        required_inline_image_ids: tuple[str, ...] = (),
+        history_handoff: ResolvedHistoryHandoff | None = None,
+        active_history_handoff: ResolvedHistoryHandoff | None = None,
+        request_guidance: str | None = None,
+        response_token_reserve: int | None = None,
+        observe_context_window: Callable[[ContextWindowEvidence], None] | None = None,
+        rendered_context_limit: int | None = None,
+        measured_input_count: Callable[[list[Message]], int] | None = None,
+        context_reserves: ContextReserves | None = None,
     ) -> ContextPreparationDetails:
         """
         Prepares the context payload by orchestrating RAG and context building.
@@ -230,12 +293,22 @@ class MemoryManager:
         Returns:
             A `ContextPreparationDetails` object with the final context.
         """
-        provider = self._provider_manager.get_provider(provider_name)
-        target_model = model_name or provider.default_model
-        if not target_model:
-            raise ConfigError(f"Target model not determined for provider '{provider.get_name()}'.")
+        if local_context_limit is not None:
+            if not model_name or local_context_limit <= 0:
+                raise ConfigError("Local context preparation requires a model and a positive context limit")
+            provider = LocalMessageCounter()
+            target_model, max_model_tokens = model_name, local_context_limit
+        else:
+            provider = self._provider_manager.get_provider(provider_name)
+            target_model = model_name or provider.default_model
+            if not target_model:
+                raise ConfigError(f"Target model not determined for provider '{provider.get_name()}'.")
 
-        max_model_tokens = await self._get_precise_context_length(provider, target_model)
+            max_model_tokens = rendered_context_limit
+            if max_model_tokens is None:
+                max_model_tokens = await self._get_precise_context_length(
+                    provider, target_model, **({"observe": observe_context_window} if observe_context_window else {}),
+                )
 
         last_user_message = next(
             (msg for msg in reversed(session.messages) if msg.role == LLMCoreRole.USER), None
@@ -270,6 +343,7 @@ class MemoryManager:
 
         builder_config = {
             **self._cm_config,
+            **(context_reserves.to_record() if context_reserves is not None else {}),
             "tool_schema_tokens": tool_schema_tokens,
         }
 
@@ -283,6 +357,15 @@ class MemoryManager:
             explicitly_staged_items=explicitly_staged_items,
             message_inclusion_map=message_inclusion_map,
             final_user_query_content=final_user_query_content,
+            observe_preparation=observe_preparation,
+            rendered_retrieval=bool(rag_documents_used),
+            required_tool_result_ids=required_tool_result_ids,
+            **({"required_inline_image_ids": required_inline_image_ids} if required_inline_image_ids else {}),
+            **({"history_handoff": history_handoff} if history_handoff is not None else {}),
+            **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
+            **({"request_guidance": request_guidance} if request_guidance is not None else {}),
+            **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
+            **({"measured_input_count": measured_input_count} if measured_input_count is not None else {}),
         )
 
         # Augment details with RAG info

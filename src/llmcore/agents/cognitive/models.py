@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 # Import existing models from llmcore
 from ...models import AgentState, ToolCall, ToolResult
@@ -238,6 +238,7 @@ class TerminationReason(str, Enum):
     FINAL_ANSWER_TEXT = "final_answer_text"  # Parsed from text/activity protocol
     FORCED_FINALIZE = "forced_finalize"  # In-loop finalize at budget edge
     SYNTHESIS_FALLBACK = "synthesis_fallback"  # Exhaustion synthesis pass
+    PROGRESS_STALL_FINALIZED = "progress_stall_finalized"
     PLAN_COMPLETE = "plan_complete"  # UPDATE flipped is_finished (plan/progress done)
     UPDATE_STOPPED = "update_stopped"  # UPDATE stopped the loop un-finished
     HUMAN_APPROVAL_REQUIRED = "human_approval_required"  # Paused for HITL
@@ -276,8 +277,12 @@ class PhaseUsage(BaseModel):
     cache_write_tokens: int = Field(
         default=0,
         ge=0,
-        description="Tokens written to the prompt cache (additional to prompt_tokens)",
+        description="Tokens written to the prompt cache.",
     )
+    cache_write_in_prompt: bool | None = Field(
+        default=False, description="Whether prompt_tokens includes cache writes. None means unknown."
+    )
+    cache_write_12h_tokens: int | None = Field(default=None, ge=0, description="Cache writes with 12-hour retention.")
     cost: float | None = Field(
         default=None,
         description="Cost from model-card pricing (None when pricing is unknown)",
@@ -496,6 +501,70 @@ class ValidateOutput(BaseModel):
     )
 
 
+class NativeDecisionCheckpoint(BaseModel):
+    """A settled buffered native tool decision before deterministic or model validation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: str
+    iteration: int = Field(ge=1)
+    action: ToolCall
+
+    @staticmethod
+    def from_response(state: "EnhancedAgentState", response: dict[str, Any]) -> "NativeDecisionCheckpoint | None":
+        """Use Darwin's native parser without retaining the response text."""
+        from .phases.think import _extract_native_tool_call
+
+        current = state.current_iteration
+        if (current is None or current.think_output is not None or current.act_output is not None
+                or not isinstance(response, dict) or response.get("error")):
+            return None
+        incomplete = ("length", "max_tokens", "content_filter", "error")
+        choices = response.get("choices")
+        if response.get("finish_reason") in incomplete or (
+            isinstance(choices, list)
+            and any(isinstance(choice, dict) and choice.get("finish_reason") in incomplete for choice in choices)
+        ):
+            return None
+        if action := _extract_native_tool_call(response):
+            return NativeDecisionCheckpoint(session_id=state.session_id, iteration=current.iteration_number, action=action)
+        return None
+
+
+class ActResumeCheckpoint(NativeDecisionCheckpoint):
+    """A host-owned, validated native proposal at the boundary before execution."""
+
+    expected_outcome: str | None = None
+
+    @classmethod
+    def capture(cls, state: "EnhancedAgentState") -> "ActResumeCheckpoint":
+        current = state.current_iteration
+        if (current is None or current.act_output is not None or current.think_output is None
+                or current.think_output.using_activity_fallback or current.think_output.is_final_answer
+                or current.think_output.proposed_action is None or current.validate_output is None
+                or current.validate_output.result != ValidationResult.APPROVED
+                or current.validate_output.requires_human_approval):
+            raise ValueError("No validated native action is ready for ACT.")
+        return cls(
+            session_id=state.session_id,
+            iteration=current.iteration_number,
+            action=current.think_output.proposed_action.model_copy(deep=True),
+            expected_outcome=current.think_output.expected_outcome,
+        )
+
+
+class ObserveResumeCheckpoint(ActResumeCheckpoint):
+    """A host-attested native result ready for the original iteration's OBSERVE phase."""
+
+    result: ToolResult
+
+    @model_validator(mode="after")
+    def _matches_action(self) -> "ObserveResumeCheckpoint":
+        if self.result.tool_call_id != self.action.id:
+            raise ValueError("The saved native result belongs to a different tool call.")
+        return self
+
+
 class ActInput(BaseModel):
     """Input to the ACT phase."""
 
@@ -542,6 +611,7 @@ class ReflectInput(BaseModel):
         default=None, description="Last action taken (None if no action was proposed)"
     )
     observation: str = Field(..., description="Observation from OBSERVE phase")
+    initial_context: str = Field(default="", description="Context already supplied for this run")
     iteration_number: int = Field(..., description="Current iteration number")
     action_success: bool | None = Field(
         default=None,
@@ -1396,7 +1466,7 @@ class EnhancedAgentState(AgentState):
             if self.current_iteration is not None
             else self.iteration_count + 1
         )
-        signature = self.compute_action_signature(tool_call)
+        signature = self.action_cache_key(tool_call)
         entry = signatures.get(signature)
         if not isinstance(entry, dict):
             entry = {"count": 0, "iteration": iteration_number, "result_preview": None}
@@ -1408,12 +1478,16 @@ class EnhancedAgentState(AgentState):
             entry["result_preview"] = str(result_preview)
         return int(entry["count"])
 
+    def action_cache_key(self, tool_call: ToolCall) -> str:
+        """Get the redundancy key. Hosts can include the observed state that an action depends on."""
+        return self.compute_action_signature(tool_call)
+
     def lookup_action_signature(self, tool_call: ToolCall) -> dict[str, Any] | None:
         """Return the recorded entry for this tool call's signature, if any."""
         signatures = self.working_memory.get(ACTION_SIGNATURES_KEY)
         if not isinstance(signatures, dict):
             return None
-        entry = signatures.get(self.compute_action_signature(tool_call))
+        entry = signatures.get(self.action_cache_key(tool_call))
         return entry if isinstance(entry, dict) else None
 
     def get_working_memory(self, key: str, default: Any = None) -> Any:

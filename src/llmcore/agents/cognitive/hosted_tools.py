@@ -40,6 +40,7 @@ _HISTORY_OPTIONS = {
     "finalize_iterations": "finalize_history_iterations",
     "finalize_excerpt_chars": "finalize_history_observation_chars",
 }
+_RETRY_HISTORY_EXCERPT = "retry_excerpt_chars"
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,7 @@ class HostedToolModelRequest:
     input_sha256: str | None = None
     repair_of: int | None = None
     budget: HostedToolBudget | None = None
+    reduced_history_prompt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -115,8 +117,11 @@ def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
     compact_context=False, max_calls_per_reply=1, history_limits=None, max_proposal_repairs=0,
     compact_observation_actions=False, finalize_on_tool_limit=False, allow_host_handoff=False,
+    retry_history_iterations=0, reflect_initial_context=False,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
+    if type(reflect_initial_context) is not bool:
+        raise ValueError("Hosted reflection context requires a boolean")
     if type(require_final_answer) is not bool:
         raise ValueError("The hosted completion policy requires a boolean")
     if type(compact_context) is not bool:
@@ -135,11 +140,17 @@ def describe_hosted_darwin_tools(
         raise ValueError("Hosted tool limit finalization requires a boolean and recorded replay")
     if type(allow_host_handoff) is not bool or (allow_host_handoff and not finalize_on_tool_limit):
         raise ValueError("Hosted handoff requires recorded tool limit finalization")
+    if type(retry_history_iterations) is not int or retry_history_iterations < 0 or (
+        retry_history_iterations and not replayable
+    ):
+        raise ValueError("Hosted retry history requires a nonnegative limit and recorded replay")
     if history_limits is not None and (
-        not isinstance(history_limits, dict) or not history_limits.keys() <= _HISTORY_OPTIONS.keys()
+        not isinstance(history_limits, dict) or not history_limits.keys() <= {*_HISTORY_OPTIONS, _RETRY_HISTORY_EXCERPT}
         or any(type(value) is not int or value < 1 for value in history_limits.values())
     ):
         raise ValueError("Hosted history limits require known fields and positive integers")
+    if history_limits and _RETRY_HISTORY_EXCERPT in history_limits and not retry_history_iterations:
+        raise ValueError("Hosted retry excerpts require a retry history iteration limit")
     prompts = tuple(_NATIVE_THINK_PROMPT if name == "thinking_prompt" else name for name in _PROMPTS)
     return {
         **_describe_hosted(registry, prompts),
@@ -151,6 +162,7 @@ def describe_hosted_darwin_tools(
         "native_calls_per_reply": max_calls_per_reply,
         **({"recovery": "host_phase_replay"} if replayable else {}),
         **({"reflection_mode": reflection.value} if reflection != ReflectMode.ON_ACTION else {}),
+        **({"reflect_initial_context": True} if reflect_initial_context else {}),
         **({"require_final_answer": True} if require_final_answer else {}),
         **({"compact_context": True} if compact_context else {}),
         **({"compact_observation_actions": True} if compact_observation_actions else {}),
@@ -158,6 +170,7 @@ def describe_hosted_darwin_tools(
         **({"max_proposal_repairs": max_proposal_repairs} if max_proposal_repairs else {}),
         **({"finalize_on_tool_limit": True} if finalize_on_tool_limit else {}),
         **({"allow_host_handoff": True} if allow_host_handoff else {}),
+        **({"retry_history_iterations": retry_history_iterations} if retry_history_iterations else {}),
     }
 
 
@@ -315,10 +328,14 @@ class _ToolModel(_HostModel):
         self._repair_of = None
         self._repairs_used = 0
         self._select_tool_names = select_tool_names
+        self.take_reduced_history = None
+        self._reduced_history_prompt = None
         self.replayed = 0
 
     async def chat_completion_with_retry(self, provider, *, context, **kwargs):
         original = tuple(context)
+        reduced = self.take_reduced_history(original) if self.take_reduced_history else None
+        self._reduced_history_prompt = reduced
         diagnostics = set()
         self._repair_of = None
         while True:
@@ -337,12 +354,13 @@ class _ToolModel(_HostModel):
                 self._repair_of = self.requests
                 if issue.allowed_tools:
                     kwargs["tools"] = tuple(tool for tool in kwargs["tools"] if tool.name in issue.allowed_tools)
-                corrected = original[-1].model_copy(update={"content": (
-                    original[-1].content
-                    + "\n\nThe preceding native tool proposal was rejected before any call executed. "
+                guidance = (
+                    "\n\nThe preceding native tool proposal was rejected before any call executed. "
                     "Correct the proposal using the attached schemas. Preserve the task and existing evidence. "
                     f"{issue.detail}"
-                )})
+                )
+                corrected = original[-1].model_copy(update={"content": original[-1].content + guidance})
+                self._reduced_history_prompt = reduced + guidance if reduced else None
                 context = (*original[:-1], corrected)
 
     async def _dispatch(self, request):
@@ -385,6 +403,7 @@ class _ToolModel(_HostModel):
                 **({"repair_of": self._repair_of} if self._repair_of is not None else {}),
                 "messages": [message.model_dump(mode="json", exclude={"id", "session_id", "timestamp"}) for message in context],
                 "tools": [tool.model_dump(mode="json") for tool in tools],
+                **({"reduced_history_prompt": self._reduced_history_prompt} if self._reduced_history_prompt else {}),
             })
         return HostedToolModelRequest(
             f"{self._run_id}/model/{number}", operation, number,
@@ -393,6 +412,7 @@ class _ToolModel(_HostModel):
             fingerprint,
             self._repair_of,
             budget,
+            self._reduced_history_prompt,
         )
 
     async def _record_reply(self, request, reply, calls):
@@ -494,6 +514,8 @@ async def run_hosted_darwin_tools(
     select_tool_names: Callable[[int, HostedToolBudget, tuple[str, ...]], tuple[str, ...]] | None = None,
     allow_host_handoff: bool = False,
     request_handoff: Callable[[HostedToolLimit], Awaitable[bool]] | None = None,
+    retry_history_iterations: int = 0,
+    reflect_initial_context: bool = False,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -512,6 +534,7 @@ async def run_hosted_darwin_tools(
         history_limits=history_limits, max_proposal_repairs=max_proposal_repairs,
         compact_observation_actions=compact_observation_actions,
         finalize_on_tool_limit=finalize_on_tool_limit, allow_host_handoff=allow_host_handoff,
+        retry_history_iterations=retry_history_iterations, reflect_initial_context=reflect_initial_context,
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
@@ -573,7 +596,9 @@ async def run_hosted_darwin_tools(
         max_iterations=max_iterations, planning_mode=planning_mode, adapter=adapter, tools=host, native_tools=True,
         replayable=replay is not None, reflection_mode=reflection_mode, require_final_answer=require_final_answer,
         compact_context=compact_context, compact_observation_actions=compact_observation_actions,
-        history_options={_HISTORY_OPTIONS[key]: value for key, value in descriptor.get("history_limits", {}).items()},
+        history_options={option: history_limits[key] for key, option in _HISTORY_OPTIONS.items() if key in (history_limits or {})},
+        retry_history_iterations=retry_history_iterations,
+        retry_history_excerpt_chars=(history_limits or {}).get(_RETRY_HISTORY_EXCERPT),
         finalize_on_tool_limit=finalize_on_tool_limit,
         on_tool_limit=on_tool_limit if allow_host_handoff else None,
     )

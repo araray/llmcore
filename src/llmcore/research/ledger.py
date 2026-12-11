@@ -20,10 +20,16 @@ from .errors import ResearchError, ResearchIntegrityError
 from .policy import FetchPolicy
 
 _SCHEMA = """
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS job (
     id TEXT PRIMARY KEY,
     spec TEXT NOT NULL,
     status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS job_submission (
+    key_sha256 TEXT PRIMARY KEY,
+    input_sha256 TEXT NOT NULL,
+    job_id TEXT NOT NULL UNIQUE REFERENCES job(id)
 );
 CREATE TABLE IF NOT EXISTS task (
     job_id TEXT NOT NULL REFERENCES job(id),
@@ -47,8 +53,26 @@ CREATE TABLE IF NOT EXISTS event (
     digest TEXT NOT NULL,
     PRIMARY KEY (job_id, sequence)
 );
+CREATE TABLE IF NOT EXISTS report_validation (
+    job_id TEXT NOT NULL REFERENCES job(id),
+    digest TEXT NOT NULL,
+    recorded_at REAL NOT NULL,
+    report TEXT NOT NULL,
+    PRIMARY KEY (job_id, digest)
+);
+CREATE TABLE IF NOT EXISTS report_publication (
+    job_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    approval TEXT NOT NULL,
+    approval_sha256 TEXT NOT NULL,
+    PRIMARY KEY (job_id, digest),
+    FOREIGN KEY (job_id, digest) REFERENCES report_validation(job_id, digest)
+);
 CREATE INDEX IF NOT EXISTS task_pending ON task(job_id, status, ordinal);
 CREATE INDEX IF NOT EXISTS event_kind ON event(kind);
+CREATE UNIQUE INDEX IF NOT EXISTS claim_submission_key ON event(job_id, json_extract(payload, '$.key_sha256'))
+    WHERE kind='claim.submitted';
+COMMIT;
 """
 _GENESIS = "0" * 64
 _ACTIVE_STATES = {"running", "paused"}
@@ -82,6 +106,14 @@ class TaskLease:
     worker: str
     token: str
     expires_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class JobProgress:
+    job_id: str
+    job_status: JobStatus
+    task_counts: dict[str, int]
+    next_lease_expiry: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +151,10 @@ def _json(value: object) -> str:
 
 def _digest(job_id: str, seq: int, at: float, kind: str, payload: str, previous: str) -> str:
     return hashlib.sha256(_json([job_id, seq, at, kind, payload, previous]).encode()).hexdigest()
+
+
+def report_digest(report: dict) -> str:
+    return hashlib.sha256(_json(report).encode()).hexdigest()
 
 
 class ResearchLedger:
@@ -170,6 +206,7 @@ class ResearchLedger:
         policy: FetchPolicy,
         search: SearchBinding | None = None,
         task_limit: int | None = None,
+        submission: tuple[str, str] | None = None,
     ) -> str:
         if not tasks:
             raise ValueError("Supply at least one research task")
@@ -184,6 +221,10 @@ class ResearchLedger:
             "task_limit": task_limit,
         }
         with self._write() as db:
+            if submission is not None:
+                existing = self._submitted_job(db, *submission)
+                if existing is not None:
+                    return existing
             db.execute("INSERT INTO job VALUES (?, ?, 'running')", (job_id, _json(bound)))
             self._append(db, job_id, "job.created", {"tasks": len(tasks)})
             self._append(db, job_id, "policy.bound", {"policy": bound})
@@ -191,11 +232,50 @@ class ResearchLedger:
                 "INSERT INTO task(job_id, ordinal, kind, input, status) VALUES (?, ?, ?, ?, 'pending')",
                 ((job_id, index, task.kind, task.input) for index, task in enumerate(tasks)),
             )
+            if submission is not None:
+                db.execute("INSERT INTO job_submission VALUES (?, ?, ?)", (*submission, job_id))
         return job_id
+
+    def submitted_job(self, key_sha256: str, input_sha256: str) -> str | None:
+        with closing(self._connect()) as db:
+            return self._submitted_job(db, key_sha256, input_sha256)
+
+    @staticmethod
+    def _submitted_job(db: sqlite3.Connection, key_sha256: str, input_sha256: str) -> str | None:
+        record = db.execute(
+            "SELECT job_id, input_sha256 FROM job_submission WHERE key_sha256=?", (key_sha256,)
+        ).fetchone()
+        if record is None:
+            return None
+        if record["input_sha256"] != input_sha256:
+            raise JobStateError("This research request id is already bound to different inputs")
+        return record["job_id"]
 
     def status(self, job_id: str) -> JobStatus:
         with closing(self._connect()) as db:
             return self._job(db, job_id)["status"]
+
+    def progress(self, job_id: str) -> JobProgress:
+        """Read task counts and the soonest live lease from one database view."""
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            status = self._job(db, job_id)["status"]
+            rows = db.execute(
+                """SELECT CASE
+                          WHEN status IN ('leased','running') AND expires_at <= ? THEN 'expired_leases'
+                          WHEN status IN ('leased','running') THEN 'active_leases'
+                          ELSE status END AS bucket,
+                          COUNT(*) AS count, MIN(expires_at) AS earliest
+                   FROM task WHERE job_id=? GROUP BY bucket""",
+                (self._clock(), job_id),
+            ).fetchall()
+        counts = dict.fromkeys(("pending", "active_leases", "expired_leases", "succeeded", "failed", "cancelled"), 0)
+        next_expiry = None
+        for row in rows:
+            counts[row["bucket"]] = row["count"]
+            if row["bucket"] == "active_leases":
+                next_expiry = row["earliest"]
+        return JobProgress(job_id, status, counts, next_expiry)
 
     def policy(self, job_id: str) -> FetchPolicy:
         with closing(self._connect()) as db:
@@ -210,8 +290,9 @@ class ResearchLedger:
     def runnable_count(self, job_id: str) -> int:
         with closing(self._connect()) as db:
             (count,) = db.execute(
-                "SELECT COUNT(*) FROM task WHERE job_id=? AND "
-                "(status='pending' OR (status IN ('leased','running') AND expires_at <= ?))",
+                """SELECT COUNT(*) FROM task JOIN job ON job.id = task.job_id
+                   WHERE task.job_id=? AND job.status='running'
+                   AND (task.status='pending' OR (task.status IN ('leased','running') AND expires_at <= ?))""",
                 (job_id, self._clock()),
             ).fetchone()
             return count
@@ -315,6 +396,9 @@ class ResearchLedger:
         with closing(self._connect()) as db:
             self._check_lease(db, lease)
 
+    def _lease_time_left(self, expires_at: float) -> float:
+        return max(0.0, expires_at - self._clock())
+
     def finish(
         self,
         lease: TaskLease,
@@ -391,13 +475,13 @@ class ResearchLedger:
             elif status != "paused":
                 raise JobStateError("Only an active job can be paused")
 
-    def resume(self, job_id: str) -> None:
+    def resume(self, job_id: str, *, allow_terminal: bool = False) -> None:
         with self._write() as db:
             status = self._job(db, job_id)["status"]
             if status == "paused":
                 self._set_status(db, job_id, "running")
                 self._settle(db, job_id)
-            elif status != "running":
+            elif status != "running" and not allow_terminal:
                 raise JobStateError("Only an active job can be resumed")
 
     def cancel(self, job_id: str) -> None:
@@ -513,8 +597,13 @@ class ResearchLedger:
                 )
 
     def events(self, job_id: str, *, after: int = 0) -> tuple[LedgerEvent, ...]:
+        return self.snapshot(job_id, after=after)[1]
+
+    def snapshot(self, job_id: str, *, after: int = 0) -> tuple[JobStatus, tuple[LedgerEvent, ...]]:
+        """Read job status and its verified events from the same SQLite view."""
         with closing(self._connect()) as db:
-            self._job(db, job_id)
+            db.execute("BEGIN")
+            status = self._job(db, job_id)["status"]
             rows = db.execute(
                 "SELECT * FROM event WHERE job_id=? ORDER BY sequence", (job_id,)
             ).fetchall()
@@ -532,20 +621,147 @@ class ResearchLedger:
                     LedgerEvent(job_id, seq, at, kind, json.loads(payload), previous, digest)
                 )
             previous = digest
-        return tuple(chain)
+        return status, tuple(chain)
 
-    def record_claim(self, job_id: str, claim: dict) -> str:
+    def save_report_validation(self, job_id: str, ledger_digest: str, report: dict) -> dict:
+        """Save the checked report only while the job still has the checked ledger tail."""
+        serialized = _json(report)
+        digest = hashlib.sha256(serialized.encode()).hexdigest()
+        with self._write() as db:
+            self._check_report_tail(db, job_id, ledger_digest)
+            db.execute(
+                "INSERT INTO report_validation VALUES (?, ?, ?, ?) ON CONFLICT(job_id, digest) DO NOTHING",
+                (job_id, digest, float(self._clock()), serialized),
+            )
+            return self._read_report_validation(db, job_id, digest)
+
+    def read_report_validation(self, job_id: str, digest: str) -> dict:
+        with closing(self._connect()) as db:
+            return self._read_report_validation(db, job_id, digest)
+
+    @staticmethod
+    def _read_report_validation(db: sqlite3.Connection, job_id: str, digest: str) -> dict:
+        row = db.execute(
+            "SELECT recorded_at, report FROM report_validation WHERE job_id=? AND digest=?",
+            (job_id, digest),
+        ).fetchone()
+        if row is None:
+            raise JobStateError("Validated research report does not exist for this job")
+        if hashlib.sha256(row["report"].encode()).hexdigest() != digest:
+            raise ResearchIntegrityError("Saved research report does not match its validation digest")
+        report = json.loads(row["report"])
+        if report["job_id"] != job_id:
+            raise ResearchIntegrityError("Saved research report belongs to a different job")
+        return {
+            "report_status": "validated",
+            "report_sha256": digest,
+            "validated_at_unix": row["recorded_at"],
+            "report": report,
+        }
+
+    def save_report_publication(
+        self, job_id: str, ledger_digest: str, digest: str, approved_by: str,
+    ) -> dict:
+        """Bind explicit approval to a validated digest in one local transaction."""
+        with self._write() as db:
+            existing = self._read_report_publication(db, job_id, digest)
+            if existing is not None:
+                return existing
+            self._check_report_tail(db, job_id, ledger_digest)
+            validation = self._read_report_validation(db, job_id, digest)
+            serialized = _json({
+                "job_id": job_id,
+                "report_sha256": digest,
+                "approved_by": approved_by,
+                "approved_at_unix": float(self._clock()),
+            })
+            approval_sha256 = hashlib.sha256(serialized.encode()).hexdigest()
+            db.execute(
+                "INSERT INTO report_publication VALUES (?, ?, ?, ?)",
+                (job_id, digest, serialized, approval_sha256),
+            )
+            return {
+                **validation,
+                "report_status": "published",
+                "approval": json.loads(serialized),
+                "approval_sha256": approval_sha256,
+            }
+
+    def find_report_publication(self, job_id: str, digest: str) -> dict | None:
+        with closing(self._connect()) as db:
+            return self._read_report_publication(db, job_id, digest)
+
+    @classmethod
+    def _read_report_publication(cls, db: sqlite3.Connection, job_id: str, digest: str) -> dict | None:
+        row = db.execute(
+            "SELECT approval, approval_sha256 FROM report_publication WHERE job_id=? AND digest=?",
+            (job_id, digest),
+        ).fetchone()
+        if row is None:
+            return None
+        if hashlib.sha256(row["approval"].encode()).hexdigest() != row["approval_sha256"]:
+            raise ResearchIntegrityError("Saved publication approval does not match its digest")
+        approval = json.loads(row["approval"])
+        if (approval["job_id"], approval["report_sha256"]) != (job_id, digest):
+            raise ResearchIntegrityError("Saved publication approval belongs to a different report")
+        validation = cls._read_report_validation(db, job_id, digest)
+        return {
+            **validation,
+            "report_status": "published",
+            "approval": approval,
+            "approval_sha256": row["approval_sha256"],
+        }
+
+    def _check_report_tail(self, db: sqlite3.Connection, job_id: str, ledger_digest: str) -> None:
+        job = self._job(db, job_id)
+        tail = db.execute(
+            "SELECT digest FROM event WHERE job_id=? ORDER BY sequence DESC LIMIT 1", (job_id,),
+        ).fetchone()
+        if job["status"] != "completed" or tail is None or tail["digest"] != ledger_digest:
+            raise JobStateError("Research report changed. Review the latest draft")
+
+    def record_claim(self, job_id: str, claim: dict, *, submission: tuple[str, str] | None = None) -> str:
         claim_id = hashlib.sha256(_json(claim).encode()).hexdigest()
         payload = {"claim_id": claim_id, **claim}
         with self._write() as db:
             self._job(db, job_id)
+            if submission is not None:
+                key, intent = submission
+                prior = db.execute(
+                    "SELECT payload FROM event WHERE job_id=? AND kind='claim.submitted' "
+                    "AND json_extract(payload, '$.key_sha256')=?",
+                    (job_id, key),
+                ).fetchone()
+                if prior is not None:
+                    receipt = json.loads(prior["payload"])
+                    if receipt["input_sha256"] != intent:
+                        raise JobStateError("This claim request id is already bound to different inputs")
+                    return receipt["claim_id"]
             exists = db.execute(
                 "SELECT 1 FROM event WHERE job_id=? AND kind='claim.checked' AND payload=?",
                 (job_id, _json(payload)),
             ).fetchone()
             if exists is None:
                 self._append(db, job_id, "claim.checked", payload)
+            if submission is not None:
+                self._append(db, job_id, "claim.submitted", {
+                    "key_sha256": key, "input_sha256": intent, "claim_id": claim_id,
+                })
         return claim_id
+
+    def record_source_admission(self, job_id: str, source: dict) -> None:
+        with self._write() as db:
+            self._job(db, job_id)
+            exists = db.execute(
+                """SELECT 1 FROM event WHERE job_id=? AND (
+                    (kind='source.readmitted' AND json_extract(payload, '$.snapshot_id')=?) OR
+                    (kind='fetch.result' AND json_extract(payload, '$.status')='succeeded'
+                     AND json_extract(payload, '$.outcome.snapshot_id')=?)
+                ) LIMIT 1""",
+                (job_id, source["snapshot_id"], source["snapshot_id"]),
+            ).fetchone()
+            if exists is None:
+                self._append(db, job_id, "source.readmitted", source)
 
     @staticmethod
     def _job(db: sqlite3.Connection, job_id: str) -> sqlite3.Row:

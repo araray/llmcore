@@ -101,6 +101,8 @@ class SearchProviderManager:
         log_raw_payloads: When ``True``, enables raw payload logging for all
             loaded search providers; otherwise the ``llmcore.log_raw_payloads``
             config value is used.
+        only: Optional instance scope. Unlisted providers have no credentials
+            resolved and are never initialized.
 
     Attributes:
         (private) ``_providers``: Mapping of instance name → provider instance.
@@ -112,16 +114,25 @@ class SearchProviderManager:
     _log_raw_payloads_override: bool | None
     _initialized: bool
 
-    def __init__(self, config: Any, log_raw_payloads: bool = False) -> None:
+    def __init__(
+        self,
+        config: Any,
+        log_raw_payloads: bool = False,
+        *,
+        only: tuple[str, ...] | None = None,
+    ) -> None:
         self._config = config
         self._providers = {}
         self._log_raw_payloads_override = log_raw_payloads
         self._initialized = False
+        self._only = None if only is None else frozenset(name.lower() for name in only)
 
         default = self._config.get("llmcore.default_search_provider", None)
         self._default_provider_name = (
             default.lower() if isinstance(default, str) and default else None
         )
+        if self._only is not None and self._default_provider_name not in self._only:
+            self._default_provider_name = None
 
         self._load_configured_providers()
 
@@ -167,6 +178,8 @@ class SearchProviderManager:
 
         for section_name, provider_specific_config in providers_config.items():
             section_lower = section_name.lower()
+            if self._only is not None and section_lower not in self._only:
+                continue
             if not isinstance(provider_specific_config, dict):
                 logger.warning(
                     "Config for search provider '%s' is not a dict. Skipping.", section_lower

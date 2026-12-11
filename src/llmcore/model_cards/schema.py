@@ -231,9 +231,16 @@ class TokenPricing(BaseModel):
             "read rate."
         ),
     )
+    cache_write_12h: float | None = Field(None, description="Price per 1M tokens written with 12-hour retention.")
     reasoning_output: float | None = Field(
         None, description="Reasoning token price per 1M (for o1/thinking models)"
     )
+
+    def cache_write_cost(self, tokens: int, extended: int = 0) -> float:
+        if extended and (not 0 < extended <= tokens or self.cache_write_12h is None):
+            raise ValueError("A 12-hour cache write requires valid counts and an explicit rate")
+        regular_rate = self.cache_write if self.cache_write is not None else self.input
+        return (max(0, tokens - extended) * regular_rate + extended * (self.cache_write_12h or 0)) / 1_000_000
 
 
 class UnitPricing(BaseModel):
@@ -349,6 +356,7 @@ class ContextTier(BaseModel):
             "cache-write rate is rescaled to keep its ratio to input."
         ),
     )
+    cache_write_12h: float | None = Field(None, description="Price per 1M 12-hour cache writes in this tier.")
 
 
 class ModelPricing(BaseModel):
@@ -432,6 +440,10 @@ class ModelPricing(BaseModel):
                 if tier.cache_write is not None
                 else (base.cache_write * ratio if base.cache_write is not None else None)
             ),
+            cache_write_12h=(
+                tier.cache_write_12h if tier.cache_write_12h is not None
+                else (base.cache_write_12h * ratio if base.cache_write_12h is not None else None)
+            ),
             reasoning_output=base.reasoning_output,
         )
 
@@ -443,6 +455,8 @@ class ModelPricing(BaseModel):
         cache_write_tokens: int = 0,
         reasoning_tokens: int = 0,
         batch: bool = False,
+        *,
+        cache_write_12h_tokens: int = 0,
         **units: float,
     ) -> float:
         """
@@ -462,6 +476,8 @@ class ModelPricing(BaseModel):
                 card states one, otherwise at the output rate.
             batch: Price as a batch-API request, applying
                 ``batch_discount_percent`` when the card states one.
+            cache_write_12h_tokens: The subset of cache writes with 12-hour
+                retention. Positive counts require a published rate.
             **units: Quantities of non-token units — ``images``,
                 ``megapixels``, ``videos``, ``video_seconds``,
                 ``audio_minutes``, ``characters``, ``seconds``,
@@ -484,6 +500,8 @@ class ModelPricing(BaseModel):
         # which providers report separately from input_tokens.
         rates = self.rates_for(input_tokens + cache_write_tokens)
         if rates is None:
+            if cache_write_12h_tokens:
+                raise ValueError("A 12-hour cache write requires token pricing")
             # Nothing is priced per token here. Only the unit rates apply,
             # and a caller passing token counts to such a model is asking
             # a question the card cannot answer.
@@ -508,10 +526,7 @@ class ModelPricing(BaseModel):
         # rate we fall back to the plain input price, which understates the
         # real cost -- but inventing a multiplier would be worse, and the
         # card can say so explicitly when the vendor publishes it.
-        write_cost = 0.0
-        if cache_write_tokens > 0:
-            write_rate = rates.cache_write if rates.cache_write is not None else rates.input
-            write_cost = (cache_write_tokens / 1_000_000) * write_rate
+        write_cost = rates.cache_write_cost(cache_write_tokens, cache_write_12h_tokens)
 
         # Reasoning tokens are a subset of the output and may carry their
         # own rate. Without a stated rate they are simply output, which is
@@ -902,6 +917,8 @@ class ModelCard(BaseModel):
         cache_write_tokens: int = 0,
         reasoning_tokens: int = 0,
         batch: bool = False,
+        *,
+        cache_write_12h_tokens: int = 0,
     ) -> float | None:
         """
         Estimate cost for given token counts.
@@ -924,6 +941,7 @@ class ModelCard(BaseModel):
                 cache_write_tokens,
                 reasoning_tokens,
                 batch,
+                cache_write_12h_tokens=cache_write_12h_tokens,
             )
         return None
 

@@ -311,6 +311,7 @@ class TestTheCapStopsProvisioningForReal:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("today_is_now")
     async def test_the_backend_is_never_asked_when_the_budget_is_spent(self, tmp_path):
         from llmcore.runtimes.manager import DailyBudgetExceededError
         from llmcore.runtimes.testing import FakeRuntime
@@ -328,6 +329,7 @@ class TestTheCapStopsProvisioningForReal:
         assert backend.running == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("today_is_now")
     async def test_provisioning_proceeds_under_the_cap(self, tmp_path):
         from llmcore.runtimes.testing import FakeRuntime
 

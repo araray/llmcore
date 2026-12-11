@@ -13,14 +13,34 @@ UPDATED: Added tools and tool_choice parameters to chat_completion() for unified
 
 import abc
 import time
-from collections.abc import AsyncGenerator
-from typing import Any
+from collections.abc import AsyncGenerator, Callable
+from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import urlsplit
 
 # Import models for type hinting
 from ..models import Message, ModelDetails, Role, Tool
 
+if TYPE_CHECKING:
+    from ..model_cards.schema import ModelCard
+
+ModelCardLookup = Callable[[str, str], "ModelCard | None"]
+
 # Define a type alias for the context payload that can be passed to providers.
 ContextPayload = list[Message]
+
+
+def is_openai_api_endpoint(url: str | None) -> bool:
+    """Recognize the default OpenAI endpoint and its explicit HTTPS origin."""
+    if not url:
+        return True
+    try:
+        endpoint = urlsplit(url)
+        return (
+            endpoint.scheme == "https" and endpoint.hostname == "api.openai.com"
+            and endpoint.port in {None, 443} and endpoint.username is None and endpoint.password is None
+        )
+    except (ValueError, TypeError):
+        return False
 
 
 def flatten_tool_messages_for_text_protocol(messages: list[Message]) -> list[Message]:
@@ -57,6 +77,25 @@ def flatten_tool_messages_for_text_protocol(messages: list[Message]) -> list[Mes
     return flattened
 
 
+def adapter_name(provider: "BaseProvider") -> str:
+    """Return the adapter identity used in routing and saved receipts."""
+    return getattr(type(provider), "model_card_provider", None) or provider.get_name()
+
+
+def chat_model_card_namespaces(provider: "BaseProvider") -> tuple[str, ...]:
+    """Search the configured instance before its shared model-card namespace."""
+    name = provider.get_name()
+    shared = getattr(type(provider), "shared_chat_model_card_namespace", None) or adapter_name(provider)
+    return (name,) if name == shared else (name, shared)
+
+
+def find_chat_model_card(provider: "BaseProvider", model: str, lookup: ModelCardLookup) -> "ModelCard | None":
+    for namespace in chat_model_card_namespaces(provider):
+        if (card := lookup(namespace, model)) is not None:
+            return card
+    return None
+
+
 class BaseProvider(abc.ABC):
     """
     Abstract Base Class for LLM provider integrations.
@@ -72,6 +111,16 @@ class BaseProvider(abc.ABC):
     UPDATED: Enhanced chat_completion() method signature with unified tool-calling support.
     """
 
+    # Fixed card namespace for a native adapter whose get_name() can be a deployment alias.
+    model_card_provider: ClassVar[str | None] = None
+    # Technical card fallback for adapters that retain an instance-specific routing identity.
+    shared_chat_model_card_namespace: ClassVar[str | None] = None
+    _model_card_lookup: ModelCardLookup | None = None
+    _chat_response_schema_default: ClassVar[bool] = False
+    # Opt in when text streams expose a provider terminal choice, even on empty replies.
+    supports_stream_completion_receipts: ClassVar[bool] = False
+    # Default denomination of the adapter's documented usage.cost field.
+    usage_cost_currency: ClassVar[str | None] = None
     log_raw_payloads_enabled: bool
     # Card namespace for token estimates when an instance has no card of its own.
     shared_token_tariff_namespace: str | None = None
@@ -96,6 +145,22 @@ class BaseProvider(abc.ABC):
         # OpenAI-compatible providers (deepseek, xai, mistral, etc.)
         self._provider_instance_name: str | None = config.get("_instance_name")
 
+    def _chat_model_card(self, model: str) -> "ModelCard | None":
+        if self._model_card_lookup is not None:
+            return find_chat_model_card(self, model, self._model_card_lookup)
+        from ..model_cards.registry import get_model_card_registry
+
+        return find_chat_model_card(self, model, get_model_card_registry().get)
+
+    def supports_chat_response_schema(self, model: str) -> bool:
+        """Declare native JSON Schema decoding for the configured chat route."""
+        if "response_format" not in self.get_supported_parameters(model):
+            return False
+        card = self._chat_model_card(model)
+        if card is not None and "structured_output" in card.capabilities.model_fields_set:
+            return card.capabilities.structured_output
+        return self._chat_response_schema_default
+
     @abc.abstractmethod
     def get_name(self) -> str:
         """
@@ -107,6 +172,14 @@ class BaseProvider(abc.ABC):
             The provider's name as a string.
         """
         pass
+
+    def chat_destination_revision(self) -> str | None:
+        """Return the default native guarded chat destination identity, if supported."""
+        return None
+
+    def chat_destination_for_model(self, model: str) -> str | None:
+        """Return the native destination revision for an exact configured model."""
+        return self.chat_destination_revision()
 
     def assistant_replay_metadata(self, response: dict[str, Any]) -> dict[str, Any]:
         """Metadata to attach to the next assistant ``Message`` built from ``response``.
@@ -233,8 +306,15 @@ class BaseProvider(abc.ABC):
             was read from a model card, the vendor's catalogue, the server or
             the provider's own table.
         """
+        from ..context.budgeting import ContextWindowEvidence
+
         self._context_length_assumed = False
         try:
+            determine = getattr(type(self), "get_context_window_evidence", None)
+            if determine is not None:
+                evidence = determine(self, model)
+                if isinstance(evidence, ContextWindowEvidence):
+                    return evidence.tokens, evidence.source not in {"default_fallback", "configured_fallback"}
             tokens = self.get_max_context_length(model)
             return tokens, not self._context_length_assumed
         finally:

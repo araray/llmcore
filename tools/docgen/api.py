@@ -39,9 +39,9 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
         "configuration changes stay in memory until written with "
         "`sync_config_to_file`.",
         [
+            "load_config",
             "create",
             "close",
-            "load_config",
             "reload_config",
             "reload_config_from_file",
             "get_runtime_config",
@@ -66,6 +66,9 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
             "chat",
             "chat_with_usage",
             "preview_context_for_chat",
+            "measure_rendered_chat_window",
+            "default_context_reserves",
+            "default_response_token_reserve",
             "get_last_interaction_context_info",
             "get_last_raw_response",
             "discard_transient_state",
@@ -77,6 +80,7 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
         [
             "get_available_providers",
             "get_provider",
+            "ensure_configured_provider",
             "get_provider_details",
             "get_provider_model_details",
             "validate_model_for_provider",
@@ -90,6 +94,9 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
         "read them and price usage with them.",
         [
             "get_model_card",
+            "get_chat_model_card",
+            "get_chat_tariff_card",
+            "list_chat_model_cards",
             "list_model_cards",
             "get_model_card_providers",
             "get_models_for_provider",
@@ -123,6 +130,22 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
             "import_session",
             "create_bundle",
             "import_bundle",
+        ],
+    ),
+    (
+        "Route inspection and recorded completions",
+        "Inspect a configured route, pin the stored session input, and reopen a verified reply.",
+        [
+            "preview_chat_target",
+            "preview_chat_destination",
+            "preview_context_retry_target",
+            "preview_guarded_pool",
+            "can_record_tool_stream",
+            "can_record_context_stream",
+            "can_observe_scheduled_stream_results",
+            "get_session_input_pin",
+            "get_saved_chat_completion",
+            "recover_openrouter_native_completion",
         ],
     ),
     (

@@ -321,6 +321,10 @@ class ToolInventoryConfig(BaseModel):
             "None means unrestricted; 0 disables native schemas."
         ),
     )
+    native_decision_prompt: bool = Field(
+        default=False,
+        description="Use the native function-call prompt when sending native tool schemas",
+    )
 
 
 # =============================================================================
@@ -377,6 +381,10 @@ class ConvergenceConfig(BaseModel):
             "Synthesize a final answer when the loop exits un-finished "
             "(max-iterations / update-stopped exits only)"
         ),
+    )
+    synthesis_on_progress_stall: bool = Field(
+        default=False,
+        description="Allow a terminal synthesis after a progress-only circuit break",
     )
     require_final_answer: bool = Field(
         default=False,

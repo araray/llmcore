@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,10 +69,26 @@ class Module:
     source: str
     tree: ast.Module
 
+    @cached_property
+    def _source_lines(self) -> list[bytes]:
+        # AST columns are UTF-8 byte offsets. Split each file once so repeated
+        # signature and docstring extraction can read just the selected lines.
+        return self.source.encode("utf-8").splitlines(keepends=True)
+
     def segment(self, node: ast.AST | None) -> str:
-        if node is None:
+        start_line = getattr(node, "lineno", None)
+        end_line = getattr(node, "end_lineno", None)
+        start_column = getattr(node, "col_offset", None)
+        end_column = getattr(node, "end_col_offset", None)
+        if None in (start_line, end_line, start_column, end_column):
             return ""
-        return squash(ast.get_source_segment(self.source, node) or "")
+        start, end = start_line - 1, end_line - 1
+        lines = self._source_lines
+        if start == end:
+            segment = lines[start][start_column:end_column]
+        else:
+            segment = b"".join((lines[start][start_column:], *lines[start + 1:end], lines[end][:end_column]))
+        return squash(segment.decode("utf-8"))
 
 
 _CACHE: dict[Path, Module] = {}

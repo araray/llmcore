@@ -17,6 +17,8 @@ And the supporting data models:
 Ref: LLMCHAT_LLMCORE_MASTER_PLAN_v2.md Section 5
 """
 
+import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -41,6 +43,87 @@ except ImportError:
 # =============================================================================
 # MODEL DATA CLASSES TESTS
 # =============================================================================
+
+
+def test_explicit_profile_card_paths_isolate_exact_route_tariffs(tmp_path):
+    provider = SimpleNamespace(get_name=lambda: "local-fixture")
+    clients = []
+    for name, rate in (("first", 0), ("second", 7)):
+        path = tmp_path / name
+        path.mkdir()
+        (path / "model.json").write_text(json.dumps({
+            "provider": "local-fixture", "model_id": "card-test-model", "model_type": "chat",
+            "context": {"max_input_tokens": 16384},
+            "pricing": {"per_million_tokens": {"input": rate, "output": rate}},
+        }))
+        client = LLMCore()
+        client.config = {"model_cards.user_cards_path": str(path)}
+        clients.append(client)
+
+    first, second = clients
+    for client, rate in ((first, 0), (second, 7), (first, 0)):
+        card = client.get_chat_model_card(provider, "card-test-model")
+        assert card.pricing.per_million_tokens.input == rate
+        assert client.get_model_pricing("local-fixture", "card-test-model")["input"] == rate
+        assert client.get_models_for_provider("local-fixture") == ["card-test-model"]
+    assert LLMCore().get_model_card("local-fixture", "card-test-model") is None
+
+
+async def test_named_vllm_routes_use_profile_cards_without_inheriting_a_tariff(tmp_path):
+    pytest.importorskip("openai")
+    pytest.importorskip("httpx")
+    from llmcore.routing.reservations import SpendError
+
+    model = "team/card-fixture"
+    settings = {"type": "vllm", "base_url": "http://127.0.0.1:1/v1",
+                "transport": "httpx", "default_model": model}
+
+    async def make_client(profile, limit):
+        directory = tmp_path / profile
+        cards = directory / "cards"
+        cards.mkdir(parents=True)
+        for namespace, window, vision in (("vllm", limit, True), ("small", 8192, False)):
+            (cards / f"{namespace}.json").write_text(json.dumps({
+                "provider": namespace, "model_id": model, "model_type": "chat",
+                "context": {"max_input_tokens": window},
+                "capabilities": {"vision": vision},
+                "pricing": {"per_million_tokens": {"input": 1, "output": 2}},
+            }))
+        return await LLMCore.create(
+            config_overrides={
+                "llmcore": {"default_provider": "wide", "provider_warm_up_enabled": False},
+                "providers": {"wide": settings, "small": settings},
+                "model_cards": {"user_cards_path": str(cards)},
+                "storage": {"vector": {"type": ""}, "session": {"type": "json", "path": str(directory / "sessions")}},
+                "embedding": {"enabled": False},
+            },
+            env_prefix=None, load_dotenv_file=False,
+        )
+
+    client = await make_client("first", 16384)
+    try:
+        other = await make_client("second", 65536)
+        try:
+            wide, small = client.get_provider("wide"), client.get_provider("small")
+            assert other.get_provider("wide").get_max_context_length(model) == 65536
+            assert wide.get_max_context_length(model) == 16384
+            assert small.get_max_context_length(model) == 8192
+            assert client.get_chat_model_card(wide, model).capabilities.vision is True
+            assert client.get_chat_model_card(small, model).capabilities.vision is False
+            assert [entry.provider for entry in client.list_chat_model_cards(wide)] == ["vllm"]
+            assert [entry.provider for entry in client.list_chat_model_cards(small)] == ["small"]
+            assert client.preview_chat_target(f"wide:{model}").spec() == f"wide:{model}#wide"
+            with pytest.raises(SpendError, match="No supported USD text tariff"):
+                client.preview_chat_target(f"wide:{model}", guarded_output_tokens=100, guarded_stream=True)
+            assert client.preview_chat_target(
+                f"small:{model}", guarded_output_tokens=100, guarded_stream=True,
+            ).spec() == f"small:{model}#small"
+            late = client._provider_manager.register_instance("late", "vllm", settings)
+            assert late.get_max_context_length(model) == 16384
+        finally:
+            await other.close()
+    finally:
+        await client.close()
 
 
 class TestModelDetails:

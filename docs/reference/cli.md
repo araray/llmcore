@@ -454,13 +454,22 @@ python -m llmcore.research [options] <command> ...
 | `start` | Create a source collection job |
 | `run` | Run available work |
 | `status` | Print job status |
+| `progress` | Show task counts and the next active lease expiration |
 | `pause` | Pause admission of new attempts |
 | `resume` | Resume a paused job and run available work |
 | `cancel` | Cancel an active job |
 | `events` | Print verified attempt history |
 | `report` | Print the draft report with evidence and usage |
 | `quote` | Locate an exact verified quotation |
+| `validate-report` | Check and save the reviewed draft locally |
+| `read-validated-report` | Reopen a saved validation by its report hash |
+| `publish-report` | Approve and print a validated report |
+| `read-published-report` | Print an approved report from its saved receipt |
+| `revalidate` | Check whether an archived host-direct source has changed |
+| `recheck-citation` | Compare one quote with a retained source revalidation |
+| `admit-source` | Add a refreshed snapshot to a job's draft evidence |
 | `claim` | Check a JSON claim draft against collected sources |
+| `read-claim` | Recheck one recorded research claim |
 
 ### `python -m llmcore.research start`
 
@@ -475,6 +484,7 @@ python -m llmcore.research start [options]
 | `--query` | text, repeatable |  | Search query (repeatable) |
 | `--seed` | text, repeatable |  | Starting public URL (repeatable) |
 | `--enqueue-only` | flag |  | Save the job without sending requests |
+| `--request-id` | text |  | Return the same job on a retry with the same inputs |
 
 ### `python -m llmcore.research run`
 
@@ -494,6 +504,18 @@ Print job status.
 
 ```text
 python -m llmcore.research status <job>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `job` | text |  | — |
+
+### `python -m llmcore.research progress`
+
+Show task counts and the next active lease expiration.
+
+```text
+python -m llmcore.research progress <job>
 ```
 
 | Argument | Value | Default | Description |
@@ -557,12 +579,16 @@ python -m llmcore.research events [options] <job>
 Print the draft report with evidence and usage.
 
 ```text
-python -m llmcore.research report <job>
+python -m llmcore.research report [options] <job>
 ```
 
 | Argument | Value | Default | Description |
 |---|---|---|---|
 | `job` | text |  | — |
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--format` | `json` \| `md` | `json` | Report output format |
 
 ### `python -m llmcore.research quote`
 
@@ -578,18 +604,150 @@ python -m llmcore.research quote <snapshot> <extraction> <text>
 | `extraction` | text |  | — |
 | `text` | text |  | — |
 
+### `python -m llmcore.research validate-report`
+
+Check and save the reviewed draft locally.
+
+```text
+python -m llmcore.research validate-report [options] <job>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `job` | text |  | — |
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--format` | `json` \| `md` | `json` | Report output format |
+| `--draft-sha256` | text |  | **Required.** Hash from the reviewed draft report |
+
+### `python -m llmcore.research read-validated-report`
+
+Reopen a saved validation by its report hash.
+
+```text
+python -m llmcore.research read-validated-report [options] <job> <report_sha256>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `job` | text |  | — |
+| `report_sha256` | text |  | — |
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--format` | `json` \| `md` | `json` | Report output format |
+
+### `python -m llmcore.research publish-report`
+
+Approve and print a validated report.
+
+```text
+python -m llmcore.research publish-report [options] <job>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `job` | text |  | — |
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--format` | `json` \| `md` | `json` | Report output format |
+| `--approve-sha256` | text |  | **Required.** Exact report hash this operator approves |
+| `--approved-by` | text |  | **Required.** Operator name to record on the approval |
+
+### `python -m llmcore.research read-published-report`
+
+Print an approved report from its saved receipt.
+
+```text
+python -m llmcore.research read-published-report [options] <job> <report_sha256>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `job` | text |  | — |
+| `report_sha256` | text |  | — |
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--format` | `json` \| `md` | `json` | Report output format |
+
+### `python -m llmcore.research revalidate`
+
+Check whether an archived host-direct source has changed.
+
+```text
+python -m llmcore.research revalidate <snapshot>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `snapshot` | text |  | — |
+
+### `python -m llmcore.research recheck-citation`
+
+Compare one quote with a retained source revalidation.
+
+```text
+python -m llmcore.research recheck-citation [options] <snapshot> <extraction> <revalidation> <quote_sha256>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `snapshot` | text |  | — |
+| `extraction` | text |  | — |
+| `revalidation` | text |  | — |
+| `quote_sha256` | text |  | — |
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--start` | integer |  | **Required.** |
+| `--end` | integer |  | **Required.** |
+
+### `python -m llmcore.research admit-source`
+
+Add a refreshed snapshot to a job's draft evidence.
+
+```text
+python -m llmcore.research admit-source <job> <snapshot> <revalidation>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `job` | text |  | — |
+| `snapshot` | text |  | — |
+| `revalidation` | text |  | — |
+
 ### `python -m llmcore.research claim`
 
 Check a JSON claim draft against collected sources.
 
 ```text
-python -m llmcore.research claim <job> <draft>
+python -m llmcore.research claim [options] <job> <draft>
 ```
 
 | Argument | Value | Default | Description |
 |---|---|---|---|
 | `job` | text |  | — |
 | `draft` | path |  | — |
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--request-id` | text |  | Recover the original verdict for the same claim and request id |
+
+### `python -m llmcore.research read-claim`
+
+Recheck one recorded research claim.
+
+```text
+python -m llmcore.research read-claim <job> <claim_id>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `job` | text |  | — |
+| `claim_id` | text |  | — |
 
 ## `python -m tools.cardctl`
 

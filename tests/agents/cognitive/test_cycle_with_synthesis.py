@@ -238,6 +238,7 @@ class TestCognitiveCyclePerceiveIntegration:
     """Tests for CognitiveCycle PERCEIVE phase using ContextSynthesizer."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("context_already_retrieved", [False, True])
     async def test_run_iteration_passes_synthesizer_to_perceive(
         self,
         mock_provider_manager: MagicMock,
@@ -247,8 +248,9 @@ class TestCognitiveCyclePerceiveIntegration:
         bundled_prompt_registry,
         mock_context_synthesizer: MagicMock,
         agent_state: EnhancedAgentState,
+        context_already_retrieved: bool,
     ) -> None:
-        """run_iteration passes context_synthesizer to perceive_phase."""
+        """Planning and tool selection see the host context alongside retrieved context."""
         cycle = CognitiveCycle(
             provider_manager=mock_provider_manager,
             memory_manager=mock_memory_manager,
@@ -259,6 +261,11 @@ class TestCognitiveCyclePerceiveIntegration:
         )
 
         outputs = _create_mock_phase_outputs()
+        agent_state.context = "Host context for this task."
+        retrieved = ["Context chunk"]
+        if context_already_retrieved:
+            retrieved.append(agent_state.context)
+        outputs["perceive"].retrieved_context = retrieved.copy()
 
         # Mock all phase functions to track calls
         with (
@@ -269,11 +276,11 @@ class TestCognitiveCyclePerceiveIntegration:
             patch(
                 "llmcore.agents.cognitive.phases.cycle.plan_phase",
                 return_value=outputs["plan"],
-            ),
+            ) as mock_plan,
             patch(
                 "llmcore.agents.cognitive.phases.cycle.think_phase",
                 return_value=outputs["think"],
-            ),
+            ) as mock_think,
             patch(
                 "llmcore.agents.cognitive.phases.cycle.validate_phase",
                 return_value=outputs["validate"],
@@ -306,6 +313,11 @@ class TestCognitiveCyclePerceiveIntegration:
             call_kwargs = mock_perceive.call_args.kwargs
             assert "context_synthesizer" in call_kwargs
             assert call_kwargs["context_synthesizer"] is mock_context_synthesizer
+            expected = retrieved if context_already_retrieved else [agent_state.context, *retrieved]
+            for phase_input in (mock_plan.call_args.kwargs["plan_input"], mock_think.call_args.kwargs["think_input"]):
+                assert phase_input.context.split("\n") == expected
+                assert phase_input.goal == agent_state.goal
+            assert outputs["perceive"].retrieved_context == retrieved
 
     @pytest.mark.asyncio
     async def test_run_iteration_without_synthesizer_uses_legacy_mode(

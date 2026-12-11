@@ -72,6 +72,12 @@ The registry loads cards on first access (lazy loading) and supports:
 - **Alias resolution**: `claude-4.5-sonnet` → `claude-sonnet-4-5-20250929`
 - **Hot reload**: `registry.load(force_reload=True)`
 
+An exact model lookup or provider-filtered listing reads that provider's packaged
+cards and the configured user library. Cross-provider aliases and unfiltered
+listings can load the full catalog. When contributing a shipped card, put it
+under `default_cards/<provider>/`. The packaged manifest records legacy files
+whose outer directory differs from the card's declared provider.
+
 ---
 
 ## Quick Start

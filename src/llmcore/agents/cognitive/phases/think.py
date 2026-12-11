@@ -188,21 +188,21 @@ async def think_phase(
                 )
             return output
 
-        # 1. Render the THINK messages (system + user) from the registry.
-        #    Built BEFORE the LLM try/except: a broken template must abort
-        #    the phase (fail-loud), never degrade it.
+        tool_definitions = _select_native_tool_definitions(
+            tool_manager=tool_manager, think_input=think_input, agents_config=agents_config,
+        )
+        use_activity_execution = agent_state.get_working_memory("use_activity_execution", False)
+        inventory = getattr(agents_config, "tool_inventory", None)
+        native_decision = bool(
+            tool_definitions and getattr(inventory, "native_decision_prompt", False) and not use_activity_execution
+        )
+        prompt_id = "native_thinking_prompt" if native_decision else "thinking_prompt"
+        # A broken template must abort before a provider request.
         messages = _generate_thinking_messages(
-            think_input=think_input, agent_state=agent_state, prompt_registry=prompt_registry
+            think_input=think_input, agent_state=agent_state, prompt_registry=prompt_registry, prompt_id=prompt_id,
         )
 
         try:
-            # 2. Build provider-native tool definitions
-            tool_definitions = _select_native_tool_definitions(
-                tool_manager=tool_manager,
-                think_input=think_input,
-                agents_config=agents_config,
-            )
-
             # 3. Call LLM
             provider = provider_manager.get_provider(provider_name)
             target_model = model_name or provider.default_model
@@ -213,8 +213,6 @@ async def think_phase(
             # =================================================================
             # G3 Phase 6: Proactive activity check (pre-enabled by capability check)
             # =================================================================
-            use_activity_execution = agent_state.get_working_memory("use_activity_execution", False)
-
             if use_activity_execution:
                 logger.info("Proactive activity execution - skipping native tools")
                 return await _think_phase_with_activities(
@@ -333,7 +331,7 @@ async def think_phase(
             total_tokens = usage.get("total_tokens") if usage else None
             record_template_use(
                 prompt_registry,
-                "thinking_prompt",
+                prompt_id,
                 success=output.proposed_action is not None or output.is_final_answer,
                 tokens=total_tokens,
             )
@@ -418,7 +416,8 @@ async def _think_phase_with_activities(
     from ....tracing import add_span_attributes
     logger.info("Using activity fallback for think phase")
 
-    # Get built-in activity names plus runtime tools registered for this run.
+    # A governing host can restrict this protocol to its own registered tools.
+    registered_only = getattr(tool_manager, "allows_legacy_activities", True) is False
     available_activities = _activity_protocol_names(tool_manager)
 
     # Pre-formatted prompt sections; the spell interpolates them verbatim.
@@ -432,24 +431,24 @@ async def _think_phase_with_activities(
     history_section = f"\n\nRECENT HISTORY:\n{think_input.history}" if think_input.history else ""
     context_section = f"\n\nRELEVANT CONTEXT:\n{think_input.context}" if think_input.context else ""
 
-    system_messages = messages_from_registry(prompt_registry, "activity_system", {})
-    user_messages = messages_from_registry(
-        prompt_registry,
-        "activity_execute",
-        {
-            "goal": think_input.goal,
-            "current_step": think_input.current_step,
-            "activities_section": activities_section,
-            "history_section": history_section,
-            "context_section": context_section,
-        },
-    )
-
-    # Build messages with activity system prompt
-    messages = [
-        Message(role=Role.SYSTEM, content=system_messages[0].content),
-        *user_messages,
-    ]
+    variables = {
+        "goal": think_input.goal,
+        "current_step": think_input.current_step,
+        "activities_section": activities_section,
+        "history_section": history_section,
+        "context_section": context_section,
+    }
+    if registered_only:
+        admitted = set(available_activities)
+        inventory = [tool for tool in think_input.available_tools if _tool_name(tool) in admitted]
+        variables["activities_section"] = (
+            _format_tools(inventory) if inventory else ", ".join(available_activities) or "No tools available."
+        )
+        messages = messages_from_registry(prompt_registry, "activity_host_turn", variables)
+    else:
+        system_messages = messages_from_registry(prompt_registry, "activity_system", {})
+        user_messages = messages_from_registry(prompt_registry, "activity_execute", variables)
+        messages = [Message(role=Role.SYSTEM, content=system_messages[0].content), *user_messages]
 
     # Call LLM without tools
     if callable(getattr(type(provider_manager), "chat_completion_with_retry", None)):
@@ -491,11 +490,12 @@ async def _think_phase_with_activities(
     # normal ToolManager ACT path.
     proposed_action = None
     protocol_tool_call = _tool_call_from_activity_request(parse_result.requests, tool_manager)
-    if protocol_tool_call is not None and not is_final:
+    if registered_only or (protocol_tool_call is not None and not is_final):
         agent_state.set_working_memory("using_activity_fallback", False)
         agent_state.set_working_memory("pending_activities_text", None)
         agent_state.set_working_memory("parsed_activity_requests", None)
-        proposed_action = protocol_tool_call
+        if not is_final:
+            proposed_action = protocol_tool_call
     else:
         # Store built-in activity state in working memory for act_phase.
         agent_state.set_working_memory("using_activity_fallback", True)
@@ -539,7 +539,7 @@ async def _think_phase_with_activities(
         final_answer=final_answer_text,
         final_answer_source="activity" if is_final else None,
         confidence=ConfidenceLevel.MEDIUM,
-        using_activity_fallback=True,
+        using_activity_fallback=not registered_only,
     )
 
 
@@ -667,6 +667,8 @@ def _tool_parameter_names(tool: Any) -> list[str]:
 
 def _activity_protocol_names(tool_manager: "ToolManager") -> list[str]:
     """Return built-in activity names plus loaded ToolManager tool names."""
+    if getattr(tool_manager, "allows_legacy_activities", True) is False:
+        return _loaded_tool_names(tool_manager)
     names: list[str] = []
     seen: set[str] = set()
 
@@ -688,7 +690,10 @@ def _tool_call_from_activity_request(requests: list[Any], tool_manager: "ToolMan
     loaded_tools = set(_loaded_tool_names(tool_manager))
     if not loaded_tools:
         return None
-    built_in_activities = set(_built_in_activity_names())
+    built_in_activities = (
+        set() if getattr(tool_manager, "allows_legacy_activities", True) is False
+        else set(_built_in_activity_names())
+    )
 
     for request in requests:
         activity_name = str(getattr(request, "activity", "") or "")
@@ -748,7 +753,8 @@ def _tool_call_from_plan_step(step_spec: PlanStepSpec | None):
 
 
 def _generate_thinking_messages(
-    think_input: ThinkInput, agent_state: EnhancedAgentState, prompt_registry: Any
+    think_input: ThinkInput, agent_state: EnhancedAgentState, prompt_registry: Any,
+    *, prompt_id: str = "thinking_prompt",
 ) -> list["Message"]:
     """
     Render the THINK phase messages (system + user) from the prompt registry.
@@ -760,6 +766,7 @@ def _generate_thinking_messages(
         think_input: Thinking input configuration
         agent_state: Current agent state
         prompt_registry: Prompt registry (grimoire adapter)
+        prompt_id: Template matched to the tools carried by this request
 
     Returns:
         Role-structured messages for the LLM call
@@ -768,13 +775,17 @@ def _generate_thinking_messages(
 
     return messages_from_registry(
         prompt_registry,
-        "thinking_prompt",
+        prompt_id,
         {
             "goal": think_input.goal,
             "current_step": think_input.current_step,
             "history": think_input.history or "No previous actions.",
             "context": think_input.context or "",
-            "tools": _format_tools(think_input.available_tools),
+            "tools": (
+                "Use the native function schemas attached to this request."
+                if prompt_id == "native_thinking_prompt"
+                else _format_tools(think_input.available_tools)
+            ),
             "remaining_steps": "unlimited"
             if think_input.remaining_steps is None
             else str(think_input.remaining_steps),
@@ -831,6 +842,25 @@ def _format_tools(tool_definitions: list[dict[str, Any]]) -> str:
         lines.append(f"- {name}: {desc}{param_summary}")
 
     return "\n".join(lines) if lines else "No tools available."
+
+
+_ACTION_JSON_FENCE = re.compile(r"(?is)```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*")
+
+
+def _text_action_arguments(response_text: str, after_action: int) -> dict[str, Any]:
+    """Read an explicit Action Input or a JSON block immediately after Action."""
+    remainder = response_text[after_action:]
+    remainder = re.split(r"\r?\n[ \t]*Expected:", remainder, maxsplit=1, flags=re.IGNORECASE)[0]
+    labelled = re.match(r"\s*Action Input:\s*(.*)\Z", remainder, re.DOTALL | re.IGNORECASE)
+    raw = (labelled.group(1) if labelled else remainder).strip()
+    fenced = _ACTION_JSON_FENCE.fullmatch(raw)
+    if not labelled and not fenced:
+        return {}
+    try:
+        arguments = json.loads(fenced.group(1) if fenced else raw)
+    except json.JSONDecodeError:
+        return {"input": raw} if labelled else {}
+    return arguments if isinstance(arguments, dict) else ({"input": raw} if labelled else {})
 
 
 def _parse_think_response(
@@ -915,36 +945,14 @@ def _parse_think_response(
             # Extract Action
             action_match = re.search(r"Action:\s*(.+?)(?=\n|$)", response_text, re.IGNORECASE)
 
-            # Stop at the optional Expected line (2.6) so it is never
-            # swallowed into the JSON arguments.
-            action_input_match = re.search(
-                r"Action Input:\s*(.+?)(?=\nExpected:|\Z)",
-                response_text,
-                re.DOTALL | re.IGNORECASE,
-            )
-
             if action_match:
                 action_name = action_match.group(1).strip()
-                action_input = ""
-
-                if action_input_match:
-                    action_input = action_input_match.group(1).strip()
-                    # Try to parse as JSON
-                    try:
-                        action_args = json.loads(action_input)
-                    except json.JSONDecodeError:
-                        # Use as plain string
-                        action_args = {"input": action_input}
-                else:
-                    action_args = {}
-
-                # Create ToolCall
                 from ....models import ToolCall
 
                 proposed_action = ToolCall(
                     id=f"call_{len(thought)}",  # Simple ID generation
                     name=action_name,
-                    arguments=action_args,
+                    arguments=_text_action_arguments(response_text, action_match.end()),
                 )
 
             # Determine confidence from thought content

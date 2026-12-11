@@ -80,13 +80,17 @@ except ImportError:
     tiktoken_available = False
     tiktoken = None  # type: ignore
 
-from ..exceptions import ConfigError, ContextLengthError, ProviderError
+from ..context.recovery import ContextRecoveryDispatch, ContextRequestRejected, ContextRetryRefused
+from ..exceptions import ConfigError, ContextLengthError, ProviderDependencyError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
 from .._tiktoken_cache import cached_encoding
 from ..tokens import EstimateCounter as _EstimateCounter
 from . import openai_responses as rsp
+from llmcore.routing.destination import native_chat_revision
+from llmcore.routing.http_observation import HttpCapture, http_scope, native_chat_http_client
+from llmcore.routing.reservations import GuardedAttempt, SpendError
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 from .retry_scope import retry_aware
 
@@ -195,6 +199,11 @@ class DeepSeekProvider(BaseProvider):
       ``"always"`` (DeepSeek's native ``/responses``).
     """
 
+    supports_stream_completion_receipts = True
+    supports_usage_trailer_replay = True
+    supports_guarded_chat_stream = True
+    supports_guarded_context_recovery = True
+
     default_model: str
     _client: AsyncOpenAI | None
     _beta_client: AsyncOpenAI | None
@@ -216,10 +225,7 @@ class DeepSeekProvider(BaseProvider):
         super().__init__(config, log_raw_payloads)
 
         if not openai_available:
-            raise ConfigError(
-                "The 'openai' package is required for the DeepSeek provider. "
-                "Install with: pip install openai"
-            )
+            raise ProviderDependencyError("openai", "openai")
 
         # --- API key ---
         api_key = config.get("api_key") or os.environ.get(
@@ -267,17 +273,18 @@ class DeepSeekProvider(BaseProvider):
                 api_key=api_key,
                 base_url=base_url,
                 timeout=timeout,
+                http_client=native_chat_http_client(timeout),
             )
             # Separate client for beta endpoint
             self._beta_client = retry_aware(AsyncOpenAI)(
                 api_key=api_key,
                 base_url=config.get("beta_base_url", _BASE_URL_BETA),
                 timeout=timeout,
+                http_client=native_chat_http_client(timeout),
             )
             logger.debug(
-                "DeepSeek clients initialized (stable=%s, default_model=%s, "
+                "DeepSeek clients initialized (default_model=%s, "
                 "thinking=%s, reasoning_effort=%s).",
-                base_url,
                 self.default_model,
                 self._default_thinking,
                 self._default_reasoning_effort,
@@ -291,6 +298,8 @@ class DeepSeekProvider(BaseProvider):
     # =========================================================================
     # BaseProvider interface
     # =========================================================================
+
+    model_card_provider = "deepseek"
 
     def get_name(self) -> str:
         return self._provider_instance_name or "deepseek"
@@ -473,6 +482,8 @@ class DeepSeekProvider(BaseProvider):
         else:
             return thinking_obj, None
 
+    supports_inline_chat_image_data = True
+
     def _build_message_payload(self, msg: Message) -> dict[str, Any]:
         """Build a DeepSeek-format message dict from an llmcore Message.
 
@@ -482,6 +493,8 @@ class DeepSeekProvider(BaseProvider):
         - Supports ``prefix: true`` on assistant messages for Chat Prefix
           Completion.
         """
+        from llmcore.providers.inline_media import inline_image_data_url
+
         role_str = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
         metadata = msg.metadata or {}
 
@@ -489,6 +502,13 @@ class DeepSeekProvider(BaseProvider):
         # Support content_parts for structured content
         if "content_parts" in metadata:
             content = metadata["content_parts"]
+        elif role_str == "user" and (images := metadata.get("inline_images")):
+            image_parts = [
+                {"type": "image_url", "image_url": {"url": url}}
+                for image in images if (url := inline_image_data_url(image))
+            ]
+            if image_parts:
+                content = ([{"type": "text", "text": msg.content}] if msg.content else []) + image_parts
 
         msg_dict: dict[str, Any] = {"role": role_str, "content": content}
 
@@ -592,6 +612,15 @@ class DeepSeekProvider(BaseProvider):
             logger.error("DSML normalization failed (response passed through): %s", e)
         return response
 
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        return self.responses_api != "always"
+
+    def chat_destination_revision(self) -> str | None:
+        if self.responses_api == "always":
+            return None
+        return native_chat_revision(self._client)
+
     async def chat_completion(
         self,
         context: ContextPayload,
@@ -599,6 +628,10 @@ class DeepSeekProvider(BaseProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        guarded_attempt: GuardedAttempt | None = None,
+        disable_sdk_retries: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
+        http_capture: HttpCapture | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the DeepSeek API.
@@ -649,9 +682,16 @@ class DeepSeekProvider(BaseProvider):
         thinking_obj, effort = self._resolve_thinking_params(kwargs)
 
         if self.responses_api == "always":
+            if guarded_attempt is not None:
+                raise SpendError("Guarded transport requires the chat completions API")
+            if context_recovery and (
+                context_recovery.policy.retry_after or context_recovery.policy.target or context_recovery.policy.image_limits
+            ):
+                raise ContextRetryRefused("The context retry requires the native chat completions API")
             return await self._responses_completion(
                 context, model_name, stream=stream, tools=tools, tool_choice=tool_choice,
                 builtin_tools=builtin_tools, thinking=thinking_obj, effort=effort, params=kwargs,
+                disable_sdk_retries=disable_sdk_retries,
             )
 
         # --- Tool schema ---
@@ -731,46 +771,34 @@ class DeepSeekProvider(BaseProvider):
 
         # --- API call ---
         try:
-            resp = await client.chat.completions.create(
-                model=model_name,
-                messages=messages_payload,
-                stream=stream,
-                **api_kwargs,
-            )  # type: ignore
+            if guarded_attempt is not None:
+                if stream:
+                    return guarded_attempt.stream(
+                        client, messages_payload, api_kwargs, output_key="max_tokens",
+                        chunks=self._stream_chunks, extract_text=self.extract_delta_content,
+                        map_error=self._map_error, context_recovery=context_recovery,
+                        allow_usage_trailer=self.supports_usage_trailer_replay,
+                    )
+                with http_scope(http_capture):
+                    resp = await guarded_attempt.create(
+                        client, messages_payload, api_kwargs, output_key="max_tokens", map_error=self._map_error,
+                    )
+            else:
+                with http_scope(http_capture):
+                    if context_recovery:
+                        resp = await context_recovery.send(client, messages_payload, api_kwargs)
+                    else:
+                        if disable_sdk_retries:
+                            client = client.with_options(max_retries=0)
+                        resp = await client.chat.completions.create(
+                            model=model_name,
+                            messages=messages_payload,
+                            stream=stream,
+                            **api_kwargs,
+                        )  # type: ignore
 
             if stream:
-
-                async def stream_wrapper() -> AsyncGenerator[dict[str, Any], None]:
-                    # The thinking arrives in pieces; the chunk with the
-                    # finish reason gets the whole of it as
-                    # ``replay_reasoning_content``, which a tool loop has to
-                    # send back (assistant_replay_metadata).
-                    reasoning: list[str] = []
-                    try:
-                        _replay_tail: dict[str, Any] = {}
-                        async for chunk in resp:  # type: ignore
-                            chunk_dict = chunk.model_dump(exclude_none=True)
-                            if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
-                                logger.debug(
-                                    "RAW DEEPSEEK STREAM CHUNK: %s",
-                                    json.dumps(chunk_dict, default=str),
-                                )
-                            for choice in chunk_dict.get("choices") or []:
-                                if choice.get("index", 0) != 0:
-                                    continue
-                                delta = choice.get("delta") or {}
-                                if delta.get("reasoning_content"):
-                                    reasoning.append(delta["reasoning_content"])
-                                if choice.get("finish_reason") and reasoning:
-                                    choice.setdefault("delta", delta)["replay_reasoning_content"] = (
-                                        "".join(reasoning)
-                                    )
-                            carry_replay_to_tail(chunk_dict, _replay_tail)
-                            yield chunk_dict
-                    except OpenAIError as e:
-                        raise self._map_error(e, model_name) from e
-
-                return stream_wrapper()
+                return self._stream_chunks(resp, model_name)
             else:
                 response_dict = resp.model_dump(exclude_none=True)  # type: ignore
                 if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
@@ -783,11 +811,46 @@ class DeepSeekProvider(BaseProvider):
                 # boundary so no consumer ever sees the raw markup.
                 return self._normalize_dsml_tool_calls(response_dict)
 
+        except (SpendError, ContextRequestRejected, ContextRetryRefused):
+            raise
         except OpenAIError as e:
             raise self._map_error(e, model_name) from e
         except Exception as e:
             logger.error("Unexpected DeepSeek error: %s", e, exc_info=True)
             raise ProviderError(self.get_name(), f"Unexpected error: {e}") from e
+
+    async def _stream_chunks(self, resp: Any, model_name: str) -> AsyncGenerator[dict[str, Any], None]:
+        # The thinking arrives in pieces; the chunk with the
+        # finish reason gets the whole of it as
+        # ``replay_reasoning_content``, which a tool loop has to
+        # send back (assistant_replay_metadata).
+        reasoning: list[str] = []
+        try:
+            _replay_tail: dict[str, Any] = {}
+            async for chunk in resp:  # type: ignore
+                chunk_dict = chunk.model_dump(exclude_none=True)
+                if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "RAW DEEPSEEK STREAM CHUNK: %s",
+                        json.dumps(chunk_dict, default=str),
+                    )
+                for choice in chunk_dict.get("choices") or []:
+                    if choice.get("index", 0) != 0:
+                        continue
+                    delta = choice.get("delta") or {}
+                    if delta.get("reasoning_content"):
+                        reasoning.append(delta["reasoning_content"])
+                    if choice.get("finish_reason") and reasoning:
+                        choice.setdefault("delta", delta)["replay_reasoning_content"] = (
+                            "".join(reasoning)
+                        )
+                carry_replay_to_tail(chunk_dict, _replay_tail)
+                yield chunk_dict
+        except OpenAIError as e:
+            raise self._map_error(e, model_name) from e
+        finally:
+            if close := getattr(resp, "close", None):
+                await close()
 
     def _map_error(self, e: Exception, model_name: str) -> ProviderError:
         """An SDK error as a ProviderError, with DeepSeek's specific cases."""
@@ -840,7 +903,8 @@ class DeepSeekProvider(BaseProvider):
                 retryable=False,
             )
         return ProviderError(
-            self.get_name(), f"API Error ({status}): {msg}", model_name=model_name, status_code=status
+            self.get_name(), f"API Error ({status}): {msg}", model_name=model_name,
+            status_code=status, original_exception=e,
         )
 
     # =========================================================================
@@ -1056,6 +1120,7 @@ class DeepSeekProvider(BaseProvider):
         thinking: dict[str, Any] | None,
         effort: str | None,
         params: dict[str, Any],
+        disable_sdk_retries: bool = False,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Chat through DeepSeek's native ``/responses`` (Codex-compatible).
 
@@ -1083,7 +1148,8 @@ class DeepSeekProvider(BaseProvider):
         if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
             logger.debug("RAW DEEPSEEK RESPONSES REQUEST: %s", json.dumps(body, default=str))
         try:
-            result = await rsp.sdk_create(self._client, body, stream=stream)
+            client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+            result = await rsp.sdk_create(client, body, stream=stream)
         except OpenAIError as e:
             raise self._map_error(e, model_name) from e
         except rsp.ResponsesFailed as exc:

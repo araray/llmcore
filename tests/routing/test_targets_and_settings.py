@@ -481,3 +481,14 @@ class TestTargetResolution:
             "xai", _OPENAI_COMPATIBLE_DEFAULTS["xai"]
         )
         assert tried[0] == "XAI_API_KEY"
+
+
+def test_typed_throttle_carries_server_deadline_through_routing():
+    from llmcore.exceptions import ProviderError
+
+    error = ProviderError("fixture", "too many", status_code=429, headers={"Retry-After": "43.5"})
+    kind, seconds = classify_failure(error)
+    assert kind is FailureKind.RATE_LIMIT and seconds == 43.5
+    for malformed in ("NaN", "inf", "-inf"):
+        err = ProviderError("fixture", "too many", status_code=429, headers={"Retry-After": malformed})
+        assert err.retry_after_seconds is None

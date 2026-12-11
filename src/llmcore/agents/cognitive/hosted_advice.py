@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -65,9 +66,15 @@ def _prompt_identity(registry, template_id):
     return digest
 
 
-def describe_hosted_darwin_advice(registry, *, replayable: bool = False) -> dict:
+def describe_hosted_darwin_advice(
+    registry, *, replayable: bool = False, reflect_initial_context: bool = False,
+) -> dict:
     """Describe the available advice surface without constructing a runner."""
+    if type(reflect_initial_context) is not bool:
+        raise ValueError("Hosted reflection context requires a boolean")
     descriptor = _describe_hosted(registry, _PROMPTS)
+    if reflect_initial_context:
+        descriptor["reflect_initial_context"] = True
     if replayable:
         descriptor.update(protocol="llmcore.hosted-darwin-advice.v2", recovery="phase_prefix")
     return descriptor
@@ -86,14 +93,59 @@ def _describe_hosted(registry, prompts) -> dict:
 
 
 class _PinnedPrompts:
-    def __init__(self, registry, identities, *, native_tools=False, replayable=False, compact_context=False):
+    def __init__(
+        self, registry, identities, *, native_tools=False, replayable=False, compact_context=False,
+        retry_history_iterations=0, retry_history_excerpt_chars=None,
+    ):
         self._registry = registry
         self._identities = identities
         self._native_tools = native_tools
         self._replayable = replayable
         self._compact_context = compact_context
+        self._retry_history_iterations = retry_history_iterations
+        self._retry_history_excerpt_chars = retry_history_excerpt_chars
+        self._reduced_history = None
 
     def render_messages(self, template_id, variables):
+        rendered = self._render_messages(template_id, variables)
+        self._reduced_history = None
+        limit = self._retry_history_iterations
+        if not limit or template_id not in {"thinking_prompt", "finalize_prompt"}:
+            return rendered
+        try:
+            rows = json.loads(variables.get("history", "")).get("recent_iterations")
+        except (ValueError, TypeError, AttributeError):
+            return rendered
+        if not isinstance(rows, list) or not rows:
+            return rendered
+        retained = rows[-limit:]
+        omitted = len(rows) - len(retained)
+        changed = (
+            _clip_retry_history(retained, self._retry_history_excerpt_chars)
+            if self._retry_history_excerpt_chars is not None else False
+        )
+        if not omitted and not changed:
+            return rendered
+        shortened = self._render_messages(template_id, {
+            **variables,
+            "history": json.dumps({
+                "recent_iterations": retained,
+                "older_iterations_omitted": omitted,
+            }, ensure_ascii=False, separators=(",", ":")),
+        })
+        if (shortened and rendered and shortened[:-1] == rendered[:-1]
+                and shortened[-1]["role"] == rendered[-1]["role"] == "user"
+                and 0 < len(shortened[-1]["content"].encode()) < len(rendered[-1]["content"].encode())):
+            self._reduced_history = tuple((row["role"], row["content"]) for row in rendered), shortened[-1]["content"]
+        return rendered
+
+    def take_reduced_history(self, context):
+        projection, self._reduced_history = self._reduced_history, None
+        if projection and tuple((message.role, message.content) for message in context) == projection[0]:
+            return projection[1]
+        return None
+
+    def _render_messages(self, template_id, variables):
         if self._native_tools and template_id == "thinking_prompt":
             template_id = _NATIVE_THINK_PROMPT
         native_decision = template_id == _NATIVE_THINK_PROMPT
@@ -207,6 +259,30 @@ def _reply_payload(reply):
                                             "total_tokens": reply.prompt_tokens + reply.completion_tokens}}
 
 
+def _clip_retry_history(rows, chars):
+    """Clip result and observation text without removing native call positions."""
+    def clip(record, field, marker, limit):
+        if not isinstance(record, dict) or not isinstance(value := record.get(field), str) or len(value) <= limit:
+            return False
+        record[field] = value[:limit]
+        record[marker] = True
+        return True
+
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        observation, result = row.get("observation"), row.get("tool_result")
+        changed |= clip(observation, "content", "truncated", chars)
+        changed |= clip(observation, "expected_outcome", "expected_outcome_truncated", chars)
+        changed |= clip(result, "content", "truncated", chars)
+        if isinstance(result, dict) and isinstance(calls := result.get("calls"), list) and calls:
+            limit = max(1, chars // len(calls))
+            for call in calls:
+                changed |= clip(call, "content", "truncated", limit)
+    return changed
+
+
 def _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model):
     if (not all(isinstance(value, str) and value.strip() for value in (question, provider, model))
             or not isinstance(context, str) or not callable(request_model)
@@ -218,6 +294,7 @@ async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
     history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False, on_tool_limit=None,
+    retry_history_iterations=0, retry_history_excerpt_chars=None,
 ):
     def tool_limit_reached():
         return finalize_on_tool_limit and tools.remaining == 0
@@ -236,12 +313,17 @@ async def _run_hosted_cycle(
         # The native host settles retries by operation identity.
         redundancy={"enabled": not native_tools},
     )
+    prompts = _PinnedPrompts(
+        registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
+        compact_context=compact_context, retry_history_iterations=retry_history_iterations,
+        retry_history_excerpt_chars=retry_history_excerpt_chars,
+    )
+    if retry_history_iterations:
+        adapter.take_reduced_history = prompts.take_reduced_history
     cycle = CognitiveCycle(
         provider_manager=adapter, memory_manager=_SuppliedContext(context), storage_manager=None,
-        tool_manager=tools, prompt_registry=_PinnedPrompts(
-            registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
-            compact_context=compact_context,
-        ), agents_config=config, include_timing_in_history=not replayable, compact_model_history=compact_context,
+        tool_manager=tools, prompt_registry=prompts,
+        agents_config=config, include_timing_in_history=not replayable, compact_model_history=compact_context,
         compact_observation_actions=compact_observation_actions, **(history_options or {}),
         reflection_skip_reason=reflection_skip_reason if finalize_on_tool_limit else None,
     )
@@ -250,6 +332,7 @@ async def _run_hosted_cycle(
         async with aclosing(cycle.run_streaming(
             agent_state=state, session_id=state.session_id, max_iterations=max_iterations,
             provider_name=provider, model_name=model, skip_validation=True, agents_config=config,
+            reflect_initial_context=descriptor.get("reflect_initial_context") is True,
         )) as updates:
             async for update in updates:
                 if update.is_final and state.final_answer:
@@ -286,7 +369,9 @@ async def run_hosted_darwin_advice(
 ) -> HostedAdviceResult:
     """Run the cognitive cycle without shared storage, tools, or provider access."""
     replayable = descriptor.get("protocol") == "llmcore.hosted-darwin-advice.v2"
-    if descriptor != describe_hosted_darwin_advice(registry, replayable=replayable):
+    if descriptor != describe_hosted_darwin_advice(
+        registry, replayable=replayable, reflect_initial_context=descriptor.get("reflect_initial_context") is True,
+    ):
         return HostedAdviceResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
     adapter = _HostModel(provider, model, request_model, max_model_attempts)

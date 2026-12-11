@@ -182,6 +182,36 @@ async def test_openai_gpt4o_transcribe_stays_json(openai_provider):
     assert res.segments == []
 
 
+@pytest.mark.parametrize("enabled, requested, expected", [
+    (None, None, None),
+    (True, None, ["word", "segment"]),
+    (False, ["segment"], ["segment"]),
+])
+async def test_vllm_whisper_timing_policy(enabled, requested, expected):
+    from openai.types.audio import Transcription, TranscriptionVerbose
+
+    from llmcore.providers.vllm_provider import VLLMProvider
+
+    config = {"base_url": "http://vllm.example/v1"}
+    if enabled is not None:
+        config["whisper_timestamps_by_default"] = enabled
+    provider = VLLMProvider(config)
+    reply = (TranscriptionVerbose.model_validate(_OPENAI_VERBOSE) if expected
+             else Transcription.model_validate({"text": "hello"}))
+    create = AsyncMock(return_value=reply)
+    provider._client.audio.transcriptions.create = create
+    try:
+        result = await provider.transcribe_audio(b"RIFF", model="whisper-1", timestamp_granularities=requested)
+    finally:
+        await provider.close()
+
+    fields = create.call_args.kwargs
+    assert fields.get("timestamp_granularities") == expected
+    assert fields.get("response_format") == ("verbose_json" if expected else None)
+    assert result.text == reply.text
+    assert bool(result.segments) == bool(expected)
+
+
 async def test_openai_diarized_json_keeps_speakers(openai_provider):
     from openai.types.audio import TranscriptionDiarized
 

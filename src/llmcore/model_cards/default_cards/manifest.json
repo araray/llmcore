@@ -1,0 +1,11 @@
+{
+  "layout": 1,
+  "additional_files": {
+    "mistral": [
+      "ollama/ministral-3-14b.json",
+      "ollama/ministral-3-3b.json",
+      "ollama/ministral-3-8b.json"
+    ],
+    "ollama": ["qwen/qwen2.5_latest.json"]
+  }
+}

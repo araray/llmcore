@@ -1,0 +1,558 @@
+"""Price a bounded text completion and admit each paid dispatch against a caller-owned ledger."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import uuid
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass
+from decimal import ROUND_CEILING, Decimal
+from typing import TYPE_CHECKING, Any, Protocol
+
+from llmcore.context.recovery import ContextRequestRejected, is_native_context_rejection
+from llmcore.exceptions import ProviderError
+from llmcore.model_cards.schema import ModelCard
+from llmcore.routing.http_observation import http_scope
+from llmcore.sessions.completion import NativeStreamEvidence
+
+if TYPE_CHECKING:
+    from llmcore.context.recovery import ContextRecoveryDispatch
+    from llmcore.routing.observations import ResolvedObservation
+    from llmcore.usage import NativeToolResultCapture
+
+
+class SpendError(ValueError):
+    """The request cannot proceed under the caller's spending contract."""
+
+
+class DestinationChanged(SpendError):
+    """A pinned provider destination cannot be confirmed before dispatch."""
+
+    def __init__(self):
+        super().__init__("The guarded chat destination is unavailable or changed")
+
+
+class SpendUnconfirmed(SpendError):
+    """A dispatched attempt cannot supply a confirmed receipt or exact-route answer."""
+
+    retryable = False
+
+    def __init__(
+        self, message: str = "Dispatched attempt could not be confirmed.",
+        *, provider_error: ProviderError | None = None, rejected_before_response: bool = False,
+        in_band: bool = False,
+    ):
+        super().__init__(message)
+        self.provider_error = provider_error
+        self.rejected_before_response = rejected_before_response
+        self.in_band = in_band
+
+
+def pooled_fallback_error(error: BaseException | None) -> ProviderError | None:
+    """Return evidence of a definite rejection before a guarded answer began."""
+    if not isinstance(error, SpendUnconfirmed) or not error.rejected_before_response:
+        return None
+    provider_error = error.provider_error
+    if provider_error is not None and provider_error.status_code == 429:
+        # Only an SDK HTTP rejection authorizes another paid dispatch. A timeout,
+        # arbitrary HTTP 5xx or an error inferred from text has no such proof.
+        from openai import APIStatusError
+
+        original = provider_error.original_exception
+        if isinstance(original, APIStatusError) and original.status_code == 429:
+            return provider_error
+    return None
+
+
+@dataclass(frozen=True)
+class SpendQuote:
+    provider: str
+    model: str
+    price_revision: str
+    input_limit: int
+    output_limit: int
+    input_nusd: int  # Upper tariff per token in billionths of a US dollar.
+    output_nusd: int
+    configured_instance: str | None = None
+
+    @property
+    def ceiling_nusd(self) -> int:
+        return self.input_limit * self.input_nusd + self.output_limit * self.output_nusd
+
+    @classmethod
+    def from_card(
+        cls, provider: str, model: str, card: ModelCard | None, output_limit: int
+    ) -> SpendQuote:
+        pricing = card.pricing if card else None
+        if (
+            not pricing
+            or card.provider != provider
+            or model not in (card.model_id, *(card.aliases or ()))
+            or pricing.currency != "USD"
+            or not pricing.per_million_tokens
+            or pricing.per_unit
+        ):
+            raise SpendError(f"No supported USD text tariff for {provider}:{model}")
+        context = card.context
+        if (
+            not context
+            or context.max_input_tokens <= 0
+            or (context.max_output_tokens is not None and context.max_output_tokens <= 0)
+            or type(output_limit) is not int
+            or output_limit <= 0
+        ):
+            raise SpendError("Shared spending requires finite model input and output ceilings")
+
+        # Use the largest applicable tariff across every context bracket. A local
+        # token estimate can omit serialized tool schemas and provider framing.
+        rates = [pricing.per_million_tokens]
+        rates.extend(pricing.rates_for(t.threshold_tokens) for t in pricing.context_tiers or [])
+
+        def ceiling(fields: tuple[str, ...]) -> int:
+            values = [
+                Decimal(str(v))
+                for rate in rates
+                for field in fields
+                if (v := getattr(rate, field)) is not None
+            ]
+            if any(not v.is_finite() or v < 0 for v in values):
+                raise SpendError("Invalid model tariff")
+            return int((max(values) * 1000).to_integral_value(rounding=ROUND_CEILING))
+
+        revision = json.dumps(
+            {
+                "context": context.model_dump(mode="json"),
+                "pricing": pricing.model_dump(mode="json"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return cls(
+            provider,
+            model,
+            hashlib.sha256(revision.encode()).hexdigest(),
+            context.max_input_tokens,
+            min(context.max_output_tokens or output_limit, output_limit),
+            ceiling(("input", "cached_input", "cache_write")),
+            ceiling(("output", "reasoning_output")),
+        )
+
+
+class SpendGuard(Protocol):
+    """A successful admit authorizes one send. Reused attempt IDs must refuse dispatch."""
+
+    output_limit: int
+
+    async def admit(self, attempt: str, quote: SpendQuote) -> None: ...
+    async def finish(
+        self, attempt: str, *, usage: dict[str, int] | None, model: str | None
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class VerifiedTextReply:
+    """Visible text and provider usage from one terminal, destination-bound stream."""
+
+    text: str
+    finish_reason: str
+    model: str
+    destination_revision: str
+    prompt_tokens: int
+    completion_tokens: int
+
+
+def reported_token_counts(response: dict[str, Any]) -> dict[str, int] | None:
+    """Return complete provider counts that agree with any supplied total."""
+    counts = response.get("usage")
+    fields = ("prompt_tokens", "completion_tokens")
+    if not isinstance(counts, dict) or any(
+        type(counts.get(k)) is not int or counts[k] < 0 for k in fields
+    ):
+        return None
+    result = {key: counts[key] for key in fields}
+    total = counts.get("total_tokens", sum(result.values()))
+    if type(total) is not int or total != sum(result.values()):
+        return None
+    return result
+
+
+@dataclass(frozen=True)
+class GuardedAttempt:
+    guard: SpendGuard
+    quote: SpendQuote
+    observation: ResolvedObservation | None = None
+    completion_key: str | None = None
+    tool_result_capture: NativeToolResultCapture | None = None
+    expected_destination_revision: str | None = None
+    allow_tool_proposal_rejection: bool = False
+    stage_native_openrouter: bool = False
+
+    def _sdk_sender(self, client: Any):
+        sdk = client.with_options(max_retries=0)
+        if expected := self.expected_destination_revision:
+            from llmcore.routing.destination import native_chat_revision
+
+            if native_chat_revision(sdk) != expected:
+                raise DestinationChanged()
+            if self.observation is not None:
+                self.observation.destination_revision = expected
+        return sdk.post
+
+    def _body(self, messages: list[dict], params: dict, output_key: str, *, stream: bool,
+              text_extensions: frozenset[str] = frozenset()) -> dict:
+        # Qualify the actual serialized shape at the SDK call site. Gate built-in
+        # paid tools, media, extra completions and wire overrides before admission.
+        if any(
+            m.get("content") is not None and not isinstance(m["content"], str) for m in messages
+        ):
+            raise SpendError("Shared spending requires text-only messages")
+        if any(t.get("type") != "function" for t in params.get("tools", [])):
+            raise SpendError("Shared spending supports local function tools")
+        allowed_extensions = {"thinking", "reasoning_effort"} | text_extensions
+        if params.get("n", 1) != 1 or set(params.get("extra_body", {})) - allowed_extensions:
+            raise SpendError("Unpriced provider options in guarded request")
+        allowed = {
+            output_key,
+            "extra_body",
+            "tools",
+            "tool_choice",
+            "n",
+            "temperature",
+            "top_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "stop",
+            "seed",
+            "response_format",
+            "parallel_tool_calls",
+            "logprobs",
+            "top_logprobs",
+            "logit_bias",
+        }
+        if set(params) - allowed:
+            raise SpendError("Unpriced transport options in guarded request")
+        limit = params.get(output_key, self.quote.output_limit)
+        if type(limit) is not int or limit <= 0:
+            raise SpendError("Invalid output limit")
+        params = {**params, output_key: min(limit, self.quote.output_limit)}
+        extensions = params.pop("extra_body", {})
+        return {
+            "model": self.quote.model,
+            "messages": messages,
+            "stream": stream,
+            **params,
+            **extensions,
+        }
+
+    async def _admit(self) -> str:
+        attempt = self.completion_key or uuid.uuid4().hex
+        try:
+            await self.guard.admit(attempt, self.quote)
+        except Exception as exc:
+            if self.observation is not None:
+                self.observation.reserve(attempt, denied=True)
+            raise SpendError(f"Shared budget admission failed: {exc}") from exc
+        if self.observation is not None:
+            self.observation.reserve(attempt)
+        return attempt
+
+    async def _finish(self, attempt: str, *, usage: dict[str, int] | None, model: str | None) -> None:
+        try:
+            await self.guard.finish(attempt, usage=usage, model=model)
+        except Exception as exc:
+            raise SpendUnconfirmed("Dispatched attempt could not be settled") from exc
+
+    def _text_reply_limit(self, body: dict) -> int:
+        limit = getattr(self.guard, "verified_text_reply_limit", 0)
+        if (type(limit) is int and limit > 0 and self.expected_destination_revision and not body.get("tools")
+                and callable(getattr(self.guard, "stage_verified_text_reply", None))):
+            return limit
+        return 0
+
+    async def _stage_text_reply(self, attempt, text, reason, usage):
+        if (reason not in ("stop", "length") or usage is None
+                or usage["prompt_tokens"] > self.quote.input_limit or usage["completion_tokens"] > self.quote.output_limit):
+            return
+        try:
+            await self.guard.stage_verified_text_reply(attempt, VerifiedTextReply(
+                text, reason, self.quote.model, self.expected_destination_revision, **usage,
+            ))
+        except Exception as exc:
+            raise SpendUnconfirmed("Dispatched text reply could not be saved for settlement") from exc
+
+    def _confirm_pool_usage(self, usage: dict[str, int] | None) -> None:
+        if self.quote.configured_instance is None:
+            return
+        if usage is None:
+            raise SpendUnconfirmed("The guarded pool member returned no verified usage receipt")
+        if usage["prompt_tokens"] > self.quote.input_limit or usage["completion_tokens"] > self.quote.output_limit:
+            raise SpendUnconfirmed("The guarded pool member exceeded its admitted token limits")
+
+    async def create(
+        self, client: Any, messages: list[dict], params: dict, *, output_key: str,
+        map_error: Callable[[Exception, str], ProviderError] | None = None,
+    ) -> Any:
+        body = self._body(messages, params, output_key, stream=False)
+        from openai import APIStatusError
+        from openai.types.chat import ChatCompletion
+
+        # The SDK's typed request API prohibits redirects per dispatch without
+        # changing the shared HTTP client or its ordinary retry policy.
+        send = self._sdk_sender(client)
+        attempt = await self._admit()
+        try:
+            response = await send(
+                "/chat/completions",
+                cast_to=ChatCompletion,
+                body=body,
+                options={"follow_redirects": False},
+            )
+            raw = response.model_dump(exclude_none=True)
+            if self.observation is not None:
+                self.observation.received(raw, sdk=True)
+            model = raw.get("model")
+            usage = reported_token_counts(raw) if model == self.quote.model else None
+        except BaseException as exc:
+            await self._finish(attempt, usage=None, model=None)
+            if self.quote.configured_instance and isinstance(exc, Exception):
+                mapped = map_error(exc, self.quote.model) if map_error and isinstance(exc, APIStatusError) else None
+                raise SpendUnconfirmed(
+                    "Dispatched pool member could not confirm its outcome",
+                    provider_error=mapped if isinstance(mapped, ProviderError) else None,
+                    rejected_before_response=isinstance(exc, APIStatusError),
+                ) from exc
+            raise
+        await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
+        if model != self.quote.model:
+            raise SpendUnconfirmed("Provider response did not confirm the selected model")
+        self._confirm_pool_usage(usage)
+        return response
+
+    async def create_httpx(
+        self, client: Any, messages: list[dict], params: dict, *, output_key: str,
+        check_response: Callable[[Any, str], None], text_extensions: frozenset[str] = frozenset(),
+    ) -> dict:
+        """Admit and settle one exact buffered Chat Completions HTTP request."""
+        from llmcore.routing.destination import native_chat_request_revision
+
+        body = self._body(messages, params, output_key, stream=False, text_extensions=text_extensions)
+        request = client.build_request("POST", "chat/completions", json=body)
+        actual = native_chat_request_revision(str(request.url))
+        expected = self.expected_destination_revision
+        if actual is None or (expected is not None and actual != expected):
+            raise DestinationChanged()
+        if expected is not None and self.observation is not None:
+            self.observation.destination_revision = actual
+        attempt = await self._admit()
+        try:
+            response = await client.send(request, follow_redirects=False)
+            if not response.is_success:
+                check_response(response, self.quote.model)
+            raw = response.json()
+            if not isinstance(raw, dict):
+                raise SpendUnconfirmed("The completion response was not a JSON object")
+            if self.observation is not None:
+                self.observation.received(raw)
+            model = raw.get("model")
+            usage = reported_token_counts(raw) if model == self.quote.model else None
+        except BaseException:
+            await self._finish(attempt, usage=None, model=None)
+            raise
+        if (limit := self._text_reply_limit(body)) and not raw.get("error"):
+            choices = raw.get("choices")
+            if isinstance(choices, list) and len(choices) == 1 and isinstance(choice := choices[0], dict):
+                message = choice.get("message")
+                if (choice.get("index", 0) == 0 and isinstance(message, dict) and message.get("role") == "assistant"
+                        and not any(message.get(key) for key in ("tool_calls", "function_call", "refusal"))
+                        and isinstance(content := message.get("content"), str)
+                        and len(content.encode(errors="surrogatepass")) <= limit):
+                    await self._stage_text_reply(attempt, content, choice.get("finish_reason"), usage)
+        await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
+        if model != self.quote.model:
+            raise SpendUnconfirmed("Provider response did not confirm the selected model")
+        self._confirm_pool_usage(usage)
+        return raw
+
+    def _stream_body(self, messages, params, output_key, *, text_extensions=frozenset()) -> dict:
+        stream_options = params.get("stream_options", {"include_usage": True})
+        if (
+            not isinstance(stream_options, dict) or set(stream_options) != {"include_usage"}
+            or stream_options["include_usage"] is not True
+        ):
+            raise SpendError("Guarded streams require a provider usage trailer")
+        if (params.get("tools") or "tool_choice" in params) and self.completion_key is None:
+            raise SpendError("Guarded tool streams require a pinned completion")
+        body = self._body(
+            messages, {key: value for key, value in params.items() if key != "stream_options"},
+            output_key, stream=True, text_extensions=text_extensions,
+        )
+        body["stream_options"] = {"include_usage": True}
+        return body
+
+    def stream(
+        self,
+        client: Any,
+        messages: list[dict],
+        params: dict,
+        *,
+        output_key: str,
+        chunks: Callable[[Any, str], AsyncGenerator[dict[str, Any], None]],
+        extract_text: Callable[[dict[str, Any]], str],
+        map_error: Callable[[Exception, str], Exception],
+        context_recovery: ContextRecoveryDispatch | None = None,
+        allow_usage_trailer: bool = False,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Open one SDK request on first pull and settle verified terminal usage."""
+        body = self._stream_body(messages, params, output_key)
+        context_evidence = context_recovery.check(body) if context_recovery is not None else None
+
+        @asynccontextmanager
+        async def open_stream(send):
+            from openai import AsyncStream
+            from openai.types.chat import ChatCompletionChunk
+
+            with http_scope(self.observation.http_capture if self.observation is not None else None):
+                response = await send(
+                    "/chat/completions",
+                    cast_to=ChatCompletionChunk,
+                    body=body,
+                    options={"follow_redirects": False},
+                    stream=True,
+                    stream_cls=AsyncStream[ChatCompletionChunk],
+                )
+            async with aclosing(chunks(response, self.quote.model)) as source:
+                yield source
+
+        return self._verified_stream(
+            body, lambda: open_stream(self._sdk_sender(client)), extract_text=extract_text,
+            map_error=map_error, context_evidence=context_evidence, allow_usage_trailer=allow_usage_trailer, sdk=True,
+        )
+
+    def stream_httpx(
+        self,
+        client: Any,
+        messages: list[dict],
+        params: dict,
+        *,
+        output_key: str,
+        chunks: Callable[[Any], AsyncGenerator[dict[str, Any], None]],
+        extract_text: Callable[[dict[str, Any]], str],
+        check_response: Callable[[Any, str], None],
+        text_extensions: frozenset[str] = frozenset(),
+        named_tool_stop: str | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
+        classify_context_rejection: Callable[[Any, Any], ContextRequestRejected | None] | None = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Stream a pinned HTTPX Chat Completions request with one budget admission."""
+        from llmcore.routing.destination import native_chat_request_revision
+
+        body = self._stream_body(messages, params, output_key, text_extensions=text_extensions)
+        context_evidence = context_recovery.check(body) if context_recovery is not None else None
+
+        @asynccontextmanager
+        async def open_stream(request):
+            with http_scope(self.observation.http_capture if self.observation is not None else None):
+                response = await client.send(request, follow_redirects=False, stream=True)
+            async with aclosing(response):
+                if not response.is_success:
+                    await response.aread()
+                    if context_evidence is not None and classify_context_rejection is not None:
+                        if rejection := classify_context_rejection(response, context_evidence):
+                            raise rejection
+                    check_response(response, self.quote.model)
+                async with aclosing(chunks(response)) as source:
+                    yield source
+
+        def prepare():
+            request = client.build_request("POST", "chat/completions", json=body)
+            actual = native_chat_request_revision(str(request.url))
+            expected = self.expected_destination_revision
+            if actual is None or (expected is not None and actual != expected):
+                raise DestinationChanged()
+            if expected is not None and self.observation is not None:
+                self.observation.destination_revision = actual
+            return open_stream(request)
+
+        return self._verified_stream(body, prepare, extract_text=extract_text, named_tool_stop=named_tool_stop)
+
+    def _verified_stream(
+        self, body, prepare, *, extract_text, map_error=None, context_evidence=None, allow_usage_trailer=False,
+        named_tool_stop=None, sdk=False,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        if self.tool_result_capture is not None:
+            self.tool_result_capture.observe(body["messages"])
+        size_limit = self._text_reply_limit(body) if not sdk else 0
+
+        async def consume() -> AsyncGenerator[dict[str, Any], None]:
+            opened = prepare()
+            text_parts: list[str] | None = [] if size_limit else None
+            size = 0
+            evidence = NativeStreamEvidence(
+                allow_tools=bool(body.get("tools")), allow_usage_trailer=allow_usage_trailer,
+                named_tool_stop=named_tool_stop,
+            )
+            usage = None
+            attempt = await self._admit()
+            responded = False
+            try:
+                async with opened as source:
+                    responded = True
+                    async for chunk in source:
+                        response_id = chunk.get("id") if isinstance(chunk, dict) else None
+                        if (
+                            usage is not None or not isinstance(response_id, str) or not response_id.strip()
+                            or chunk.get("model") != self.quote.model
+                        ):
+                            raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
+                        has_usage = chunk.get("usage") is not None
+                        counts = reported_token_counts(chunk) if has_usage else None
+                        text = extract_text(chunk)
+                        evidence.observe(chunk, text, reported_usage=counts is not None)
+                        if evidence.invalid:
+                            raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
+                        if text_parts is not None and text:
+                            size += len(text.encode(errors="surrogatepass"))
+                            if size <= size_limit:
+                                text_parts.append(text)
+                            else:
+                                text_parts = None
+                        if has_usage:
+                            usage = counts
+                            if usage is None or not evidence.finish_reason:
+                                raise SpendUnconfirmed("Stream did not supply a valid terminal usage receipt")
+                        yield chunk
+                reason, _ = evidence.require_terminal(allow_rejection=self.allow_tool_proposal_rejection)
+                if usage is None:
+                    raise SpendUnconfirmed("Stream ended without a provider usage receipt")
+            except BaseException as exc:
+                await self._finish(attempt, usage=None, model=None)
+                if not responded and isinstance(exc, ContextRequestRejected):
+                    raise
+                if context_evidence is not None and not responded and is_native_context_rejection(exc):
+                    raise ContextRequestRejected(context_evidence) from None
+                if isinstance(exc, (GeneratorExit, asyncio.CancelledError, SpendUnconfirmed)):
+                    raise
+                if not isinstance(exc, Exception):
+                    raise
+                sdk_rejection = False
+                if sdk:
+                    from openai import APIStatusError
+
+                    sdk_rejection = isinstance(exc, APIStatusError)
+                mapped = map_error(exc, self.quote.model) if sdk_rejection else exc
+                provider_error = mapped if isinstance(mapped, ProviderError) else None
+                raise SpendUnconfirmed(
+                    "Dispatched stream could not confirm its outcome", provider_error=provider_error,
+                    rejected_before_response=not responded and sdk_rejection,
+                ) from exc
+            if self.observation is not None:
+                self.observation.received({"model": self.quote.model, "usage": usage}, sdk=sdk)
+            if text_parts is not None:
+                await self._stage_text_reply(attempt, "".join(text_parts), reason, usage)
+            await self._finish(attempt, usage=usage, model=self.quote.model)
+            self._confirm_pool_usage(usage)
+
+        return consume()

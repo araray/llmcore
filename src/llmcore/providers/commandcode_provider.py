@@ -99,7 +99,9 @@ import os
 import re
 import time
 from collections.abc import AsyncGenerator, Mapping
+from contextlib import aclosing
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any
 
 try:
@@ -111,11 +113,14 @@ except ImportError:  # pragma: no cover - httpx is a dependency of the extra
     httpx_available = False
 
 from .._tiktoken_cache import cached_encoding
+from ..context.native_input import ANTHROPIC_MESSAGES_API
+from ..context.recovery import ChatInputRejection, ContextRecoveryDispatch
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..models import Message, ModelDetails, Tool, ToolCall
+from ..routing.destination import native_chat_revision
+from ..routing.http_observation import HttpCapture, http_scope
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload
-from .retry_scope import retry_aware
 
 logger = logging.getLogger(__name__)
 
@@ -786,6 +791,38 @@ def _inband_error(response: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _argument_fragment_index(fragment: object) -> int | None:
+    if not isinstance(fragment, dict) or fragment.keys() != {"index", "function"}:
+        return None
+    index, function = fragment["index"], fragment["function"]
+    if (type(index) is int and index >= 0 and isinstance(function, dict)
+            and function.keys() == {"arguments"} and isinstance(function["arguments"], str)):
+        return index
+    return None
+
+
+def _join_adjacent_argument_fragments(chunk: dict[str, Any]) -> dict[str, Any]:
+    """Command Code can batch two argument continuations into one event."""
+    if not isinstance(chunk, dict) or not isinstance(choices := chunk.get("choices"), list) or len(choices) != 1:
+        return chunk
+    [choice] = choices
+    if (not isinstance(choice, dict) or choice.get("finish_reason") is not None
+            or not isinstance(delta := choice.get("delta"), dict)
+            or not isinstance(fragments := delta.get("tool_calls"), list) or len(fragments) < 2):
+        return chunk
+    joined = []
+    for index, group in groupby(fragments, key=_argument_fragment_index):
+        parts = list(group)
+        if index is None or len(parts) == 1:
+            joined.extend(parts)
+        else:
+            arguments = "".join(part["function"]["arguments"] for part in parts)
+            joined.append({"index": index, "function": {"arguments": arguments}})
+    if len(joined) == len(fragments):
+        return chunk
+    return {**chunk, "choices": [{**choice, "delta": {**delta, "tool_calls": joined}}]}
+
+
 def build_inband_error(
     provider_name: str,
     err: Mapping[str, Any],
@@ -918,6 +955,7 @@ if _openai_lane_available:
         #: OpenAI's image and audio capabilities and claim endpoints Command
         #: Code does not have.
         _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
+        supports_chat_http_observation = True
 
         def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False) -> None:
             self._owner_context: Any = config.pop("_context_lookup", None)
@@ -1010,20 +1048,21 @@ if _openai_lane_available:
             self, stream: AsyncGenerator[dict[str, Any], None], model_name: str
         ) -> AsyncGenerator[dict[str, Any], None]:
             emitted: list[str] = []
-            async for chunk in stream:
-                err = _inband_error(chunk)
-                if err is not None:
-                    raise build_inband_error(
-                        self.get_name(),
-                        err,
-                        model=model_name,
-                        upstream=chunk.get("provider"),
-                        partial="".join(emitted) or None,
-                    )
-                if chunk.get("provider"):
-                    _note_call(None, upstream=chunk.get("provider"))
-                emitted.append(self.extract_delta_content(chunk))
-                yield chunk
+            async with aclosing(stream):
+                async for chunk in stream:
+                    err = _inband_error(chunk)
+                    if err is not None:
+                        raise build_inband_error(
+                            self.get_name(),
+                            err,
+                            model=model_name,
+                            upstream=chunk.get("provider"),
+                            partial="".join(emitted) or None,
+                        )
+                    if chunk.get("provider"):
+                        _note_call(None, upstream=chunk.get("provider"))
+                    emitted.append(self.extract_delta_content(chunk))
+                    yield chunk
 
         # -- direct transport, with headers kept for the trace id ----------
 
@@ -1040,6 +1079,8 @@ if _openai_lane_available:
             messages_payload: list[dict[str, Any]],
             stream: bool,
             api_kwargs: dict[str, Any],
+            *,
+            verify_stream_terminal: bool = False,
         ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
             body: dict[str, Any] = {
                 "model": model_name,
@@ -1049,7 +1090,9 @@ if _openai_lane_available:
             }
             client = self._get_http()
             if stream:
-                return self._stream_via_httpx(client, body, model_name)
+                return self._stream_via_httpx(
+                    client, body, model_name, verify_stream_terminal=verify_stream_terminal,
+                )
             try:
                 resp = await client.post("/chat/completions", json=body)
             except httpx.TimeoutException as e:
@@ -1080,7 +1123,7 @@ if _openai_lane_available:
             return data
 
         async def _stream_via_httpx(
-            self, client: Any, body: dict[str, Any], model_name: str
+            self, client: Any, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
         ) -> AsyncGenerator[dict[str, Any], None]:
             try:
                 async with client.stream("POST", "/chat/completions", json=body) as resp:
@@ -1095,18 +1138,11 @@ if _openai_lane_available:
                             headers=resp.headers,
                             route=ROUTE_CHAT,
                         )
-                    async for line in resp.aiter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        payload = line[5:].strip()
-                        if payload == "[DONE]":
-                            return
-                        try:
-                            chunk = json.loads(payload)
-                        except ValueError:
-                            logger.warning("Skipping unparseable SSE chunk from %s.", self.get_name())
-                            continue
-                        yield chunk
+                    async with aclosing(self._httpx_chat_chunks(
+                        resp, verify_stream_terminal=verify_stream_terminal, require_done=verify_stream_terminal,
+                    )) as chunks:
+                        async for chunk in chunks:
+                            yield _join_adjacent_argument_fragments(chunk) if verify_stream_terminal else chunk
             except ProviderError:
                 raise
             except httpx.TimeoutException as e:
@@ -1215,15 +1251,12 @@ if _anthropic_lane_available:
         def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False) -> None:
             self._owner_context: Any = config.pop("_context_lookup", None)
             self._extra_headers: dict[str, str] = dict(config.pop("default_headers", None) or {})
+            max_retries = int(config.pop("max_retries"))
             super().__init__(config, log_raw_payloads)
-            if self._extra_headers:
-                from anthropic import AsyncAnthropic
-
-                self._client = retry_aware(AsyncAnthropic)(
-                    api_key=self.api_key,
-                    base_url=self.base_url,
-                    timeout=self.timeout,
+            if self._backend == "sdk":
+                self._client = self._client.with_options(
                     default_headers=self._extra_headers,
+                    max_retries=max_retries,
                 )
 
         def get_max_context_length(self, model: str | None = None) -> int:
@@ -1237,8 +1270,19 @@ if _anthropic_lane_available:
                 client.headers[key] = value
             return client
 
+        def chat_destination_revision(self) -> str | None:
+            client = self._get_http() if self._backend == "httpx" else self._client
+            return native_chat_revision(client, api=ANTHROPIC_MESSAGES_API)
+
+        @property
+        def supports_native_context_recovery(self) -> bool:
+            return self.chat_destination_revision() is not None
+
+        def _on_direct_response(self, response: Any) -> None:
+            _note_call(response.headers)
+
         def _raise_direct_status(
-            self, status: int, body: str, model_name: str, *, headers: Any = None
+            self, status: int, body: str, model_name: str, *, headers: Any = None,
         ) -> None:
             raise build_commandcode_error(
                 self.get_name(),
@@ -1248,63 +1292,6 @@ if _anthropic_lane_available:
                 headers=headers,
                 route=ROUTE_MESSAGES,
             )
-
-        async def _direct_message_events(
-            self, body: dict[str, Any], model_name: str
-        ) -> AsyncGenerator[dict[str, Any], None]:
-            """The base stream, with the trace id kept and errors given headers."""
-            client = self._get_http()
-            try:
-                async with client.stream(
-                    "POST", "/v1/messages", json={**body, "stream": True}
-                ) as resp:
-                    _note_call(resp.headers)
-                    if resp.status_code >= 400:
-                        await resp.aread()
-                        self._raise_direct_status(
-                            resp.status_code, resp.text, model_name, headers=resp.headers
-                        )
-                    async for line in resp.aiter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        payload = line[5:].strip()
-                        if not payload or payload == "[DONE]":
-                            continue
-                        try:
-                            event = json.loads(payload)
-                        except ValueError:
-                            logger.warning("Skipping unparseable SSE chunk from %s.", self.get_name())
-                            continue
-                        yield self._drop_none(event)
-            except ProviderError:
-                raise
-            except httpx.TimeoutException as e:
-                raise ProviderError(self.get_name(), f"Timeout: {e}", model_name=model_name) from e
-            except httpx.HTTPError as e:
-                raise ProviderError(
-                    self.get_name(), f"Connection error: {e}", model_name=model_name
-                ) from e
-
-        async def _direct_messages(self, body: dict[str, Any], model_name: str) -> dict[str, Any]:
-            try:
-                resp = await self._get_http().post("/v1/messages", json=body)
-            except httpx.TimeoutException as e:
-                raise ProviderError(self.get_name(), f"Timeout: {e}", model_name=model_name) from e
-            except httpx.HTTPError as e:
-                raise ProviderError(
-                    self.get_name(), f"Connection error: {e}", model_name=model_name
-                ) from e
-            _note_call(resp.headers)
-            if resp.status_code >= 400:
-                raise build_commandcode_error(
-                    self.get_name(),
-                    resp.status_code,
-                    resp.text,
-                    model=model_name,
-                    headers=resp.headers,
-                    route=ROUTE_MESSAGES,
-                )
-            return self._drop_none(resp.json())
 
         async def chat_completion(
             self,
@@ -1375,6 +1362,8 @@ class CommandCodeProvider(BaseProvider):
 
     #: Command Code serves chat only; media stays with the media providers.
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
+    supports_chat_http_observation = True
+    supports_native_tool_cutoff_receipts = True
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         super().__init__(config, log_raw_payloads)
@@ -1425,7 +1414,6 @@ class CommandCodeProvider(BaseProvider):
             )
             policy = DEFAULT_RESPONSES_POLICY
         self.responses_policy: str = policy
-
         messages_policy = str(config.get("messages_api") or DEFAULT_MESSAGES_POLICY).lower()
         if messages_policy not in MESSAGES_POLICIES:
             logger.warning(
@@ -1448,6 +1436,33 @@ class CommandCodeProvider(BaseProvider):
 
     def get_name(self) -> str:
         return self._provider_instance_name or PROVIDER_NAME
+
+    def supports_recorded_stream(self, model: str | None = None) -> bool:
+        """Check the local model route for terminal streaming receipts."""
+        try:
+            return self._can_record_stream_route(self.route_for(model))
+        except (ConfigError, ProviderError):
+            return False
+
+    def _can_record_stream_route(self, route: str) -> bool:
+        if route == ROUTE_MESSAGES:
+            return _MessagesLane is not None
+        return self.transport == "httpx" and route == ROUTE_CHAT
+
+    def chat_destination_for_model(self, model: str) -> str | None:
+        try:
+            route = self.route_for(model)
+        except (ConfigError, ProviderError):
+            return None
+        if route != ROUTE_MESSAGES or _MessagesLane is None:
+            return None
+        return self._lane(route, self.zdr).chat_destination_revision()
+
+    def supports_context_recovery_for_model(self, model: str | None, *, stream: bool = False) -> bool:
+        return self.chat_destination_for_model(model or self.default_model) is not None
+
+    def stream_receipt_options(self) -> dict[str, Any]:
+        return {"verify_stream_terminal": True}
 
     async def warm_up(self) -> None:
         """Read the catalog ahead of the first request."""
@@ -1640,6 +1655,7 @@ class CommandCodeProvider(BaseProvider):
                     "base_url": self.base_url,
                     "default_model": msg_default,
                     "backend": self.transport,
+                    "max_retries": self.max_retries,
                     "default_headers": headers,
                     "_context_lookup": self._context_for,
                     # The gateway's /models carries no capabilities; the
@@ -1675,6 +1691,11 @@ class CommandCodeProvider(BaseProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        *,
+        http_capture: HttpCapture | None = None,
+        verify_stream_terminal: bool = False,
+        accept_truncated_native_tools: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request to whichever route serves ``model``.
@@ -1692,20 +1713,35 @@ class CommandCodeProvider(BaseProvider):
           Anthropic wire. A wire the model does not list is refused.
 
         A stale catalog heals itself. If the gateway answers that the model is
-        served on another route, the catalog is re-read and the call is retried
-        once on the right lane.
+        served on another route, the catalog is re-read. Unrecorded requests
+        may retry once on the new lane. Recorded streams keep the admitted lane.
         """
         kwargs.pop("native_search", None)  # no native search surface here
         prefer_responses = kwargs.pop("responses", None)
         wire = kwargs.pop("route", None)
         zdr_arg = kwargs.pop("zdr", None)
         zdr = self.zdr if zdr_arg is None else _truthy(zdr_arg)
+        pinned = verify_stream_terminal or context_recovery is not None
+        admitted_model = self.resolve_model(model) if pinned else None
+        admitted_route = self.route_for(admitted_model) if pinned else None
         await self.catalog.ensure()
         model_id = self.resolve_model(model)
         _LAST_CALL.set({})
 
         for attempt in (0, 1):
             route = self.route_for(model_id, responses=prefer_responses, route=wire)
+            if context_recovery is not None and (
+                route != ROUTE_MESSAGES or admitted_route != route or model_id != admitted_model
+            ):
+                context_recovery.refuse_configuration("Command Code context recovery requires the admitted Messages route")
+            if verify_stream_terminal and (
+                not stream or model_id != admitted_model or route != admitted_route or not self._can_record_stream_route(route)
+            ):
+                raise ProviderError(
+                    self.get_name(),
+                    "Command Code requires the admitted model on Messages or direct HTTPX Chat Completions",
+                    model_name=model_id,
+                )
             if route == ROUTE_SYSTEM_ONE:
                 raise ProviderError(
                     self.get_name(),
@@ -1714,15 +1750,24 @@ class CommandCodeProvider(BaseProvider):
                     model_name=model_id,
                 )
             lane = self._lane(route, zdr)
+            options = dict(kwargs)
+            if verify_stream_terminal:
+                options["verify_stream_terminal"] = True
+            if route == ROUTE_MESSAGES:
+                if context_recovery is not None:
+                    options["context_recovery"] = context_recovery
+                if http_capture is not None:
+                    options["http_capture"] = http_capture
+                if verify_stream_terminal and accept_truncated_native_tools:
+                    options["accept_truncated_native_tools"] = True
             try:
-                result = await lane.chat_completion(
-                    context, model_id, stream, tools, tool_choice, **dict(kwargs)
-                )
-                if stream:
-                    # Pull the first chunk now, so a failure before any byte is
-                    # emitted raises here, where routing can still fail over or
-                    # this method can still re-route.
-                    return await self._primed(result, model_id, route)  # type: ignore[arg-type]
+                with http_scope(http_capture):
+                    result = await lane.chat_completion(
+                        context, model_id, stream, tools, tool_choice, **options,
+                    )
+                    if stream:
+                        # The route can still change before any chunk reaches the caller.
+                        return await self._primed(result, model_id, route)  # type: ignore[arg-type]
             except ProviderError as exc:
                 if attempt == 0 and self._wrong_route(exc):
                     logger.info(
@@ -1769,11 +1814,12 @@ class CommandCodeProvider(BaseProvider):
             raise mapped from exc
 
         async def replay() -> AsyncGenerator[dict[str, Any], None]:
-            if first is not None:
-                yield first
             try:
-                async for chunk in stream:
-                    yield chunk
+                async with aclosing(stream):
+                    if first is not None:
+                        yield first
+                    async for chunk in stream:
+                        yield chunk
             except ContextLengthError:
                 raise
             except ProviderError as exc:
@@ -2002,11 +2048,21 @@ class CommandCodeProvider(BaseProvider):
         keeps its chain across a tool loop with nothing stored server-side.
         """
         try:
-            message = (response.get("choices") or [{}])[0].get("message") or {}
+            choice = (response.get("choices") or [{}])[0]
+            message = choice.get("message") or choice.get("delta") or {}
         except (AttributeError, IndexError, TypeError):
             return None
         items = message.get("reasoning_items")
         return list(items) if items else None
+
+    def assistant_replay_metadata(self, response: dict[str, Any]) -> dict[str, Any]:
+        from .openai_provider import _compatible_replay_metadata
+
+        if _anthropic_lane_available and (blocks := AnthropicProvider.assistant_replay_metadata(response)):
+            return blocks
+        if items := self.extract_reasoning_items(response):
+            return {"reasoning_items": items}
+        return _compatible_replay_metadata(response)
 
     def extract_tool_calls(self, response: dict[str, Any]) -> list[ToolCall]:
         out: list[ToolCall] = []

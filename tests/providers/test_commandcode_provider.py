@@ -16,13 +16,17 @@ exercised end to end without a network.
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
+from hashlib import sha256
+from time import monotonic_ns
 from typing import Any
 
 import httpx
 import pytest
 import respx
 
-from llmcore.exceptions import ConfigError, ContextLengthError, ProviderError
+from llmcore import LLMCore
+from llmcore.exceptions import ConfigError, ContextLengthError, ProviderError, StreamCompletionUnconfirmed
 from llmcore.models import Message, Role, Tool
 from llmcore.providers import commandcode_provider as cc
 from llmcore.providers.commandcode_provider import (
@@ -34,6 +38,7 @@ from llmcore.providers.commandcode_provider import (
     route_for_endpoints,
 )
 from llmcore.providers.typesafe_provider import Noul
+from llmcore.routing.http_observation import HttpCapture
 
 ROOT = "https://api.commandcode.ai/provider"
 V1 = f"{ROOT}/v1"
@@ -44,12 +49,12 @@ CATALOG = [
      "name": "Claude Haiku 5.5", "context_length": 1000000, "supported_endpoints": ["/messages"]},
     {"id": "moonshotai/Kimi-K3", "object": "model", "created": 1, "owned_by": "command-code",
      "name": "Kimi K3", "context_length": 1000000,
-     "supported_endpoints": ["/chat/completions", "/responses"]},
+     "supported_endpoints": ["/chat/completions", "/responses", "/messages"]},
     {"id": "thinkingmachines/inkling-2-small:free", "object": "model", "created": 1,
      "owned_by": "command-code", "name": "Inkling 2 Small", "context_length": 1048576,
      "supported_endpoints": ["/chat/completions"]},
     {"id": "deepseek/deepseek-v4-flash", "name": "DeepSeek V4 Flash", "context_length": 1000000,
-     "supported_endpoints": ["/chat/completions", "/responses"]},
+     "supported_endpoints": ["/chat/completions", "/responses", "/messages"]},
     {"id": "deepseek/deepseek-v4-flash-fast", "name": "DeepSeek V4 Flash Fast",
      "context_length": 1000000, "supported_endpoints": ["/chat/completions"]},
     {"id": "gpt-6-luna", "name": "GPT-6 Luna", "context_length": 1050000,
@@ -196,6 +201,13 @@ class TestRouting:
         assert p.route_for("gpt-6-luna", responses=True) == "responses"
         assert CommandCodeProvider({"api_key": KEY, "responses_api": "bogus"}).responses_policy == "openai"
 
+    def test_open_models_on_multiple_wires_follow_the_configured_policy(self):
+        p = CommandCodeProvider({"api_key": KEY, "messages_api": "all"})
+        p.catalog.load_rows(CATALOG)
+        assert p.route_for("deepseek-v4-flash") == "messages"
+        assert p.supports_recorded_stream("deepseek-v4-flash") is True
+        assert p.route_for("deepseek-v4-flash", responses=False) == "chat"
+        assert p.route_for("claude-haiku-5-5", responses=False) == "messages"
     def test_open_models_on_two_wires_stay_on_chat(self, provider):
         """Listing /messages must not move an open model off Chat Completions."""
         provider.catalog.load_rows(CATALOG)
@@ -514,6 +526,99 @@ class TestChatLane:
             await provider.chat_completion(CTX, "kimi-k3", stream=True)
         assert info.value.failure_kind == "rate_limit"
 
+    @pytest.mark.parametrize("mode", [
+        "complete", "missing-done", "malformed-event", "changed-responses", "changed-messages", "duplicate-id",
+    ])
+    async def test_recorded_chat_stream_binds_model_and_preserves_feedback(self, tmp_path, gateway, mode):
+        model = "deepseek/deepseek-v4-flash"
+        target = f"commandcode:{model}#commandcode"
+        config = tmp_path / "config.toml"
+        config.write_text(
+            '[llmcore]\ndefault_provider="commandcode"\n[providers.commandcode]\n'
+            f'api_key="{KEY}"\ndefault_model="gpt-6-luna"\nmax_retries=0\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        )
+        details = [{"type": "reasoning.text", "text": "Check fixture value.", "format": "unknown", "index": 0}]
+        usage = {"prompt_tokens": 42, "completion_tokens": 9, "total_tokens": 51}
+
+        def chunk(delta, finish=None):
+            return {"id": "gen-1", "model": model, "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+        tool_delta = {"index": 0, "id": "fixture-read", "type": "function",
+                      "function": {"name": "read"}}
+        joined_arguments = [
+            {"index": 0, "function": {"arguments": '{"key":'}},
+            {"index": 0, "function": {"arguments": ' "sample"}'}},
+        ]
+        if mode == "duplicate-id":
+            joined_arguments[-1]["id"] = "different"
+        chunks = [
+            chunk({"content": "Reading.", "reasoning": "Check fixture value.", "reasoning_details": details}),
+            chunk({"tool_calls": [tool_delta]}),
+            chunk({"tool_calls": joined_arguments}),
+            chunk({}, "tool_calls"),
+            {"id": "gen-1", "model": model, "choices": [], "usage": usage},
+        ]
+        data = _sse(*chunks, done=mode not in {"missing-done", "malformed-event"})
+        if mode == "malformed-event":
+            data += b"data: {broken}\n\ndata: [DONE]\n\n"
+        response = httpx.Response(200, content=data, headers={"content-type": "text/event-stream"})
+        new_route = {"changed-responses": "responses", "changed-messages": "messages"}.get(mode)
+        if new_route:
+            response = httpx.Response(400, json={"error": {
+                "code": "unsupported_model", "message": f"This model is only served on /provider/v1/{new_route}",
+            }})
+        chat = gateway.post(f"{V1}/chat/completions").mock(return_value=response)
+        other = [gateway.post(f"{V1}/{route}").mock(return_value=httpx.Response(500))
+                 for route in ("responses", "messages")]
+        client = await LLMCore.create(config_file_path=str(config), load_dotenv_file=False, env_prefix=None)
+        try:
+            provider = client.get_provider("commandcode")
+            await provider.catalog.ensure()
+            assert client.can_record_tool_stream("commandcode") is False
+            assert client.can_record_tool_stream("commandcode", model_name=model) is True
+            assert client.can_record_tool_stream(target=target) is True
+            assert client.can_record_tool_stream(target="commandcode:claude-haiku-5-5#commandcode") is True
+            assert client.can_record_tool_stream(target="commandcode:gpt-6-luna#commandcode") is False
+            if new_route:
+                catalog = [row for row in CATALOG if row["id"] != model]
+                catalog.append({"id": model, "supported_endpoints": [f"/{new_route}"]})
+                gateway.get(f"{V1}/models").mock(return_value=httpx.Response(200, json={"data": catalog}))
+            pin = await client.get_session_input_pin("recorded-fixture")
+            key = "a" * 32
+            tool = Tool(name="read", description="Read a fixture value.", parameters={"type": "object"})
+            options = dict(target=target, stream=True, session_id=pin.session_id, session_input_pin=pin,
+                           completion_key=key, tools=[tool], retain_tool_requests=True)
+            if mode == "complete":
+                stream = await client.chat("Read the fixture.", **options)
+                assert "".join([piece async for piece in stream]) == "Reading."
+                saved = await client.get_saved_chat_completion(pin, key)
+                assert saved.assistant.tool_calls[0]["function"]["arguments"] == '{"key": "sample"}'
+                assert saved.assistant.metadata["reasoning_details"] == details
+                assert saved.assistant.metadata["reasoning_content"] == "Check fixture value."
+                chat.mock(return_value=httpx.Response(200, json=_chat_body("Done.")))
+                feedback = Message(role=Role.TOOL, content="fixture answer", tool_call_id="fixture-read")
+                await client.chat("Summarize.", target=target, session_id=pin.session_id,
+                                  extra_messages=[feedback], retain_tool_requests=True)
+                sent = json.loads(chat.calls.last.request.content)["messages"]
+                [assistant] = [message for message in sent if message.get("tool_calls")]
+                assert assistant["reasoning_details"] == details
+                assert assistant["reasoning_content"] == "Check fixture value."
+                assert sent[sent.index(assistant) + 1]["tool_call_id"] == "fixture-read"
+            else:
+                with pytest.raises((ProviderError, StreamCompletionUnconfirmed)):
+                    stream = await client.chat("Read the fixture.", **options)
+                    _ = [piece async for piece in stream]
+                assert await client.get_saved_chat_completion(pin, key) is None
+                assert chat.call_count == 1
+                if new_route:
+                    assert provider.route_for(model) == new_route
+        finally:
+            await client.close()
+        assert all(route.call_count == 0 for route in other)
+
 
 # ---------------------------------------------------------------------------
 # Messages lane
@@ -521,6 +626,128 @@ class TestChatLane:
 
 
 class TestMessagesLane:
+    @pytest.mark.parametrize("mode", ["complete", "cutoff", "missing-stop", "redirect"])
+    async def test_recorded_messages_keep_signed_tool_feedback(self, tmp_path, gateway, mode):
+        model = "claude-haiku-5-5"
+        target = f"commandcode:{model}#commandcode"
+        tool = Tool(name="read", description="Read the named case.", parameters={"type": "object"})
+        argument = {"case": "local"}
+        signed = {"type": "thinking", "thinking": "Read the case.", "signature": "fixture-signature"}
+        redacted = {"type": "redacted_thinking", "data": "fixture-redacted"}
+        native_call = {"type": "tool_use", "id": "toolu_read", "name": tool.name, "input": argument}
+        raw = json.dumps(argument)
+        events = [
+            {"type": "message_start", "message": {
+                "id": "msg_1", "role": "assistant", "model": model, "content": [],
+                "stop_reason": None, "usage": {"input_tokens": 13, "output_tokens": 1},
+            }},
+            {"type": "content_block_start", "index": 0, "content_block": {
+                "type": "thinking", "thinking": "", "signature": "",
+            }},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": signed["thinking"]}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": signed["signature"]}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": redacted},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "content_block_start", "index": 2, "content_block": {**native_call, "input": {}}},
+            {"type": "content_block_delta", "index": 2, "delta": {
+                "type": "input_json_delta", "partial_json": raw[:8] if mode == "cutoff" else raw,
+            }},
+            {"type": "content_block_stop", "index": 2},
+            {"type": "message_delta", "delta": {"stop_reason": "max_tokens" if mode == "cutoff" else "tool_use"},
+             "usage": {"output_tokens": 21}},
+        ]
+        if mode != "missing-stop":
+            events.append({"type": "message_stop"})
+        response = httpx.Response(
+            200, content=_sse(*events, done=False), headers={"content-type": "text/event-stream"},
+        )
+        if mode == "redirect":
+            response = httpx.Response(307, headers={"location": f"{ROOT}/unapproved/v1/messages"})
+        route = gateway.post(f"{V1}/messages").mock(return_value=response)
+        redirected = gateway.post(f"{ROOT}/unapproved/v1/messages").mock(return_value=httpx.Response(500))
+
+        class Schedule:
+            @asynccontextmanager
+            async def slot(self, instance, selected):
+                assert (instance, selected) == ("commandcode", model)
+                yield
+
+        client = await LLMCore.create(config_overrides={
+            "llmcore": {"default_provider": "commandcode"},
+            "providers": {"commandcode": {"api_key": KEY, "default_model": model, "max_retries": 0}},
+            "storage": {"vector": {"type": ""}, "session": {"type": "json", "path": str(tmp_path / "sessions")}},
+            "embedding": {"enabled": False},
+        }, load_dotenv_file=False, env_prefix=None)
+        try:
+            assert client.can_observe_scheduled_stream_results(target)
+            assert not client.can_observe_scheduled_stream_results("commandcode:deepseek/deepseek-v4-flash#commandcode")
+            revision = client.preview_chat_destination(target).revision
+            assert revision and len(revision) == 64
+            pin = await client.get_session_input_pin("command-messages")
+            key = "4" * 32
+            kwargs = dict(
+                target=target, stream=True, session_id=pin.session_id, tools=[tool], retain_tool_requests=True,
+                session_input_pin=pin, completion_key=key, accept_truncated_tool_stream=True,
+                request_schedule=Schedule(), expected_destinations={target: revision},
+            )
+            if mode in {"missing-stop", "redirect"}:
+                failure = ProviderError if mode == "redirect" else StreamCompletionUnconfirmed
+                with pytest.raises(failure):
+                    stream = await client.chat("Read the case.", **kwargs)
+                    assert [text async for text in stream] == []
+                assert await client.get_saved_chat_completion(pin, key) is None
+                assert route.call_count == 1 and redirected.call_count == 0
+                return
+
+            stream = await client.chat("Read the case.", **kwargs)
+            assert route.call_count == 0
+            assert [text async for text in stream] == []
+            saved = await client.get_saved_chat_completion(pin, key)
+            assert saved.usage.completion_tokens == 21
+            assert saved.usage.destination_revision == revision
+            if mode == "cutoff":
+                assert saved.stream_finish_reason == "length"
+                assert saved.assistant.metadata["llmcore_truncated_native_tool_stream"] is True
+                assert not saved.assistant.tool_calls and "anthropic_content" not in saved.assistant.metadata
+                return
+
+            assert saved.stream_finish_reason == "tool_calls"
+            blocks = [signed, redacted, native_call]
+            assert saved.assistant.metadata["anthropic_content"] == blocks
+            assert saved.assistant.tool_calls[0]["function"]["arguments"] == raw
+            final = [
+                {"type": "message_start", "message": {**events[0]["message"], "id": "msg_2"}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Read completed."}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}},
+                {"type": "message_stop"},
+            ]
+            route.mock(return_value=httpx.Response(
+                200, content=_sse(*final, done=False), headers={"content-type": "text/event-stream"},
+            ))
+            feedback = Message(role=Role.TOOL, content="fixture evidence", tool_call_id="toolu_read")
+            current = await client.get_session_input_pin(pin.session_id)
+            second_key = "5" * 32
+            stream = await client.chat(
+                "Summarize.", **{**kwargs, "session_input_pin": current, "completion_key": second_key},
+                extra_messages=[feedback], required_tool_result_ids=(feedback.id,),
+                observe_tool_results=(feedback.id, "omitted"),
+            )
+            assert [text async for text in stream] == ["Read completed."]
+            finished = await client.get_saved_chat_completion(current, second_key)
+            [observed] = finished.usage.tool_results
+            assert observed.message_id == feedback.id and observed.request_id == saved.assistant.id
+            assert observed.call_id == "toolu_read"
+            assert observed.content_sha256 == sha256(feedback.content.encode()).hexdigest()
+            messages = json.loads(route.calls.last.request.content)["messages"]
+            assistant = messages.index({"role": "assistant", "content": blocks})
+            assert {"type": "tool_result", "tool_use_id": "toolu_read", "content": "fixture evidence"} in (
+                messages[assistant + 1]["content"]
+            )
+        finally:
+            await client.close()
+
     async def test_request_shape_and_parsing(self, provider, gateway):
         route = gateway.post(f"{V1}/messages").mock(
             return_value=httpx.Response(200, json=_messages_body(), headers=TRACE)
@@ -638,10 +865,16 @@ class TestMessagesLane:
         messages = gateway.post(f"{V1}/messages").mock(
             return_value=httpx.Response(200, json=_messages_body("ok"))
         )
-        resp = await provider.chat_completion(CTX, "claude-haiku-5-5")
+        events = []
+        capture = HttpCapture("request", "attempt", monotonic_ns(), b"x" * 32, events.append)
+        resp = await provider.chat_completion(CTX, "claude-haiku-5-5", http_capture=capture)
         assert provider.extract_response_content(resp) == "ok"
         assert resp["commandcode"]["route"] == "messages"
         assert messages.call_count == 1
+        assert [(row.exchange, row.endpoint) for row in events if row.phase == "request"] == [
+            (1, "chat_completions"), (2, "messages"),
+        ]
+        assert [(row.exchange, row.status_code) for row in events if row.phase == "headers"] == [(1, 400), (2, 200)]
 
 
 # ---------------------------------------------------------------------------
@@ -939,6 +1172,57 @@ def _responses_body(text: str = "No", **extra: Any) -> dict[str, Any]:
     return body
 
 
+@pytest.mark.parametrize("transport", ["httpx", "sdk"])
+@pytest.mark.parametrize(("model", "path", "endpoint", "body"), [
+    ("thinkingmachines/inkling-2-small:free", "chat/completions", "chat_completions", _chat_body),
+    ("gpt-6-luna", "responses", "responses", _responses_body),
+    ("claude-haiku-5-5", "messages", "messages", _messages_body),
+])
+async def test_native_chat_http_capture_is_bound_to_the_selected_lane(
+    gateway, monkeypatch, transport, model, path, endpoint, body,
+):
+    wire = []
+    if transport == "sdk":
+        import anthropic
+        import httpx2
+        import openai
+
+        def respond(request):
+            assert str(request.url) == f"{V1}/{path}"
+            wire.append(request.content)
+            return httpx2.Response(200, json=body(), headers=TRACE)
+
+        def client(**kwargs):
+            return httpx2.AsyncClient(**kwargs, transport=httpx2.MockTransport(respond))
+
+        monkeypatch.setattr(anthropic, "DefaultAsyncHttpxClient", client)
+        monkeypatch.setattr(openai, "DefaultAsyncHttpxClient", client)
+    else:
+        def respond(request):
+            wire.append(request.content)
+            return httpx.Response(200, json=body(), headers=TRACE)
+
+        gateway.post(f"{V1}/{path}").mock(side_effect=respond)
+    provider = CommandCodeProvider({"api_key": KEY, "transport": transport})
+    events = []
+    capture = HttpCapture("request", "attempt", monotonic_ns(), b"x" * 32, events.append)
+    try:
+        assert provider.supports_chat_http_observation
+        observed = await provider.chat_completion(CTX, model, http_capture=capture)
+        unobserved = await provider.chat_completion(CTX, model)
+        assert provider.extract_response_content(observed) == provider.extract_response_content(unobserved)
+        assert len(wire) == 2
+        [request] = [event for event in events if event.phase == "request"]
+        [headers] = [event for event in events if event.phase == "headers"]
+        [end] = [event for event in events if event.phase == "end"]
+        assert request.endpoint == endpoint and request.byte_count == len(wire[0])
+        assert headers.status_code == 200 and end.outcome == "eof"
+        assert request.attempt_id == headers.attempt_id == end.attempt_id == "attempt"
+        assert KEY not in repr(events) and "Be terse." not in repr(events)
+    finally:
+        await provider.close()
+
+
 class TestResponsesLane:
     async def test_gpt_goes_to_responses_by_default(self, provider, gateway):
         route = gateway.post(f"{V1}/responses").mock(
@@ -989,10 +1273,13 @@ class TestResponsesLane:
         sse = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
         gateway.post(f"{V1}/responses").mock(return_value=httpx.Response(
             200, content=sse, headers={"content-type": "text/event-stream"}))
-        stream = await provider.chat_completion(CTX, "gpt-6-luna", stream=True)
+        events = []
+        capture = HttpCapture("request", "attempt", monotonic_ns(), b"x" * 32, events.append)
+        stream = await provider.chat_completion(CTX, "gpt-6-luna", stream=True, http_capture=capture)
         chunks = [c async for c in stream]
         assert "".join(provider.extract_delta_content(c) for c in chunks) == "No"
         assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+        assert events[0].endpoint == "responses" and events[-1].outcome == "eof"
 
     async def test_tool_loop_round_trip(self, provider, gateway):
         route = gateway.post(f"{V1}/responses").mock(

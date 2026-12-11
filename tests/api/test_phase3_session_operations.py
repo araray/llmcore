@@ -19,6 +19,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from llmcore.models import Message
+
 # ==============================================================================
 # Mock Factories
 # ==============================================================================
@@ -32,18 +34,12 @@ def create_mock_message(
     timestamp: Optional[datetime] = None,
     tokens: int = 10,
     metadata: Optional[Dict[str, Any]] = None,
-) -> MagicMock:
-    """Create a mock Message object."""
-    msg = MagicMock()
-    msg.id = msg_id or str(uuid.uuid4())
-    msg.session_id = session_id
-    msg.role = role
-    msg.content = content
-    msg.timestamp = timestamp or datetime.now(timezone.utc)
-    msg.tokens = tokens
-    msg.tool_call_id = None
-    msg.metadata = metadata or {}
-    return msg
+) -> Message:
+    """A production message inside the in-memory session fixture."""
+    return Message(
+        id=msg_id or str(uuid.uuid4()), session_id=session_id, role=role, content=content,
+        timestamp=timestamp or datetime.now(timezone.utc), tokens=tokens, metadata=metadata or {},
+    )
 
 
 def create_mock_context_item(
@@ -747,3 +743,67 @@ class TestIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["fork", "clone", "copy"])
+async def test_transferred_tool_transcript_preserves_pairs_and_independent_metadata(operation):
+    from llmcore.api import LLMCore
+    from unittest.mock import AsyncMock
+
+    llm = LLMCore.__new__(LLMCore)
+    llm._session_manager = MockSessionManager()
+    source = create_mock_session("source", num_messages=0)
+    child = create_mock_session("child", num_messages=0)
+    llm._session_manager.sessions.update(source=source, child=child)
+    llm.create_session = AsyncMock(return_value=child)
+    request = create_mock_message(role="assistant", content="", metadata={"audit": ["original"]})
+    request.tool_calls = [{"id": "read", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+    reply = create_mock_message(role="tool", content="file bytes")
+    reply.tool_call_id = "read"
+    source.messages = [request, reply]
+    if operation == "fork":
+        await llm.fork_session("source")
+    elif operation == "clone":
+        await llm.clone_session("source")
+    else:
+        await llm.copy_messages_to_session("source", "child", [request.id, reply.id])
+    copied, result = child.messages
+    assert copied.id != request.id and result.id != reply.id
+    assert copied.tool_calls == request.tool_calls
+    assert copied.tool_calls[0]["id"] == result.tool_call_id == "read"
+    copied.tool_calls[0]["function"]["name"] = "changed"
+    copied.metadata["audit"].append("child")
+    assert request.tool_calls[0]["function"]["name"] == "read_file"
+    assert request.metadata["audit"] == ["original"]
+
+@pytest.mark.asyncio
+async def test_explicit_empty_message_selection_does_not_copy_parent_history():
+    from llmcore.api import LLMCore
+    from unittest.mock import AsyncMock
+
+    llm = LLMCore.__new__(LLMCore)
+    llm._session_manager = MockSessionManager()
+    llm._session_manager.sessions["source"] = create_mock_session("source")
+    child = create_mock_session("child", num_messages=0)
+    llm.create_session = AsyncMock(return_value=child)
+    await llm.fork_session("source", message_ids=[], include_context_items=False)
+    assert child.messages == []
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement,expected", [(None, ["parent", "question"]), ("", ["question"]),
+                                                 ("worker", ["worker", "question"])])
+async def test_history_fork_can_install_an_independent_system_instruction(replacement, expected):
+    from llmcore.api import LLMCore
+    from unittest.mock import AsyncMock
+
+    llm = LLMCore.__new__(LLMCore)
+    llm._session_manager = MockSessionManager()
+    source = create_mock_session("source", num_messages=0)
+    source.messages = [create_mock_message(role="system", content="parent"),
+                       create_mock_message(role="user", content="question")]
+    llm._session_manager.sessions["source"] = source
+    child = create_mock_session("child", num_messages=0)
+    llm.create_session = AsyncMock(return_value=child)
+    await llm.fork_session("source", system_message=replacement, include_context_items=False)
+    assert [m.content for m in sorted(child.messages, key=lambda item: item.timestamp)] == expected
+    assert [m.content for m in source.messages] == ["parent", "question"]

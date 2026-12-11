@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any, TypeVar
+from collections import Counter
+from collections.abc import Callable, Iterator, Sequence
+from copy import copy
+from typing import Any, Literal, TypeVar
 
 T = TypeVar("T")
+ToolPairRepair = Literal["orphan_result", "request_repaired"]
 
 
-def sanitize_tool_message_pairs(messages: Sequence[T]) -> list[T]:
+def sanitize_tool_message_pairs(
+    messages: Sequence[T],
+    *,
+    on_repair: Callable[[int, ToolPairRepair], None] | None = None,
+) -> list[T]:
     """Remove or repair invalid tool-call history after context pruning.
 
     Provider-native tool calling generally requires each retained assistant
@@ -17,56 +24,71 @@ def sanitize_tool_message_pairs(messages: Sequence[T]) -> list[T]:
     side of that pair. This helper removes orphan tool results and strips
     dangling assistant tool calls while preserving normal message content.
     """
-    result_ids_after = _tool_result_suffixes(messages)
     sanitized: list[T] = []
-    open_call_ids: set[str] = set()
-    fulfilled_call_ids: set[str] = set()
-
-    for index, message in enumerate(messages):
-        if _is_tool_result_message(message):
-            result_id = _string_field(message, "tool_call_id", "call_id", "id")
-            if result_id and result_id in open_call_ids and result_id not in fulfilled_call_ids:
-                sanitized.append(message)
-                fulfilled_call_ids.add(result_id)
+    index = 0
+    while index < len(messages):
+        request_index = index
+        request = messages[index]
+        index += 1
+        if _is_tool_result_message(request):
+            if on_repair is not None:
+                on_repair(request_index, "orphan_result")
+            continue
+        calls = _tool_calls_from_message(request)
+        if not calls:
+            sanitized.append(request)
+            continue
+        if _normalized_role(request) not in (None, "assistant"):
+            sanitized.append(_without_tool_calls(request))
+            if on_repair is not None:
+                on_repair(request_index, "request_repaired")
             continue
 
-        tool_calls = _tool_calls_from_message(message)
-        if tool_calls:
-            remaining_result_ids = result_ids_after[index + 1]
-            filtered_calls = [
-                call
-                for call in tool_calls
-                if (call_id := _string_field(call, "id", "tool_call_id", "call_id"))
-                and call_id in remaining_result_ids
-                and call_id not in fulfilled_call_ids
-            ]
-            if filtered_calls:
-                message = _with_tool_calls(message, filtered_calls)
-                open_call_ids.update(
-                    call_id
-                    for call in filtered_calls
-                    if (call_id := _string_field(call, "id", "tool_call_id", "call_id"))
-                )
-            else:
-                message = _without_tool_calls(message)
+        # A wire ID belongs to this assistant's immediately following result group.
+        # The next user or assistant message ends it, even if pruning lost a reply.
+        ids = [_string_field(call, "id", "tool_call_id", "call_id") for call in calls]
+        expected = Counter(ids)
+        replies = []
+        matched = set()
+        while index < len(messages) and _is_tool_result_message(messages[index]):
+            reply = messages[index]
+            call_id = _string_field(reply, "tool_call_id", "call_id", "id")
+            if call_id and expected[call_id] == 1 and call_id not in matched:
+                matched.add(call_id)
+                replies.append(reply)
+            elif on_repair is not None:
+                on_repair(index, "orphan_result")
+            index += 1
 
-        sanitized.append(message)
+        retained = [call for call, call_id in zip(calls, ids, strict=True) if call_id in matched]
+        if len(retained) == len(calls):
+            sanitized.append(request)
+        elif retained:
+            sanitized.append(_with_tool_calls(request, retained))
+        else:
+            sanitized.append(_without_tool_calls(request))
+        if len(retained) < len(calls) and on_repair is not None:
+            on_repair(request_index, "request_repaired")
+        sanitized.extend(replies)
 
     return sanitized
 
 
-def _tool_result_suffixes(messages: Sequence[Any]) -> list[set[str]]:
-    suffixes: list[set[str]] = [set() for _ in range(len(messages) + 1)]
-    running: set[str] = set()
-    for index in range(len(messages) - 1, -1, -1):
-        suffixes[index + 1] = set(running)
-        message = messages[index]
-        if _is_tool_result_message(message):
-            result_id = _string_field(message, "tool_call_id", "call_id", "id")
-            if result_id:
-                running.add(result_id)
-        suffixes[index] = set(running)
-    return suffixes
+def tool_exchange_spans(messages: Sequence[Any]) -> Iterator[tuple[int, int]]:
+    """Yield budget units in transcript order, including complete native groups."""
+    start = 0
+    while start < len(messages):
+        end = start + 1
+        request = messages[start]
+        if _normalized_role(request) in (None, "assistant") and _tool_calls_from_message(request):
+            while end < len(messages) and _is_tool_result_message(messages[end]):
+                end += 1
+        yield start, end
+        start = end
+
+
+def is_native_tool_message(message: Any) -> bool:
+    return _is_tool_result_message(message) or bool(_tool_calls_from_message(message))
 
 
 def _with_tool_calls(message: T, tool_calls: list[Any]) -> T:
@@ -85,6 +107,7 @@ def _with_tool_calls(message: T, tool_calls: list[Any]) -> T:
     if getattr(message, "tool_calls", None) is not None:
         if hasattr(message, "model_copy"):
             return message.model_copy(update={"tool_calls": tool_calls})  # type: ignore[return-value]
+        message = copy(message)
         message.tool_calls = tool_calls  # type: ignore[attr-defined]
         return message
 
@@ -94,6 +117,7 @@ def _with_tool_calls(message: T, tool_calls: list[Any]) -> T:
         new_metadata["tool_calls"] = tool_calls
         if hasattr(message, "model_copy"):
             return message.model_copy(update={"metadata": new_metadata})  # type: ignore[return-value]
+        message = copy(message)
         message.metadata = new_metadata  # type: ignore[attr-defined]
     return message
 
@@ -119,6 +143,7 @@ def _without_tool_calls(message: T) -> T:
     if updates:
         if hasattr(message, "model_copy"):
             return message.model_copy(update=updates)  # type: ignore[return-value]
+        message = copy(message)
         for name, value in updates.items():
             setattr(message, name, value)
     return message

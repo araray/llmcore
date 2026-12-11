@@ -28,6 +28,8 @@ import os
 import re
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, aclosing, nullcontext
+from dataclasses import replace
 from typing import Any, ClassVar
 
 try:
@@ -78,10 +80,15 @@ except ImportError:
     AnthropicTimeoutError = Exception  # type: ignore[assignment,misc]
     OverloadedError = Exception  # type: ignore[assignment,misc]
 
-from ..exceptions import ConfigError, ContextLengthError, ProviderError
+from ..context.native_input import ANTHROPIC_MESSAGES_API
+from ..context.recovery import ChatInputRejection, ContextRecoveryDispatch, ContextRequestRejected
+from ..exceptions import ConfigError, ContextLengthError, ProviderError, StreamCompletionUnconfirmed
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
+from ..routing.destination import native_chat_revision
+from ..routing.http_observation import HttpCapture, has_scheduled_chat_request, http_scope, messages_http_hooks
 from ..tokens import EstimateCounter as _EstimateCounter
+from .anthropic_stream_receipt import verified_message_chunks, verified_sse_events
 from .base import BaseProvider, ContextPayload
 from .retry_scope import retry_aware
 
@@ -149,6 +156,11 @@ _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
 #: 2026-10-21 is what SDK 2.x sends. It removes temperature/top_p/top_k, and
 #: rejects documents in assistant turns and citations in user turns.
 _ANTHROPIC_VERSION = "2026-10-21"
+_PROMPT_TOO_LONG = re.compile(r"prompt is too long: ([0-9]{1,12}) tokens > ([0-9]{1,12}) maximum")
+_RECOVERY_MESSAGE_FIELDS = frozenset({
+    "cache_control", "diagnostics", "inference_geo", "max_tokens", "metadata", "output_config",
+    "service_tier", "speed", "stop_sequences", "thinking", "tool_choice", "tools",
+})
 
 
 class AnthropicProvider(BaseProvider):
@@ -181,6 +193,35 @@ class AnthropicProvider(BaseProvider):
     - ``metadata["cache_control"]``: dict applied to the last content block
       in the message (e.g., ``{"type": "ephemeral"}``).
     """
+
+    supports_stream_completion_receipts = True
+    supports_chat_http_observation = True
+
+    @property
+    def supports_native_context_recovery(self) -> bool:
+        client = self._get_http() if self._backend == "httpx" else self._client
+        url = client.base_url if client is not None else None
+        return (
+            url is not None and url.scheme == "https"
+            and url.host == "api.anthropic.com" and url.port in (None, 443) and url.path == "/"
+        )
+
+    @property
+    def supports_native_stream_context_recovery(self) -> bool:
+        return self.supports_native_context_recovery
+
+    def chat_destination_revision(self) -> str | None:
+        if self.supports_native_context_recovery:
+            client = self._get_http() if self._backend == "httpx" else self._client
+            return native_chat_revision(client, api=ANTHROPIC_MESSAGES_API)
+        return None
+
+    def stream_receipt_options(self) -> dict[str, Any]:
+        return {"verify_stream_terminal": True}
+
+    @property
+    def supports_native_tool_cutoff_receipts(self) -> bool:
+        return type(self) is AnthropicProvider
 
     _client: AsyncAnthropic | None = None
     _api_key_env_var: str | None = None
@@ -231,10 +272,15 @@ class AnthropicProvider(BaseProvider):
             )
 
         try:
+            import httpx2
+
             self._client = retry_aware(AsyncAnthropic)(
                 api_key=self.api_key,
                 base_url=self.base_url,
                 timeout=self.timeout,
+                http_client=anthropic.DefaultAsyncHttpxClient(
+                    timeout=self.timeout, event_hooks=messages_http_hooks(httpx2),
+                ),
             )
             logger.debug("Anthropic async client initialized.")
         except Exception as e:
@@ -288,6 +334,7 @@ class AnthropicProvider(BaseProvider):
                     "content-type": "application/json",
                 },
                 timeout=self.timeout,
+                event_hooks=messages_http_hooks(httpx),
             )
         return self._http
 
@@ -320,7 +367,12 @@ class AnthropicProvider(BaseProvider):
             "context" in lowered and ("too long" in lowered or "exceed" in lowered)
         )
 
-    def _raise_direct_status(self, status: int, body: str, model_name: str) -> None:
+    def _on_direct_response(self, response: Any) -> None:
+        """Observe an HTTP response before status handling."""
+
+    def _raise_direct_status(
+        self, status: int, body: str, model_name: str, *, headers: Any = None,
+    ) -> None:
         """Map a direct-transport failure onto the same errors the SDK path uses.
 
         Raises:
@@ -355,6 +407,7 @@ class AnthropicProvider(BaseProvider):
                 model_name=model_name,
                 status_code=status,
                 retryable=True,
+                retry_after_seconds=ProviderError._parse_retry_after(headers),
             )
         raise ProviderError(
             self.get_name(),
@@ -362,34 +415,53 @@ class AnthropicProvider(BaseProvider):
             model_name=model_name,
             status_code=status,
             retryable=status >= 500,
+            retry_after_seconds=ProviderError._parse_retry_after(headers) if status == 503 else None,
         )
 
     @staticmethod
-    async def _sdk_message_events(raw_stream: Any) -> AsyncGenerator[dict[str, Any], None]:
+    async def _sdk_message_events(
+        raw_stream: Any, *, verify_stream_terminal: bool = False, close_stream: bool = False,
+    ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield SDK stream events as plain dicts.
 
         The counterpart to :meth:`_direct_message_events`: both produce the same
         event dicts so the OpenAI-shaped normalization is written once.
         """
-        async for event in raw_stream:
-            yield event.model_dump(exclude_none=True)
+        async with raw_stream if close_stream else nullcontext():
+            dump_options = {"exclude_unset": True} if verify_stream_terminal else {"exclude_none": True}
+            try:
+                async for event in raw_stream:
+                    yield event.model_dump(**dump_options)
+            except APIStatusError:
+                if verify_stream_terminal:
+                    raise StreamCompletionUnconfirmed("Anthropic terminated the open Messages stream with an error") from None
+                raise
 
     async def _direct_messages(
-        self, body: dict[str, Any], model_name: str
+        self, body: dict[str, Any], model_name: str, *, http_capture: HttpCapture | None = None,
+        input_evidence: ChatInputRejection | None = None, timeout: float | None = None,
     ) -> dict[str, Any]:
         """POST ``/v1/messages`` and return the SDK-equivalent response dict."""
         try:
-            resp = await self._get_http().post("/v1/messages", json=body)
+            with http_scope(http_capture):
+                resp = await self._get_http().post(
+                    "/v1/messages", json=body, follow_redirects=False,
+                    **({"timeout": timeout} if timeout is not None else {}),
+                )
         except httpx.TimeoutException as e:
             raise ProviderError(self.get_name(), f"Timeout: {e}") from e
         except httpx.HTTPError as e:
             raise ProviderError(self.get_name(), f"Connection error: {e}") from e
-        if resp.status_code >= 400:
-            self._raise_direct_status(resp.status_code, resp.text, model_name)
+        self._on_direct_response(resp)
+        if not resp.is_success:
+            self._check_native_http_rejection(resp, input_evidence)
+            self._raise_direct_status(resp.status_code, resp.text, model_name, headers=getattr(resp, "headers", None))
         return self._drop_none(resp.json())
 
     async def _direct_message_events(
-        self, body: dict[str, Any], model_name: str
+        self, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
+        http_capture: HttpCapture | None = None, timeout: float | None = None,
+        input_evidence: ChatInputRejection | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield raw Messages-API stream events as dicts.
 
@@ -398,12 +470,21 @@ class AnthropicProvider(BaseProvider):
         rather than written twice.
         """
         client = self._get_http()
-        async with client.stream(
-            "POST", "/v1/messages", json={**body, "stream": True}
-        ) as resp:
-            if resp.status_code >= 400:
+        async with AsyncExitStack() as stack:
+            with http_scope(http_capture):
+                resp = await stack.enter_async_context(client.stream(
+                    "POST", "/v1/messages", json={**body, "stream": True},
+                    follow_redirects=False, **({"timeout": timeout} if timeout is not None else {}),
+                ))
+            self._on_direct_response(resp)
+            if not resp.is_success:
                 await resp.aread()
-                self._raise_direct_status(resp.status_code, resp.text, model_name)
+                self._check_native_http_rejection(resp, input_evidence)
+                self._raise_direct_status(resp.status_code, resp.text, model_name, headers=getattr(resp, "headers", None))
+            if verify_stream_terminal:
+                async for event in verified_sse_events(resp.aiter_lines()):
+                    yield event
+                return
             async for line in resp.aiter_lines():
                 if not line or not line.startswith("data:"):
                     # SSE also carries `event:` lines, which duplicate the
@@ -1071,7 +1152,7 @@ class AnthropicProvider(BaseProvider):
         """Convert llmcore Messages to the Anthropic API message format.
 
         Handles:
-        - System prompt extraction (first message if role==SYSTEM)
+        - System prompt extraction in source order
         - User / assistant message conversion
         - Tool result messages (role==TOOL → tool_result content blocks in user msg)
         - Assistant messages with tool_calls (first-class field or metadata)
@@ -1089,28 +1170,25 @@ class AnthropicProvider(BaseProvider):
         anthropic_messages: list[dict[str, Any]] = []
         system_prompt: str | list[dict[str, Any]] | None = None
 
-        processed = list(messages)
-
-        # Extract system prompt
-        if processed and processed[0].role == LLMCoreRole.SYSTEM:
-            sys_msg = processed.pop(0)
-            sys_cache = (sys_msg.metadata or {}).get("cache_control")
-            if sys_cache:
-                # System with cache_control must be array of TextBlockParam
-                system_prompt = [
-                    {
-                        "type": "text",
-                        "text": sys_msg.content,
-                        "cache_control": sys_cache,
-                    }
-                ]
-            else:
-                system_prompt = sys_msg.content
+        system_blocks = []
+        for msg in messages:
+            if msg.role == LLMCoreRole.SYSTEM:
+                block = {"type": "text", "text": msg.content}
+                if control := (msg.metadata or {}).get("cache_control"):
+                    block["cache_control"] = control
+                system_blocks.append(block)
+        if system_blocks:
+            system_prompt = (
+                system_blocks if any("cache_control" in block for block in system_blocks)
+                else "\n\n".join(block["text"] for block in system_blocks)
+            )
 
         # Accumulate tool results that need to be grouped into user messages
         pending_tool_results: list[dict[str, Any]] = []
 
-        for msg in processed:
+        for msg in messages:
+            if msg.role == LLMCoreRole.SYSTEM:
+                continue
             # Tool result messages → collect for grouping into user turn
             if msg.role == LLMCoreRole.TOOL:
                 is_error = (msg.metadata or {}).get("is_error", False)
@@ -1362,6 +1440,8 @@ class AnthropicProvider(BaseProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        *,
+        context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request, shaped to what the model accepts.
@@ -1381,7 +1461,13 @@ class AnthropicProvider(BaseProvider):
           ``extra_tools=[...]`` passes raw tool declarations (server tools).
         """
         model_name = model or self.default_model
-        await self._ensure_capabilities()
+        scheduled = has_scheduled_chat_request()
+        if context_recovery is not None and not self.supports_native_context_recovery:
+            context_recovery.refuse_configuration("Anthropic recovery requires a verified Messages destination")
+        if scheduled and (not stream or self.chat_destination_revision() is None):
+            raise ConfigError("Scheduled Anthropic streaming requires a verified Messages destination")
+        if context_recovery is None and not scheduled:
+            await self._ensure_capabilities()
         dropped = [k for k in ("temperature", "top_p", "top_k") if kwargs.pop(k, None) is not None]
         if dropped and not AnthropicProvider._warned_sampling:
             AnthropicProvider._warned_sampling = True
@@ -1399,11 +1485,13 @@ class AnthropicProvider(BaseProvider):
                 choice = "auto"
             try:
                 return await self._chat_completion_once(
-                    context, model_name, stream, tools, choice, **dict(kwargs)
+                    context, model_name, stream, tools, choice, context_recovery=context_recovery, **dict(kwargs)
                 )
             except ProviderError as exc:
                 if (
                     attempt == 0
+                    and context_recovery is None
+                    and not scheduled
                     and choice not in (None, "auto", "none")
                     and self._rejects_forced_tool_choice(str(exc))
                 ):
@@ -1476,6 +1564,11 @@ class AnthropicProvider(BaseProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        *,
+        verify_stream_terminal: bool = False,
+        accept_truncated_native_tools: bool = False,
+        http_capture: HttpCapture | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send one chat completion request to the Anthropic API.
@@ -1500,6 +1593,11 @@ class AnthropicProvider(BaseProvider):
             raise ProviderError(self.get_name(), "Anthropic client not initialized.")
 
         model_name = model or self.default_model
+        if stream and not verify_stream_terminal:
+            if context_recovery is not None:
+                context_recovery.refuse_configuration("Anthropic streaming recovery requires a verified terminal receipt")
+            if has_scheduled_chat_request():
+                raise ConfigError("Scheduled Anthropic streaming requires a verified terminal receipt")
 
         if not (isinstance(context, list) and all(isinstance(msg, Message) for msg in context)):
             raise ProviderError(self.get_name(), "Unsupported context type.")
@@ -1598,11 +1696,15 @@ class AnthropicProvider(BaseProvider):
         try:
             if stream:
                 return await self._handle_streaming(
-                    model_name, messages_payload, system_prompt, api_kwargs
+                    model_name, messages_payload, system_prompt, api_kwargs,
+                    verify_stream_terminal=verify_stream_terminal, http_capture=http_capture,
+                    accept_truncated_native_tools=accept_truncated_native_tools,
+                    context_recovery=context_recovery,
                 )
             else:
                 return await self._handle_non_streaming(
-                    model_name, messages_payload, system_prompt, api_kwargs
+                    model_name, messages_payload, system_prompt, api_kwargs, http_capture=http_capture,
+                    context_recovery=context_recovery,
                 )
 
         except AnthropicBadRequestError as e:
@@ -1645,11 +1747,73 @@ class AnthropicProvider(BaseProvider):
                 status_code=status,
                 original_exception=e,
             ) from e
-        except (ContextLengthError, ProviderError):
+        except (ContextLengthError, ProviderError, ConfigError):
             raise
         except Exception as e:
             logger.error(f"Unexpected error during Anthropic chat: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"An unexpected error occurred: {e}")
+
+    @staticmethod
+    def _fenced_message_body(
+        model: str, messages: list[dict], params: dict, recovery: ContextRecoveryDispatch | None, *, stream: bool,
+    ) -> dict:
+        if params.keys() - (_RECOVERY_MESSAGE_FIELDS | {"system", "timeout"}):
+            reason = "Fenced Anthropic requests require a complete local Messages request"
+            if recovery is not None:
+                recovery.refuse_configuration(reason)
+            raise ConfigError(reason)
+        body = {key: value for key, value in params.items() if key != "timeout"}
+        body.update(model=model, messages=messages, stream=stream)
+        return body
+
+    async def _send_fenced_messages(
+        self, model: str, messages: list[dict], params: dict, recovery: ContextRecoveryDispatch | None, *, stream: bool,
+    ) -> Any:
+        from anthropic import AsyncStream
+        from anthropic.types import Message as AnthropicMessage
+        from anthropic.types import RawMessageStreamEvent
+
+        body = self._fenced_message_body(model, messages, params, recovery, stream=stream)
+        evidence = recovery.check(body, api=ANTHROPIC_MESSAGES_API) if recovery is not None else None
+        options = {"follow_redirects": False}
+        if "timeout" in params:
+            options["timeout"] = params["timeout"]
+        try:
+            return await self._client.with_options(max_retries=0).post(
+                "/v1/messages", body=body, cast_to=AnthropicMessage, options=options, stream=stream,
+                stream_cls=AsyncStream[RawMessageStreamEvent] if stream else None,
+            )
+        except AnthropicBadRequestError as exc:
+            if rejected := self._native_input_rejection(exc.status_code, exc.body, evidence):
+                raise ContextRequestRejected(rejected) from None
+            raise
+
+    @staticmethod
+    def _native_input_rejection(
+        status: int, body: object, evidence: ChatInputRejection | None,
+    ) -> ChatInputRejection | None:
+        if evidence is None or status != 400 or not isinstance(body, dict):
+            return None
+        error = body.get("error", body)
+        if not isinstance(error, dict) or error.get("type") != "invalid_request_error":
+            return None
+        message = error.get("message")
+        if message == "prompt is too long":
+            return evidence
+        match = _PROMPT_TOO_LONG.fullmatch(message) if isinstance(message, str) else None
+        if match is None or not int(match[1]) > int(match[2]) > 0:
+            return None
+        return replace(evidence, context_window=min(evidence.context_window, int(match[2])))
+
+    def _check_native_http_rejection(self, response, evidence: ChatInputRejection | None) -> None:
+        if evidence is None or response.status_code != 400:
+            return
+        try:
+            body = response.json()
+        except (ValueError, RecursionError):
+            return
+        if rejected := self._native_input_rejection(response.status_code, body, evidence):
+            raise ContextRequestRejected(rejected)
 
     async def _handle_non_streaming(
         self,
@@ -1657,6 +1821,9 @@ class AnthropicProvider(BaseProvider):
         messages_payload: list[dict[str, Any]],
         system_prompt: str | list[dict[str, Any]] | None,
         api_kwargs: dict[str, Any],
+        *,
+        http_capture: HttpCapture | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
     ) -> dict[str, Any]:
         """Process a non-streaming messages.create call and normalize response.
 
@@ -1670,11 +1837,18 @@ class AnthropicProvider(BaseProvider):
             OpenAI-normalized response dict.
         """
         if self._backend == "httpx":
-            body: dict[str, Any] = {"model": model_name, "messages": messages_payload}
+            params = dict(api_kwargs)
             if system_prompt is not None:
-                body["system"] = system_prompt
-            body.update(api_kwargs)
-            response_dict = await self._direct_messages(body, model_name)
+                params["system"] = system_prompt
+            if context_recovery is not None:
+                body = self._fenced_message_body(model_name, messages_payload, params, context_recovery, stream=False)
+                input_evidence = context_recovery.check(body, api=ANTHROPIC_MESSAGES_API)
+                response_dict = await self._direct_messages(
+                    body, model_name, http_capture=http_capture, input_evidence=input_evidence, timeout=params.get("timeout"),
+                )
+            else:
+                body = {"model": model_name, "messages": messages_payload, **params}
+                response_dict = await self._direct_messages(body, model_name, http_capture=http_capture)
         else:
             # `system` is omitted rather than passed as None. The SDK
             # serialises an explicit None into the body as `"system": null`,
@@ -1685,11 +1859,17 @@ class AnthropicProvider(BaseProvider):
             sdk_kwargs: dict[str, Any] = dict(api_kwargs)
             if system_prompt is not None:
                 sdk_kwargs["system"] = system_prompt
-            response = await self._client.messages.create(  # type: ignore[union-attr]
-                model=model_name,
-                messages=messages_payload,  # type: ignore[arg-type]
-                **sdk_kwargs,
-            )
+            with http_scope(http_capture):
+                if context_recovery is not None:
+                    response = await self._send_fenced_messages(
+                        model_name, messages_payload, sdk_kwargs, context_recovery, stream=False,
+                    )
+                else:
+                    response = await self._client.messages.create(  # type: ignore[union-attr]
+                        model=model_name,
+                        messages=messages_payload,  # type: ignore[arg-type]
+                        **sdk_kwargs,
+                    )
             response_dict = response.model_dump(exclude_none=True)
 
         if self.log_raw_payloads_enabled:
@@ -1765,6 +1945,11 @@ class AnthropicProvider(BaseProvider):
         messages_payload: list[dict[str, Any]],
         system_prompt: str | list[dict[str, Any]] | None,
         api_kwargs: dict[str, Any],
+        *,
+        verify_stream_terminal: bool = False,
+        accept_truncated_native_tools: bool = False,
+        http_capture: HttpCapture | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Process a streaming messages.create call.
 
@@ -1775,25 +1960,43 @@ class AnthropicProvider(BaseProvider):
         Handles text deltas, thinking deltas, tool call streaming
         (``input_json_delta``), and message-level events.
         """
+        params = dict(api_kwargs)
+        if system_prompt is not None:
+            params["system"] = system_prompt
+        scheduled = has_scheduled_chat_request()
         if self._backend == "httpx":
-            body: dict[str, Any] = {"model": model_name, "messages": messages_payload}
-            if system_prompt is not None:
-                body["system"] = system_prompt
-            body.update(api_kwargs)
-            event_source = self._direct_message_events(body, model_name)
-        else:
-            # Omitted when absent, for the same reason as the non-streaming
-            # path: an explicit None becomes `"system": null` and is rejected.
-            sdk_kwargs: dict[str, Any] = dict(api_kwargs)
-            if system_prompt is not None:
-                sdk_kwargs["system"] = system_prompt
-            raw_stream = await self._client.messages.create(  # type: ignore[union-attr]
-                model=model_name,
-                messages=messages_payload,  # type: ignore[arg-type]
-                stream=True,
-                **sdk_kwargs,
+            fenced = scheduled or context_recovery is not None
+            body = (
+                self._fenced_message_body(model_name, messages_payload, params, context_recovery, stream=True)
+                if fenced else {"model": model_name, "messages": messages_payload, **params}
             )
-            event_source = self._sdk_message_events(raw_stream)
+            evidence = context_recovery.check(body, api=ANTHROPIC_MESSAGES_API) if context_recovery is not None else None
+            event_source = self._direct_message_events(
+                body, model_name, verify_stream_terminal=verify_stream_terminal, http_capture=http_capture,
+                timeout=params.get("timeout") if fenced else None, input_evidence=evidence,
+            )
+        else:
+            with http_scope(http_capture):
+                if context_recovery is not None or scheduled:
+                    raw_stream = await self._send_fenced_messages(
+                        model_name, messages_payload, params, context_recovery, stream=True,
+                    )
+                else:
+                    raw_stream = await self._client.messages.create(  # type: ignore[union-attr]
+                        model=model_name,
+                        messages=messages_payload,  # type: ignore[arg-type]
+                        stream=True,
+                        **params,
+                    )
+
+            event_source = self._sdk_message_events(
+                raw_stream, verify_stream_terminal=verify_stream_terminal,
+                close_stream=verify_stream_terminal or http_capture is not None,
+            )
+        if verify_stream_terminal:
+            return verified_message_chunks(
+                event_source, self._normalize_usage, accept_truncated_tools=accept_truncated_native_tools,
+            )
 
         # Track state for streaming tool calls
         current_tool_id: str | None = None
@@ -1972,13 +2175,22 @@ class AnthropicProvider(BaseProvider):
                 # Pass through any unknown events
                 yield event_dict
 
-        return stream_wrapper()
+        if http_capture is None:
+            return stream_wrapper()
+
+        async def observed_stream():
+            async with aclosing(event_source), aclosing(stream_wrapper()) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+
+        return observed_stream()
 
     # ------------------------------------------------------------------
     # Response Extraction
     # ------------------------------------------------------------------
 
-    def assistant_replay_metadata(self, response: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def assistant_replay_metadata(response: dict[str, Any]) -> dict[str, Any]:
         """Metadata to attach to the next assistant ``Message`` for a faithful replay.
 
         Thinking blocks (with signatures), redacted thinking and server-tool

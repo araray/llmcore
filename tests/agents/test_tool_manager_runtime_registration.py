@@ -1,9 +1,102 @@
-from unittest.mock import MagicMock
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from llmcore.agents.tools import ToolManager
 from llmcore.models import Tool, ToolCall
+
+
+@pytest.mark.asyncio
+async def test_catalog_restriction_is_task_local_and_cannot_widen():
+    manager = ToolManager(MagicMock(), MagicMock())
+    ran = []
+    for name in ("read", "edit"):
+        manager.register_runtime_tool(
+            Tool(name=name, description=name, parameters={}),
+            f"tests.scope.{name}", lambda selected=name: ran.append(selected) or selected,
+        )
+    allowed_ready = asyncio.Event()
+    empty_checked = asyncio.Event()
+
+    async def use_read_scope():
+        with manager.restrict_tool_catalog(["read"]):
+            assert not manager.allows_legacy_activities
+            allowed_ready.set()
+            await empty_checked.wait()
+            assert manager.get_tool_names() == ["read"]
+            assert [tool.name for tool in manager.get_tool_definitions(["edit", "read"])] == ["read"]
+            assert [tool["name"] for tool in manager.get_tool_inventory()] == ["read"]
+            assert not manager.is_tool_loaded("edit")
+            with pytest.raises(RuntimeError), manager.restrict_tool_catalog(["edit"]):
+                assert manager.get_tool_definitions() == []
+                raise RuntimeError("exit nested scope")
+            assert manager.get_tool_names() == ["read"]
+            refused = await manager.execute_tool(ToolCall(id="1", name="edit", arguments={}))
+            assert refused.is_error and refused.error_type == "unknown_tool"
+            accepted = await manager.execute_tool(ToolCall(id="2", name="read", arguments={}))
+            assert not accepted.is_error
+
+    async def use_empty_scope():
+        await allowed_ready.wait()
+        with manager.restrict_tool_catalog([]):
+            assert manager.get_tool_names() == []
+            assert manager.get_tool_inventory() == []
+        empty_checked.set()
+
+    async with asyncio.timeout(5):
+        await asyncio.gather(use_read_scope(), use_empty_scope())
+    assert manager.get_tool_names() == ["read", "edit"]
+    assert manager.allows_legacy_activities
+    assert ran == ["read"]
+
+
+def test_registered_activity_protocol_uses_the_same_scoped_catalog():
+    from llmcore.agents.cognitive.phases.think import _activity_protocol_names, _tool_call_from_activity_request
+
+    manager = ToolManager(MagicMock(), MagicMock())
+    manager.register_runtime_tool(
+        Tool(name="web_search", description="Host-provided search", parameters={}),
+        "tests.scope.web_search", lambda: "search",
+    )
+    request = SimpleNamespace(activity="web_search", parameters={})
+    assert "file_delete" in _activity_protocol_names(manager)
+    assert _tool_call_from_activity_request([request], manager) is None
+    manager.registered_activities_only = True
+    with manager.restrict_tool_catalog(["web_search"]):
+        assert _activity_protocol_names(manager) == ["web_search"]
+        assert _tool_call_from_activity_request([request], manager).name == "web_search"
+    with manager.restrict_tool_catalog([]):
+        assert _activity_protocol_names(manager) == []
+        assert _tool_call_from_activity_request([request], manager) is None
+
+
+@pytest.mark.asyncio
+async def test_host_only_xml_cannot_reenable_legacy_activity_execution(bundled_prompt_registry):
+    from llmcore.agents.cognitive.models import EnhancedAgentState, ThinkInput
+    from llmcore.agents.cognitive.phases.think import _think_phase_with_activities
+    from llmcore.config.agents_config import AgentsConfig
+
+    manager = ToolManager(MagicMock(), MagicMock())
+    state = EnhancedAgentState(goal="Answer from the evidence")
+    state.set_working_memory("using_activity_fallback", True)
+    provider = SimpleNamespace(
+        chat_completion=AsyncMock(return_value={}),
+        extract_response_content=lambda _: (
+            "<activity_request><activity>file_read</activity>"
+            "<parameters><path>draft.txt</path></parameters></activity_request>"
+        ),
+    )
+    with manager.restrict_tool_catalog([]):
+        output = await _think_phase_with_activities(
+            state, ThinkInput(goal=state.goal, current_step="Answer"), object(), provider, "fixture",
+            bundled_prompt_registry, manager, AgentsConfig(), None, None,
+        )
+    assert output.proposed_action is None and not output.using_activity_fallback
+    assert state.get_working_memory("using_activity_fallback") is False
+    wire_messages = provider.chat_completion.await_args.kwargs["context"]
+    assert "file_read" not in "\n".join(message.content for message in wire_messages)
 
 
 @pytest.mark.asyncio

@@ -91,11 +91,17 @@ class GpuAiProvider(OpenAIProvider):
     """gpu.ai serverless text inference (chat + embeddings)."""
 
     shared_token_tariff_namespace = "gpuai"
+    shared_chat_model_card_namespace = shared_token_tariff_namespace
 
     #: Image and video generation live on gpu.ai but are not served here;
     #: they need media adapters and the non-token pricing the schema only
     #: just gained.
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
+
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        # Both transports use the inherited Chat Completions request path.
+        return type(self) is GpuAiProvider
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         """Initialise the gpu.ai provider.
@@ -269,12 +275,10 @@ class GpuAiProvider(OpenAIProvider):
         target = model or self.default_model
         if cached := self._catalogue_context.get(str(target)):
             return cached
-        from ..model_cards import get_model_card_registry
-
-        cards = get_model_card_registry()
-        card = cards.get(self.get_name(), target) or cards.get(self.shared_token_tariff_namespace, target)
-        known = card.get_context_length() if card is not None else 0
-        return known or self._assume_context_length(self._default_context_length)
+        card = self._chat_model_card(target)
+        return (card.get_context_length() if card is not None else 0) or self._assume_context_length(
+            self._default_context_length
+        )
 
     # ------------------------------------------------------------------
     # Chat payload

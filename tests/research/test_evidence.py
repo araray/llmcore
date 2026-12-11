@@ -223,7 +223,7 @@ text</p><noscript>no script</noscript><template><p>tmpl</p></template>
 def test_html_extracts_visible_text_only():
     snapshot, page = extract(HTML, content_type="text/html")
     assert page.extraction.extractor == HTML_EXTRACTOR
-    assert page.extraction.byte_mapping == "unavailable"
+    assert page.extraction.byte_mapping == "utf8_segments"
     assert "markup_extracted" in page.limitations
     assert page.text.split("\n") == [
         "T & C",
@@ -256,13 +256,65 @@ def test_html_unclosed_suppressor_fails_closed():
     assert page.text == "keep"
 
 
+def test_literal_html_quote_maps_across_inline_markup_and_multibyte_text():
+    body = (
+        "<p>left café <em>zero</em> copy</p><p>Two  spaces &amp; e&#x301;.</p>"
+        "<script>café zero copy</script><p>café zero copy</p>"
+    ).encode()
+    snapshot, page = extract(body, content_type="text/html")
+    first, second = find_in_page(page, "café zero copy")
+    assert page.text == "left café zero copy\nTwo spaces & é.\ncafé zero copy"
+    assert len(first.byte_spans) == 3 and len(second.byte_spans) == 1
+    for anchor in (first, second):
+        assert b"".join(body[start:end] for start, end in anchor.byte_spans) == anchor.exact.encode()
+        assert verify_anchor(snapshot, body, page, anchor)
+    assert not verify_anchor(snapshot, body, page, replace(first, byte_spans=second.byte_spans))
+    assert not find_in_page(page, "Two spaces")[0].byte_spans
+    assert not find_in_page(page, "é.")[0].byte_spans
+
+
 def test_html_anchor_with_forged_byte_spans_is_rejected():
     snapshot, page = extract(HTML, content_type="text/html")
     anchor = find_in_page(page, "Visible")[0]
-    start = HTML.index(b"Visible")
+    start = HTML.index(b"Visible") + 1
     forged = replace(anchor, byte_spans=((start, start + 7),))
     assert not verify_anchor(snapshot, HTML, page, forged)
 
+
+def test_html_preserves_literal_ranges_around_rewritten_whitespace_and_entities():
+    body = b"\xef\xbb\xbf<p>x  y</p>\n<p>left &amp; right</p>"
+    snapshot, page = extract(body, content_type="text/html")
+    for quote in ("x", "y", "left", "right"):
+        [anchor] = find_in_page(page, quote)
+        assert anchor.byte_spans and verify_anchor(snapshot, body, page, anchor)
+        [(start, end)] = anchor.byte_spans
+        assert body[start:end] == quote.encode()
+    assert not find_in_page(page, "x y")[0].byte_spans
+    assert not find_in_page(page, "&")[0].byte_spans
+
+
+def test_legacy_html_citations_keep_their_extraction_and_no_byte_spans():
+    body = b"<p>Legacy <strong>quote</strong></p>"
+    snapshot, page = extract(body, content_type="text/html")
+    legacy = replace(page.extraction, extractor_version=EXTRACTOR_VERSION, byte_mapping="unavailable")
+    legacy = replace(legacy, extraction_id=extraction_id_for(
+        snapshot_id=legacy.snapshot_id, extractor=legacy.extractor, extractor_version=legacy.extractor_version,
+        text_sha256=legacy.text_sha256, text_len=legacy.text_len, byte_mapping=legacy.byte_mapping,
+    ))
+    archived = ExtractedPage(legacy, page.text, ("markup_extracted",))
+    [anchor] = find_in_page(archived, "Legacy quote")
+    assert anchor.byte_spans == ()
+    assert anchor.extraction_id != page.extraction.extraction_id
+    assert verify_anchor(snapshot, body, archived, anchor)
+
+
+def test_html_rejects_a_self_consistent_map_shifted_to_identical_bytes():
+    body = b"<script>visible</script><p>visible</p>"
+    snapshot, page = extract(body, content_type="text/html")
+    forged = replace(page, byte_segments=((0, 7, body.index(b"visible"), body.index(b"visible") + 7),))
+    [anchor] = find_in_page(forged, "visible")
+    with pytest.raises(ResearchIntegrityError, match="does not match its snapshot body"):
+        verify_anchor(snapshot, body, forged, anchor)
 
 # --- unsupported input -------------------------------------------------------------
 

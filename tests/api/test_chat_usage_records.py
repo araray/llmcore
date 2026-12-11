@@ -10,11 +10,17 @@ from __future__ import annotations
 
 import socket
 from collections.abc import AsyncGenerator
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from llmcore import LLMCore
+from llmcore.models import Role
+from llmcore.providers.openrouter_spending import OpenRouterTextQuote, generation_fingerprint
+from llmcore.sessions.input_pin import SessionInputPin
+from llmcore.sessions.openrouter_pending import OpenRouterStreamTerminal, stage_payload
 
 MINI = "gpt-5.4-mini"
 FULL = "gpt-5.4"
@@ -109,6 +115,70 @@ async def _records(llm: LLMCore, session_id: str = "s") -> list[dict[str, Any]]:
     return (await llm.get_session(session_id)).metadata.get("interactions", [])
 
 
+async def test_adopted_openrouter_reply_accounts_for_the_same_call_once(llm, monkeypatch):
+    await _ask(llm, MINI)
+    prior = await llm.get_session("s")
+    pin = SessionInputPin.from_session("s", prior)
+    key = "1" * 32
+    destination = "2" * 64
+    quote = OpenRouterTextQuote(
+        provider="openrouter", configured_instance="router-fixture", model="vendor/model",
+        endpoint="vendor/fixture", serving_provider="Fixture Inference", price_revision="3" * 64,
+        input_limit=8192, output_limit=128, input_nusd=20, output_nusd=30, local_tools=True,
+    )
+    class FixtureProvider:
+        model_card_provider = "openrouter"
+
+        def get_name(self):
+            return quote.configured_instance
+
+        def chat_destination_revision(self):
+            return destination
+
+    provider = FixtureProvider()
+    monkeypatch.setattr(llm, "get_provider", lambda name: provider)
+    draft = prior.model_copy(deep=True)
+    draft.add_message("Review the migration.", Role.USER)
+    draft.add_message("Use the verified migration.", Role.ASSISTANT, metadata={
+        "provider": quote.configured_instance, "configured_instance": quote.configured_instance,
+        "model": quote.model, "reported_model": quote.model, "destination_revision": destination,
+    })
+    terminal = OpenRouterStreamTerminal("gen-recovered-fixture")
+    pending = stage_payload(draft, prior, pin, key, quote, terminal, "stop", ())
+    receipt = {
+        "usage": {"prompt_tokens": 500, "completion_tokens": 32}, "model": quote.model,
+        "openrouter_generation_sha256": generation_fingerprint(terminal.generation_id),
+        "reported_fee_usd": "0.0000003564", "charge_basis": quote.charge_basis,
+    }
+    guard = SimpleNamespace(
+        read_openrouter_native_completion=AsyncMock(return_value=(pending, terminal.generation_id, receipt)),
+        require_settled=AsyncMock(), discard_openrouter_native_completion=AsyncMock(),
+    )
+
+    async def recover():
+        return await llm.recover_openrouter_native_completion(
+            pin, key, quote=quote, destination_revision=destination, spend_guard=guard,
+        )
+
+    first = await recover()
+    assert first.usage.provider_usage == {
+        "version": 1, "prompt_tokens": 500, "completion_tokens": 32, "upstream_provider": "Fixture Inference",
+    }
+    assert await recover() == first
+    guard.read_openrouter_native_completion.assert_awaited_once_with(key)
+    guard.require_settled.assert_awaited_once()
+    guard.discard_openrouter_native_completion.assert_awaited_once_with(key)
+    before, adopted = await _records(llm)
+    assert before["prompt_tokens"] == 12000
+    assert (adopted["provider"], adopted["model"], adopted["usage_source"]) == (
+        quote.configured_instance, quote.model, "provider",
+    )
+    assert adopted["upstream_provider"] == "Fixture Inference"
+    assert adopted["timestamp"] == first.assistant.timestamp.isoformat()
+    stats = await llm.get_session_token_stats("s")
+    assert (stats.interaction_count, stats.total_prompt_tokens, stats.total_completion_tokens) == (2, 12500, 832)
+
+
 class TestOneRecordForEachCall:
     async def test_the_vendors_numbers_are_recorded(self, llm):
         assert await _ask(llm, MINI) == "Paris."
@@ -146,6 +216,18 @@ class TestOneRecordForEachCall:
         assert record["usage_source"] == "provider"
         assert (record["prompt_tokens"], record["completion_tokens"]) == (30000, 2000)
 
+    async def test_stream_usage_preserves_cache_details(self, llm):
+        llm.reported[MINI] = {
+            **USAGE[MINI], "completion_tokens_details": {"reasoning_tokens": 600},
+        }
+        assert await _ask(llm, MINI, stream=True) == "Paris."
+        (record,) = await _records(llm)
+        stats = await llm.get_session_token_stats("s")
+        cost = await llm.estimate_session_cost("s")
+        assert (record["cached_tokens"], record["reasoning_tokens"]) == (10000, 600)
+        assert stats.total_cached_tokens == 10000
+        assert (cost.reasoning_tokens, cost.total_cost) == (600, pytest.approx(record["cost"]))
+
     async def test_a_stream_without_usage_is_estimated(self, llm):
         llm.reported[FULL] = None
         await _ask(llm, FULL, stream=True)
@@ -168,10 +250,11 @@ class TestOneRecordForEachCall:
         def broken(*_args: Any, **_kwargs: Any) -> None:
             raise RuntimeError("pricing table is unreadable")
 
-        monkeypatch.setattr("llmcore.agents.cognitive.phases.usage.extract_usage", broken)
+        monkeypatch.setattr(llm, "estimate_cost", broken)
 
         assert await _ask(llm, MINI) == "Paris."
-        assert await _records(llm) == []
+        (record,) = await _records(llm)
+        assert (record["prompt_tokens"], record["completion_tokens"], record["cost"]) == (12000, 800, None)
 
     async def test_agent_records_and_chat_records_share_the_log(self, llm):
         await _ask(llm, MINI)

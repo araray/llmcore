@@ -123,14 +123,19 @@ except ImportError:
     OpenAIAPIConnectionError = Exception  # type: ignore
     OpenAIAPITimeoutError = Exception  # type: ignore
 
-from .._tiktoken_cache import cached_encoding
-from ..exceptions import ConfigError, ContextLengthError, ProviderError
+from ..context.recovery import ContextRecoveryDispatch, ContextRequestRejected, ContextRetryRefused
+from ..exceptions import ConfigError, ContextLengthError, ProviderDependencyError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
 from . import openai_responses as rsp
+from llmcore.routing.destination import native_chat_revision
+from llmcore.routing.http_observation import HttpCapture, http_scope, native_chat_http_client
+from llmcore.routing.reservations import GuardedAttempt, SpendError
+from .._tiktoken_cache import cached_encoding
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail
 from .openai_provider import nearest_effort
+from .openai_sdk import route_bound_openai
 from .retry_scope import retry_aware
 
 logger = logging.getLogger(__name__)
@@ -263,6 +268,10 @@ class KimiProvider(BaseProvider):
 
     #: Parameters a model refused ("only X is allowed"), learned per model.
     _REJECTED_PARAMS: dict[str, set[str]] = {}
+    supports_stream_completion_receipts = True
+    supports_usage_trailer_replay = True
+    supports_guarded_chat_stream = True
+    supports_guarded_context_recovery = True
 
     default_model: str
     _client: AsyncOpenAI | None
@@ -287,10 +296,7 @@ class KimiProvider(BaseProvider):
         super().__init__(config, log_raw_payloads)
 
         if not openai_available:
-            raise ConfigError(
-                "The 'openai' package is required for the Kimi provider. "
-                "Install with: pip install openai"
-            )
+            raise ProviderDependencyError("openai", "kimi")
 
         # --- API key ---
         base_url_cfg = str(config.get("base_url") or _BASE_URL_DEFAULT)
@@ -342,10 +348,11 @@ class KimiProvider(BaseProvider):
 
         # --- Clients ---
         try:
-            self._client = retry_aware(AsyncOpenAI)(
+            self._client = route_bound_openai(retry_aware(AsyncOpenAI))(
                 api_key=api_key,
                 base_url=self._base_url,
                 timeout=timeout,
+                http_client=native_chat_http_client(timeout),
             )
             # Raw httpx client for Moonshot-specific endpoints.  The origin is
             # the base_url without the trailing ``/v1`` so we can address
@@ -360,9 +367,8 @@ class KimiProvider(BaseProvider):
                 else None
             )
             logger.debug(
-                "Kimi clients initialized (base_url=%s, default_model=%s, "
+                "Kimi clients initialized (default_model=%s, "
                 "thinking=%s, keep=%s).",
-                self._base_url,
                 self.default_model,
                 self._default_thinking,
                 self._default_keep,
@@ -385,6 +391,8 @@ class KimiProvider(BaseProvider):
     # =========================================================================
     # BaseProvider interface
     # =========================================================================
+
+    model_card_provider = "kimi"
 
     def get_name(self) -> str:
         return self._provider_instance_name or "kimi"
@@ -636,6 +644,8 @@ class KimiProvider(BaseProvider):
 
         return obj
 
+    supports_inline_chat_image_data = True
+
     @staticmethod
     def _normalize_media_part(item: Any, kind: str) -> dict[str, Any] | None:
         """Normalize an inline image/video entry into a content-part dict.
@@ -656,6 +666,8 @@ class KimiProvider(BaseProvider):
         if isinstance(item, str):
             return {"type": kind, kind: {"url": item}}
         if isinstance(item, dict):
+            from llmcore.providers.inline_media import inline_image_data_url
+
             # Already a full content part (passthrough).
             if item.get("type") in ("image_url", "video_url"):
                 return item
@@ -667,7 +679,9 @@ class KimiProvider(BaseProvider):
                 return {"type": kind, kind: inner}
             if "url" in item:
                 return {"type": kind, kind: {"url": item["url"]}}
-        logger.warning("Skipping unrecognized inline %s entry: %r", kind, item)
+            if kind == "image_url" and (url := inline_image_data_url(item)):
+                return {"type": kind, kind: {"url": url}}
+        logger.warning("Skipping unrecognized inline %s entry", kind)
         return None
 
     def _build_message_payload(self, msg: Message) -> dict[str, Any]:
@@ -760,6 +774,15 @@ class KimiProvider(BaseProvider):
 
         return msg_dict
 
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        return self.responses_api != "always"
+
+    def chat_destination_revision(self) -> str | None:
+        if self.responses_api == "always":
+            return None
+        return native_chat_revision(self._client)
+
     async def chat_completion(
         self,
         context: ContextPayload,
@@ -767,6 +790,10 @@ class KimiProvider(BaseProvider):
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        guarded_attempt: GuardedAttempt | None = None,
+        disable_sdk_retries: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
+        http_capture: HttpCapture | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the Kimi (Moonshot) API.
@@ -818,8 +845,15 @@ class KimiProvider(BaseProvider):
         self._apply_effort(model_name, kwargs)
 
         if self.responses_api == "always":
+            if guarded_attempt is not None:
+                raise SpendError("Guarded transport requires the chat completions API")
+            if context_recovery and (
+                context_recovery.policy.retry_after or context_recovery.policy.target or context_recovery.policy.image_limits
+            ):
+                raise ContextRetryRefused("The context retry requires the native chat completions API")
             return await self._responses_completion(
-                context, model_name, stream=stream, tools=tools, tool_choice=tool_choice, params=kwargs
+                context, model_name, stream=stream, tools=tools, tool_choice=tool_choice, params=kwargs,
+                disable_sdk_retries=disable_sdk_retries,
             )
 
         # --- Build API kwargs ---
@@ -883,16 +917,39 @@ class KimiProvider(BaseProvider):
         # --- API call (a parameter the model fixes is dropped and retried) ---
         while True:
             try:
-                resp = await self._client.chat.completions.create(
-                    model=model_name,
-                    messages=messages_payload,
-                    stream=stream,
-                    **api_kwargs,
-                )  # type: ignore[arg-type]
+                with http_scope(http_capture):
+                    if guarded_attempt is not None:
+                        if "max_completion_tokens" in self._REJECTED_PARAMS.get(model_name, set()):
+                            raise SpendError("Selected model rejects the required output cap")
+                        if stream:
+                            return guarded_attempt.stream(
+                                self._client, messages_payload, api_kwargs, output_key="max_completion_tokens",
+                                chunks=self._stream_chunks, extract_text=self.extract_delta_content,
+                                map_error=self._map_error, context_recovery=context_recovery,
+                                allow_usage_trailer=self.supports_usage_trailer_replay,
+                            )
+                        resp = await guarded_attempt.create(
+                            self._client, messages_payload, api_kwargs,
+                            output_key="max_completion_tokens", map_error=self._map_error,
+                        )
+                    elif context_recovery:
+                        resp = await context_recovery.send(self._client, messages_payload, api_kwargs)
+                    else:
+                        client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+                        resp = await client.chat.completions.create(
+                            model=model_name,
+                            messages=messages_payload,
+                            stream=stream,
+                            **api_kwargs,
+                        )  # type: ignore[arg-type]
                 break
             except OpenAIAPIStatusError as e:
-                if not self._learn_rejection(e, api_kwargs, model_name):
+                pooled = guarded_attempt is not None and guarded_attempt.quote.configured_instance is not None
+                if (pooled or context_recovery or e.status_code not in (400, 422)
+                        or not self._learn_rejection(e, api_kwargs, model_name)):
                     raise self._map_error(e, model_name) from e
+            except (SpendError, ContextRequestRejected, ContextRetryRefused):
+                raise
             except OpenAIError as e:
                 raise self._map_error(e, model_name) from e
             except Exception as e:
@@ -932,6 +989,9 @@ class KimiProvider(BaseProvider):
                 yield chunk_dict
         except OpenAIError as e:
             raise self._map_error(e, model_name) from e
+        finally:
+            if close := getattr(resp, "close", None):
+                await close()
 
     def _apply_effort(self, model_name: str, kwargs: dict[str, Any]) -> None:
         """Map llmcore's ``effort`` onto this model family.
@@ -1021,6 +1081,7 @@ class KimiProvider(BaseProvider):
                 model_name=model_name,
                 status_code=status,
                 retryable=False,
+                original_exception=e,
             )
         if status == 401:
             return ProviderError(
@@ -1034,7 +1095,8 @@ class KimiProvider(BaseProvider):
                 retryable=False,
             )
         return ProviderError(
-            self.get_name(), f"API Error ({status}): {msg}", model_name=model_name, status_code=status
+            self.get_name(), f"API Error ({status}): {msg}", model_name=model_name,
+            status_code=status, original_exception=e,
         )
 
     async def _responses_completion(
@@ -1046,6 +1108,7 @@ class KimiProvider(BaseProvider):
         tools: list[Tool] | None,
         tool_choice: Any,
         params: dict[str, Any],
+        disable_sdk_retries: bool = False,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Chat through Moonshot's ``/v1/responses`` (Chat Completions shape out)."""
         params = dict(params)
@@ -1060,7 +1123,8 @@ class KimiProvider(BaseProvider):
         if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
             logger.debug("RAW KIMI RESPONSES REQUEST: %s", json.dumps(body, default=str))
         try:
-            result = await rsp.sdk_create(self._client, body, stream=stream)
+            client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+            result = await rsp.sdk_create(client, body, stream=stream)
         except OpenAIError as e:
             raise self._map_error(e, model_name) from e
         except rsp.ResponsesFailed as exc:

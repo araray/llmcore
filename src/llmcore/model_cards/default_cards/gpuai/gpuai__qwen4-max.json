@@ -20,8 +20,8 @@
     "currency": "USD",
     "per_million_tokens": {
       "input": 1.73,
-      "output": 5.18,
-      "cached_input": 0.09
+      "cached_input": 0.08625,
+      "output": 5.18
     }
   },
   "provider_metadata": {
@@ -35,6 +35,9 @@
     "url": "https://api.gpu.ai/v1/models",
     "matched_key": "gpuai/gpuai/qwen4-max",
     "match": "exact key match",
-    "fetched_at": "2026-12-09T03:17:04+00:00"
+    "fetched_at": "2026-12-09T03:17:04+00:00",
+    "preserved_from_packaged_card": [
+      "cached_input"
+    ]
   }
 }

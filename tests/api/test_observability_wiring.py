@@ -8,10 +8,37 @@ import pytest
 from llmcore.api import LLMCore
 from llmcore.embedding.base import BaseEmbeddingModel
 from llmcore.embedding.manager import EMBEDDING_PROVIDER_CLASS_MAP
+from llmcore.exceptions import ConfigError, InitializationError
 from llmcore.models import Message, ModelDetails, Tool
 from llmcore.observability.events import Event
 from llmcore.observability.federation import federate_llmcore_event
 from llmcore.providers.base import BaseProvider
+
+
+@pytest.mark.asyncio
+async def test_create_validates_the_effective_config_before_opening_resources(tmp_path, monkeypatch):
+    profile = tmp_path / "host.toml"
+    profile.write_text('[providers.fixture]\nbase_url = "https://old.example.invalid/v1"\n')
+    admitted = []
+
+    def validate(config):
+        admitted.append(config.get("providers.fixture.base_url"))
+        raise ConfigError("The provider route changed")
+
+    def unexpected_initialization(*args, **kwargs):
+        pytest.fail("LLMCore opened a resource before host configuration admission")
+
+    monkeypatch.setattr("llmcore.api.StorageManager", unexpected_initialization)
+    monkeypatch.setattr("llmcore.api.ProviderManager", unexpected_initialization)
+    with pytest.raises(InitializationError, match="The provider route changed") as rejected:
+        await LLMCore.create(
+            config_file_path=str(profile),
+            config_overrides={"providers.fixture.base_url": "https://current.example.invalid/v1"},
+            load_dotenv_file=False,
+            validate_config=validate,
+        )
+    assert rejected.value.stage == "configuration"
+    assert admitted == ["https://current.example.invalid/v1"]
 
 
 class CapturingEventLogger:

@@ -35,6 +35,10 @@ References:
 
 from .budgeting import (
     ContextBudget,
+    ContextReserves,
+    ContextWindowEvidence,
+    RenderedChatTokenCount,
+    RenderedChatWindow,
     build_context_budget,
     estimate_tool_schema_tokens,
     should_compress_prompt,
@@ -46,6 +50,8 @@ from .compression import (
     ObjectiveAwareLLMSummarizer,
     SummaryObjective,
 )
+from .guidance import MAX_REQUEST_GUIDANCE_BYTES
+from .history_handoff import HistoryHandoff, history_handoff_digest
 from .messages import sanitize_tool_message_pairs
 
 # Prioritization (Phase 3)
@@ -53,6 +59,15 @@ from .prioritization import (
     ContentPrioritizer,
     PriorityWeights,
     ScoredChunk,
+)
+from .recovery import (
+    ChatInputRejection,
+    ContextRecovery,
+    ContextRequestRejected,
+    ContextRetryRefused,
+    ImageLimitRejection,
+    ImageRequestLimits,
+    LocalInputLimitRejection,
 )
 from .synthesis import (
     ContextChunk,
@@ -65,15 +80,28 @@ from .synthesis import (
 )
 
 __all__ = [
+    "MAX_REQUEST_GUIDANCE_BYTES",
+    "ChatInputRejection",
     "CompressionResult",
     "CompressionStrategy",
     "ContentPrioritizer",
     "ContextBudget",
+    "ContextReserves",
+    "ContextWindowEvidence",
     "ContextChunk",
     "ContextCompressor",
+    "ContextRecovery",
+    "ContextRequestRejected",
+    "ContextRetryRefused",
     "ContextSource",
     "ContextSynthesizer",
+    "RenderedChatTokenCount",
+    "RenderedChatWindow",
     "EstimateCounter",
+    "HistoryHandoff",
+    "ImageLimitRejection",
+    "ImageRequestLimits",
+    "LocalInputLimitRejection",
     "ObjectiveAwareLLMSummarizer",
     "PriorityWeights",
     "ScoredChunk",
@@ -83,6 +111,7 @@ __all__ = [
     "TokenCounter",
     "build_context_budget",
     "estimate_tool_schema_tokens",
+    "history_handoff_digest",
     "sanitize_tool_message_pairs",
     "should_compress_prompt",
 ]

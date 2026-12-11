@@ -31,11 +31,160 @@ References:
 
 from __future__ import annotations
 
+import hashlib
+import json
+from collections import Counter
 from dataclasses import dataclass
+from itertools import pairwise, takewhile
 
 from .models import ContextPreparationDetails
 
-__all__ = ["ChatUsage"]
+__all__ = ["ChatUsage", "ObservedToolResult"]
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedToolResult:
+    """One requested text result observed on the completing adapter's request path."""
+
+    message_id: str
+    request_id: str
+    call_id: str
+    content_sha256: str
+
+
+def tool_result_ids(ids: tuple[str, ...]) -> frozenset[str]:
+    if not isinstance(ids, (list, tuple)) or any(not isinstance(key, str) or not key for key in ids):
+        raise ValueError("observe_tool_results requires a sequence of message IDs")
+    return frozenset(ids)
+
+
+@dataclass(slots=True)
+class NativeToolResultCapture:
+    """Compare prepared identities with one native SDK request body."""
+
+    details: ContextPreparationDetails
+    requested: frozenset[str]
+    results: tuple[ObservedToolResult, ...] | None = None
+
+    def observe(self, wire_messages: list[dict]) -> None:
+        self.results = observed_tool_results(self.details, self.requested, wire_messages=wire_messages)
+
+    def observe_openai_responses(self, body: dict) -> None:
+        """Verify the stateless Responses projection, including opaque reasoning items."""
+        from .providers.openai_responses import messages_to_input
+
+        instructions, items = messages_to_input(self.details.prepared_messages)
+        if (body.get("instructions") == instructions
+                and json.dumps(body["input"], sort_keys=True) == json.dumps(items, sort_keys=True)):
+            self.results = observed_tool_results(self.details, self.requested)
+        else:
+            self.results = ()
+
+    def observe_anthropic_messages(self, wire_messages: list[dict]) -> None:
+        """Match local text results to unique, adjacent native Messages pairs."""
+        uses = Counter()
+        results = Counter()
+        blocks = []
+        for message in wire_messages:
+            content = message.get("content")
+            content = content if isinstance(content, list) and all(isinstance(block, dict) for block in content) else []
+            role = message.get("role")
+            blocks.append((role, content))
+            if role == "assistant":
+                uses.update(block["id"] for block in content
+                            if block.get("type") == "tool_use" and isinstance(block.get("id"), str))
+            elif role == "user":
+                results.update(block["tool_use_id"] for block in content
+                               if block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str))
+
+        paired = {}
+        for (role, calls), (next_role, feedback) in pairwise(blocks):
+            if (role, next_role) != ("assistant", "user"):
+                continue
+            by_call = {block["id"]: block for block in calls
+                       if block.get("type") == "tool_use" and isinstance(block.get("id"), str)}
+            for block in takewhile(lambda part: part.get("type") == "tool_result", feedback):
+                call_id = block.get("tool_use_id")
+                if isinstance(call_id, str) and uses[call_id] == results[call_id] == 1 and call_id in by_call:
+                    paired[call_id] = (calls, by_call[call_id], block)
+
+        original = {message.id: message for message in self.details.prepared_messages}
+        verified = []
+        for result in observed_tool_results(self.details, self.requested):
+            if result.call_id not in paired:
+                continue
+            calls, call, feedback = paired[result.call_id]
+            source = original[result.message_id]
+            if (feedback.get("content") == source.content
+                    and feedback.get("is_error", False) is bool(source.metadata.get("is_error"))
+                    and _matches_anthropic_call(original[result.request_id], calls, call)):
+                verified.append(result)
+        self.results = tuple(verified)
+
+
+def _matches_anthropic_call(original, blocks, call):
+    if native := original.metadata.get("anthropic_content"):
+        return json.dumps(native, sort_keys=True) == json.dumps(blocks, sort_keys=True)
+    tool = next((item for item in original.tool_calls if item.get("id") == call["id"]), {})
+    function = tool.get("function") or {}
+    arguments = function.get("arguments", "{}")
+    try:
+        expected = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except (ValueError, RecursionError):
+        return False
+    return (function.get("name") == call.get("name")
+            and json.dumps(expected, sort_keys=True) == json.dumps(call.get("input"), sort_keys=True))
+
+
+def observed_tool_results(
+    details: ContextPreparationDetails | None, message_ids: frozenset[str], *,
+    wire_messages: list[dict] | None = None,
+) -> tuple[ObservedToolResult, ...]:
+    """Fingerprint only unambiguous IDs from the selected completion."""
+    if not message_ids or details is None:
+        return ()
+    prepared = details.prepared_messages
+    if wire_messages is not None and (
+        len(wire_messages) != len(prepared)
+        or any(
+            wire.get("role") != message.role
+            or (message.role == "tool" and wire.get("tool_call_id") != message.tool_call_id)
+            for wire, message in zip(wire_messages, prepared)
+        )
+    ):
+        return ()
+    found: dict[str, ObservedToolResult | None] = {}
+    request_id = None
+    calls: set[str] = set()
+    for position, message in enumerate(prepared):
+        wire = wire_messages[position] if wire_messages is not None else None
+        if message.role != "tool":
+            request_id = None
+            calls.clear()
+            if (
+                message.role == "assistant" and message.tool_calls
+                and (wire is None or wire.get("tool_calls") == message.tool_calls)
+            ):
+                ids = [call.get("id") for call in message.tool_calls]
+                if all(isinstance(key, str) and key for key in ids) and len(set(ids)) == len(ids):
+                    request_id = message.id
+                    calls.update(ids)
+        call_id = message.tool_call_id
+        paired = message.role == "tool" and call_id in calls
+        if paired:
+            calls.remove(call_id)
+        if message.id not in message_ids:
+            continue
+        if (
+            message.id in found or not paired or not isinstance(message.content, str)
+            or (wire is not None and wire.get("content") != message.content)
+        ):
+            found[message.id] = None
+        else:
+            found[message.id] = ObservedToolResult(
+                message.id, request_id, call_id, hashlib.sha256(message.content.encode()).hexdigest()
+            )
+    return tuple(result for result in found.values() if result is not None)
 
 
 def _as_int_or_none(value: object) -> int | None:
@@ -67,7 +216,7 @@ def _as_int_or_none(value: object) -> int | None:
 
 @dataclass(frozen=True)
 class ChatUsage:
-    """Token usage for a single non-streaming completion.
+    """Token usage for a single buffered or metered streaming completion.
 
     All counts are post-fallback / as-served: they describe the model that
     actually produced the response, not any requested-but-unavailable one.
@@ -80,7 +229,19 @@ class ChatUsage:
             ``llmcore``, or ``None``.
         provider: The provider name that served the call (e.g.
             ``"openai"``), or ``None``.
-        model: The model identifier that served the call, or ``None``.
+        model: The selected model identifier, or ``None``.
+        reported_model: Model string from this response payload when supplied by the adapter.
+        configured_instance: Configured dispatch name of the serving adapter, when addressable.
+        assistant_message_id: ID of the assistant message saved by this particular call.
+        tool_results: Fingerprints for explicitly requested results present in this call.
+        adapter_provider: Native model namespace of the serving adapter when reported.
+        pool: Explicit guarded pool that admitted the serving route, when used.
+        spend_attempt_id: Reservation ID for a guarded pool member or a managed OpenRouter completion.
+        destination_revision: Opaque revision verified at the native guarded send boundary.
+        provider_usage: Call-local normalized wire usage, independent of local context counts.
+        openrouter_spend: Verified OpenRouter generation fingerprint and ledger charge.
+        finish_reason: Terminal stop or length reason from a single buffered choice or a verified
+            managed OpenRouter text reply, when available.
     """
 
     prompt_tokens: int | None = None
@@ -88,6 +249,17 @@ class ChatUsage:
     total_tokens: int | None = None
     provider: str | None = None
     model: str | None = None
+    reported_model: str | None = None
+    configured_instance: str | None = None
+    assistant_message_id: str | None = None
+    tool_results: tuple[ObservedToolResult, ...] = ()
+    adapter_provider: str | None = None
+    pool: str | None = None
+    spend_attempt_id: str | None = None
+    destination_revision: str | None = None
+    provider_usage: dict[str, int | bool | float] | None = None
+    openrouter_spend: dict[str, str] | None = None
+    finish_reason: str | None = None
 
     @property
     def tokens_in(self) -> int | None:
@@ -110,7 +282,9 @@ class ChatUsage:
 
     @classmethod
     def from_context_details(
-        cls, details: ContextPreparationDetails | None
+        cls, details: ContextPreparationDetails | None, *, reported_model: str | None = None,
+        configured_instance: str | None = None, assistant_message_id: str | None = None,
+        adapter_provider: str | None = None,
     ) -> "ChatUsage":
         """Build a :class:`ChatUsage` from per-call introspection details.
 
@@ -124,7 +298,8 @@ class ChatUsage:
             an all-``None`` instance (graceful no-op) when it is ``None``.
         """
         if details is None:
-            return cls()
+            return cls(reported_model=reported_model, configured_instance=configured_instance,
+                       assistant_message_id=assistant_message_id, adapter_provider=adapter_provider)
         provider = getattr(details, "provider", None)
         model = getattr(details, "model", None)
         return cls(
@@ -135,4 +310,8 @@ class ChatUsage:
             total_tokens=_as_int_or_none(getattr(details, "total_tokens", None)),
             provider=provider or None,
             model=model or None,
+            reported_model=reported_model,
+            configured_instance=configured_instance,
+            assistant_message_id=assistant_message_id,
+            adapter_provider=adapter_provider,
         )

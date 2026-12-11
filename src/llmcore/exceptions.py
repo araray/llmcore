@@ -27,10 +27,14 @@ Exception Hierarchy:
         └── SandboxCleanupError - Failed to cleanup resources
 """
 
+import math
 import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
+
+if TYPE_CHECKING:
+    from .context.budgeting import ContextWindowEvidence
 
 # =============================================================================
 # BASE EXCEPTION
@@ -42,6 +46,16 @@ class LLMCoreError(Exception):
 
     def __init__(self, message: str = "An unspecified error occurred in LLMCore."):
         super().__init__(message)
+
+
+class RequestScheduleError(LLMCoreError):
+    """Admission or release failed in the caller's request schedule."""
+
+    retryable = False
+
+    def __init__(self, message: str = "Request scheduling failed.", *, during_release: bool = False):
+        super().__init__(message)
+        self.during_release = during_release
 
 
 # =============================================================================
@@ -65,6 +79,17 @@ class InitializationError(ConfigError):
             f"Initialization failed: {cause}", fields=cause.fields if isinstance(cause, ConfigError) else (),
         )
         self.stage = stage
+
+
+class ProviderDependencyError(ConfigError, ImportError):
+    """An adapter requires a missing library. Also catchable by either legacy base."""
+
+    def __init__(self, package: str, extra: str, *, instance: str | None = None):
+        self.package = package
+        self.extra = extra
+        self.instance = instance
+        subject = f"Provider '{instance}'" if instance is not None else "The provider"
+        super().__init__(f"{subject} requires the '{package}' package. Install the llmcore '{extra}' extra.")
 
 
 # =============================================================================
@@ -94,6 +119,7 @@ class ProviderError(LLMCoreError):
         status_code: int | None = None,
         retryable: bool | None = None,
         retry_after_seconds: float | None = None,
+        rate_limit_scope: str | None = None,
         original_exception: Exception | None = None,
         headers: Any | None = None,
     ):
@@ -114,6 +140,7 @@ class ProviderError(LLMCoreError):
             self.retry_after_seconds = self._parse_retry_after(self.headers)
 
         self.retryable = self._infer_retryable(message, retryable)
+        self.rate_limit_scope = rate_limit_scope if rate_limit_scope in ("route", "account") else None
 
         details: list[str] = []
         if self.model_name:
@@ -190,7 +217,7 @@ class ProviderError(LLMCoreError):
         value = value.strip()
         try:
             seconds = float(value)
-            return max(0.0, seconds)
+            return max(0.0, seconds) if math.isfinite(seconds) else None
         except ValueError:
             pass
 
@@ -249,10 +276,15 @@ class ProviderError(LLMCoreError):
             "status_code": self.status_code,
             "retryable": self.retryable,
             "retry_after_seconds": self.retry_after_seconds,
+            **({"rate_limit_scope": self.rate_limit_scope} if self.rate_limit_scope else {}),
             "original_exception_type": (
                 type(self.original_exception).__name__ if self.original_exception else None
             ),
         }
+
+
+class StreamCompletionUnconfirmed(LLMCoreError):
+    """A streamed chat ended without proof of one complete text response."""
 
 
 class SearchProviderError(LLMCoreError):
@@ -584,6 +616,15 @@ class SessionStorageError(StorageError):
         super().__init__(message)
 
 
+class SessionInputChanged(SessionStorageError):
+    """The saved chat input changed before any model request was sent."""
+
+    request_not_sent = True
+
+    def __init__(self):
+        super().__init__("The saved session no longer matches the expected input.")
+
+
 class VectorStorageError(StorageError):
     """Raised for errors specific to vector storage operations."""
 
@@ -687,6 +728,8 @@ class ContextError(LLMCoreError):
 class ContextLengthError(ContextError):
     """Raised when the context length exceeds the model's maximum limit, even after truncation attempts."""
 
+    context_window_evidence: "ContextWindowEvidence | None" = None
+
     def __init__(
         self,
         model_name: str = "Unknown",
@@ -700,6 +743,31 @@ class ContextLengthError(ContextError):
         super().__init__(
             f"{message} Model: '{model_name}', Limit: {limit} tokens, Actual: {actual} tokens."
         )
+
+
+class RequiredContextOverflow(ContextLengthError):
+    """A resolved route could not fit mandatory context during preparation."""
+
+    def __init__(
+        self, model_name: str, window: int, required_input: int, available_input: int, reserves: int,
+        *, source: str = "history_handoff",
+    ):
+        self.required_input = required_input
+        self.available_input = available_input
+        self.source = source
+        # The facade proves this at the preparation boundary.
+        self.request_not_sent = False
+        subjects = {"tool_feedback": "tool feedback", "request_guidance": "request guidance",
+                    "inline_images": "inline images", "chat_request": "chat request"}
+        message = f"Required {subjects.get(source, 'history handoff')} exceeds the prepared input budget."
+        super().__init__(model_name, window, required_input + reserves, message)
+
+
+class RequiredFeedbackOverflow(RequiredContextOverflow):
+    """A resolved route could not fit the current tool exchange before dispatch."""
+
+    def __init__(self, model_name: str, window: int, required_input: int, available_input: int, reserves: int):
+        super().__init__(model_name, window, required_input, available_input, reserves, source="tool_feedback")
 
 
 # =============================================================================

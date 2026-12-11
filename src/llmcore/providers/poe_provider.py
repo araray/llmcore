@@ -41,7 +41,10 @@ import os
 from collections.abc import AsyncGenerator
 from typing import Any
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +182,12 @@ class PoeProvider(OpenAIProvider):
     _models_cache: list[dict[str, Any]] | None = None
     _httpx_session: httpx.AsyncClient | None = None
 
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        # The inherited client installs its hooks during construction, before
+        # we normalize a native backend whose optional dependency is missing.
+        return self._backend != "native" or not _fastapi_poe_available
+
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         """Initialise the PoeProvider.
 
@@ -204,6 +213,9 @@ class PoeProvider(OpenAIProvider):
                 "Poe API key not found. Set POE_API_KEY environment variable "
                 "or configure api_key in [providers.poe]."
             )
+
+        if httpx is None:
+            raise ImportError("Install llmcore[poe] to use the poe HTTP transport.")
 
         self._poe_api_key = api_key
         self._backend = config.get("backend", "openai")

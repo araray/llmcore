@@ -33,6 +33,7 @@ DEFAULT_TEMPLATE_MAP: dict[str, str] = {
     # Activity fallback (models without native tool support)
     "activity_system": "llmcore/activity/system",
     "activity_execute": "llmcore/activity/execute",
+    "activity_host_turn": "llmcore/activity/host_turn",
     # Classifier / fast path / autonomous goals
     "goal_classifier": "llmcore/cognitive/goal_classifier",
     "fast_path": "llmcore/learning/fast_path",

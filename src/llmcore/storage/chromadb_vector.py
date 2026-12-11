@@ -95,7 +95,7 @@ try:
 
 except ImportError:
     # This block is hit if 'import chromadb' or 'from chromadb.api.models.Collection import Collection' fails.
-    logger.error(
+    logger.debug(
         "Failed to import core 'chromadb' library or 'Collection' model. "
         "ChromaDB functionality will be unavailable."
     )
@@ -271,17 +271,18 @@ class ChromaVectorStorage(BaseVectorStorage):
         filter_metadata: dict[str, Any] | None,
     ) -> list[ContextDocument]:
         """Synchronous logic for similarity search."""
-        collection = self._sync_get_collection(collection_name)
-        target_collection_name = collection.name
-
+        target_collection_name = collection_name or self._default_collection_name
         try:
-            # ChromaDB's query method expects query_embeddings as List[List[float]]
-            # The 'where' filter in ChromaDB expects a specific format, e.g., {"source": "wiki"}
-            # or more complex ones like {"$and": [...]}. Ensure filter_metadata matches this.
+            if self._client is None:
+                raise VectorStorageError("ChromaDB client is not initialized.")
+            collection = self._client.get_collection(name=target_collection_name)
+            where = filter_metadata or None
+            if where and len(where) > 1:
+                where = {"$and": [{key: value} for key, value in where.items()]}
             results = collection.query(
                 query_embeddings=[query_embedding],
                 n_results=k,
-                where=filter_metadata,  # Pass filter_metadata directly
+                where=where,
                 include=["metadatas", "documents", "distances"],
             )
             logger.debug(
@@ -337,6 +338,8 @@ class ChromaVectorStorage(BaseVectorStorage):
                     )
                 )
             return context_docs
+        except CollectionNotFoundError:
+            return []
         except Exception as e:
             logger.error(
                 f"Failed similarity search in ChromaDB collection '{target_collection_name}': {e}",
@@ -344,11 +347,55 @@ class ChromaVectorStorage(BaseVectorStorage):
             )
             raise VectorStorageError(f"ChromaDB similarity_search failed: {e}")
 
+    def _sync_existing_collection(self, collection_name: str | None) -> Any:
+        if self._client is None:
+            raise VectorStorageError("ChromaDB client is not initialized.")
+        name = collection_name or self._default_collection_name
+        if not name:
+            raise ConfigError("Vector storage collection name is not specified or configured.")
+        try:
+            return self._client.get_collection(name=name)
+        except Exception as exc:
+            # Older Chroma versions fall back to broad aliases at import time.
+            if CollectionNotFoundError not in (Exception, ChromaError) and isinstance(
+                exc, CollectionNotFoundError
+            ):
+                return None
+            raise VectorStorageError(f"ChromaDB get_collection failed: {exc}") from exc
+
+    def _sync_get_documents(
+        self, document_ids: list[str], collection_name: str | None
+    ) -> list[ContextDocument]:
+        if not document_ids:
+            return []
+        collection = self._sync_existing_collection(collection_name)
+        if collection is None:
+            return []
+        requested = list(dict.fromkeys(document_ids))
+        try:
+            result = collection.get(ids=requested, include=["documents", "metadatas"])
+            ids = result["ids"]
+            documents = result["documents"]
+            metadata = result["metadatas"]
+            if not all(isinstance(values, list) for values in (ids, documents, metadata)):
+                raise ValueError("Expected flat ChromaDB document results")
+            if len(set(ids)) != len(ids) or set(ids).difference(requested):
+                raise ValueError("ChromaDB returned unexpected document IDs")
+            by_id = {
+                doc_id: ContextDocument(id=doc_id, content=content or "", metadata=attrs or {})
+                for doc_id, content, attrs in zip(ids, documents, metadata, strict=True)
+            }
+            return [by_id[doc_id] for doc_id in requested if doc_id in by_id]
+        except Exception as exc:
+            raise VectorStorageError(f"ChromaDB get_documents failed: {exc}") from exc
+
     def _sync_delete_documents(self, document_ids: list[str], collection_name: str | None) -> bool:
         """Synchronous logic to delete documents."""
         if not document_ids:
             return True
-        collection = self._sync_get_collection(collection_name)
+        collection = self._sync_existing_collection(collection_name)
+        if collection is None:
+            return True
         target_collection_name = collection.name
 
         try:
@@ -402,7 +449,9 @@ class ChromaVectorStorage(BaseVectorStorage):
         """
         try:
             target_name = collection_name or self._default_collection_name
-            collection = self._sync_get_collection(target_name)
+            if self._client is None:
+                raise VectorStorageError("ChromaDB client is not initialized.")
+            collection = self._client.get_collection(name=target_name)
             # Get document count
             count = collection.count()
             # Get collection metadata
@@ -530,6 +579,12 @@ class ChromaVectorStorage(BaseVectorStorage):
     ) -> bool:
         """Deletes documents from ChromaDB asynchronously."""
         return await asyncio.to_thread(self._sync_delete_documents, document_ids, collection_name)
+
+    async def get_documents(
+        self, document_ids: list[str], collection_name: str | None = None
+    ) -> list[ContextDocument]:
+        """Read exact IDs from an existing collection without creating it."""
+        return await asyncio.to_thread(self._sync_get_documents, document_ids, collection_name)
 
     async def list_collection_names(self) -> list[str]:
         """Lists collection names from ChromaDB asynchronously."""

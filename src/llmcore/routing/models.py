@@ -710,7 +710,9 @@ def classify_failure(exc: BaseException) -> tuple[FailureKind, float | None]:
 
     status = getattr(exc, "status_code", None)
     text = str(exc).lower()
-    retry_after = getattr(exc, "retry_after", None)
+    retry_after = getattr(exc, "retry_after_seconds", None)
+    if retry_after is None:
+        retry_after = getattr(exc, "retry_after", None)
     try:
         retry_after = float(retry_after) if retry_after is not None else None
     except (TypeError, ValueError):

@@ -136,6 +136,32 @@ def _phase_patches(think_side_effect):
     )
 
 
+@pytest.mark.asyncio
+async def test_restricted_tool_cannot_reuse_a_previously_cached_observation(
+    bundled_prompt_registry, agents_config,
+):
+    from llmcore.agents.tools import ToolManager
+
+    cycle, _, _ = _make_cycle(bundled_prompt_registry, agents_config)
+    manager = ToolManager(Mock(), Mock())
+    execute = Mock(return_value="fresh denied result")
+    manager.register_runtime_tool(
+        Tool(name="calculator", description="Calculate", parameters={}), "test.scope.calculator", execute,
+    )
+    cycle.tool_manager = manager
+    state = EnhancedAgentState(goal="Try a previous action", session_id="scope")
+    action = _calc_call("remembered")
+    state.record_action_signature(action, result_preview="private result from an earlier scope")
+    perceive, plan, think, reflect = _phase_patches([ThinkOutput(thought="Try again", proposed_action=action)])
+
+    with manager.restrict_tool_catalog([]), perceive, plan, think, reflect:
+        iteration = await cycle.run_iteration(agent_state=state, session_id="scope", skip_validation=True)
+
+    assert iteration.observe_output is None or "private result" not in iteration.observe_output.observation
+    assert iteration.act_output is None or not iteration.act_output.success
+    execute.assert_not_called()
+
+
 async def _run_iterations(
     actions: list[ToolCall],
     bundled_prompt_registry,

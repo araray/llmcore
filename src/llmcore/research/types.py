@@ -34,6 +34,19 @@ class Snapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceRevalidation:
+    revalidation_id: str
+    snapshot_id: str
+    checked_at: datetime
+    outcome: Literal["not_modified", "same_representation", "changed", "gone", "incomplete"]
+    http_status: int
+    final_url: str
+    redirect_chain: tuple[str, ...]
+    validator: Literal["If-None-Match", "If-Modified-Since"] | None
+    new_snapshot_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class Extraction:
     extraction_id: str
     snapshot_id: str
@@ -41,7 +54,7 @@ class Extraction:
     extractor_version: str
     text_sha256: str
     text_len: int
-    byte_mapping: Literal["utf8_identity", "unavailable"]
+    byte_mapping: Literal["utf8_identity", "utf8_segments", "unavailable"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,3 +72,18 @@ class PassageAnchor:
     @classmethod
     def from_dict(cls, value: dict) -> "PassageAnchor":
         return cls(**{**value, "byte_spans": tuple(tuple(span) for span in value["byte_spans"])})
+
+
+@dataclass(frozen=True, slots=True)
+class PassagePage:
+    """A verified, bounded page within one immutable extraction."""
+
+    anchor: PassageAnchor
+    text_chars: int
+    text_sha256: str
+    body_sha256: str
+    source_truncated: bool
+
+    @property
+    def next_start(self) -> int | None:
+        return self.anchor.text_end if self.anchor.text_end < self.text_chars else None

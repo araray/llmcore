@@ -18,6 +18,7 @@ import logging
 from functools import lru_cache
 from typing import Any
 
+from ....sessions.usage_observation import observed_provider_usage
 from ..models import PhaseUsage
 
 logger = logging.getLogger(__name__)
@@ -119,7 +120,16 @@ def extract_usage(
     completion_tokens = _coerce_tokens(usage.get("completion_tokens"))
     total_tokens = _coerce_tokens(usage.get("total_tokens"))
 
-    cached_tokens, cache_write_tokens, prompt_excludes_cached = _cache_tokens(usage)
+    writes_in_prompt = False
+    writes_12h = None
+    if "response_id" in response and (observed := observed_provider_usage(response, provider_name or "")):
+        cached_tokens = observed.get("cached_tokens", 0)
+        cache_write_tokens = observed.get("cache_write_tokens", 0)
+        writes_in_prompt = observed.get("cache_write_in_prompt")
+        writes_12h = observed.get("cache_write_12h_tokens")
+        prompt_excludes_cached = False
+    else:
+        cached_tokens, cache_write_tokens, prompt_excludes_cached = _cache_tokens(usage)
     if prompt_excludes_cached and cached_tokens:
         # Normalise to this codebase's contract: prompt_tokens is the whole
         # prompt and cached_tokens is a subset of it. Without this the
@@ -138,15 +148,16 @@ def extract_usage(
     model_str = str(model) if model else None
 
     cost: float | None = None
-    if provider_str and model_str:
+    if provider_str and model_str and (not cache_write_tokens or writes_in_prompt is not None):
         pricing = _pricing_for(provider_str, model_str)
         if pricing is not None:
             try:
                 cost = pricing.get_cost(
-                    input_tokens=prompt_tokens,
+                    input_tokens=prompt_tokens - (cache_write_tokens if writes_in_prompt else 0),
                     output_tokens=completion_tokens,
                     cached_tokens=cached_tokens,
                     cache_write_tokens=cache_write_tokens,
+                    cache_write_12h_tokens=writes_12h or 0,
                 )
             except Exception:
                 logger.debug(
@@ -160,6 +171,8 @@ def extract_usage(
         total_tokens=total_tokens,
         cached_tokens=cached_tokens,
         cache_write_tokens=cache_write_tokens,
+        cache_write_in_prompt=writes_in_prompt,
+        cache_write_12h_tokens=writes_12h,
         cost=cost,
         provider=provider_str,
         model=model_str,

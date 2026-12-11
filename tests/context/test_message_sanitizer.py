@@ -110,3 +110,85 @@ def test_sanitizer_clears_dangling_first_class_tool_calls() -> None:
     assert len(sanitized) == 2
     assert sanitized[0].tool_calls is None
     assert sanitized[0].content == "I will inspect that."
+
+
+def test_reused_wire_id_is_local_to_its_assistant_and_contiguous_replies():
+    def call(name, *ids):
+        return {
+            "role": "assistant",
+            "content": name,
+            "tool_calls": [{"id": identifier, "function": {"name": name}} for identifier in ids],
+        }
+
+    def reply(identifier, value):
+        return {"role": "tool", "tool_call_id": identifier, "content": value}
+
+    # Context pruning removed the first result. A later result with that ID
+    # belongs to its own request. Each complete exchange keeps its original ID.
+    missing = call("first", "read")
+    next_turn = {"role": "user", "content": "inspect again"}
+    second = call("second", "read", "b", "missing")
+    reply_b, reply_a = reply("b", "B"), reply("read", "A")
+    third, reply_c = call("third", "read"), reply("read", "C")
+    observed = sanitize_tool_message_pairs(
+        [
+            missing,
+            next_turn,
+            reply("read", "orphan"),
+            second,
+            reply_b,
+            reply_a,
+            reply("read", "duplicate"),
+            third,
+            reply_c,
+        ]
+    )
+    assert observed == [
+        {"role": "assistant", "content": "first"},
+        next_turn,
+        {**second, "tool_calls": second["tool_calls"][:2]},
+        reply_b,
+        reply_a,
+        third,
+        reply_c,
+    ]
+    assert len(missing["tool_calls"]) == 1 and len(second["tool_calls"]) == 3
+    assert sanitize_tool_message_pairs(observed) == observed
+
+
+def test_ambiguous_ids_inside_one_request_cannot_claim_a_result():
+    request = Message(
+        role=Role.ASSISTANT,
+        content="parallel",
+        tool_calls=[
+            {"id": "same", "function": {"name": "read_a"}},
+            {"id": "same", "function": {"name": "read_b"}},
+            {"id": "ok", "function": {"name": "read_c"}},
+        ],
+    )
+    ambiguous = Message(role=Role.TOOL, tool_call_id="same", content="ambiguous")
+    certain = Message(role=Role.TOOL, tool_call_id="ok", content="C")
+    cleaned, result = sanitize_tool_message_pairs([request, ambiguous, certain])
+    assert cleaned.tool_calls == [request.tool_calls[2]]
+    assert result == certain and len(request.tool_calls) == 3
+
+
+def test_pruning_does_not_modify_object_based_source_history():
+    from types import SimpleNamespace
+
+    request = SimpleNamespace(role="assistant", tool_calls=[{"id": "a"}, {"id": "b"}])
+    result = SimpleNamespace(role="tool", tool_call_id="b")
+    kept, _ = sanitize_tool_message_pairs([request, result])
+    assert kept.tool_calls == [{"id": "b"}]
+    assert request.tool_calls == [{"id": "a"}, {"id": "b"}]
+    (cleared,) = sanitize_tool_message_pairs([request])
+    assert cleared.tool_calls is None and len(request.tool_calls) == 2
+
+
+def test_user_message_with_tool_metadata_cannot_supply_an_assistant_request():
+    user = {"role": "user", "content": "review", "metadata": {"tool_calls": [{"id": "x"}]}}
+    reply = {"role": "tool", "tool_call_id": "x", "content": "orphan"}
+    assert sanitize_tool_message_pairs([user, reply]) == [
+        {"role": "user", "content": "review", "metadata": {}}
+    ]
+    assert user["metadata"]["tool_calls"]

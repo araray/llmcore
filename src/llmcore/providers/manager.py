@@ -12,7 +12,9 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from functools import partial
+from types import MappingProxyType
 from typing import Any
 
 # Assume ConfyConfig type for hinting
@@ -22,10 +24,10 @@ except ImportError:
     ConfyConfig = dict[str, Any]  # type: ignore
 
 
-from ..exceptions import ConfigError, ProviderError
+from ..exceptions import ConfigError, ProviderDependencyError, ProviderError
 from .anthropic_provider import AnthropicProvider
 from .commandcode_provider import CommandCodeProvider
-from .base import BaseProvider, ContextPayload
+from .base import BaseProvider, ContextPayload, ModelCardLookup
 from .deepgram_provider import DeepgramProvider
 from .deepinfra_provider import DeepInfraProvider
 from .gpuai_provider import GpuAiProvider
@@ -51,6 +53,8 @@ from .vllm_provider import VLLMProvider
 from .zai_provider import ZaiProvider
 
 logger = logging.getLogger(__name__)
+
+ProviderAPIKeyResolver = Callable[[str, str, Mapping[str, Any]], str | None]
 
 # --- Mapping from config provider name string to class ---
 # Native providers have dedicated implementations.  OpenAI-compatible
@@ -167,6 +171,32 @@ _OPENAI_COMPATIBLE_DEFAULTS: dict[str, dict[str, str]] = {
 }
 
 
+def _configured_provider_settings(instance: str, provider_type: str, settings: dict[str, Any]) -> dict[str, Any]:
+    """Resolve typed compatible endpoints before selecting a credential."""
+    config = dict(settings)
+    compatible_type = instance if provider_type == "openai" and instance in _OPENAI_COMPATIBLE_DEFAULTS else provider_type
+    compatible = _OPENAI_COMPATIBLE_DEFAULTS.get(compatible_type)
+    if compatible:
+        config.setdefault("base_url", compatible["base_url"])
+    if provider_type == "openai" or compatible:
+        config["_provider_type"] = compatible_type
+    if config.get("api_key") or config.get("api_key_env_var"):
+        return config
+
+    candidates = []
+    # A reserved vendor name must not supply another vendor's credential.
+    if (instance != provider_type or compatible) and (instance not in PROVIDER_MAP or instance == compatible_type):
+        candidates.append(f"{instance.upper()}_API_KEY")
+    if compatible:
+        candidates.append(compatible["env_var"])
+    for variable in dict.fromkeys(candidates):
+        if key := os.environ.get(variable):
+            config["api_key"] = key
+            logger.debug("Loaded API key for '%s' from environment variable '%s'.", instance, variable)
+            break
+    return config
+
+
 class ProviderManager:
     """
     Manages the initialization and access to LLM providers.
@@ -192,6 +222,9 @@ class ProviderManager:
         config: ConfyConfig,
         log_raw_payloads: bool = False,
         event_logger: Any | None = None,
+        *,
+        api_key_resolver: ProviderAPIKeyResolver | None = None,
+        model_card_lookup: ModelCardLookup | None = None,
     ):
         """
         Initializes the ProviderManager and loads configured providers.
@@ -204,6 +237,9 @@ class ProviderManager:
             event_logger: Optional structured event logger with a log_event()
                           method. When provided, provider retry and warm-up
                           lifecycle events are emitted.
+            api_key_resolver: Optional missing-key resolver accepting the configured instance,
+                              provider type, and effective provider settings.
+            model_card_lookup: Optional exact-namespace lookup in this client's card library.
 
         Raises:
             ConfigError: If the default provider is not configured or supported.
@@ -211,6 +247,7 @@ class ProviderManager:
         """
         self._config = config
         self._providers = {}
+        self._missing_dependencies: dict[str, tuple[str, str]] = {}
         # Instances registered at runtime by a subsystem (media adapters, remote
         # compute runtimes) rather than loaded from [providers.*].
         self._ephemeral_instances: set[str] = set()
@@ -223,9 +260,13 @@ class ProviderManager:
             f"ProviderManager initialized. Default provider set to '{self._default_provider_name}'."
         )
 
+        self._api_key_resolver = api_key_resolver
+        self._model_card_lookup = model_card_lookup
         self._load_configured_providers()
 
         if self._default_provider_name not in self._providers:
+            if dependency := self._missing_dependencies.get(self._default_provider_name):
+                raise ProviderDependencyError(*dependency, instance=self._default_provider_name)
             raise ConfigError(
                 f"Default provider '{self._default_provider_name}' is not configured or failed to load. "
                 f"Loaded provider instances: {list(self._providers.keys())}"
@@ -320,7 +361,6 @@ class ProviderManager:
         self._warm_up_complete = True
         logger.debug("ProviderManager async initialize() complete")
 
-    @owns_retries
     async def chat_completion_with_retry(
         self,
         provider: BaseProvider,
@@ -354,10 +394,32 @@ class ProviderManager:
                 parameter, a ``ContextLengthError``) is raised unchanged and
                 not retried. When false it is wrapped in a ``ProviderError``.
         """
+        target_model = model or getattr(provider, "default_model", None)
+        invoke = partial(
+            provider.chat_completion, context=context, model=target_model,
+            stream=stream, tools=tools, tool_choice=tool_choice, **kwargs,
+        )
+        return await self._run_chat_attempts(
+            provider, target_model, stream, invoke,
+            tracer=tracer, operation=operation, raise_unexpected=raise_unexpected,
+        )
+
+    @owns_retries
+    async def _run_chat_attempts(
+        self,
+        provider: BaseProvider,
+        target_model: str | None,
+        stream: bool,
+        invoke: Callable[[], Awaitable[dict[str, Any] | AsyncGenerator[dict[str, Any], None]]],
+        *,
+        tracer: Any | None = None,
+        operation: str = "chat_completion",
+        raise_unexpected: bool = False,
+    ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
+        """Apply the same retry policy to direct and host-admitted dispatch."""
         from ..tracing import add_span_attributes, create_span, record_span_exception
 
         retry_config = self._get_retry_policy()
-        target_model = model or getattr(provider, "default_model", None)
         provider_name = provider.get_name()
         call_started_at = time.perf_counter()
 
@@ -378,14 +440,7 @@ class ProviderManager:
             while attempts < retry_config["max_attempts"]:
                 attempts += 1
                 try:
-                    response = await provider.chat_completion(
-                        context=context,
-                        model=target_model,
-                        stream=stream,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        **kwargs,
-                    )
+                    response = await invoke()
                     if span:
                         add_span_attributes(
                             span,
@@ -660,119 +715,124 @@ class ProviderManager:
             logger.warning("'[providers]' section is not a valid dictionary. No providers loaded.")
             return
 
-        # Prefer explicitly passed log_raw_payloads, fall back to config
-        log_raw_payloads_global = (
-            self._log_raw_payloads_override
-            if self._log_raw_payloads_override
-            else self._config.get("llmcore.log_raw_payloads", False)
+        for section_name, settings in providers_config.items():
+            self._load_configured_provider(section_name, settings, self._api_key_resolver)
+        if not self._providers:
+            logger.warning("No provider instances were successfully loaded.")
+
+    def ensure_configured_provider(
+        self, name: str, *, api_key_resolver: ProviderAPIKeyResolver | None = None
+    ) -> bool:
+        """Retry one missing provider without replacing any existing provider."""
+        name = name.lower()
+        if name in self._providers:
+            return True
+        providers = self._config.get("providers", {})
+        if not isinstance(providers, dict):
+            return False
+        for section_name, settings in providers.items():
+            if section_name.lower() == name:
+                return self._load_configured_provider(
+                    section_name, settings, api_key_resolver or self._api_key_resolver
+                )
+        return False
+
+    def _load_configured_provider(
+        self, section_name: str, provider_specific_config: Any,
+        api_key_resolver: ProviderAPIKeyResolver | None,
+    ) -> bool:
+        log_raw_payloads = bool(
+            self._log_raw_payloads_override or self._config.get("llmcore.log_raw_payloads", False)
         )
-        logger.debug(f"Global 'log_raw_payloads' setting for providers: {log_raw_payloads_global}")
+        current_section_name_lower = section_name.lower()
+        self._missing_dependencies.pop(current_section_name_lower, None)
+        if not isinstance(provider_specific_config, dict):
+            logger.warning(
+                f"Config for provider '{current_section_name_lower}' is not a dict. Skipping."
+            )
+            return False
 
-        for section_name, provider_specific_config in providers_config.items():
-            current_section_name_lower = section_name.lower()
-            if not isinstance(provider_specific_config, dict):
+        provider_type_key = provider_specific_config.get(
+            "type", current_section_name_lower
+        ).lower()
+        provider_cls = PROVIDER_MAP.get(provider_type_key)
+
+        if not provider_cls:
+            logger.warning(
+                f"Provider type '{provider_type_key}' for section '{current_section_name_lower}' is not supported. Skipping."
+            )
+            return False
+
+        provider_specific_config = _configured_provider_settings(
+            current_section_name_lower, provider_type_key, provider_specific_config,
+        )
+
+        # Handle flexible API key loading
+        if not provider_specific_config.get("api_key") and (env_var_name := provider_specific_config.get("api_key_env_var")):
+            api_key = os.environ.get(env_var_name)
+            if api_key:
+                provider_specific_config["api_key"] = api_key
+                logger.info(
+                    f"Loaded API key for provider '{current_section_name_lower}' from environment variable '{env_var_name}'."
+                )
+            else:
                 logger.warning(
-                    f"Config for provider '{current_section_name_lower}' is not a dict. Skipping."
-                )
-                continue
-
-            provider_type_key = provider_specific_config.get(
-                "type", current_section_name_lower
-            ).lower()
-            provider_cls = PROVIDER_MAP.get(provider_type_key)
-
-            if not provider_cls:
-                logger.warning(
-                    f"Provider type '{provider_type_key}' for section '{current_section_name_lower}' is not supported. Skipping."
-                )
-                continue
-
-            # Handle flexible API key loading
-            if (
-                "api_key" not in provider_specific_config
-                and "api_key_env_var" in provider_specific_config
-            ):
-                env_var_name = provider_specific_config["api_key_env_var"]
-                api_key = os.environ.get(env_var_name)
-                if api_key:
-                    provider_specific_config["api_key"] = api_key
-                    logger.info(
-                        f"Loaded API key for provider '{current_section_name_lower}' from environment variable '{env_var_name}'."
-                    )
-                else:
-                    logger.warning(
-                        f"Environment variable '{env_var_name}' specified for provider '{current_section_name_lower}' but it is not set."
-                    )
-
-            # Auto-detect API key from conventional env var.
-            #
-            # Triggers when the section name differs from the provider type,
-            # and for any vendor listed in ``_OPENAI_COMPATIBLE_DEFAULTS``, so
-            # that xAI, Groq and Together resolve their own variables. When
-            # none is set the section gets no key: ``OpenAIProvider`` does not
-            # send OPENAI_API_KEY to another vendor's endpoint, and the
-            # provider is reported as not configured.
-            #
-            # The vendor is looked up by the section's name and then by its
-            # ``type``: ``[providers.fast] type = "groq"`` is Groq, and must
-            # get Groq's endpoint and Groq's key, not OpenAI's.
-            compat_defaults = _OPENAI_COMPATIBLE_DEFAULTS.get(
-                current_section_name_lower
-            ) or _OPENAI_COMPATIBLE_DEFAULTS.get(provider_type_key)
-            if (
-                "api_key" not in provider_specific_config
-                and "api_key_env_var" not in provider_specific_config
-                and (current_section_name_lower != provider_type_key or compat_defaults is not None)
-            ):
-                # The section's own {SECTION}_API_KEY first, so two accounts
-                # with one vendor can have a key each, then the vendor's
-                # well-known variable.
-                candidates = [f"{current_section_name_lower.upper()}_API_KEY"]
-                if compat_defaults and compat_defaults["env_var"] not in candidates:
-                    candidates.append(compat_defaults["env_var"])
-                for conventional_env in candidates:
-                    api_key = os.environ.get(conventional_env)
-                    if api_key:
-                        provider_specific_config["api_key"] = api_key
-                        logger.debug(
-                            f"Loaded API key for '{current_section_name_lower}' from conventional env var '{conventional_env}'."
-                        )
-                        break
-
-            # Auto-inject base_url for known OpenAI-compatible providers
-            # when not explicitly configured.  Without this, OpenAIProvider
-            # would send requests to the default OpenAI endpoint.
-            if compat_defaults and "base_url" not in provider_specific_config:
-                provider_specific_config["base_url"] = compat_defaults["base_url"]
-                logger.debug(
-                    f"Injected default base_url for '{current_section_name_lower}': "
-                    f"{compat_defaults['base_url']}"
+                    f"Environment variable '{env_var_name}' specified for provider '{current_section_name_lower}' but it is not set."
                 )
 
+        private_key = None
+        if api_key_resolver is not None and not provider_specific_config.get("api_key"):
             try:
-                provider_specific_config["_instance_name"] = current_section_name_lower
-                self._providers[current_section_name_lower] = provider_cls(
-                    provider_specific_config, log_raw_payloads=log_raw_payloads_global
+                private_key = api_key_resolver(
+                    current_section_name_lower, provider_type_key,
+                    MappingProxyType(provider_specific_config),
                 )
-                logger.debug(
-                    f"Provider instance '{current_section_name_lower}' (type: '{provider_type_key}') initialized."
-                )
-            except ImportError as e:
+            except Exception:
+                # Host resolvers may use vault clients whose errors contain sensitive data.
+                logger.warning("Private API key lookup failed for '%s'.", current_section_name_lower)
+            if private_key:
+                provider_specific_config["api_key"] = private_key
+
+        compatible = _OPENAI_COMPATIBLE_DEFAULTS.get(provider_specific_config.get("_provider_type"))
+        if compatible and not provider_specific_config.get("api_key"):
+            variable = provider_specific_config.get("api_key_env_var") or compatible["env_var"]
+            logger.warning("No API key for compatible provider '%s'. Set %s.", current_section_name_lower, variable)
+            return False
+
+        try:
+            provider_specific_config["_instance_name"] = current_section_name_lower
+            provider = provider_cls(
+                provider_specific_config, log_raw_payloads=log_raw_payloads
+            )
+            if isinstance(provider, BaseProvider):
+                provider._model_card_lookup = self._model_card_lookup
+            self._providers[current_section_name_lower] = provider
+            logger.debug(
+                f"Provider instance '{current_section_name_lower}' (type: '{provider_type_key}') initialized."
+            )
+            return True
+        except ProviderDependencyError as exc:
+            self._missing_dependencies[current_section_name_lower] = (exc.package, exc.extra)
+            logger.warning("Failed to initialize '%s'. %s", current_section_name_lower, exc)
+        except ImportError:
+            logger.warning(
+                "Failed to init '%s': install the missing provider library with 'pip install llmcore[%s]'.",
+                current_section_name_lower, provider_type_key,
+            )
+        except Exception as e:
+            if private_key:
                 logger.warning(
-                    f"Failed to init '{current_section_name_lower}': Missing library. Install with 'pip install llmcore[{provider_type_key}]'. Error: {e}"
+                    "Could not initialize provider '%s' with its private credential.",
+                    current_section_name_lower,
                 )
-            except ConfigError as e:
-                # Expected error for missing API keys - log without traceback
+            elif isinstance(e, ConfigError):
                 logger.warning(f"Provider '{current_section_name_lower}' not configured: {e}")
-            except Exception as e:
-                # Unexpected error - log with traceback for debugging
+            else:
                 logger.error(
                     f"Failed to initialize provider '{current_section_name_lower}': {e}",
                     exc_info=True,
                 )
-
-        if not self._providers:
-            logger.warning("No provider instances were successfully loaded.")
+        return False
 
     def register_instance(
         self,
@@ -822,7 +882,13 @@ class ProviderManager:
                 f"Provider instance '{key}' already exists. Pass replace=True to swap it."
             )
 
-        instance_config = dict(config)
+        normalized_type = provider_type.lower()
+        if normalized_type in _OPENAI_COMPATIBLE_DEFAULTS or (
+            normalized_type == "openai" and key in _OPENAI_COMPATIBLE_DEFAULTS
+        ):
+            instance_config = _configured_provider_settings(key, normalized_type, config)
+        else:
+            instance_config = dict(config)
         instance_config["_instance_name"] = key
         log_raw = (
             self._log_raw_payloads_override
@@ -831,11 +897,16 @@ class ProviderManager:
         )
         try:
             provider = provider_cls(instance_config, log_raw_payloads=log_raw)
+            if isinstance(provider, BaseProvider):
+                provider._model_card_lookup = self._model_card_lookup
+        except ProviderDependencyError as exc:
+            raise ProviderDependencyError(exc.package, exc.extra, instance=key) from None
         except Exception as e:
             raise ConfigError(f"Failed to register provider '{key}': {e}") from e
 
         previous = self._providers.get(key)
         self._providers[key] = provider
+        self._missing_dependencies.pop(key, None)
         if ephemeral:
             self._ephemeral_instances.add(key)
         else:
@@ -908,10 +979,10 @@ class ProviderManager:
         """
         target_name_lower = name.lower() if name else self._default_provider_name
         provider_instance = self._providers.get(target_name_lower)
+        canonical = _PROVIDER_INSTANCE_ALIASES.get(target_name_lower)
 
         # Alias resolution: try canonical name if direct lookup failed
         if provider_instance is None:
-            canonical = _PROVIDER_INSTANCE_ALIASES.get(target_name_lower)
             if canonical:
                 provider_instance = self._providers.get(canonical)
                 if provider_instance is not None:
@@ -922,6 +993,9 @@ class ProviderManager:
                     )
 
         if provider_instance is None:
+            for instance in (target_name_lower, canonical):
+                if instance and (dependency := self._missing_dependencies.get(instance)):
+                    raise ProviderDependencyError(*dependency, instance=instance)
             raise ConfigError(
                 f"Provider instance '{target_name_lower}' not configured or failed to load. "
                 f"Available instances: {list(self._providers.keys())}"
@@ -1164,6 +1238,13 @@ class ProviderManager:
     def get_default_provider(self) -> BaseProvider:
         """Gets the instance of the configured default provider."""
         return self.get_provider(self._default_provider_name)
+
+    def configured_name(self, provider: BaseProvider, preferred: str | None = None) -> str | None:
+        """Return a dispatchable configured name for this exact adapter object, if available."""
+        name = (preferred or provider.get_name()).lower()
+        if self._providers.get(name) is provider:
+            return name
+        return next((key for key, adapter in self._providers.items() if adapter is provider), None)
 
     def get_available_providers(self) -> list[str]:
         """Lists the names of all successfully loaded provider instances."""

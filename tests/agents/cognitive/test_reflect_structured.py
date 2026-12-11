@@ -150,6 +150,23 @@ class TestParseReflectionJson:
 
 class TestReflectPhaseStructured:
     @pytest.mark.asyncio
+    async def test_admitted_context_preserves_rendered_roles(self, bundled_prompt_registry):
+        provider = _json_provider(CLEAN_JSON, supports_json=True)
+        context = "Use only the two admitted source files."
+        for admitted in ("", context):
+            await reflect_phase(
+                agent_state=EnhancedAgentState(goal="g"),
+                reflect_input=_reflect_input(initial_context=admitted),
+                provider_manager=_provider_manager(provider),
+                prompt_registry=bundled_prompt_registry,
+                agents_config=AgentsConfig(),
+            )
+        previous, scoped = [call.kwargs["context"] for call in provider.chat_completion.call_args_list]
+        assert [row.role for row in previous] == [row.role for row in scoped] == ["system", "user"]
+        assert scoped[0].content == previous[0].content
+        assert scoped[1].content == f"Context supplied for this run:\n{context}\n\n{previous[1].content}"
+
+    @pytest.mark.asyncio
     async def test_json_capable_provider_gets_response_format(
         self, bundled_prompt_registry
     ):

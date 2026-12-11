@@ -9,7 +9,7 @@ costs *more* than fresh input, while a cache read costs much less.
 
 import pytest
 
-from llmcore.model_cards.schema import ModelPricing, TokenPricing
+from llmcore.model_cards.schema import ContextTier, ModelPricing, TokenPricing
 
 
 def pricing(**kwargs) -> ModelPricing:
@@ -20,6 +20,17 @@ def pricing(**kwargs) -> ModelPricing:
 
 
 class TestCacheWriteRate:
+    def test_mixed_lifetimes_use_the_full_prompt_to_select_the_tier(self):
+        card = pricing(input=2.0, output=10.0, cached_input=0.1, cache_write=2.5, cache_write_12h=5.0)
+        card.context_tiers = [
+            ContextTier(threshold_tokens=10_000, input_price=2.0, output_price=10.0),
+            ContextTier(threshold_tokens=100_000, input_price=4.0, output_price=15.0, cache_write_12h=9.0),
+        ]
+        assert card.get_cost(5_000, 60, cached_tokens=4_000, cache_write_tokens=7_000,
+                             cache_write_12h_tokens=4_000) == pytest.approx(0.0567)
+        with pytest.raises(ValueError, match="explicit rate"):
+            pricing().get_cost(5_000, 60, cache_write_tokens=7_000, cache_write_12h_tokens=4_000)
+
     def test_cache_write_is_priced_at_its_own_rate(self):
         # 1M written at $5.00/Mtok, nothing else.
         cost = pricing().get_cost(0, 0, cache_write_tokens=1_000_000)

@@ -135,6 +135,7 @@ embedding_warm_up_strict = false
 #               and then moves to the next one.
 #               A provider's own max_retries applies only to code that calls
 #               the provider object directly.
+#               A pinned call with an explicit HTTP read timeout sends once.
 # Possible Options: true, false
 # Default Value: true
 # Environment Variable: LLMCORE_LLMCORE__PROVIDER_RETRY_ENABLED
@@ -1227,6 +1228,30 @@ max_retries = 2
   # stop_token_ids, truncate_prompt_tokens, bad_words, allowed_token_ids,
   # cache_salt, priority, media_io_kwargs, documents, vllm_xargs,
   # repetition_detection, return_token_ids.
+
+  # Request the provider's terminal usage chunk on streaming requests.
+  # Set false for compatible servers without this feature. An explicit
+  # per-request stream_options value takes precedence.
+  stream_include_usage = true
+
+  # Recognize complete named function calls that end with a stop marker
+  # on direct vLLM HTTPX streams.
+  allow_named_tool_stop = true
+
+  # Optional instance defaults for chat template variables. For example,
+  # set chat_template_kwargs = { enable_thinking = false } on a compatible
+  # Qwen instance. Request variables override matching keys. Guarded text
+  # calls reject custom template variables outside their admission contract.
+
+  # Use the serving tokenizer when a caller marks a tight context ("auto"),
+  # whenever measurement is requested (true), or only estimate locally
+  # (false). Measurement sends the prepared messages to the same instance.
+  rendered_chat_tokenizer = "auto"
+
+  # Reuse a successful model catalog for prompt preparation. 0 refreshes
+  # on each preparation, with concurrent lookups sharing one HTTP request.
+  # context_catalog_ttl_ms = 15000
+  # catalog_timeout_ms = 5000
 
   # Request timeout in seconds.  Local cold-starts and large models can
   # be slow; 240s covers most practical cases.
@@ -3379,6 +3404,8 @@ affinity = "session"
 
     # Number of tokens to leave free in the context window for the model's response.
     reserved_response_tokens = 500
+    # Additional prompt headroom, separate from the generation reserve.
+    # safety_margin_tokens = 0
 
     # Minimum number of recent chat messages to try to keep during truncation.
     #
@@ -4290,6 +4317,8 @@ affinity = "session"
         # provider-native schemas and rely on textual ReAct/activity execution.
         # Default Value: unset
         # max_native_tool_schemas = 32
+        # Prefer the native decision prompt when attaching a nonempty schema catalog.
+        # native_decision_prompt = false
 
         # ==============================================================================
         # [agents.capability_check] - Pre-flight Capability Checking (G3 Phase 5)

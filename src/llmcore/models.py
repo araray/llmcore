@@ -14,12 +14,13 @@ to eliminate deprecation warnings.
 import uuid
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     field_serializer,
     field_validator,
     model_validator,
@@ -357,6 +358,28 @@ class ContextDocument(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 
 
+PreparationSource = Literal[
+    "system", "history", "tool_exchange", "staged", "active_item", "retrieval", "query", "retrieval_query",
+    "compacted_history", "compacted_active_history",
+]
+PreparationAction = Literal[
+    "history_policy", "history_budget", "late_budget", "item_clipped", "orphan_result", "request_repaired",
+    "history_handoff", "active_history_handoff",
+]
+
+
+class ContextPreparationEvidence(BaseModel):
+    """Content-free evidence from one assembly of a provider input."""
+
+    model_config = ConfigDict(frozen=True)
+    sources: tuple[PreparationSource, ...]
+    changes: tuple[tuple[PreparationAction, PreparationSource, int], ...]
+    _message_objects: tuple[Message, ...] = PrivateAttr(default=())
+    _handoffs: dict[PreparationAction, tuple[int, int, Message, tuple[Message, ...]]] = PrivateAttr(
+        default_factory=dict,
+    )
+
+
 class ContextPreparationDetails(BaseModel):
     """
     Detailed information about how context was prepared for an LLM interaction.
@@ -406,6 +429,7 @@ class ContextPreparationDetails(BaseModel):
     truncation_actions_taken: dict[str, Any] = Field(
         default_factory=dict, description="Details of any truncation operations performed"
     )
+    preparation_evidence: ContextPreparationEvidence | None = None
 
     # === Provider and Model Information (NEW) ===
     provider: str = Field(
@@ -820,6 +844,7 @@ class CostEstimate(BaseModel):
         default=0,
         description="Tokens written to the prompt cache (additional to prompt).",
     )
+    cache_write_12h_tokens: int = Field(default=0, description="Cache writes with 12-hour retention.")
     reasoning_tokens: int = Field(default=0, description="Reasoning tokens used.")
 
     # Pricing rates used
@@ -838,6 +863,9 @@ class CostEstimate(BaseModel):
     )
     cache_write_price_per_million: float | None = Field(
         default=None, description="Cache-write price per 1M tokens used."
+    )
+    cache_write_12h_price_per_million: float | None = Field(
+        default=None, description="12-hour cache-write price per 1M tokens used."
     )
     cached_price_per_million: float | None = Field(
         default=None, description="Cached input price per 1M tokens."

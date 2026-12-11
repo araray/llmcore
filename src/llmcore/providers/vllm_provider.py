@@ -68,17 +68,30 @@ live server was available. Notes from that audit:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import re
-from collections.abc import AsyncGenerator
-from dataclasses import dataclass
+import time
+from collections.abc import AsyncGenerator, Mapping
+from dataclasses import replace
+from hashlib import sha256
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 
+from ..context.budgeting import ContextWindowEvidence, RenderedChatTokenCount
+from ..context.recovery import ChatInputRejection, ContextRecoveryDispatch, ContextRequestRejected
 from ..exceptions import ConfigError, ContextLengthError, ProviderError
 from ..models import Message, ModelDetails, Tool
+from ..models import Role as LLMCoreRole
+from ..routing.destination import native_chat_revision
+from ..routing.reservations import GuardedAttempt, SpendError
 from .base import ContextPayload
 
 # Deferred import mirrors the OpenRouter pattern and guards against
@@ -91,24 +104,15 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_VLLM_INPUT_LIMIT = re.compile(
+    r"^This model's maximum context length is ([0-9]{1,15}) tokens\. However, your prompt contains "
+    r"([0-9]{1,15}) input tokens, which exceeds this limit even without any output tokens\."
+)
+
 #: Default model served by vLLM when the user does not specify one in
 #: config. Chosen as a small, broadly-available instruct model; users
 #: almost always override.
 DEFAULT_VLLM_MODEL = "meta-llama/Llama-3.1-8B-Instruct"
-
-_VLLM_PROMPT_OVERFLOW = re.compile(
-    r"This model's maximum context length is ([1-9][0-9]{0,14}) tokens\.\s+"
-    r"However, your prompt contains ([1-9][0-9]{0,14}) input tokens, "
-    r"which exceeds this limit even without any output tokens\."
-)
-
-
-@dataclass(frozen=True, slots=True)
-class RenderedChatTokens:
-    """Token count and window reported by the chat template's server."""
-
-    input_tokens: int
-    context_window: int
 
 #: Set of kwargs that, when passed to :meth:`chat_completion`, should
 #: be moved from top-level ``**kwargs`` into ``extra_body`` so the
@@ -215,26 +219,11 @@ _VISION_CAPABLE_SUBSTRINGS: tuple[str, ...] = (
 class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     """LLMCore provider for self-hosted vLLM inference servers.
 
-    Extends :class:`OpenAIProvider` because vLLM's chat, completion,
-    embedding, and model-listing endpoints are byte-compatible with
-    OpenAI's. The parent handles all hot-path logic (message
-    serialisation, streaming, tool-call extraction, error mapping,
-    observability). This subclass overrides only:
-
-    - :meth:`__init__` — validates ``base_url``, resolves API key,
-      initialises the vLLM-specific model cache.
-    - :meth:`get_name` — returns ``"vllm"`` or the configured instance
-      name.
-    - :meth:`get_models_details` — queries ``/v1/models`` via httpx
-      to capture ``max_model_len``.
-    - :meth:`get_max_context_length` — uses the discovered cache
-      instead of OpenAI model heuristics.
-    - :meth:`get_supported_parameters` — adds vLLM kwargs, removes
-      OpenAI-only kwargs, declares ``extra_body``.
-    - :meth:`chat_completion` — repackages vLLM-specific kwargs into
-      ``extra_body`` before delegating to the parent.
-    - :meth:`count_tokens` / :meth:`count_message_tokens` — character
-      approximation (tiktoken is wrong for arbitrary vLLM models).
+    Reuses the OpenAI-compatible client, message serialization, and tool
+    handling. This subclass discovers vLLM context limits, adapts generation
+    parameters, and supplies token-count estimates for hosted models. Direct
+    HTTPX Chat Completions supports exchange observation and, for eligible
+    requests, buffered stream guards.
 
     Configuration example (``[providers.vllm]``)::
 
@@ -259,13 +248,24 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     #: OpenAI's declaration would make the router call endpoints that 404.
     #: (Embeddings/rerank are a tracked gap; see the provider modernization plan §8.)
     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
-
+    _whisper_timestamps_by_default = False
+    shared_chat_model_card_namespace = "vllm"
+    _chat_response_schema_default = True
 
     #: Per-model cache of ``max_model_len`` discovered from
     #: ``/v1/models``. Populated on :meth:`get_models_details` call;
     #: consulted by :meth:`get_max_context_length`. Process-local;
     #: stale if the vLLM server is restarted with a different model.
     _vllm_model_cache: dict[str, int]
+    _stream_include_usage = True
+    _allow_named_tool_stop = True
+    _rendered_chat_tokenizer: bool | str = "auto"
+    _chat_tokenizer = "vllm"
+    _chat_template_defaults: Mapping[str, Any] | None = None
+    _context_catalog_ttl_ms = 15000
+    _catalog_timeout_ms = 5000
+    _catalog_checked_at: float | None = None
+    _catalog_refresh: asyncio.Task[list[ModelDetails]] | None = None
 
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         """Initialise the vLLM provider.
@@ -290,6 +290,18 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     ``fallback_context_length``: Hard cap on context
                         length used when ``max_model_len`` is not yet
                         discovered.
+                    ``stream_include_usage``: Request the final token
+                        usage chunk on streaming calls (default true).
+                    ``allow_named_tool_stop``: Recognize a complete,
+                        explicitly named tool call with a stop marker on direct HTTPX streams.
+                    ``chat_template_kwargs``: Default template variables
+                        for this provider instance. Request variables take
+                        precedence for matching keys.
+                    ``rendered_chat_tokenizer``: Use the serving tokenizer when
+                        a caller marks tight context ("auto"), always when
+                        requested (true), or only estimate locally (false).
+                    ``whisper_timestamps_by_default``: Request verbose word and
+                        segment timings on compatible Whisper deployments (default false).
                     ``chat_tokenizer``: ``"vllm"`` (default) or
                         ``"llama_cpp"`` for an explicitly configured
                         llama.cpp-compatible server.
@@ -318,6 +330,32 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         tokenizer = config.get("chat_tokenizer", "vllm")
         if tokenizer not in ("vllm", "llama_cpp"):
             raise ConfigError("vLLM chat_tokenizer must be 'vllm' or 'llama_cpp'.")
+        supports_thinking_token_budget = config.get("supports_thinking_token_budget", True)
+        if type(supports_thinking_token_budget) is not bool:
+            raise ConfigError("vLLM supports_thinking_token_budget must be a boolean.")
+
+        self._stream_include_usage = config.get("stream_include_usage", True)
+        if type(self._stream_include_usage) is not bool:
+            raise ConfigError("vLLM stream_include_usage must be a boolean")
+        self._allow_named_tool_stop = config.get("allow_named_tool_stop", True)
+        if type(self._allow_named_tool_stop) is not bool:
+            raise ConfigError("vLLM allow_named_tool_stop must be a boolean")
+        self._rendered_chat_tokenizer = config.get("rendered_chat_tokenizer", "auto")
+        if type(self._rendered_chat_tokenizer) is not bool and self._rendered_chat_tokenizer != "auto":
+            raise ConfigError('vLLM rendered_chat_tokenizer must be a boolean or "auto"')
+        self._context_catalog_ttl_ms = config.get("context_catalog_ttl_ms", self._context_catalog_ttl_ms)
+        self._catalog_timeout_ms = config.get("catalog_timeout_ms", self._catalog_timeout_ms)
+        if type(self._context_catalog_ttl_ms) is not int or not 0 <= self._context_catalog_ttl_ms <= 2**31 - 1:
+            raise ConfigError("vLLM context_catalog_ttl_ms must be a nonnegative integer")
+        if type(self._catalog_timeout_ms) is not int or not 0 < self._catalog_timeout_ms <= 2**31 - 1:
+            raise ConfigError("vLLM catalog_timeout_ms must be a positive integer")
+        template_defaults = config.get("chat_template_kwargs")
+        if template_defaults is not None and not isinstance(template_defaults, Mapping):
+            raise ConfigError("vLLM chat_template_kwargs must be a mapping")
+        self._chat_template_defaults = dict(template_defaults) if template_defaults else None
+
+        if httpx is None:
+            raise ImportError("Install llmcore[vllm] to use the vllm HTTP transport.")
         supports_thinking_token_budget = config.get("supports_thinking_token_budget", True)
         if type(supports_thinking_token_budget) is not bool:
             raise ConfigError("vLLM supports_thinking_token_budget must be a boolean.")
@@ -382,6 +420,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     raw_fallback,
                 )
         self._vllm_model_cache = {}
+        self._input_modalities: dict[str, frozenset[str] | None] = {}
         self._chat_tokenizer = tokenizer
         self._supports_thinking_token_budget = supports_thinking_token_budget
         #: Whether default_model came from config; if not, discovery picks
@@ -407,57 +446,66 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     # Model discovery
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _observe_catalog_result(task: asyncio.Task[list[ModelDetails]]) -> None:
+        if not task.cancelled():
+            task.exception()
+
     async def get_models_details(self) -> list[ModelDetails]:
-        """Discover available models from vLLM's ``/v1/models`` endpoint.
+        """Refresh the serving catalog, joining any refresh already in progress."""
+        task = self._catalog_refresh
+        if task is None or task.done():
+            task = asyncio.create_task(self._fetch_models_details())
+            # A cancelled caller may be the last waiter. Observe the bounded
+            # refresh's exception even when nobody is still awaiting it.
+            task.add_done_callback(self._observe_catalog_result)
+            self._catalog_refresh = task
+        # A short seat deadline should not cancel discovery for other callers.
+        return [row.model_copy(deep=True) for row in await asyncio.shield(task)]
 
-        Uses :mod:`httpx` directly rather than the ``openai`` SDK's
-        :meth:`AsyncOpenAI.models.list` because vLLM's
-        :class:`ModelCard` exposes a non-OpenAI ``max_model_len``
-        field that the SDK is not guaranteed to preserve across
-        versions.
+    async def discover_context_window(self, model: str) -> ContextWindowEvidence:
+        """Resolve preparation against a recent catalog from this adapter."""
+        refreshed = (self._catalog_checked_at is None or
+                     (time.monotonic() - self._catalog_checked_at) * 1000 >= self._context_catalog_ttl_ms)
+        if refreshed or (self._catalog_refresh is not None and not self._catalog_refresh.done()):
+            await self.get_models_details()
+            refreshed = True
+        if (tokens := self._vllm_model_cache.get(model)) is not None:
+            return ContextWindowEvidence(tokens, "provider_catalog" if refreshed else "provider_cache", "advertised")
+        discovery = "missing_window" if model in self._input_modalities else "missing_model"
+        return replace(self.get_context_window_evidence(model), discovery=discovery)
 
-        Populates :attr:`_vllm_model_cache` as a side effect so
-        :meth:`get_max_context_length` can consult it without an extra
-        round trip.
-
-        Returns:
-            A list of :class:`ModelDetails`, one per model served. The
-            ``context_length`` field reflects the server's
-            ``max_model_len`` when available and is unknown otherwise.
-
-        Raises:
-            ProviderError: If the server is unreachable, returns a
-                non-2xx status, or emits malformed JSON.
-        """
-        url = f"{self.base_url.rstrip('/')}/models"
+    async def _fetch_models_details(self) -> list[ModelDetails]:
+        """Read vLLM-specific metadata from the authenticated direct client."""
         try:
-            # The shared direct client carries the configured default_headers
-            # (e.g. the Basic auth of a tunnelled runtime); the separate
-            # client used here before did not, so discovery failed behind
-            # one and context fell back to 4096.
-            resp = await self._get_http().get("/models")
+            async with asyncio.timeout(self._catalog_timeout_ms / 1000):
+                resp = await self._get_http().get("/models")
             resp.raise_for_status()
             data = resp.json()
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                raise ValueError("Expected a model list")
+        except TimeoutError:
+            raise ProviderError(self.get_name(), "Timed out listing vLLM models") from None
         except httpx.HTTPStatusError as e:
             raise ProviderError(
                 self.get_name(),
-                f"Failed to list vLLM models: HTTP {e.response.status_code} from {url}",
-            ) from e
-        except httpx.HTTPError as e:
+                f"Failed to list vLLM models: HTTP {e.response.status_code}",
+            ) from None
+        except httpx.HTTPError:
             raise ProviderError(
                 self.get_name(),
-                f"Transport error listing vLLM models at {url}: {e}",
-            ) from e
-        except ValueError as e:
-            # .json() emits ValueError on malformed payload
+                "Transport error listing vLLM models",
+            ) from None
+        except ValueError:
             raise ProviderError(
                 self.get_name(),
-                f"Malformed /v1/models response from {url}: {e}",
-            ) from e
+                "Malformed vLLM model catalog",
+            ) from None
 
         results: list[ModelDetails] = []
-        model_entries = data.get("data", []) if isinstance(data, dict) else []
-        for entry in model_entries:
+        model_windows = {}
+        input_modalities = {}
+        for entry in data["data"]:
             if not isinstance(entry, dict):
                 continue
             mid = entry.get("id")
@@ -466,9 +514,9 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
 
             ctx_raw = entry.get("max_model_len")
             ctx: int | None = None
-            if isinstance(ctx_raw, int) and ctx_raw > 0:
+            if type(ctx_raw) is int and ctx_raw > 0:
                 ctx = ctx_raw
-            elif ctx_raw is not None:
+            elif isinstance(ctx_raw, str):
                 # Tolerate string-typed max_model_len from custom proxies.
                 try:
                     ctx_int = int(ctx_raw)
@@ -478,7 +526,15 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     pass
 
             if ctx is not None:
-                self._vllm_model_cache[mid] = ctx
+                model_windows[mid] = ctx
+            architecture = entry.get("architecture")
+            advertised = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+            modalities = (
+                frozenset(advertised)
+                if isinstance(advertised, list) and advertised and all(isinstance(item, str) for item in advertised)
+                else None
+            )
+            input_modalities[mid] = modalities
 
             results.append(
                 ModelDetails(
@@ -487,7 +543,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     context_length=ctx,
                     supports_streaming=True,
                     supports_tools=self._heuristic_supports_tools(mid),
-                    supports_vision=self._heuristic_supports_vision(mid),
+                    supports_vision=self._heuristic_supports_vision(mid) if modalities is None else "image" in modalities,
                     model_type="chat",
                     metadata={
                         "owned_by": entry.get("owned_by"),
@@ -498,9 +554,23 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     },
                 )
             )
+        self._vllm_model_cache = model_windows
+        self._input_modalities = input_modalities
+        self._catalog_checked_at = time.monotonic()
         if results and not getattr(self, "_default_model_configured", True):
             self.default_model = results[0].id
         return results
+
+    async def close(self) -> None:
+        task = self._catalog_refresh
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._catalog_refresh = None
+        self._catalog_checked_at = None
+        self._vllm_model_cache = {}
+        self._input_modalities = {}
+        await super().close()
 
     @staticmethod
     def _heuristic_supports_tools(model_id: str) -> bool:
@@ -533,7 +603,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         1. Cached ``max_model_len`` from a prior
            :meth:`get_models_details` call.
         2. User-supplied ``fallback_context_length`` from config.
-        3. Model card registry lookup (best-effort).
+        3. Model card in the client library, using the instance before the shared vLLM namespace.
         4. ``4096`` with a warning log (emitted at most once per model).
 
         Args:
@@ -542,28 +612,27 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         Returns:
             The context length in tokens.
         """
+        return self.get_context_window_evidence(model).tokens
+
+    def get_context_window_evidence(self, model: str | None = None) -> ContextWindowEvidence:
+        """Describe the adapter's offline selection, without doing model discovery."""
         model_name = model or self.default_model
 
         # 1. Dynamically discovered value.
         cached = self._vllm_model_cache.get(model_name)
         if cached is not None:
-            return cached
+            return ContextWindowEvidence(cached, "provider_cache")
 
         # 2. Config override.
         if self._fallback_context_length is not None:
-            return self._fallback_context_length
+            return ContextWindowEvidence(self._fallback_context_length, "configured_fallback")
 
         # 3. Registry fallback.
         try:
-            from ..model_cards.registry import get_model_card_registry
-
-            registry = get_model_card_registry()
-            card = registry.get(self.get_name(), model_name)
-            if card is not None:
-                try:
-                    return card.get_context_length()
-                except Exception:  # pragma: no cover - defensive
-                    pass
+            if (card := self._chat_model_card(model_name)) is not None:
+                limit = card.get_context_length()
+                if type(limit) is int and limit > 0:
+                    return ContextWindowEvidence(limit, "model_card")
         except Exception:  # pragma: no cover - registry may not be loaded
             pass
 
@@ -575,51 +644,80 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             "config.",
             model_name,
         )
-        return self._assume_context_length(4096)
+        return ContextWindowEvidence(4096, "default_fallback")
+
+    def rendered_chat_input_identity(
+        self, messages: list[Message], model: str, response_format: dict[str, Any] | None,
+    ) -> str | None:
+        """Fingerprint the tokenizer input for one standalone text request."""
+        if self._chat_tokenizer != "vllm":
+            return None
+        if [message.role for message in messages] not in ([LLMCoreRole.USER], [LLMCoreRole.SYSTEM, LLMCoreRole.USER]):
+            return None
+        payload = [self._build_message_payload(message, model) for message in messages]
+        if any(not isinstance(row["content"], str) for row in payload):
+            return None
+        return sha256(json.dumps(
+            [model, payload, self._chat_template_defaults, response_format], ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
 
     async def count_rendered_chat_tokens(
-        self, context: ContextPayload, model: str | None = None, *, tools: list[Tool] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None, reasoning_effort: str | None = None,
-    ) -> RenderedChatTokens | None:
-        """Measure chat input on the same endpoint without invoking inference.
+        self,
+        messages: list[Message],
+        model: str | None = None,
+        *,
+        tools: list[Tool] | None = None,
+        response_format: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        near_limit: bool = False,
+        chat_template_kwargs: Mapping[str, Any] | None = None,
+    ) -> RenderedChatTokenCount | None:
+        """Count a chat prompt with the serving template and current model window.
 
-        A server without the tokenizer endpoint returns ``None``. Callers
-        choose whether to use it because it sends the supplied context to
-        the configured server. Existing local counters remain offline.
+        A request with an effort override uses local estimates. The server's
+        generation endpoint may transform the effort before rendering, and
+        /tokenize does not accept that control.
         """
+        mode = self._rendered_chat_tokenizer
+        if reasoning_effort is not None or mode is False or (mode == "auto" and not near_limit):
+            return None
+
         model_name = model or self.default_model
-        body = {
+        payload: dict[str, Any] = {
             "model": model_name,
-            "messages": [self._build_message_payload(message, model_name) for message in context],
+            "messages": [self._build_message_payload(message, model_name) for message in messages],
         }
+        template = {**(self._chat_template_defaults or {}), **(chat_template_kwargs or {})}
+        if template:
+            payload["chat_template_kwargs"] = template
         if tools:
-            body["tools"] = [{"type": "function", "function": tool.model_dump()} for tool in tools]
-        if chat_template_kwargs is not None:
-            body["chat_template_kwargs"] = chat_template_kwargs
-        if reasoning_effort is not None:
-            body["reasoning_effort"] = reasoning_effort
-        root = self.base_url.rstrip("/").removesuffix("/v1")
+            payload["tools"] = [{"type": "function", "function": tool.model_dump()} for tool in tools]
         if self._chat_tokenizer == "llama_cpp":
-            return await self._count_llama_cpp_chat(root, body, model_name)
-        result = await self._tokenizer_response(f"{root}/tokenize", body, model_name)
+            if response_format is not None:
+                return None
+            return await self._count_llama_cpp_chat(payload, model_name)
+        if response_format is not None:
+            payload["response_format"] = response_format
+        payload["return_token_strs"] = False
+        result = await self._tokenizer_response("tokenize", payload, model_name)
         if result is None:
             return None
-        try:
-            count, window = result["count"], result["max_model_len"]
-            if type(count) is not int or count < 0 or type(window) is not int or window < 1:
-                raise ValueError("Invalid tokenizer count or context window")
-        except (KeyError, TypeError, ValueError):
-            raise ProviderError(self.get_name(), "Invalid vLLM chat tokenizer response", model_name=model_name) from None
-        return RenderedChatTokens(count, window)
+        count, window = result.get("count"), result.get("max_model_len")
+        if type(count) is int and count >= 0 and type(window) is int and window > 0:
+            return RenderedChatTokenCount(count, window)
+        raise ProviderError(self.get_name(), "Invalid vLLM chat tokenizer counts", model_name=model_name)
 
-    async def _tokenizer_response(self, url: str, body: dict, model_name: str) -> dict | None:
+    async def _tokenizer_response(self, operation: str, body: dict, model_name: str) -> dict | None:
+        base = urlsplit(self._direct_base_url())
+        root = base.path.rstrip("/").removesuffix("/v1")
+        url = urlunsplit(base._replace(path=f"{root}/{operation}", fragment=""))
         try:
-            response = await self._get_http().post(url, json=body)
+            response = await self._get_http().post(url, json=body, follow_redirects=False)
         except httpx.HTTPError as exc:
             raise ProviderError(self.get_name(), "Chat tokenizer request failed", model_name=model_name) from exc
         if response.status_code in {404, 405, 501}:
             return None
-        if response.is_error:
+        if not response.is_success:
             self._raise_http_error(response, model_name)
         try:
             result = response.json()
@@ -629,48 +727,63 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             pass
         raise ProviderError(self.get_name(), "Invalid chat tokenizer response", model_name=model_name)
 
-    async def _count_llama_cpp_chat(self, root: str, body: dict, model_name: str) -> RenderedChatTokens | None:
+    async def _count_llama_cpp_chat(self, body: dict, model_name: str) -> RenderedChatTokenCount | None:
         # Text templates alone cannot account for the server's image or audio embeddings.
         if any(not isinstance(message.get("content"), (str, type(None))) for message in body["messages"]):
             return None
         rendering = {**body, "add_generation_prompt": True}
         if body.get("tools"):
             rendering["tool_choice"] = "auto"
-        result = await self._tokenizer_response(f"{root}/apply-template", rendering, model_name)
+        result = await self._tokenizer_response("apply-template", rendering, model_name)
         if result is None:
             return None
         prompt = result.get("prompt")
         if not isinstance(prompt, str):
             raise ProviderError(self.get_name(), "Invalid llama.cpp chat template response", model_name=model_name)
         tokenized = await self._tokenizer_response(
-            f"{root}/tokenize", {"content": prompt, "add_special": True, "parse_special": True}, model_name,
+            "tokenize", {"content": prompt, "add_special": True, "parse_special": True}, model_name,
         )
         if tokenized is None:
             return None
         tokens = tokenized.get("tokens")
         if not isinstance(tokens, list) or any(type(token) is not int or token < 0 for token in tokens):
             raise ProviderError(self.get_name(), "Invalid llama.cpp tokenizer response", model_name=model_name)
-        return RenderedChatTokens(len(tokens), self.get_max_context_length(model_name))
+        evidence = self.get_context_window_evidence(model_name)
+        if evidence.source == "default_fallback":
+            return None
+        return RenderedChatTokenCount(len(tokens), evidence.tokens)
 
-    def _raise_http_error(self, response: httpx.Response, model_name: str) -> None:
-        """Preserve counts from a definitive vLLM or llama.cpp prompt rejection."""
-        if response.status_code == 400:
-            try:
-                error = response.json()["error"]
-            except (KeyError, TypeError, ValueError):
-                error = None
-            if isinstance(error, dict):
-                actual, limit = None, None
-                if error.get("type") == "exceed_context_size_error":
-                    actual, limit = error.get("n_prompt_tokens"), error.get("n_ctx")
-                elif error.get("type") == "BadRequestError" and error.get("param") == "input_tokens":
-                    message = error.get("message")
-                    if isinstance(message, str) and (match := _VLLM_PROMPT_OVERFLOW.match(message)):
-                        limit, actual = map(int, match.groups())
-                if type(actual) is int and type(limit) is int and actual > limit > 0:
-                    raise ContextLengthError(
-                        model_name, limit, actual, "The server rejected the rendered prompt at its context limit."
-                    )
+    @staticmethod
+    def _httpx_error_body(response: Any) -> dict[str, Any]:
+        if response.status_code != 400:
+            return {}
+        try:
+            payload = response.json()
+        except ValueError:
+            return {}
+        error = payload.get("error") if isinstance(payload, dict) else None
+        return error if isinstance(error, dict) else {}
+
+    @staticmethod
+    def _prompt_overflow_counts(error: dict[str, Any]) -> tuple[int, int] | None:
+        """Read authoritative serving counts from a recognized context rejection."""
+        actual, limit = None, None
+        if error.get("type") == "exceed_context_size_error":
+            actual, limit = error.get("n_prompt_tokens"), error.get("n_ctx")
+        elif error.get("type") == "BadRequestError" and error.get("param") == "input_tokens" and error.get("code") == 400:
+            message = error.get("message")
+            if isinstance(message, str) and (match := _VLLM_INPUT_LIMIT.match(message)):
+                limit, actual = map(int, match.groups())
+        if type(actual) is int and type(limit) is int and actual > limit > 0:
+            return actual, limit
+        return None
+
+    def _raise_http_error(self, response: Any, model_name: str) -> None:
+        if counts := self._prompt_overflow_counts(self._httpx_error_body(response)):
+            actual, limit = counts
+            raise ContextLengthError(
+                model_name, limit, actual, "The server rejected the rendered prompt at its context limit.",
+            )
         super()._raise_http_error(response, model_name)
 
     # ------------------------------------------------------------------
@@ -785,6 +898,90 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     # Chat completion override
     # ------------------------------------------------------------------
 
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        """Use the shared Chat Completions tap on the direct vLLM client."""
+        return self._transport == "httpx" and self._responses_policy == "never"
+
+    supports_chat_read_timeout = supports_chat_http_observation
+
+    @property
+    def supports_stream_completion_receipts(self) -> bool:
+        """Verify the terminal Chat Completions stream on the pinned HTTP route."""
+        return self.supports_chat_http_observation
+
+    def named_tool_stream_stop(self, choice: object, tools: list[Tool] | None) -> str | None:
+        """Identify the exact advertised function requested by the explicit wire choice."""
+        if not self._allow_named_tool_stop or not self.supports_stream_completion_receipts:
+            return None
+        if not isinstance(choice, dict) or choice.keys() != {"type", "function"} or choice["type"] != "function":
+            return None
+        function = choice["function"]
+        if isinstance(function, dict) and function.keys() == {"name"}:
+            name = function["name"]
+            if isinstance(name, str) and name and any(tool.name == name for tool in tools or ()):
+                return name
+        return None
+
+    @property
+    def supports_guarded_buffered_chat(self) -> bool:
+        return self._transport == "httpx" and self._responses_policy == "never"
+
+    @property
+    def supports_guarded_chat_stream(self) -> bool:
+        return self.supports_guarded_buffered_chat
+
+    @property
+    def supports_httpx_context_recovery(self) -> bool:
+        return self.supports_chat_http_observation
+
+    supports_native_context_recovery = supports_httpx_context_recovery
+    supports_native_stream_context_recovery = supports_httpx_context_recovery
+    supports_guarded_context_recovery = supports_httpx_context_recovery
+
+    @staticmethod
+    def _httpx_context_rejection(response, evidence: ChatInputRejection) -> ContextRequestRejected | None:
+        error = VLLMProvider._httpx_error_body(response)
+        if error.get("code") == "context_length_exceeded":
+            return ContextRequestRejected(evidence)
+        if counts := VLLMProvider._prompt_overflow_counts(error):
+            return ContextRequestRejected(replace(evidence, context_window=min(counts[1], evidence.context_window)))
+        return None
+
+    def chat_destination_revision(self) -> str | None:
+        if self.supports_guarded_buffered_chat:
+            return native_chat_revision(self._get_http())
+        return None
+
+    async def _guarded_completion(
+        self, attempt: GuardedAttempt, stream: bool, named_tool_stop: str | None,
+        context_recovery: ContextRecoveryDispatch | None, messages: list[dict], params: dict,
+    ) -> dict | AsyncGenerator[dict[str, Any], None]:
+        from functools import partial
+
+        extensions = {"thinking_token_budget"}
+        extra_body = params.get("extra_body", {})
+        if "chat_template_kwargs" in extra_body:
+            template = extra_body["chat_template_kwargs"]
+            if (not isinstance(template, dict) or template.keys() != {"enable_thinking"}
+                    or type(template["enable_thinking"]) is not bool):
+                raise SpendError("Guarded vLLM chat template options require only a Boolean enable_thinking")
+            extensions.add("chat_template_kwargs")
+        text_extensions = frozenset(extensions)
+        output_key = "max_completion_tokens" if "max_completion_tokens" in params else "max_tokens"
+        if stream:
+            return attempt.stream_httpx(
+                self._get_http(), messages, params, output_key=output_key,
+                chunks=partial(self._httpx_chat_chunks, verify_stream_terminal=True, require_done=True),
+                extract_text=self.extract_delta_content, check_response=self._raise_http_error,
+                text_extensions=text_extensions, named_tool_stop=named_tool_stop,
+                context_recovery=context_recovery, classify_context_rejection=self._httpx_context_rejection,
+            )
+        return await attempt.create_httpx(
+            self._get_http(), messages, params, output_key=output_key,
+            check_response=self._raise_http_error, text_extensions=text_extensions,
+        )
+
     async def chat_completion(
         self,
         context: ContextPayload,
@@ -792,6 +989,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         stream: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
+        guarded_attempt: GuardedAttempt | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Dispatch a chat completion to vLLM's OpenAI-compatible endpoint.
@@ -823,6 +1022,23 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             ContextLengthError: When vLLM reports the request exceeds
                 ``max_model_len`` (mapping inherited from parent).
         """
+        await self._check_input_modalities(context, model or self.default_model)
+        if context_recovery is not None:
+            if not self.supports_httpx_context_recovery or (guarded_attempt is not None and not stream):
+                context_recovery.refuse_configuration("vLLM context recovery requires a compatible direct HTTPX request")
+            if guarded_attempt is None:
+                kwargs["context_recovery"] = context_recovery
+        if guarded_attempt is not None:
+            from functools import partial
+
+            if not self.supports_guarded_buffered_chat:
+                raise SpendError("A guarded vLLM request requires direct Chat Completions over HTTP")
+            named_stop = self.named_tool_stream_stop(tool_choice, tools) if stream else None
+            kwargs["_http_dispatch"] = partial(self._guarded_completion, guarded_attempt, stream, named_stop, context_recovery)
+
+        if stream and self._stream_include_usage:
+            kwargs.setdefault("stream_options", {"include_usage": True})
+
         # Pop vLLM-specific keys from kwargs and merge into extra_body.
         # The parent's whitelist check will then see only
         # OpenAI-standard keys plus ``extra_body`` itself.
@@ -836,6 +1052,14 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             if key in _VLLM_EXTRA_BODY_KEYS:
                 extra_body[key] = kwargs.pop(key)
 
+        if self._chat_template_defaults:
+            overrides = extra_body.get("chat_template_kwargs", {})
+            if isinstance(overrides, Mapping):
+                extra_body["chat_template_kwargs"] = {**self._chat_template_defaults, **overrides}
+
+        if context_recovery is not None and extra_body.get("truncate_prompt_tokens") is not None:
+            context_recovery.refuse_configuration("Native context recovery requires provider prompt truncation to be disabled")
+
         if extra_body:
             kwargs["extra_body"] = extra_body
 
@@ -847,6 +1071,35 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             tool_choice=tool_choice,
             **kwargs,
         )
+
+    async def _check_input_modalities(self, context: ContextPayload, model: str) -> None:
+        required = set()
+        for message in context:
+            metadata = message.metadata or {}
+            if "content_parts" in metadata:
+                parts = metadata["content_parts"]
+                if isinstance(parts, list):
+                    kinds = {part["type"] for part in parts
+                             if isinstance(part, dict) and isinstance(part.get("type"), str)}
+                    required.update(modality for kind, modality in (("image_url", "image"), ("input_audio", "audio"))
+                                    if kind in kinds)
+            else:
+                if metadata.get("inline_images"):
+                    required.add("image")
+                if metadata.get("inline_audio"):
+                    required.add("audio")
+        if not required:
+            return
+        if model not in self._input_modalities:
+            try:
+                await self.get_models_details()
+            except ProviderError:
+                return  # Older compatible peers may omit capability discovery.
+        if (modalities := self._input_modalities.get(model)) is not None and (missing := required - modalities):
+            raise ProviderError(
+                self.get_name(), f"The selected model does not accept {', '.join(sorted(missing))} input",
+                model_name=model, retryable=False,
+            )
 
     @staticmethod
     def _translate_guided(kwargs: dict[str, Any], extra_body: dict[str, Any]) -> None:

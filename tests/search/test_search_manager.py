@@ -133,6 +133,24 @@ def test_unknown_type_is_skipped():
     assert m.get_available_search_providers() == []
 
 
+def test_only_loads_providers_inside_the_explicit_instance_scope(monkeypatch):
+    config = _mk_config(
+        {
+            "llmcore": {"default_search_provider": "unadmitted"},
+            "search_providers": {
+                "unadmitted": {"type": "serper", "api_key_env_var": "UNADMITTED_TEST_KEY"},
+                "admitted": {"type": "searxng", "endpoint": "http://local-search.test/search"},
+            },
+        }
+    )
+    monkeypatch.setenv("UNADMITTED_TEST_KEY", "unused-fixture-key")
+    manager = SearchProviderManager(config, only=("admitted",))
+    assert manager.get_available_search_providers() == ["admitted"]
+    assert manager.get_default_search_provider().get_name() == "searxng"
+    with pytest.raises(ConfigError):
+        manager.get_search_provider("unadmitted")
+
+
 def test_multiple_providers_no_default_does_not_autoadopt(monkeypatch):
     monkeypatch.setenv("BRIGHTDATA_API_TOKEN", "tok")
     cfg = _mk_config(

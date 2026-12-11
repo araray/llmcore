@@ -142,15 +142,19 @@ def _assistant_items(msg: Message) -> list[dict[str, Any]]:
     return items
 
 
-def messages_to_input(messages: Iterable[Message]) -> tuple[str | None, list[dict[str, Any]]]:
+def messages_to_input(
+    messages: Iterable[Message], *, input_indices: list[int] | None = None,
+) -> tuple[str | None, list[dict[str, Any]]]:
     """Split llmcore messages into Responses ``instructions`` and ``input`` items.
 
     System messages become ``instructions`` (joined in order). Tool results
     become ``function_call_output`` items keyed by their ``tool_call_id``.
+    When requested, record the originating message index beside each item.
     """
     instructions: list[str] = []
     items: list[dict[str, Any]] = []
-    for msg in messages:
+    for index, msg in enumerate(messages):
+        first_item = len(items)
         role = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
         if role == "system":
             if msg.content:
@@ -167,7 +171,35 @@ def messages_to_input(messages: Iterable[Message]) -> tuple[str | None, list[dic
                     "output": msg.content or "",
                 }
             )
+        if input_indices is not None:
+            input_indices.extend([index] * (len(items) - first_item))
     return ("\n\n".join(instructions) or None), items
+
+
+def retains_user_media(original: Message, item: Mapping[str, Any]) -> bool:
+    """Verify an admitted attachment against the exact Responses item."""
+    role = original.role.value if hasattr(original.role, "value") else str(original.role)
+    if role != "user" or item.get("role") != role:
+        return False
+    metadata = original.metadata or {}
+    if any(key.startswith("inline_") and key != "inline_images" and value for key, value in metadata.items()):
+        return False
+    content = item.get("content")
+    if not isinstance(content, list):
+        return False
+    if "content_parts" in metadata:
+        return content == metadata["content_parts"] and all(
+            isinstance(part, dict) and part.get("type") in {"input_text", "input_image", "input_file"}
+            for part in content
+        )
+    images = metadata.get("inline_images")
+    if not isinstance(images, (list, tuple)) or not images:
+        return False
+    expected = [_image_part(image) for image in images]
+    if any(part is None for part in expected):
+        return False
+    caption = [{"type": "input_text", "text": original.content}] if original.content else []
+    return content == [*caption, *expected]
 
 
 def tools_to_responses(tools: Iterable[Tool]) -> list[dict[str, Any]]:
@@ -231,6 +263,7 @@ def build_responses_request(
     tools: Iterable[Tool] | None = None,
     tool_choice: Any = None,
     extra_tools: Iterable[Mapping[str, Any]] | None = None,
+    input_indices: list[int] | None = None,
     **params: Any,
 ) -> dict[str, Any]:
     """A complete ``POST /responses`` body.
@@ -244,7 +277,7 @@ def build_responses_request(
     reasoning is requested whenever reasoning is in play, so the chain can be
     sent back on the next turn.
     """
-    instructions, items = messages_to_input(messages)
+    instructions, items = messages_to_input(messages, input_indices=input_indices)
     body: dict[str, Any] = {"model": model, "input": items, "stream": stream}
     if instructions:
         body["instructions"] = params.pop("instructions", None) or instructions
@@ -311,6 +344,24 @@ def build_responses_request(
 # ---------------------------------------------------------------------------
 
 
+def _cache_write_details(details: Mapping[str, Any], remaining_input: int) -> dict[str, Any]:
+    written = details.get("cache_write_tokens")
+    breakdown = details.get("cache_write_tokens_details")
+    short = breakdown.get("ttl_30m_tokens") if isinstance(breakdown, Mapping) else None
+    extended = breakdown.get("ttl_12h_tokens") if isinstance(breakdown, Mapping) else None
+    complete = all(type(value) is int and value >= 0 for value in (short, extended))
+    if written is None and complete:
+        written = short + extended
+    if type(written) is not int or written < 0:
+        return {}
+    result: dict[str, Any] = {"cache_write_tokens": written}
+    if written <= remaining_input and (breakdown is None or (complete and short + extended == written)):
+        result["cache_write_in_prompt"] = True
+        if complete:
+            result["cache_write_12h_tokens"] = extended
+    return result
+
+
 def normalize_usage(usage: Mapping[str, Any] | None) -> dict[str, Any]:
     """Responses usage, with the Chat Completions keys llmcore reads added."""
     if not usage:
@@ -320,21 +371,14 @@ def normalize_usage(usage: Mapping[str, Any] | None) -> dict[str, Any]:
     outp = int(usage.get("output_tokens") or 0)
     in_details = usage.get("input_tokens_details") or {}
     out_details = usage.get("output_tokens_details") or {}
-    cache_write = in_details.get("cache_write_tokens")
-    if cache_write is None and isinstance(in_details.get("cache_write_tokens_details"), Mapping):
-        cache_write = sum(
-            int(v or 0) for v in in_details["cache_write_tokens_details"].values()
-        )
     out["prompt_tokens"] = inp
     out["completion_tokens"] = outp
     out["total_tokens"] = int(usage.get("total_tokens") or inp + outp)
-    prompt_details: dict[str, Any] = {"cached_tokens": int(in_details.get("cached_tokens") or 0)}
-    if cache_write is not None:
-        prompt_details["cache_write_tokens"] = int(cache_write)
-    out["prompt_tokens_details"] = prompt_details
-    out["completion_tokens_details"] = {
-        "reasoning_tokens": int(out_details.get("reasoning_tokens") or 0)
-    }
+    cached = int(in_details.get("cached_tokens") or 0)
+    out["prompt_tokens_details"] = {"cached_tokens": cached, **_cache_write_details(in_details, inp - cached)}
+    reasoning = out_details.get("reasoning_tokens")
+    if type(reasoning) is int and reasoning >= 0:
+        out["completion_tokens_details"] = {"reasoning_tokens": reasoning}
     return out
 
 
@@ -441,11 +485,49 @@ class ResponsesStreamNormalizer:
         ResponsesFailed: On ``response.failed`` or an ``error`` event.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, verify_terminal: bool = False, accept_truncated_tools: bool = False) -> None:
         self.response_id: str | None = None
         self.model: str | None = None
         self._tool_index: dict[int, int] = {}
         self._text: list[str] = []
+        self.verify_terminal = verify_terminal
+        self._accept_truncated_tools = accept_truncated_tools
+        self._finished = False
+        self._calls: list[tuple[str, str, str, list[str]]] = []
+
+    def _unconfirmed(self, message: str) -> ResponsesFailed:
+        return ResponsesFailed({"message": message}, partial="".join(self._text) or None)
+
+    def _verify_identity(self, response: Mapping[str, Any]) -> None:
+        for key, previous in (("id", self.response_id), ("model", self.model)):
+            value = response.get(key)
+            if not isinstance(value, str) or not value or (previous is not None and value != previous):
+                raise self._unconfirmed("Responses stream identity changed or was missing")
+
+    def _verify_output(self, kind: str, response: Mapping[str, Any], message: Mapping[str, Any]) -> None:
+        self._verify_identity(response)
+        status = "completed" if kind == "response.completed" else "incomplete"
+        if response.get("status") != status or not isinstance(response.get("output"), list):
+            raise self._unconfirmed("Responses stream had an invalid terminal snapshot")
+        calls = [
+            (item.get("id"), item.get("call_id"), item.get("name"), item.get("arguments"))
+            for item in response["output"] if isinstance(item, Mapping) and item.get("type") == "function_call"
+        ]
+        details = response.get("incomplete_details")
+        confirmed_tool_cutoff = (
+            self._accept_truncated_tools and isinstance(details, Mapping)
+            and details.get("reason") == "max_output_tokens"
+        )
+        if (
+            (message.get("content") or "") != "".join(self._text)
+            or calls != [(item, call, name, "".join(args)) for item, call, name, args in self._calls]
+            or message.get("refusal")
+            or (status == "incomplete" and calls and not confirmed_tool_cutoff)
+        ):
+            raise self._unconfirmed("Responses terminal output did not verify the streamed reply")
+        self.response_id = response["id"]
+        self.model = response["model"]
+        self._finished = True
 
     def _chunk(self, delta: dict[str, Any], finish: str | None = None, **extra: Any) -> dict[str, Any]:
         chunk: dict[str, Any] = {
@@ -459,8 +541,12 @@ class ResponsesStreamNormalizer:
 
     def feed(self, event: Mapping[str, Any]) -> list[dict[str, Any]]:
         kind = event.get("type")
+        if self.verify_terminal and self._finished:
+            raise self._unconfirmed("Responses stream contained an event after its terminal snapshot")
         if kind in ("response.created", "response.in_progress"):
             resp = event.get("response") or {}
+            if self.verify_terminal:
+                self._verify_identity(resp)
             self.response_id = resp.get("id") or self.response_id
             self.model = resp.get("model") or self.model
             return []
@@ -478,7 +564,21 @@ class ResponsesStreamNormalizer:
             if item.get("type") != "function_call":
                 return []
             index = len(self._tool_index)
-            self._tool_index[int(event.get("output_index", index))] = index
+            output_index = event.get("output_index", index)
+            call_id, name = item.get("call_id") or item.get("id"), item.get("name")
+            arguments = ""
+            if self.verify_terminal:
+                arguments = item.get("arguments", "")
+                item_id = item.get("id")
+                if (
+                    type(output_index) is not int or output_index < 0 or output_index in self._tool_index
+                    or not isinstance(item_id, str) or not item_id
+                    or not isinstance(item.get("call_id"), str) or not call_id
+                    or not isinstance(name, str) or not name or not isinstance(arguments, str)
+                ):
+                    raise self._unconfirmed("Responses stream had an invalid function call")
+                self._calls.append((item_id, call_id, name, [arguments]))
+            self._tool_index[int(output_index)] = index
             return [
                 self._chunk(
                     {
@@ -486,23 +586,33 @@ class ResponsesStreamNormalizer:
                         "tool_calls": [
                             {
                                 "index": index,
-                                "id": item.get("call_id") or item.get("id"),
+                                "id": call_id,
                                 "type": "function",
-                                "function": {"name": item.get("name"), "arguments": ""},
+                                "function": {"name": name, "arguments": arguments},
                             }
                         ],
                     }
                 )
             ]
         if kind == "response.function_call_arguments.delta":
-            index = self._tool_index.get(int(event.get("output_index", -1)))
+            output_index = event.get("output_index", -1)
+            if self.verify_terminal and type(output_index) is not int:
+                raise self._unconfirmed("Responses stream had an invalid function output index")
+            index = self._tool_index.get(int(output_index))
+            arguments = event.get("delta", "")
+            if self.verify_terminal:
+                if index is None or event.get("item_id") != self._calls[index][0] or not isinstance(arguments, str):
+                    raise self._unconfirmed("Responses stream had an unmatched function argument delta")
+                self._calls[index][3].append(arguments)
+            else:
+                arguments = arguments or ""
             if index is None:
                 return []
             return [
                 self._chunk(
                     {
                         "role": "assistant",
-                        "tool_calls": [{"index": index, "function": {"arguments": event.get("delta") or ""}}],
+                        "tool_calls": [{"index": index, "function": {"arguments": arguments}}],
                     }
                 )
             ]
@@ -510,6 +620,8 @@ class ResponsesStreamNormalizer:
             resp = event.get("response") or {}
             final = normalize_response(resp)
             message = final["choices"][0]["message"]
+            if self.verify_terminal:
+                self._verify_output(kind, resp, message)
             delta: dict[str, Any] = {"role": "assistant", "content": ""}
             if message.get("reasoning_items"):
                 delta["reasoning_items"] = message["reasoning_items"]

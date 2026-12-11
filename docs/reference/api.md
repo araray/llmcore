@@ -16,9 +16,9 @@ Create one instance per application and close it when done. Runtime configuratio
 
 | Member | Kind | Summary |
 |---|---|---|
+| `load_config` | classmethod | Read effective configuration without opening providers or storage. |
 | `create` | async classmethod | Asynchronously creates and initializes an LLMCore instance. |
 | `close` | async | Closes all connections and cleans up resources. |
-| `load_config` | classmethod | Read effective configuration without opening providers or storage. |
 | `reload_config` | async | Performs a live, state-aware reload of the configuration. |
 | `reload_config_from_file` | async | Reload configuration from file, discarding runtime changes. |
 | `get_runtime_config` | sync | Get current runtime configuration as a dictionary. |
@@ -34,16 +34,6 @@ Create one instance per application and close it when done. Runtime configuratio
 | `set_raw_payload_logging` | sync | Enable or disable raw payload logging for all providers at runtime. |
 
 ```python
-async create(
-    config_overrides: dict[str, Any] | None = None,
-    config_file_path: str | None = None,
-    env_prefix: str | None = "LLMCORE",
-    observability: Any | None = None,
-    grimoire_instance: Any | None = None,
-    *,
-    load_dotenv_file: bool = True,
-) -> "LLMCore"
-async close() -> None
 load_config(
     config_file_path: str | None = None,
     *,
@@ -51,6 +41,19 @@ load_config(
     env_prefix: str | None = "LLMCORE",
     load_dotenv_file: bool = True,
 ) -> ConfyConfig
+async create(
+    config_overrides: dict[str, Any] | None = None,
+    config_file_path: str | None = None,
+    env_prefix: str | None = "LLMCORE",
+    observability: Any | None = None,
+    grimoire_instance: Any | None = None,
+    defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
+    *,
+    provider_api_key_resolver: ProviderAPIKeyResolver | None = None,
+    load_dotenv_file: bool = True,
+    validate_config: Callable[[ConfyConfig], None] | None = None,
+) -> "LLMCore"
+async close() -> None
 async reload_config() -> None
 async reload_config_from_file(path: str | None = None) -> None
 get_runtime_config(section: str | None = None) -> dict[str, Any]
@@ -75,6 +78,9 @@ set_raw_payload_logging(enable: bool) -> None
 | `chat` | async | Sends a message to an LLM and returns the response. |
 | `chat_with_usage` | async | Send a message and return both the response text and its usage. |
 | `preview_context_for_chat` | async | Previews the context that would be sent to the LLM without making an API call. |
+| `measure_rendered_chat_window` | async | Measure rendered chat on an exact configured route without invoking generation. |
+| `default_context_reserves` | property | Resolved response reserve and margin used by context preparation. |
+| `default_response_token_reserve` | property | Configured output space used when a request supplies no override. |
 | `get_last_interaction_context_info` | sync | Retrieves the context preparation details from the most recent interaction. |
 | `get_last_raw_response` | sync | Retrieve the raw provider response from the most recent chat() call. |
 | `discard_transient_state` | sync | Drop the cached introspection and raw response for *session_id*. |
@@ -107,6 +113,30 @@ async chat(
     complexity: str | None = None,
     effort: str | None = None,
     routing: dict[str, Any] | None = None,
+    spend_guard: SpendGuard | None = None,
+    openrouter_quote: OpenRouterTextQuote | None = None,
+    request_schedule: RequestSchedule | None = None,
+    attempt_observer: AttemptObserver | None = None,
+    attempt_context: AttemptContextPolicy | None = None,
+    retain_tool_requests: bool = False,
+    validate_tool_proposal: ToolProposalValidator | None = None,
+    accept_truncated_tool_stream: bool = False,
+    accept_tools_disabled_stream_rejection: bool = False,
+    required_tool_result_ids: tuple[str, ...] = (),
+    require_inline_images: bool = False,
+    history_handoff: HistoryHandoff | None = None,
+    active_history_handoff: HistoryHandoff | None = None,
+    request_guidance: str | None = None,
+    response_token_reserve: int | None = None,
+    context_reserves: ContextReserves | None = None,
+    rendered_context_window: RenderedChatWindow | None = None,
+    context_recovery: ContextRecovery | None = None,
+    session_input_pin: SessionInputPin | None = None,
+    completion_key: str | None = None,
+    observe_tool_results: tuple[str, ...] = (),
+    expected_destinations: Mapping[str, str] | None = None,
+    http_read_timeout: int | None = None,
+    _guarded_pool_member: _GuardedPoolMember | None = None,
     **provider_kwargs,
 ) -> str | AsyncGenerator[str, None]
 async chat_with_usage(
@@ -116,6 +146,7 @@ async chat_with_usage(
     system_message: str | None = None,
     provider_name: str | None = None,
     model_name: str | None = None,
+    stream: bool = False,
     save_session: bool = True,
     enable_rag: bool = False,
     rag_retrieval_k: int | None = None,
@@ -135,6 +166,27 @@ async chat_with_usage(
     complexity: str | None = None,
     effort: str | None = None,
     routing: dict[str, Any] | None = None,
+    spend_guard: SpendGuard | None = None,
+    openrouter_quote: OpenRouterTextQuote | None = None,
+    request_schedule: RequestSchedule | None = None,
+    attempt_observer: AttemptObserver | None = None,
+    attempt_context: AttemptContextPolicy | None = None,
+    retain_tool_requests: bool = False,
+    validate_tool_proposal: ToolProposalValidator | None = None,
+    required_tool_result_ids: tuple[str, ...] = (),
+    require_inline_images: bool = False,
+    history_handoff: HistoryHandoff | None = None,
+    active_history_handoff: HistoryHandoff | None = None,
+    request_guidance: str | None = None,
+    response_token_reserve: int | None = None,
+    context_reserves: ContextReserves | None = None,
+    rendered_context_window: RenderedChatWindow | None = None,
+    context_recovery: ContextRecovery | None = None,
+    session_input_pin: SessionInputPin | None = None,
+    completion_key: str | None = None,
+    observe_tool_results: tuple[str, ...] = (),
+    expected_destinations: Mapping[str, str] | None = None,
+    http_read_timeout: int | None = None,
     **provider_kwargs,
 ) -> tuple[str, ChatUsage]
 async preview_context_for_chat(
@@ -151,7 +203,30 @@ async preview_context_for_chat(
     rag_collection_name: str | None = None,
     rag_metadata_filter: dict[str, Any] | None = None,
     prompt_template_values: dict[str, str] | None = None,
+    local_only: bool = False,
+    guarded_input_limit: int | None = None,
+    tools: list[Tool] | None = None,
+    extra_messages: list[Message] | None = None,
+    history_handoff: HistoryHandoff | None = None,
+    active_history_handoff: HistoryHandoff | None = None,
+    request_guidance: str | None = None,
+    response_token_reserve: int | None = None,
+    include_window_evidence: bool = False,
+    context_reserves: ContextReserves | None = None,
+    rendered_context_window: RenderedChatWindow | None = None,
+    response_format: dict[str, Any] | None = None,
 ) -> dict[str, Any]
+async measure_rendered_chat_window(
+    messages: list[Message],
+    *,
+    provider_name: str,
+    model_name: str,
+    response_format: dict[str, Any] | None = None,
+    reasoning_effort: str | None = None,
+    near_limit: bool = False,
+) -> RenderedChatWindow | None
+default_context_reserves: ContextReserves
+default_response_token_reserve: int
 get_last_interaction_context_info(session_id: str) -> ContextPreparationDetails | None
 get_last_raw_response(session_id: str) -> dict[str, Any] | None
 discard_transient_state(session_id: str) -> None
@@ -165,6 +240,7 @@ What is configured, what each provider serves, and direct access to a provider i
 |---|---|---|
 | `get_available_providers` | sync | Returns a list of provider names that are currently configured and available. |
 | `get_provider` | sync | Return an LLM-provider instance by name, or the default. |
+| `ensure_configured_provider` | sync | Retry a configured provider unavailable at startup, without replacing live clients. |
 | `get_provider_details` | sync | Gets detailed information about a specific provider or the default provider. |
 | `get_provider_model_details` | async | Get detailed model information for one or all providers. |
 | `validate_model_for_provider` | async | Validate if a model is available for a provider. |
@@ -174,6 +250,11 @@ What is configured, what each provider serves, and direct access to a provider i
 ```python
 get_available_providers() -> list[str]
 get_provider(provider_name: str | None = None) -> BaseProvider
+ensure_configured_provider(
+    name: str,
+    *,
+    api_key_resolver: ProviderAPIKeyResolver | None = None,
+) -> bool
 get_provider_details(provider_name: str | None = None) -> ModelDetails
 async get_provider_model_details(
     provider_name: str | None = None,
@@ -208,6 +289,9 @@ Model cards hold context windows, capabilities and prices. These methods read th
 | Member | Kind | Summary |
 |---|---|---|
 | `get_model_card` | sync | Get model card for a specific model. |
+| `get_chat_model_card` | sync | Find an instance-local card first, then shared model metadata. |
+| `get_chat_tariff_card` | sync | Resolve a card eligible to quote the selected endpoint's tariff. |
+| `list_chat_model_cards` | sync | List locally known models for one instance, retaining its overrides. |
 | `list_model_cards` | sync | List available model cards with optional filtering. |
 | `get_model_card_providers` | sync | Get list of providers that have model cards registered. |
 | `get_models_for_provider` | sync | Get list of model IDs available for a specific provider. |
@@ -224,6 +308,9 @@ Model cards hold context windows, capabilities and prices. These methods read th
 
 ```python
 get_model_card(provider_name: str, model_id: str) -> Optional["ModelCard"]
+get_chat_model_card(provider: BaseProvider, model: str) -> Optional["ModelCard"]
+get_chat_tariff_card(provider: BaseProvider, model: str) -> Optional["ModelCard"]
+list_chat_model_cards(provider: BaseProvider) -> list["ModelCardSummary"]
 list_model_cards(
     provider_name: str | None = None,
     model_type: str | None = None,
@@ -262,6 +349,7 @@ estimate_cost(
     *,
     cached_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_12h_tokens: int = 0,
     reasoning_tokens: int = 0,
 ) -> CostEstimate
 async estimate_session_cost(session_id: str) -> CostEstimate
@@ -308,7 +396,10 @@ async fork_session(
     message_ids: list[str] | None = None,
     message_range: tuple[int, int] | None = None,
     include_context_items: bool = True,
+    system_message: str | None = None,
     metadata: dict[str, Any] | None = None,
+    feedback_messages: list[Message] | None = None,
+    destination_id: str | None = None,
 ) -> str
 async clone_session(
     session_id: str,
@@ -344,6 +435,8 @@ async import_session(
     format: Literal["json", "yaml", "dict"] = "json",
     new_name: str | None = None,
     merge_into: str | None = None,
+    destination_id: str | None = None,
+    destination_metadata: dict[str, Any] | None = None,
 ) -> str
 async create_bundle(
     session_id: str,
@@ -360,6 +453,68 @@ async import_bundle(
     merge_into: str | None = None,
     extract_files_to: str | None = None,
 ) -> dict[str, Any]
+```
+
+### Route inspection and recorded completions
+
+Inspect a configured route, pin the stored session input, and reopen a verified reply.
+
+| Member | Kind | Summary |
+|---|---|---|
+| `preview_chat_target` | sync | Resolve a configured, exact text route locally. An optional cap validates its tariff. |
+| `preview_chat_destination` | sync | Resolve the configured native chat destination without transport or ledger use. |
+| `preview_context_retry_target` | sync | Resolve an already configured target that supports native context recovery. |
+| `preview_guarded_pool` | sync | Resolve and quote every explicit member of a guarded pool locally. |
+| `can_record_tool_stream` | sync | Check direct stream receipts without planning, dispatching or provisioning a target. |
+| `can_record_context_stream` | sync | Check whether a configured text route can seal and recover saved streams. |
+| `can_observe_scheduled_stream_results` | sync | Check for terminal receipts and a pinned native request boundary. |
+| `get_session_input_pin` | async | Inspect the stored input without creating a session or sending a model request. |
+| `get_saved_chat_completion` | async | Read the matching session head, or return None for the unchanged input. |
+| `recover_openrouter_native_completion` | async | Publish a staged reply after verifying its charge. |
+
+```python
+preview_chat_target(
+    target: str,
+    *,
+    guarded_output_tokens: int | None = None,
+    guarded_stream: bool = False,
+) -> Target
+preview_chat_destination(target: str) -> ChatDestination
+preview_context_retry_target(target: str, *, guarded: bool = False) -> Target
+preview_guarded_pool(
+    pool: str,
+    *,
+    guarded_output_tokens: int,
+    stream: bool = False,
+    context_recovery: bool = False,
+) -> tuple[tuple[Target, SpendQuote], ...]
+can_record_tool_stream(
+    provider_name: str | None = None,
+    *,
+    target: str | None = None,
+    model_name: str | None = None,
+) -> bool
+can_record_context_stream(
+    provider_name: str | None = None,
+    *,
+    target: str | None = None,
+    model_name: str | None = None,
+) -> bool
+can_observe_scheduled_stream_results(target: str) -> bool
+async get_session_input_pin(session_id: str) -> SessionInputPin
+async get_saved_chat_completion(
+    input_pin: SessionInputPin,
+    completion_key: str,
+) -> SavedChatCompletion | None
+async recover_openrouter_native_completion(
+    input_pin: SessionInputPin,
+    completion_key: str,
+    *,
+    quote: OpenRouterTextQuote,
+    destination_revision: str,
+    spend_guard,
+    wait_for_accounting: bool = True,
+) -> SavedChatCompletion | None
 ```
 
 ### Context items and presets
@@ -538,7 +693,12 @@ create_enhanced_agent_manager(
     context_synthesizer: Any | None = None,
     memory_backend: Any | None = None,
 ) -> Any
-describe_hosted_advice_engine(engine: str, *, replayable: bool = False) -> dict
+describe_hosted_advice_engine(
+    engine: str,
+    *,
+    replayable: bool = False,
+    reflect_initial_context: bool = False,
+) -> dict
 async run_hosted_advice_engine(engine: str, **admission: Any) -> Any
 describe_hosted_tool_engine(
     engine: str,
@@ -553,6 +713,8 @@ describe_hosted_tool_engine(
     compact_observation_actions: bool = False,
     finalize_on_tool_limit: bool = False,
     allow_host_handoff: bool = False,
+    retry_history_iterations: int = 0,
+    reflect_initial_context: bool = False,
 ) -> dict
 async run_hosted_tool_engine(engine: str, **admission: Any) -> Any
 ```
@@ -932,14 +1094,30 @@ Reached as `llmcore.research.ResearchClient`. Built on its own, not through the 
 | `from_config` | classmethod | Load typed research settings from Confy without changing legacy search defaults. |
 | `admission_fingerprint` | sync | Bind a consumer's tool grant to this store, policy and disclosure route. |
 | `create_job` | sync | Create a durable job. Search tasks can admit validated source URLs. |
+| `job_progress` | async | Inspect a saved job without claiming tasks or disclosing its inputs. |
 | `search` | async | Run one search and retain its disclosure, usage and unverified leads. |
 | `fetch` | async | — |
+| `revalidate_source` | async | Check a retained source without changing the original citation coordinates. |
 | `read_passage` | async | — |
+| `read_verified_passage` | async | Read through retained text with exact Unicode offsets and a verified citation. |
+| `reopen_citation` | async | Resolve a compact citation reference to the exact archived quote. |
 | `find_in_snapshot` | async | — |
 | `verify_citation` | async | — |
+| `recheck_citation` | async | Compare a verified quote with the exact archived successor, without fetching again. |
+| `find_verified_citations` | async | Load and verify a source once when looking for multiple occurrences. |
 | `propose_claim` | async | Check a proposed claim against sources that this job actually collected. |
+| `claim_submission` | async | Read the original verdict for an admitted claim request. |
+| `admit_revalidated_source` | async | Explicitly add a changed source to a job's evidence without revising existing claims. |
 | `report` | async | Project the verified ledger into a local draft with provenance and usage. |
+| `validate_report` | async | Recheck and retain the exact reviewed draft locally. |
+| `read_validated_report` | async | Read the exact locally retained report and check its content digest. |
+| `publish_report` | async | Record approval and return the published artifact from local state. |
+| `read_published_report` | async | Retrieve an approved artifact and verify the report and approval digests. |
+| `read_report_page` | async | Read a section from the pinned job ledger and source freshness records. |
+| `read_claim` | async | Reopen one recorded finding and recheck its cited evidence offline. |
 | `run` | async | Run available tasks, including deduplicated sources discovered by search. |
+| `pause` | async | — |
+| `resume` | async | Unpause a job and run available work, or reopen its terminal status. |
 | `cancel` | async | — |
 | `aclose` | async | — |
 
@@ -956,14 +1134,32 @@ create_job(
     *,
     task_limit: int | None = None,
     search_result_limit: int | None = None,
+    request_id: str | None = None,
 ) -> str
+async job_progress(job_id: str) -> JobProgress
 async search(query: str, *, result_limit: int | None = None) -> dict
 async fetch(request: FetchRequest) -> SourceEvidence
+async revalidate_source(snapshot_id: str) -> RevalidatedSource
 async read_passage(
     snapshot_id: str,
     extraction_id: str,
     start: int,
     end: int,
+) -> PassageAnchor
+async read_verified_passage(
+    snapshot_id: str,
+    extraction_id: str,
+    *,
+    start: int = 0,
+    limit: int | None = None,
+) -> PassagePage
+async reopen_citation(
+    snapshot_id: str,
+    extraction_id: str,
+    *,
+    start: int,
+    end: int,
+    quote_sha256: str,
 ) -> PassageAnchor
 async find_in_snapshot(
     snapshot_id: str,
@@ -971,13 +1167,51 @@ async find_in_snapshot(
     quote: str,
 ) -> list[PassageAnchor]
 async verify_citation(anchor: PassageAnchor) -> bool
+async recheck_citation(
+    snapshot_id: str,
+    extraction_id: str,
+    start: int,
+    end: int,
+    quote_sha256: str,
+    revalidation_id: str,
+) -> CitationRecheck
+async find_verified_citations(
+    snapshot_id: str,
+    extraction_id: str,
+    quote: str,
+    *,
+    limit: int = MAX_FIND_RESULTS,
+) -> list[PassageAnchor]
 async propose_claim(
     job_id: str,
     draft: ClaimDraft,
     entity: EntityBinding | None,
+    *,
+    request_id: str | None = None,
 ) -> tuple[str, ClaimCheck]
+async claim_submission(job_id: str, request_id: str) -> tuple[str, ClaimCheck] | None
+async admit_revalidated_source(
+    job_id: str,
+    snapshot_id: str,
+    revalidation_id: str,
+) -> dict
 async report(job_id: str) -> dict
-async run(job_id: str) -> JobStatus
+async validate_report(job_id: str, *, draft_sha256: str) -> dict
+async read_validated_report(job_id: str, digest: str) -> dict
+async publish_report(job_id: str, *, approval: ReportApproval) -> dict
+async read_published_report(job_id: str, digest: str) -> dict
+async read_report_page(
+    job_id: str,
+    section: ReportSection,
+    *,
+    limit: int,
+    start: int = 0,
+    revision: str | None = None,
+) -> ReportPage
+async read_claim(job_id: str, claim_id: str) -> dict
+async run(job_id: str, *, resume_paused: bool = False) -> JobStatus
+async pause(job_id: str) -> None
+async resume(job_id: str) -> JobProgress
 async cancel(job_id: str) -> None
 async aclose() -> None
 ```
@@ -992,7 +1226,10 @@ What `llm.get_provider(name)` returns. Every provider implements this interface;
 
 | Member | Kind | Summary |
 |---|---|---|
+| `supports_chat_response_schema` | sync | Declare native JSON Schema decoding for the configured chat route. |
 | `get_name` | sync | Return the unique identifier name for this provider. |
+| `chat_destination_revision` | sync | Return the default native guarded chat destination identity, if supported. |
+| `chat_destination_for_model` | sync | Return the native destination revision for an exact configured model. |
 | `assistant_replay_metadata` | sync | Metadata to attach to the next assistant `Message` built from `response`. |
 | `warm_up` | async | Optionally prepare provider resources before the first real request. |
 | `supports_native_search` | sync | Whether this provider can attach a native web-search/grounding config. |
@@ -1013,7 +1250,10 @@ What `llm.get_provider(name)` returns. Every provider implements this interface;
 | `create_embeddings` | async | Create text embeddings. |
 
 ```python
+supports_chat_response_schema(model: str) -> bool
 get_name() -> str
+chat_destination_revision() -> str | None
+chat_destination_for_model(model: str) -> str | None
 assistant_replay_metadata(response: dict[str, Any]) -> dict[str, Any]
 async warm_up() -> None
 supports_native_search(model: str | None = None) -> bool
@@ -1256,11 +1496,13 @@ get_context_item(item_id: str) -> ContextItem | None
 | `completion_tokens` | `int` | `0` | Completion tokens in this estimate. |
 | `cached_tokens` | `int` | `0` | Cached tokens (subset of prompt). |
 | `cache_write_tokens` | `int` | `0` | Tokens written to the prompt cache (additional to prompt). |
+| `cache_write_12h_tokens` | `int` | `0` | Cache writes with 12-hour retention. |
 | `reasoning_tokens` | `int` | `0` | Reasoning tokens used. |
 | `input_price_per_million` | `float \| None` | `None` | Input price per 1M tokens. |
 | `output_price_per_million` | `float \| None` | `None` | Output price per 1M tokens. |
 | `context_tier_threshold` | `int \| None` | `None` | Threshold of the context pricing tier applied, if the model prices by context size. None means flat rates. |
 | `cache_write_price_per_million` | `float \| None` | `None` | Cache-write price per 1M tokens used. |
+| `cache_write_12h_price_per_million` | `float \| None` | `None` | 12-hour cache-write price per 1M tokens used. |
 | `cached_price_per_million` | `float \| None` | `None` | Cached input price per 1M tokens. |
 | `model_id` | `str \| None` | `None` | Model identifier used for pricing. |
 | `provider` | `str \| None` | `None` | Provider name. |
@@ -1296,7 +1538,7 @@ format_cost(precision: int = 4) -> str
 
 ### `ChatUsage`
 
-`src/llmcore/usage.py`. Token usage for a single non-streaming completion.
+`src/llmcore/usage.py`. Token usage for a single buffered or metered streaming completion.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
@@ -1305,13 +1547,31 @@ format_cost(precision: int = 4) -> str
 | `total_tokens` | `int \| None` | `None` |  |
 | `provider` | `str \| None` | `None` |  |
 | `model` | `str \| None` | `None` |  |
+| `reported_model` | `str \| None` | `None` |  |
+| `configured_instance` | `str \| None` | `None` |  |
+| `assistant_message_id` | `str \| None` | `None` |  |
+| `tool_results` | `tuple[ObservedToolResult, ...]` | `()` |  |
+| `adapter_provider` | `str \| None` | `None` |  |
+| `pool` | `str \| None` | `None` |  |
+| `spend_attempt_id` | `str \| None` | `None` |  |
+| `destination_revision` | `str \| None` | `None` |  |
+| `provider_usage` | `dict[str, int \| bool \| float] \| None` | `None` |  |
+| `openrouter_spend` | `dict[str, str] \| None` | `None` |  |
+| `finish_reason` | `str \| None` | `None` |  |
 
 Properties: `tokens_in`, `tokens_out`, `is_available`.
 
 Methods:
 
 ```python
-from_context_details(details: ContextPreparationDetails | None) -> "ChatUsage"
+from_context_details(
+    details: ContextPreparationDetails | None,
+    *,
+    reported_model: str | None = None,
+    configured_instance: str | None = None,
+    assistant_message_id: str | None = None,
+    adapter_provider: str | None = None,
+) -> "ChatUsage"
 ```
 
 ## Exceptions
@@ -1319,9 +1579,12 @@ from_context_details(details: ContextPreparationDetails | None) -> "ChatUsage"
 All in `src/llmcore/exceptions.py`; every one derives from `LLMCoreError`. Catch the narrowest class that tells you what to do next.
 
 - `LLMCoreError`: Base class for all LLMCore specific errors.
+  - `RequestScheduleError`: Admission or release failed in the caller's request schedule.
   - `ConfigError`: Raised for errors related to configuration loading or validation.
     - `InitializationError`: A component failed to start. Hosts can report the stage and field names.
+    - `ProviderDependencyError`: An adapter requires a missing library. Also catchable by either legacy base.
   - `ProviderError`: Raised for errors originating from an LLM provider.
+  - `StreamCompletionUnconfirmed`: A streamed chat ended without proof of one complete text response.
   - `SearchProviderError`: Raised for errors originating from a web/data **search** provider.
   - `ToolExecutionError`: Raised by an agent tool that could not do what it was asked.
   - `AgentModeNotAvailableError`: Raised when an agent mode that this release does not implement is requested.
@@ -1336,6 +1599,7 @@ All in `src/llmcore/exceptions.py`; every one derives from `LLMCoreError`. Catch
   - `ModerationBlockedError`: Raised when content was blocked by a moderation decision.
   - `StorageError`: Base class for errors related to storage operations.
     - `SessionStorageError`: Raised for errors specific to session storage operations.
+      - `SessionInputChanged`: The saved chat input changed before any model request was sent.
     - `VectorStorageError`: Raised for errors specific to vector storage operations.
     - `SessionNotFoundError`: Raised when a specified session ID is not found in storage. Inherits from StorageError as it's a storage-related lookup failure.
     - `StorageUnavailableError`: Raised when storage backend is unavailable (e.g., circuit breaker is open).
@@ -1343,6 +1607,8 @@ All in `src/llmcore/exceptions.py`; every one derives from `LLMCoreError`. Catch
     - `SchemaError`: Raised when schema management operations fail.
   - `ContextError`: Base class for errors related to context management.
     - `ContextLengthError`: Raised when the context length exceeds the model's maximum limit, even after truncation attempts.
+      - `RequiredContextOverflow`: A resolved route could not fit mandatory context during preparation.
+        - `RequiredFeedbackOverflow`: A resolved route could not fit the current tool exchange before dispatch.
   - `EmbeddingError`: Raised for errors related to embedding generation.
   - `SandboxError`: Base exception for all sandbox-related errors.
     - `SandboxInitializationError`: Raised when sandbox creation or initialization fails.
@@ -1357,8 +1623,14 @@ Constructor arguments, which are also the attributes each error carries:
 
 ```python
 LLMCoreError(message: str = "An unspecified error occurred in LLMCore.")
+RequestScheduleError(
+    message: str = "Request scheduling failed.",
+    *,
+    during_release: bool = False,
+)
 ConfigError(message: str = "Configuration error.", *, fields: tuple[str, ...] = ())
 InitializationError(stage: str, cause: Exception)
+ProviderDependencyError(package: str, extra: str, *, instance: str | None = None)
 ProviderError(
     provider_name: str = "Unknown",
     message: str = "Provider error.",
@@ -1367,6 +1639,7 @@ ProviderError(
     status_code: int | None = None,
     retryable: bool | None = None,
     retry_after_seconds: float | None = None,
+    rate_limit_scope: str | None = None,
     original_exception: Exception | None = None,
     headers: Any | None = None,
 )
@@ -1461,6 +1734,22 @@ ContextLengthError(
     limit: int = 0,
     actual: int = 0,
     message: str = "Context length exceeded.",
+)
+RequiredContextOverflow(
+    model_name: str,
+    window: int,
+    required_input: int,
+    available_input: int,
+    reserves: int,
+    *,
+    source: str = "history_handoff",
+)
+RequiredFeedbackOverflow(
+    model_name: str,
+    window: int,
+    required_input: int,
+    available_input: int,
+    reserves: int,
 )
 EmbeddingError(
     model_name: str = "Unknown",

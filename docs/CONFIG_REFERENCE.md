@@ -54,7 +54,7 @@ The `[llmcore]` table: which provider, search provider and embedding model are u
 | `llmcore.embedding_warm_up_enabled` | boolean |  | `false` | Resolve and warm embedding models in `EmbeddingManager.initialize()` instead of on first use. |
 | `llmcore.embedding_warm_up_models` | list[string] |  | `[]` | Embedding identifiers to warm, as a list or one comma-separated string. Empty warms `llmcore.default_embedding_model`. |
 | `llmcore.embedding_warm_up_strict` | boolean |  | `false` | Abort initialisation when an embedding warm-up fails. When `false` the failure is logged. |
-| `llmcore.provider_retry_enabled` | boolean |  | `true` | Retry a chat completion that fails with a retryable `ProviderError` (429, 5xx, timeout, connection). `false` forces a single attempt. Applies to `llm.chat()`, `llm.chat_with_usage()` and the agent system's model calls; the vendor SDK makes one attempt per request while it runs. A pool or lane call is retried by the router instead (`routing.retry_same_attempts`). |
+| `llmcore.provider_retry_enabled` | boolean |  | `true` | Retry a chat completion that fails with a retryable `ProviderError` (429, 5xx, timeout, connection). `false` forces a single attempt. Applies to `llm.chat()`, `llm.chat_with_usage()` and the agent system's model calls. The vendor SDK makes one attempt per request while it runs. The router controls retries for pool and lane calls (`routing.retry_same_attempts`). A pinned direct call with an explicit HTTP read timeout sends once. |
 | `llmcore.provider_retry_max_attempts` | integer |  | `3` | Total attempts including the first request. Minimum 1; `1` disables retries. |
 | `llmcore.provider_retry_base_delay_seconds` | float |  | `0.5` | Base of the exponential backoff, in seconds, used when the provider sends no `Retry-After`. |
 | `llmcore.provider_retry_max_delay_seconds` | float |  | `30.0` | Upper bound for any retry delay in seconds, including a provider's `Retry-After` value. |
@@ -264,7 +264,7 @@ OpenAI models, and any OpenAI-compatible API reached through `base_url`. The sam
 |-----|------|----------|---------|-------------|
 | `providers.openai.api_key` | secret |  | *(unset)* | API key. Resolution order: this key, `api_key_env_var`, then `OPENAI_API_KEY`. |
 | `providers.openai.api_key_env_var` | string |  | *(unset)* | Environment variable that holds the API key. Not listed in the default config. |
-| `providers.openai.base_url` | url |  | *(unset)* | API root for a proxy or an OpenAI-compatible service. Unset uses the SDK default, `https://api.openai.com/v1`. |
+| `providers.openai.base_url` | url |  | *(unset)* | API root for a proxy or an OpenAI-compatible service. Unset uses `https://api.openai.com/v1` or an `OPENAI_BASE_URL` with that HTTPS origin. Set the provider field explicitly for any other origin. |
 | `providers.openai.default_model` | string |  | `gpt-6-luna` | Model used when a call names none. |
 | `providers.openai.timeout` | integer |  | `120` | Request timeout in seconds. When the key is absent the provider uses 60. |
 | `providers.openai.max_retries` | integer |  | `2` | Retries performed by the SDK client. Not listed in the default config. |
@@ -274,6 +274,11 @@ OpenAI models, and any OpenAI-compatible API reached through `base_url`. The sam
 | `providers.openai.default_headers` | table |  | *(unset)* | Extra HTTP headers sent on every request, on both transports. |
 | `providers.openai.responses_api` | enum |  | *(unset)* | Which API serves a chat call: `auto`, `always` or `never`. Unset means `auto` when `base_url` is unset or points at `api.openai.com`, and `never` for any other base URL. |
 | `providers.openai.param_policy` | enum |  | *(unset)* | `adapt`: a parameter the model rejects is renamed, dropped or moved to the nearest supported value, the call is retried once and the rule is remembered for that model. `strict`: the call fails. Unset means `adapt` for `api.openai.com` and `strict` for any other base URL. |
+
+The SDK applies `OPENAI_CUSTOM_HEADERS`, `OPENAI_ORG_ID` and
+`OPENAI_PROJECT_ID` to the official OpenAI origin. Set the headers
+and credentials for a proxy or compatible provider in its own section.
+The same origin rules apply to OpenAI-compatible embedding SDK clients.
 
 ### `providers.openai.responses_api`
 

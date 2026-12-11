@@ -14,10 +14,15 @@ import inspect
 import logging
 import os
 import pathlib
+import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable
-from datetime import UTC, datetime
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import AsyncExitStack, aclosing, nullcontext
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -27,17 +32,50 @@ from typing import (
     runtime_checkable,
 )
 
-from .context.budgeting import build_context_budget, estimate_tool_schema_tokens
+from .context.budgeting import (
+    ContextReserves,
+    ContextWindowEvidence,
+    RenderedChatTokenCount,
+    RenderedChatWindow,
+    build_context_budget,
+    estimate_tool_schema_tokens,
+    validate_response_token_reserve,
+)
+from .context.guidance import prepend_request_guidance, validate_request_guidance
+from .context.history_handoff import HistoryHandoff, ResolvedHistoryHandoff, resolve_history_handoffs
+from .context.recovery import (
+    ContextRecovery,
+    ContextRequestRejected,
+    ContextRetryRefused,
+    supports_recovery_dispatch,
+    verify_recovery_input,
+)
+from .context.tool_feedback import (
+    TOOL_PROPOSAL_ISSUE,
+    TOOL_PROPOSAL_REJECTION,
+    ToolProposalIssue,
+    ToolProposalIssueCode,
+    ToolProposalRejection,
+    ToolProposalValidator,
+    reconcile_feedback,
+    response_message,
+    response_tool_calls,
+    tool_proposal_rejection,
+)
 from .embedding.manager import EmbeddingManager
 from .exceptions import (
     ConfigError,
+    ContextLengthError,
     InitializationError,
     LLMCoreError,
+    NoTargetAvailableError,
     ProviderError,
+    RequiredContextOverflow,
     SessionNotFoundError,
+    StreamCompletionUnconfirmed,
     VectorStorageError,
 )
-from .memory.manager import MemoryManager
+from .memory.manager import MemoryManager, adapter_context_window
 from .models import (
     ChatSession,
     ContextDocument,
@@ -56,8 +94,12 @@ from .models import (
     SessionTokenStats,
     Tool,
 )
-from .providers.base import BaseProvider
-from .providers.manager import ProviderManager
+from .providers.base import BaseProvider, adapter_name, chat_model_card_namespaces, find_chat_model_card
+from .providers.manager import ProviderAPIKeyResolver, ProviderManager
+from .providers.openrouter_spending import (
+    OPENROUTER_CHARGE_METADATA, OPENROUTER_FINISH_REASON_METADATA, OpenRouterAccountingPending, OpenRouterTextQuote,
+    generation_fingerprint, managed_charge_receipt, managed_spend_proof, openrouter_lookup_options,
+)
 from .search.base import BaseSearchProvider
 from .search.manager import SearchProviderManager
 from .search.models import (
@@ -68,9 +110,94 @@ from .search.models import (
     ScrapeResult,
     WebSearchResult,
 )
+from .sessions.completion import (
+    buffered_finish_reason,
+    TRUNCATED_NATIVE_TOOL_STREAM,
+    SavedChatCompletion,
+    NativeStreamEvidence,
+    pooled_spend_attempt,
+    read_completion,
+    seal_completion,
+    validate_completion_key,
+)
+from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
+from .sessions.openrouter_pending import OpenRouterStreamTerminal, restore_payload, stage_payload
+from .sessions.usage_observation import (
+    PROVIDER_USAGE_METADATA, StreamUsageObservation, observed_provider_usage, observed_usd,
+)
 from .storage.manager import StorageManager
-from .usage import ChatUsage
+from .usage import ChatUsage, NativeToolResultCapture, ObservedToolResult, observed_tool_results, tool_result_ids
+from .routing.http_observation import ScheduledChatRequest
+
+@dataclass
+class _CompletionReceipt:
+    session_id: str
+    requested_buffered_results: frozenset[str] = frozenset()
+    details: ContextPreparationDetails | None = None
+    raw: Any = None
+    provider_usage: dict | None = None
+    assistant_message_id: str | None = None
+    configured_instance: str | None = None
+    adapter_provider: str | None = None
+    tool_results: tuple[ObservedToolResult, ...] = ()
+    pool: str | None = None
+    spend_attempt_id: str | None = None
+    destination_revision: str | None = None
+
+
+@dataclass(frozen=True)
+class _GuardedPoolMember:
+    pool: str
+    target: "Target"
+    quote: "SpendQuote"
+    spend_attempt_id: str
+    observations: "ObservationRequest | None" = None
+
+
+@dataclass(frozen=True)
+class _ChatInputAdmission:
+    image_ids: tuple[str, ...]
+    expected_destinations: Mapping[str, str] | None
+    scheduled_destination: bool
+    timeout_target: "Target | None"
+    provider_for_timeout: BaseProvider | None
+
+
+@dataclass(frozen=True)
+class _ChatStreamAdmission:
+    guarded: bool
+    scheduled: bool
+    result_ids: frozenset[str]
+    scheduled_result_proof: bool
+    effort_provider: BaseProvider | None
+    keyed_tool_stream: bool
+
+
+@dataclass(frozen=True)
+class _PreparedChat:
+    details: ContextPreparationDetails
+    options: dict[str, Any]
+    initial_rejection: RequiredContextOverflow | None
+    observations: "ObservationRequest | None"
+    tool_result_capture: NativeToolResultCapture | None
+    guarded_attempt: "GuardedAttempt | None"
+    pooled: bool
+
+
+@dataclass(frozen=True)
+class _ChatRouteBinding:
+    instance: str | None
+    destination_revision: str | None
+    rendered_context_limit: int | None
+    stream_receipt: bool
+    native_scheduled_request: bool
+
+
+# A caller-owned slot is also visible when a wrapper awaits chat in a child task.
+_completion_receipt: ContextVar[_CompletionReceipt | None] = ContextVar(
+    "llmcore_completion_receipt", default=None
+)
 
 if TYPE_CHECKING:
     from .model_cards import ModelCard, ModelCardSummary
@@ -85,6 +212,15 @@ except ImportError:
 # safe and keeps a missing-routing failure from silently reconfiguring
 # ConfyConfig above.
 from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
+from llmcore.routing.context_manifest import AttemptContextPolicy
+from llmcore.routing.destination import ChatDestination
+from llmcore.routing.observations import AttemptObserver, ObservationRequest, ResolvedObservation
+from llmcore.routing.reservations import (
+    DestinationChanged,
+    GuardedAttempt, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed, reported_token_counts,
+)
+from llmcore.routing.scheduling import RequestSchedule, call_provider
+from llmcore.tokens import EstimateCounter, estimate_generated_tool_tokens
 
 try:
     import tomllib
@@ -155,6 +291,7 @@ class LLMCoreProtocol(Protocol):
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
         extra_messages: list[Message] | None = None,
+        response_token_reserve: int | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -220,6 +357,27 @@ class LLMCore:
     LLMCore's provider abstraction, session management, and context handling.
     """
 
+    supports_saved_text_streams = True
+    supports_scheduled_guarded_streams = True
+    supports_managed_openrouter_streams = True
+    supports_saved_managed_openrouter_streams = True
+    supports_deferred_openrouter_accounting = True
+    supports_deferred_openrouter_text_accounting = True
+    supports_managed_openrouter_context_recovery = True
+    supports_scheduled_recorded_streams = True
+    supports_saved_guarded_streams = True
+    supports_guarded_context_recovery = True
+    supports_guarded_pool_context_recovery = True
+    supports_guarded_chat_pools = True
+    supports_saved_stream_tool_results = True
+    supports_saved_buffered_tool_results = True
+    supports_single_attempt_chat_read_timeout = True
+    supports_tool_proposal_validation = True
+    supports_tool_proposal_issues = True
+    supports_tool_proposal_schema_limits = True
+    supports_tool_proposal_schema_fields = True
+    supports_portable_session_imports = True
+
     config: ConfyConfig
     _storage_manager: StorageManager
     _provider_manager: ProviderManager
@@ -260,8 +418,9 @@ class LLMCore:
         # (provider, model, window) -> where chat() found the window it sized a
         # prompt against. Keyed by the window too, so a provider that learns a
         # model's real limit later is asked again.
-        self._context_window_sources: dict[tuple[Any, str, int], str] = {}
         self._observability = None
+        self._provider_api_key_resolver: ProviderAPIKeyResolver | None = None
+        self._load_dotenv_file = True
         self._media_manager: Any | None = None
         self._runtime_manager: Any | None = None
         self._routing_manager: Any | None = None
@@ -385,8 +544,11 @@ class LLMCore:
         env_prefix: str | None = "LLMCORE",
         observability: Any | None = None,
         grimoire_instance: Any | None = None,
+        defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
         *,
+        provider_api_key_resolver: ProviderAPIKeyResolver | None = None,
         load_dotenv_file: bool = True,
+        validate_config: Callable[[ConfyConfig], None] | None = None,
     ) -> "LLMCore":
         """
         Asynchronously creates and initializes an LLMCore instance.
@@ -408,12 +570,17 @@ class LLMCore:
                 be one of its layers — and no separate grimoire is constructed.
                 When omitted, llmcore composes its own from ``[grimoire]``
                 config (bundled pack as the base layer; zero config works).
-            load_dotenv_file: Whether to look for a file named ``.env`` in the
-                current directory and then in each parent directory, and load
-                the first one found into the process environment (a variable
-                that is already set wins). Pass ``False`` to use only the
-                environment the process was started with.
-                ``get_dotenv_file_path()`` reports the file that was loaded.
+            defer_grimoire_rune_requirement: Optional predicate accepting a layer name and a
+                typed unresolved required-rune diagnostic. An embedding host may provide it with
+                ``grimoire_instance`` when it validates late-bound dependencies at admission.
+            provider_api_key_resolver: Optional host callback that resolves missing provider API
+                keys from a private store. The returned key is used only to construct that
+                provider instance and is absent from the exported configuration.
+            load_dotenv_file: Whether to discover dotenv files during construction and
+                subsequent configuration reloads. The inherited environment remains available.
+                get_dotenv_file_path() reports the file that was loaded.
+            validate_config: Optional host check of the effective startup configuration.
+                Raise ConfigError to stop before storage, providers or warm-up start.
 
         Returns:
             Fully initialized LLMCore instance
@@ -424,7 +591,10 @@ class LLMCore:
                 validation)
             StorageError: If storage backends cannot be initialized
         """
+        if defer_grimoire_rune_requirement is not None and grimoire_instance is None:
+            raise ConfigError("Deferring a required rune needs an injected Grimoire instance")
         instance = cls()
+        instance._provider_api_key_resolver = provider_api_key_resolver
         instance._load_dotenv_file = load_dotenv_file
         await instance._initialize_from_config(
             config_overrides,
@@ -432,10 +602,14 @@ class LLMCore:
             env_prefix,
             observability=observability,
             grimoire_instance=grimoire_instance,
+            defer_grimoire_rune_requirement=defer_grimoire_rune_requirement,
+            validate_config=validate_config,
         )
         return instance
 
-    def describe_hosted_advice_engine(self, engine: str, *, replayable: bool = False) -> dict:
+    def describe_hosted_advice_engine(
+        self, engine: str, *, replayable: bool = False, reflect_initial_context: bool = False,
+    ) -> dict:
         """Describe a host-governed advice engine using the effective prompt registry."""
         from .agents.cognitive.hosted_advice import describe_hosted_darwin_advice
 
@@ -443,7 +617,9 @@ class LLMCore:
             raise ValueError(f"Unknown hosted advice engine {engine!r}")
         if getattr(self, "_prompt_registry", None) is None:
             raise ValueError("Hosted Darwin requires an active Grimoire prompt registry")
-        return describe_hosted_darwin_advice(self._prompt_registry, replayable=replayable)
+        return describe_hosted_darwin_advice(
+            self._prompt_registry, replayable=replayable, reflect_initial_context=reflect_initial_context,
+        )
 
     async def run_hosted_advice_engine(self, engine: str, **admission: Any) -> Any:
         """Execute advice with a caller-provided model dispatcher and pinned descriptor."""
@@ -463,6 +639,8 @@ class LLMCore:
         compact_observation_actions: bool = False,
         finalize_on_tool_limit: bool = False,
         allow_host_handoff: bool = False,
+        retry_history_iterations: int = 0,
+        reflect_initial_context: bool = False,
     ) -> dict:
         """Describe an engine that submits native tool proposals to the host."""
         from .agents.cognitive.hosted_tools import describe_hosted_darwin_tools
@@ -478,6 +656,7 @@ class LLMCore:
             compact_observation_actions=compact_observation_actions,
             finalize_on_tool_limit=finalize_on_tool_limit,
             allow_host_handoff=allow_host_handoff,
+            retry_history_iterations=retry_history_iterations, reflect_initial_context=reflect_initial_context,
         )
 
     async def run_hosted_tool_engine(self, engine: str, **admission: Any) -> Any:
@@ -634,7 +813,8 @@ class LLMCore:
         if config_file_path:
             file_paths.append(config_file_path)
 
-        app_defaults: dict[str, dict[str, Any]] = {}
+        # A shared profile may carry Wairu's separate research settings.
+        app_defaults: dict[str, dict[str, Any]] = {"wairu": {}}
         app_prefixes: dict[str, str] = {}
         try:
             from semantiscan.config.loader import DEFAULT_CONFIG as SS_DEFAULTS
@@ -647,7 +827,7 @@ class LLMCore:
         return {
             "defaults": defaults,
             "file_paths": file_paths or None,
-            "app_defaults": app_defaults or None,
+            "app_defaults": app_defaults,
             "app_prefixes": app_prefixes or None,
         }
 
@@ -658,6 +838,8 @@ class LLMCore:
         env_prefix: str | None,
         observability: Any | None = None,
         grimoire_instance: Any | None = None,
+        defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
+        validate_config: Callable[[ConfyConfig], None] | None = None,
     ) -> None:
         """
         Initializes or re-initializes all components from a configuration.
@@ -688,13 +870,9 @@ class LLMCore:
         try:
             from confy.loader import Config as ActualConfyConfig
 
-            if not tomllib:
-                raise ImportError("tomli (for Python < 3.11) or tomllib is required.")
-
             sources = self._config_sources(config_file_path)
             self._dotenv_file_path = self._find_dotenv_file() if self._load_dotenv_file else None
             if self._dotenv_file_path:
-                # The path only. What the file holds is never logged.
                 logger.info("Loading environment variables from %s", self._dotenv_file_path)
             self.config = ActualConfyConfig(
                 **sources,
@@ -702,6 +880,8 @@ class LLMCore:
                 overrides_dict=config_overrides,
                 load_dotenv_file=self._load_dotenv_file,
             )
+            if validate_config is not None:
+                validate_config(self.config)
             self._ignored_environment_variables = self._find_ignored_environment_variables(
                 ActualConfyConfig, env_prefix, **sources,
             )
@@ -738,6 +918,8 @@ class LLMCore:
                 self.config,
                 self._log_raw_payloads_enabled,
                 event_logger=event_logger,
+                api_key_resolver=self._provider_api_key_resolver,
+                model_card_lookup=self.get_model_card,
             )
             await self._provider_manager.initialize()
 
@@ -844,6 +1026,7 @@ class LLMCore:
                 self._prompt_registry,
                 grimoire_cfg,
                 overlays_present=overlays_present,
+                defer_rune_requirement=defer_grimoire_rune_requirement,
             )
 
             logger.debug("LLMCore initialization complete")
@@ -1004,6 +1187,12 @@ class LLMCore:
         )
 
         logger.info("Configuration reload complete with full state restoration")
+
+    def ensure_configured_provider(
+        self, name: str, *, api_key_resolver: ProviderAPIKeyResolver | None = None
+    ) -> bool:
+        """Retry a configured provider unavailable at startup, without replacing live clients."""
+        return self._provider_manager.ensure_configured_provider(name, api_key_resolver=api_key_resolver)
 
     def get_available_providers(self) -> list[str]:
         """
@@ -1389,6 +1578,30 @@ class LLMCore:
         complexity: str | None = None,
         effort: str | None = None,
         routing: dict[str, Any] | None = None,
+        spend_guard: SpendGuard | None = None,
+        openrouter_quote: OpenRouterTextQuote | None = None,
+        request_schedule: RequestSchedule | None = None,
+        attempt_observer: AttemptObserver | None = None,
+        attempt_context: AttemptContextPolicy | None = None,
+        retain_tool_requests: bool = False,
+        validate_tool_proposal: ToolProposalValidator | None = None,
+        accept_truncated_tool_stream: bool = False,
+        accept_tools_disabled_stream_rejection: bool = False,
+        required_tool_result_ids: tuple[str, ...] = (),
+        require_inline_images: bool = False,
+        history_handoff: HistoryHandoff | None = None,
+        active_history_handoff: HistoryHandoff | None = None,
+        request_guidance: str | None = None,
+        response_token_reserve: int | None = None,
+        context_reserves: ContextReserves | None = None,
+        rendered_context_window: RenderedChatWindow | None = None,
+        context_recovery: ContextRecovery | None = None,
+        session_input_pin: SessionInputPin | None = None,
+        completion_key: str | None = None,
+        observe_tool_results: tuple[str, ...] = (),
+        expected_destinations: Mapping[str, str] | None = None,
+        http_read_timeout: int | None = None,
+        _guarded_pool_member: _GuardedPoolMember | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
         """
@@ -1495,7 +1708,7 @@ class LLMCore:
             session_id: Optional session ID for conversation continuity. If None,
                 creates a temporary session for this interaction only.
 
-            system_message: Optional system message to define LLM behavior.
+            system_message: Initial system message for a session without one.
                 Sets the role and personality for this conversation.
 
             target: A routing spec string -- `"provider:model?params#instance"`.
@@ -1553,6 +1766,21 @@ class LLMCore:
 
             tool_choice: Optional tool choice strategy ('auto', 'required', or specific tool name).
 
+            retain_tool_requests: Persist a recognized nonstreaming function request with the
+                actual assistant message. On feedback, supply one tool result per call, optionally
+                preceded by an echo of the saved request. Defaults to additive history.
+
+            validate_tool_proposal: Optional synchronous whole-group predicate for retained native
+                function calls. Rejected groups leave a typed assistant observation with no tool calls.
+                Return True to accept, False to reject, or a ToolProposalIssue to save a bounded diagnosis.
+                A ToolProposalSchemaIssue can include declared constraints from the advertised tool.
+            response_token_reserve: Output space to retain in an unguarded model context window.
+            context_reserves: Pin the default output reserve and safety margin for unguarded preparation.
+            rendered_context_window: A serving tokenizer measurement for the exact direct
+                buffered route, as returned by :meth:`measure_rendered_chat_window`.
+                This overrides the default reserve for one request and makes the current query
+                mandatory. Use the adapter's own generation limit to constrain output.
+
             extra_messages: Optional list of fully-formed Message objects appended to the
                 session history *before* this turn's user message. This is the additive
                 hook for native tool-calling loops (R-2): after executing tool calls, a
@@ -1592,6 +1820,58 @@ class LLMCore:
                 on the resolved model card to decide whether to set it. Defaults
                 to ``False`` (today's behaviour, byte-identical).
 
+            request_schedule: Acquire a caller-owned slot for the actual provider
+                and model on each non-streaming generation attempt, including failover.
+                Guarded text streams acquire on first pull and hold the selected
+                slot through provider close and budget settlement.
+                Unguarded native streams require a saved completion bound to a
+                session input pin. They acquire before opening the adapter and
+                hold their slot until the provider stream closes.
+            attempt_observer: Optional synchronous sink for call-local provider
+                metadata. Returning False records a dropped observation. The
+                sink receives no prompt, tool arguments or transport bodies.
+            attempt_context: Optional policy for a bounded prepared-context
+                manifest delivered to the observer. The equality key is private.
+            required_tool_result_ids: Exact result-message IDs for one complete
+                native feedback exchange that must fit before dispatch. IDs refer
+                to llmcore messages in the reconciled session.
+            history_handoff: Optional literal replacement for a verified interval
+                of saved messages. Preparation pins the handoff on each route.
+            active_history_handoff: Optional later replacement starting after
+                the saved user task, which remains required on each route.
+                The original interval remains in the stored transcript.
+            request_guidance: User-role guidance prepended only to the prepared
+                query. It is required on every route and stays out of saved messages.
+            session_input_pin: Require the saved session to match before routing.
+            completion_key: Save a verified completion with this attempt on buffered chats
+                or on a supported native stream with a confirmed terminal frame.
+                A guarded pool records the serving member's separate reservation ID.
+            accept_truncated_tool_stream: In a pinned unguarded tool stream, save text and
+                discard tool fragments after a verified output-limit ending and clean drain.
+            accept_tools_disabled_stream_rejection: Seal an unsolicited function proposal
+                from a recorded, direct, unguarded native stream sent without a tool
+                catalog as an unadvertised-tool rejection instead of leaving the
+                completion unconfirmed. Nothing callable is persisted or published.
+            observe_tool_results: Fingerprint requested tool-result message IDs actually sent
+                in a pinned guarded stream. Read the evidence from the saved completion.
+            context_recovery: Opt in to a native context rejection receipt.
+                A prior receipt permits a smaller retry on the original route.
+                A canonical configured recovery target enables the larger-window
+                path and pins any bound follow-up calls to that route.
+            spend_guard: Atomically admit each text dispatch against
+                a caller-owned budget. Requires a priced card and a provider that
+                implements guarded transport. A guarded stream uses an explicit
+                native Chat Completions target or named pool and requires a provider
+                usage trailer. Each pool member reserves at its own tariff. A verified
+                HTTP 429 before response opening can select a separately reserved peer.
+                A guarded tool stream also requires a pinned completion with retained
+                tools. Unconfirmed usage retains its allocation.
+            expected_destinations: Optional map from canonical resolved target specs to the
+                approved revisions returned by preview_chat_destination. A guarded pool must
+                supply the complete map. Native dispatch rechecks the selected SDK destination.
+            http_read_timeout: Per-request HTTP read timeout in seconds for a supported
+                direct unguarded route. The provider instance and model must be explicit.
+                The call dispatches once and leaves automatic retries to the caller.
             **provider_kwargs: Additional provider-specific parameters (e.g., temperature=0.7,
                 max_tokens=1000). These vary by provider - see provider documentation.
 
@@ -1636,27 +1916,123 @@ class LLMCore:
         # the way: with no routing argument and no pool, lane or classifier
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
-        routing_settings, routing_plan, routing_params = await self._resolve_routing(
-            message,
-            system_message=system_message,
-            session_id=session_id,
-            tools=tools,
-            target=target,
-            pool=pool,
-            lane=lane,
-            profile=profile,
-            complexity=complexity,
-            effort=effort,
-            routing=routing,
-            provider_kwargs=provider_kwargs,
+        routing_overrides = (pool, lane, profile, complexity, routing)
+        admission = self._admit_chat_input(
+            target, provider_name, model_name,
+            routing_overrides=routing_overrides, pool=pool, effort=effort, provider_kwargs=provider_kwargs,
+            stream=stream, save_session=save_session, enable_rag=enable_rag, native_search=native_search,
+            tools=tools, tool_choice=tool_choice, retain_tool_requests=retain_tool_requests,
+            request_schedule=request_schedule, completion_key=completion_key, session_input_pin=session_input_pin,
+            request_guidance=request_guidance, response_token_reserve=response_token_reserve, context_reserves=context_reserves,
+            context_recovery=context_recovery, rendered_context_window=rendered_context_window,
+            spend_guard=spend_guard, openrouter_quote=openrouter_quote, expected_destinations=expected_destinations,
+            http_read_timeout=http_read_timeout, require_inline_images=require_inline_images, extra_messages=extra_messages,
+            accept_truncated_tool_stream=accept_truncated_tool_stream,
+            accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
+        )
+        expected_destinations = admission.expected_destinations
+        image_ids = admission.image_ids
+        if spend_guard is not None and pool is not None:
+            if not isinstance(pool, str) or not pool or any(value is not None for value in (
+                target, provider_name, model_name, lane, profile, complexity, effort, routing,
+                _guarded_pool_member,
+            )) or native_search or enable_rag:
+                raise SpendError("Guarded pooling requires one explicit pool and caller-provided text inputs")
+            if completion_key is not None and not stream:
+                raise SpendError("Saved guarded pooled completions require native streaming")
+            if context_recovery is not None and not (
+                isinstance(context_recovery, ContextRecovery) and stream and completion_key and session_input_pin
+                and expected_destinations and context_recovery.target is None and context_recovery.image_limits is None
+            ):
+                raise SpendError("Guarded pool context recovery requires a saved text stream and pinned destinations")
+            return await self._chat_guarded_pool(
+                pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs,
+                expected_destinations=expected_destinations, context_recovery=context_recovery,
+                options={
+                    "save_session": save_session, "tool_choice": tool_choice, "extra_messages": extra_messages,
+                    "active_context_item_ids": active_context_item_ids,
+                    "explicitly_staged_items": explicitly_staged_items,
+                    "prompt_template_values": prompt_template_values, "request_schedule": request_schedule,
+                    "attempt_observer": attempt_observer, "attempt_context": attempt_context,
+                    "retain_tool_requests": retain_tool_requests, "required_tool_result_ids": required_tool_result_ids,
+                    "validate_tool_proposal": validate_tool_proposal,
+                    "history_handoff": history_handoff, "active_history_handoff": active_history_handoff,
+                    "request_guidance": request_guidance,
+                    "session_input_pin": session_input_pin, "completion_key": completion_key,
+                    "observe_tool_results": observe_tool_results,
+                },
+            )
+        if spend_guard is None and isinstance(context_recovery, ContextRecovery) and not context_recovery.target:
+            if prior := context_recovery.retry_after:
+                original = Target(provider=prior.provider, instance=prior.instance, model=prior.model)
+                if target is not None:
+                    requested = Target.parse(target)
+                    if self.preview_chat_target(replace(requested, params={}).spec()) != original:
+                        raise ContextRetryRefused("The authorized context recovery route changed")
+                    original = replace(original, params=requested.params)
+                target = original.spec()
+                model_name = prior.model
+        stream_admission = self._admit_chat_recording(
+            stream, tools, target, provider_name, model_name,
+            routing_overrides=routing_overrides, effort=effort, provider_kwargs=provider_kwargs,
+            request_schedule=request_schedule, spend_guard=spend_guard, completion_key=completion_key,
+            session_input_pin=session_input_pin, save_session=save_session, native_search=native_search,
+            retain_tool_requests=retain_tool_requests, validate_tool_proposal=validate_tool_proposal,
+            observe_tool_results=observe_tool_results,
+        )
+        guarded_stream = stream_admission.guarded
+        scheduled_recorded_stream = stream_admission.scheduled
+        result_ids = stream_admission.result_ids
+        chat_session = None
+        if session_input_pin is not None:
+            if not isinstance(session_input_pin, SessionInputPin) or session_input_pin.session_id != session_id:
+                raise ValueError("The input pin must name the selected persistent session")
+            # Verify the actual loaded object before routing or context preparation.
+            chat_session = await self._session_manager.load_or_create_session(
+                session_id, system_message, input_pin=session_input_pin,
+            )
+        target, model_name, bound_recovery, recorded_context_stream = self._authorize_chat_recovery(
+            target, provider_name, model_name, context_recovery,
+            routing_overrides=routing_overrides, stream=stream, guarded_stream=guarded_stream,
+            scheduled_recorded_stream=scheduled_recorded_stream, spend_guard=spend_guard,
+            completion_key=completion_key, session_input_pin=session_input_pin,
+            expected_destinations=expected_destinations, enable_rag=enable_rag, native_search=native_search,
+            tools=tools, tool_choice=tool_choice,
         )
 
-        if routing_plan is not None and routing_plan.chosen is not None:
-            active_provider = self._provider_manager.resolve_target(
-                routing_plan.chosen,
-                autoprovision=routing_settings.autoprovision,
-                cache=routing_settings.autoprovision_cache,
+        if spend_guard is not None and target is None:
+            # Preserve the configured provider instance, including its endpoint
+            # and credentials, while bypassing pool fallback and classification.
+            routing_settings, routing_plan, routing_params = self._routing_manager.settings, None, {}
+        else:
+            routing_settings, routing_plan, routing_params = await self._resolve_routing(
+                message,
+                system_message=system_message,
+                session_id=session_id,
+                tools=tools,
+                target=target,
+                pool=pool,
+                lane=lane,
+                profile=profile,
+                complexity=complexity,
+                effort=effort,
+                routing=routing,
+                provider_kwargs=provider_kwargs,
             )
+
+        if routing_plan is not None and routing_plan.chosen is not None:
+            try:
+                active_provider = self._provider_manager.resolve_target(
+                    routing_plan.chosen,
+                    autoprovision=routing_settings.autoprovision and not (
+                        bound_recovery or guarded_stream or _guarded_pool_member or recorded_context_stream or openrouter_quote
+                    ),
+                    cache=routing_settings.autoprovision_cache,
+                )
+            except ConfigError as exc:
+                if bound_recovery:
+                    raise ContextRetryRefused("The authorized context recovery route is unavailable") from exc
+                raise
             actual_model = (
                 model_name or routing_plan.chosen.model or active_provider.default_model
             )
@@ -1664,23 +2040,76 @@ class LLMCore:
             active_provider = self._provider_manager.get_provider(provider_name)
             actual_model = model_name or active_provider.default_model
 
+        bound_route = self._bind_chat_route(
+            active_provider, actual_model, routing_plan, target, provider_name,
+            stream=stream, completion_key=completion_key, guarded_stream=guarded_stream,
+            scheduled_recorded_stream=scheduled_recorded_stream, scheduled_result_proof=stream_admission.scheduled_result_proof,
+            scheduled_destination=admission.scheduled_destination, expected_destinations=expected_destinations,
+            effort_provider=stream_admission.effort_provider, keyed_tool_stream=stream_admission.keyed_tool_stream,
+            accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
+            routing_overrides=(pool, lane, profile, complexity, routing),
+            context_recovery=context_recovery, recorded_context_stream=recorded_context_stream,
+            bound_recovery=bound_recovery, openrouter_quote=openrouter_quote,
+            rendered_context_window=rendered_context_window, timeout_target=admission.timeout_target,
+            provider_for_timeout=admission.provider_for_timeout,
+        )
+        active_instance = bound_route.instance
+        destination_revision = bound_route.destination_revision
+        rendered_context_limit = bound_route.rendered_context_limit
+        stream_receipt = bound_route.stream_receipt
+        native_scheduled_request = bound_route.native_scheduled_request
+
         # Routing parameters sit *under* an explicit keyword argument, so a
         # caller's own value always wins (spec 6.1).
         if routing_params:
             provider_kwargs = {**routing_params, **provider_kwargs}
+
+        if image_ids:
+            card = self.get_chat_model_card(active_provider, actual_model)
+            if (card is None or card.capabilities.vision is not True
+                    or getattr(active_provider, "supports_inline_chat_image_data", False) is not True):
+                raise ValueError("The selected model has no verified vision capability")
 
         provider_kwargs = self._filter_provider_kwargs(
             active_provider,
             actual_model,
             provider_kwargs,
             settings=routing_settings,
-            from_pool=bool(routing_plan is not None and routing_plan.pool),
+            from_pool=bool(_guarded_pool_member or (routing_plan is not None and routing_plan.pool)),
+        )
+        measured_input_count = None
+        if rendered_context_window is not None and rendered_context_window.uses_measured_input:
+            if response_token_reserve is None or tools or tool_choice is not None or enable_rag or native_search:
+                raise ValueError("Measured context requires a standalone text request with a response reserve")
+            rendered_context_window.require_bounded_generation(provider_kwargs, response_token_reserve)
+            measured_input_count = partial(
+                rendered_context_window.require_input, response_format=provider_kwargs.get("response_format"),
+            )
+
+        if stream_receipt and (receipt_options := getattr(active_provider, "stream_receipt_options", None)):
+            provider_kwargs.update(receipt_options())
+        if (stream_receipt and accept_truncated_tool_stream
+                and getattr(active_provider, "supports_native_tool_cutoff_receipts", False) is True):
+            provider_kwargs["accept_truncated_native_tools"] = True
+
+        guarded_attempt = self._admit_chat_spending(
+            active_provider, actual_model, provider_kwargs, spend_guard,
+            target=target, active_instance=active_instance, destination_revision=destination_revision,
+            completion_key=completion_key, validate_tool_proposal=validate_tool_proposal,
+            openrouter_quote=openrouter_quote, pool_member=_guarded_pool_member,
         )
 
         # Load or create session
-        chat_session = await self._session_manager.load_or_create_session(
-            session_id, system_message
-        )
+        if chat_session is None:
+            chat_session = await self._session_manager.load_or_create_session(session_id, system_message)
+        if _guarded_pool_member is not None:
+            # A losing candidate must leave the pinned session untouched even
+            # with a storage implementation that returns shared objects.
+            chat_session = chat_session.model_copy(deep=True)
+        handoff, active_handoff = resolve_history_handoffs(chat_session, history_handoff, active_history_handoff)
+        if handoff is not None or active_handoff is not None:
+            chat_session = chat_session.model_copy(update={"messages": list(chat_session.messages)})
+        chat_session = self._with_initial_system_message(chat_session, system_message)
         if not session_id:  # If it was a temporary session, cache it
             self._transient_sessions_cache[chat_session.id] = chat_session
 
@@ -1707,6 +2136,8 @@ class LLMCore:
         # results) to the session before this turn's user message. They are
         # stored — and persisted via save_session — like any other message.
         if extra_messages:
+            if retain_tool_requests:
+                extra_messages = reconcile_feedback(chat_session.messages, extra_messages)
             for extra in extra_messages:
                 if extra.session_id != chat_session.id:
                     extra = extra.model_copy(update={"session_id": chat_session.id})
@@ -1714,68 +2145,31 @@ class LLMCore:
             chat_session.updated_at = datetime.now(UTC)
 
         # Add user message to session with metadata
-        chat_session.add_message(message, Role.USER, metadata=user_message_metadata)
+        current_query = chat_session.add_message(message, Role.USER, metadata=user_message_metadata)
 
-        tool_schema_tokens = estimate_tool_schema_tokens(tools, model=actual_model)
-
-        # Prepare context (includes history, RAG, context management)
-        context_details = await self._memory_manager.prepare_context(
-            session=chat_session,
-            provider_name=active_provider.get_name(),
-            model_name=actual_model,
-            rag_enabled=enable_rag,
-            rag_k=rag_retrieval_k,
-            rag_collection=rag_collection_name,
-            rag_metadata_filter=rag_metadata_filter,
-            active_context_item_ids=active_context_item_ids,
-            explicitly_staged_items=explicitly_staged_items,
-            prompt_template_values=prompt_template_values,
-            tool_schema_tokens=tool_schema_tokens,
+        prepared = await self._prepare_chat_dispatch(
+            chat_session, active_provider, actual_model, active_instance, current_query,
+            message=message, stream=stream, tools=tools, enabled_rag=enable_rag, rag_k=rag_retrieval_k,
+            rag_collection=rag_collection_name, rag_metadata_filter=rag_metadata_filter,
+            active_context_item_ids=active_context_item_ids, explicitly_staged_items=explicitly_staged_items,
+            prompt_template_values=prompt_template_values, required_tool_result_ids=required_tool_result_ids,
+            image_ids=image_ids, handoff=handoff, active_handoff=active_handoff, request_guidance=request_guidance,
+            response_token_reserve=response_token_reserve, context_reserves=context_reserves, extra_messages=extra_messages,
+            rendered_context_limit=rendered_context_limit, measured_input_count=measured_input_count,
+            context_recovery=context_recovery, bound_recovery=bound_recovery, routing_plan=routing_plan,
+            guarded_attempt=guarded_attempt, pool_member=_guarded_pool_member, result_ids=result_ids,
+            attempt_observer=attempt_observer, attempt_context=attempt_context,
         )
+        context_details = prepared.details
         context_payload = context_details.prepared_messages
+        observations = prepared.observations
+        guarded_attempt = prepared.guarded_attempt
+        tool_result_capture = prepared.tool_result_capture
 
-        # Pre-populate introspection fields that are known before the LLM call
-        context_details.provider = active_provider.get_name()
-        context_details.model = actual_model
-        context_details.rag_used = enable_rag
-        context_details.max_context_length = (
-            context_details.max_tokens_for_model
-            or active_provider.get_max_context_length(actual_model)
-        )
-        context_details.max_context_length_source = self._context_window_source(
-            active_provider, actual_model, context_details.max_context_length
-        )
-        context_details.tool_schema_tokens = tool_schema_tokens
-        context_details.prompt_tokens = context_details.final_token_count + tool_schema_tokens
-
-        # Determine if truncation was applied
-        context_details.context_truncation_applied = bool(
-            context_details.truncation_actions_taken.get("details")
-        )
-
-        # Count RAG documents if present
-        if context_details.rag_documents_used:
-            context_details.rag_documents_retrieved = len(context_details.rag_documents_used)
-        else:
-            context_details.rag_documents_retrieved = 0 if enable_rag else None
-
-        # Calculate available context tokens
-        cm_config = self.config.get("context_management", {})
-        reserved_tokens = context_details.reserved_response_tokens or cm_config.get(
-            "reserved_response_tokens", 500
-        )
-        safety_margin_tokens = context_details.safety_margin_tokens or cm_config.get(
-            "safety_margin_tokens", 0
-        )
-        budget = build_context_budget(
-            context_window_tokens=context_details.max_context_length,
-            reserved_output_tokens=reserved_tokens,
-            tool_schema_tokens=tool_schema_tokens,
-            safety_margin_tokens=safety_margin_tokens,
-        )
-        context_details.reserved_response_tokens = budget.reserved_output_tokens
-        context_details.safety_margin_tokens = budget.safety_margin_tokens
-        context_details.available_context_tokens = budget.prompt_tokens_available
+        def verify_rendered_context():
+            rendered_context_window.require(active_provider, actual_model, active_instance)
+            if measured_input_count is not None:
+                measured_input_count(context_payload)
 
         # F9 dependency: provider-native web-search routing. Additive and
         # conservative — only forwarded to providers that expose a native search
@@ -1800,9 +2194,13 @@ class LLMCore:
         # caller the call cannot be retracted, so there is nothing honest to
         # fail over to. A stream that fails before its first chunk is still
         # covered, because that failure happens inside this await.
-        if routing_plan is not None and routing_plan.pool and not stream:
-            response_data, active_provider, actual_model = await self._call_with_failover(
+        if prepared.pooled:
+            response_data, active_provider, actual_model, active_instance = await self._call_with_failover(
                 plan=routing_plan,
+                request_schedule=request_schedule,
+                observations=observations,
+                **({"context_recovery": context_recovery} if context_recovery is not None else {}),
+                initial_rejection=prepared.initial_rejection,
                 settings=routing_settings,
                 provider=active_provider,
                 model=actual_model,
@@ -1814,34 +2212,47 @@ class LLMCore:
                 native_search=native_search,
                 native_search_call_kwargs=native_search_call_kwargs,
                 provider_kwargs=provider_kwargs,
-                # Forwarded verbatim to prepare_context() on a failover, so the
-                # keyword names here are ITS names, not chat()'s.
-                rag_enabled=enable_rag,
-                rag_k=rag_retrieval_k,
-                rag_collection=rag_collection_name,
-                rag_metadata_filter=rag_metadata_filter,
-                active_context_item_ids=active_context_item_ids,
-                explicitly_staged_items=explicitly_staged_items,
-                prompt_template_values=prompt_template_values,
-                tool_schema_tokens=tool_schema_tokens,
+                # Reuse the first preparation's inputs on a failover route.
+                **prepared.options,
             )
         else:
-            # One layer retries: the [llmcore] provider_retry_* policy, with the
-            # vendor SDK making a single attempt underneath it.
-            response_data = await self._provider_manager.chat_completion_with_retry(
-                active_provider,
-                raise_unexpected=True,
+            dispatch = partial(
+                call_provider, active_provider, schedule=request_schedule, instance=active_instance,
+                observations=observations, observed_context=context_details,
+                **({"before_dispatch": verify_rendered_context} if rendered_context_window is not None else {}),
+                **({"deferred_stream_open": True} if scheduled_recorded_stream else {}),
+                **({"scheduled_request": ScheduledChatRequest(destination_revision, tool_result_capture)}
+                   if native_scheduled_request else {}),
+                **({"context_recovery": context_recovery} if context_recovery is not None else {}),
+                **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
                 context=context_payload,
                 model=actual_model,
                 stream=stream,
                 tools=tools,
                 tool_choice=tool_choice,
+                **({"guarded_attempt": guarded_attempt} if guarded_attempt else {}),
                 **native_search_call_kwargs,
                 **provider_kwargs,
             )
 
+            if all(owner is None for owner in (
+                request_schedule, completion_key, context_recovery, guarded_attempt, rendered_context_window,
+                http_read_timeout,
+            )):
+                response_data = await self._provider_manager._run_chat_attempts(
+                    active_provider, actual_model, stream, dispatch, raise_unexpected=True,
+                )
+            else:
+                response_data = await dispatch()
+
         # Handle response
         if stream:
+            stream_completion = (
+                (session_input_pin, completion_key)
+                if session_input_pin is not None and completion_key is not None
+                and stream_receipt else None
+            )
+            named_tool_stop = getattr(active_provider, "named_tool_stream_stop", None) if stream_completion else None
             return self._stream_response_wrapper_with_introspection(
                 response_data,
                 active_provider,
@@ -1849,54 +2260,928 @@ class LLMCore:
                 save_session,
                 context_details,  # Pass context_details for post-stream update
                 actual_model,
+                observation=observations.latest if observations else None,
+                guarded=guarded_stream,
+                **({"managed_openrouter": True} if openrouter_quote is not None else {}),
+                **({"native_openrouter_attempt": guarded_attempt}
+                   if guarded_attempt and guarded_attempt.stage_native_openrouter else {}),
+                destination_revision=destination_revision,
+                instance=active_instance,
+                **({"deferred_open": True} if scheduled_recorded_stream else {}),
+                **({"pool_member": _guarded_pool_member} if _guarded_pool_member else {}),
+                **({"tool_result_capture": tool_result_capture} if tool_result_capture is not None else {}),
+                **({
+                    "completion": stream_completion,
+                    "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
+                    "validate_tool_proposal": validate_tool_proposal,
+                    "proposal_tools": tools,
+                    "named_tool_stop": named_tool_stop(tool_choice, tools) if callable(named_tool_stop) else None,
+                    "accept_truncated_tool_stream": accept_truncated_tool_stream,
+                    "accept_tools_disabled_stream_rejection": accept_tools_disabled_stream_rejection,
+                } if stream_completion else {}),
             )
+        return await self._finish_buffered_chat(
+            response_data, active_provider, actual_model, chat_session, context_details,
+            active_instance=active_instance, destination_revision=destination_revision,
+            retain_tool_requests=retain_tool_requests, validate_tool_proposal=validate_tool_proposal, tools=tools,
+            save_session=save_session, completion_key=completion_key, session_input_pin=session_input_pin,
+            spend_guard=spend_guard, guarded_attempt=guarded_attempt, openrouter_quote=openrouter_quote,
+            pool_member=_guarded_pool_member,
+        )
+
+    def _admit_chat_input(
+        self,
+        target: str | None,
+        provider_name: str | None,
+        model_name: str | None,
+        *,
+        routing_overrides: tuple[Any, ...],
+        pool: str | None,
+        effort: str | None,
+        provider_kwargs: dict[str, Any],
+        stream: bool,
+        save_session: bool,
+        enable_rag: bool,
+        native_search: bool,
+        tools: list[Tool] | None,
+        tool_choice: str | None,
+        retain_tool_requests: bool,
+        request_schedule: RequestSchedule | None,
+        completion_key: str | None,
+        session_input_pin: SessionInputPin | None,
+        request_guidance: str | None,
+        response_token_reserve: int | None,
+        context_reserves: ContextReserves | None,
+        context_recovery: ContextRecovery | None,
+        rendered_context_window: RenderedChatWindow | None,
+        spend_guard: SpendGuard | None,
+        openrouter_quote: OpenRouterTextQuote | None,
+        expected_destinations: Mapping[str, str] | None,
+        http_read_timeout: int | None,
+        require_inline_images: bool,
+        extra_messages: list[Message] | None,
+        accept_truncated_tool_stream: bool,
+        accept_tools_disabled_stream_rejection: bool,
+    ) -> _ChatInputAdmission:
+        """Validate call-level constraints before loading a session or selecting a route."""
+        validate_request_guidance(request_guidance)
+        validate_response_token_reserve(response_token_reserve)
+        timeout_target = None
+        provider_for_timeout = None
+        if http_read_timeout is not None:
+            if (native_search or any(value is not None for value in (*routing_overrides, spend_guard))
+                    or (target is None and (not provider_name or not model_name))):
+                raise ValueError("A read-timeout override requires one explicit unguarded provider instance and model")
+            pinned = target or Target(provider_name, model_name, instance=provider_name).spec()
+            provider_for_timeout = self._pinned_chat_provider(pinned, provider_name, model_name)
+            if getattr(provider_for_timeout, "supports_chat_read_timeout", False) is not True:
+                raise ConfigError("The selected route does not support a per-request HTTP read timeout")
+            timeout_target = Target.parse(pinned)
+        if response_token_reserve is not None and spend_guard is not None:
+            raise ValueError("A per-request response reserve requires an unguarded model context window")
+        if context_reserves is not None and (not isinstance(context_reserves, ContextReserves) or spend_guard is not None):
+            raise ValueError("Context reserves require an unguarded chat request")
+        if rendered_context_window is not None and (
+            not isinstance(rendered_context_window, RenderedChatWindow)
+            or stream or spend_guard is not None or context_recovery is not None
+            or any(value is not None for value in routing_overrides)
+        ):
+            raise ValueError("A rendered context window requires a direct buffered request")
+        if openrouter_quote is not None:
+            if (
+                not isinstance(openrouter_quote, OpenRouterTextQuote) or spend_guard is None or not target
+                or not expected_destinations or enable_rag or native_search
+                or any(value is not None for value in (*routing_overrides, effort))
+                or provider_kwargs.keys() - {"response_format"}
+                or ("response_format" in provider_kwargs and not openrouter_quote.structured_outputs)
+            ):
+                raise SpendError("Managed OpenRouter spending requires a pinned request with its quoted cap")
+            if openrouter_quote.local_tools:
+                if not (stream and save_session and completion_key and session_input_pin and retain_tool_requests
+                        and tool_choice in (None, "auto")):
+                    raise SpendError("Managed OpenRouter function tools require a pinned saved stream")
+            elif save_session or tools or tool_choice is not None or completion_key is not None or context_recovery is not None:
+                raise SpendError("An OpenRouter text quote only admits a transient text request")
+        image_ids = ()
+        if require_inline_images:
+            from .providers.inline_media import inline_image_data_url
+
+            images = [m for m in extra_messages or () if m.role == Role.USER and m.metadata.get("inline_images")]
+            image_ids = tuple(m.id for m in images)
+            if not image_ids or len(set(image_ids)) != len(image_ids):
+                raise ValueError("Required inline images need unique extra user messages with image metadata")
+            if any(
+                "content_parts" in message.metadata
+                or not isinstance(message.metadata["inline_images"], list)
+                or any(not inline_image_data_url(image) or "url" in image or "image_url" in image or "type" in image
+                       for image in message.metadata["inline_images"])
+                for message in images
+            ):
+                raise ValueError("Required inline images need local base64 data and an image media type")
+            if any(value is not None for value in routing_overrides) or (
+                target is None and self._uses_default_routing(self._routing_manager.settings)
+            ):
+                raise ValueError("Required inline images need a direct vision route")
+            if effort is not None and self._pinned_chat_provider(target, provider_name, model_name) is None:
+                raise ValueError("Reasoning effort with required inline images needs one pinned provider and model")
+        scheduled_destination = bool(
+            spend_guard is None and stream and request_schedule is not None and completion_key and target
+            and all(value is None for value in routing_overrides)
+        )
+        if expected_destinations is not None:
+            if (
+                (spend_guard is None and not scheduled_destination) or bool(target) == bool(pool)
+                or not isinstance(expected_destinations, Mapping) or not expected_destinations
+                or any(not isinstance(key, str) or not isinstance(revision, str)
+                       or not re.fullmatch(r"[0-9a-f]{64}", revision)
+                       for key, revision in expected_destinations.items())
+            ):
+                raise SpendError("Destination binding requires a guarded target or pool, or a saved scheduled target")
+            expected_destinations = dict(expected_destinations)
+        if type(accept_truncated_tool_stream) is not bool or (accept_truncated_tool_stream and not (
+            stream and tools and completion_key and session_input_pin is not None and spend_guard is None
+        )):
+            raise ValueError("Truncated tool recovery requires an unguarded, pinned native tool stream")
+        if type(accept_tools_disabled_stream_rejection) is not bool or (
+            accept_tools_disabled_stream_rejection and not (
+                stream and not tools and tool_choice is None and completion_key
+                and session_input_pin is not None and spend_guard is None
+            )
+        ):
+            raise ValueError(
+                "Tools-disabled stream rejection requires an unguarded, pinned recorded native stream without a tool catalog"
+            )
+        return _ChatInputAdmission(
+            image_ids, expected_destinations, scheduled_destination, timeout_target, provider_for_timeout,
+        )
+
+    def _admit_chat_recording(
+        self,
+        stream: bool,
+        tools: list[Tool] | None,
+        target: str | None,
+        provider_name: str | None,
+        model_name: str | None,
+        *,
+        routing_overrides: tuple[Any, ...],
+        effort: str | None,
+        provider_kwargs: dict[str, Any],
+        request_schedule: RequestSchedule | None,
+        spend_guard: SpendGuard | None,
+        completion_key: str | None,
+        session_input_pin: SessionInputPin | None,
+        save_session: bool,
+        native_search: bool,
+        retain_tool_requests: bool,
+        validate_tool_proposal: ToolProposalValidator | None,
+        observe_tool_results: tuple[str, ...],
+    ) -> _ChatStreamAdmission:
+        """Admit recording modes before any call can affect a pinned session."""
+        keyed_tool_stream = bool(completion_key is not None and stream and tools)
+        if validate_tool_proposal is not None and (not callable(validate_tool_proposal) or not retain_tool_requests or not tools):
+            raise ValueError("Tool proposal validation requires an advertised, retained tool catalog")
+        guarded_stream = stream and spend_guard is not None
+        scheduled_recorded_stream = request_schedule is not None and stream and not guarded_stream
+        result_ids = tool_result_ids(observe_tool_results)
+        scheduled_result_proof = bool(result_ids and scheduled_recorded_stream)
+        if result_ids and (
+            completion_key is None or not (guarded_stream or scheduled_recorded_stream)
+            or (scheduled_result_proof and (not target or any(
+                value is not None for value in routing_overrides
+            )))
+        ):
+            raise ValueError("Stream tool result observations require a pinned guarded completion or a direct scheduled completion")
+        if completion_key is not None:
+            validate_completion_key(completion_key)
+            if (
+                session_input_pin is None or not save_session or (spend_guard is not None and not stream)
+                or (tools and not retain_tool_requests)
+                or (stream and native_search)
+            ):
+                raise ValueError("Saved completions require pinned, persistent chat with retained tools and a supported transport")
+        effort_provider = None
+        if stream and completion_key is not None and not guarded_stream and (
+            effort is not None or provider_kwargs.get("reasoning_effort") is not None
+        ):
+            effort_provider = self._pinned_chat_provider(target, provider_name, model_name)
+            if effort_provider is None or any(
+                value is not None for value in routing_overrides
+            ):
+                raise ValueError("Recorded effort requires one pinned provider instance and model")
+        if keyed_tool_stream and (
+            any(value is not None for value in routing_overrides)
+            or (effort is not None and effort_provider is None)
+            or (target is None and self._uses_default_routing(self._routing_manager.settings))
+        ):
+            raise ValueError("A recorded tool stream requires a direct configured route")
+        return _ChatStreamAdmission(
+            guarded_stream, scheduled_recorded_stream, result_ids, scheduled_result_proof, effort_provider, keyed_tool_stream,
+        )
+
+    def _authorize_chat_recovery(
+        self,
+        target: str | None,
+        provider_name: str | None,
+        model_name: str | None,
+        context_recovery: ContextRecovery | None,
+        *,
+        routing_overrides: tuple[Any, ...],
+        stream: bool,
+        guarded_stream: bool,
+        scheduled_recorded_stream: bool,
+        spend_guard: SpendGuard | None,
+        completion_key: str | None,
+        session_input_pin: SessionInputPin | None,
+        expected_destinations: Mapping[str, str] | None,
+        enable_rag: bool,
+        native_search: bool,
+        tools: list[Tool] | None,
+        tool_choice: str | None,
+    ) -> tuple[str | None, str | None, str | None, bool]:
+        """Check the retry authorization and guarded route after input-pin verification."""
+        recorded_context_stream = stream and not guarded_stream and context_recovery is not None
+        bound_recovery = context_recovery.target if isinstance(context_recovery, ContextRecovery) else None
+        if context_recovery is not None:
+            if not isinstance(context_recovery, ContextRecovery):
+                raise ValueError("Invalid native context recovery policy")
+            if spend_guard is not None:
+                if not (
+                    guarded_stream and target and completion_key and session_input_pin and expected_destinations
+                    and not bound_recovery and context_recovery.image_limits is None
+                ):
+                    raise ValueError("Guarded context recovery requires a saved stream on one pinned text destination")
+            if bound_recovery:
+                if enable_rag or native_search:
+                    raise ContextRetryRefused("A bound context recovery call requires caller-provided inputs")
+                try:
+                    selected = self.preview_context_retry_target(bound_recovery)
+                except (ValueError, ConfigError) as exc:
+                    raise ContextRetryRefused("The authorized context recovery route is unavailable") from exc
+                if selected.spec() != bound_recovery:
+                    raise ContextRetryRefused("The authorized context recovery route changed")
+                target, model_name = bound_recovery, selected.model
+            if recorded_context_stream:
+                if (
+                    not (completion_key and session_input_pin)
+                    or bound_recovery or context_recovery.image_limits or enable_rag or native_search
+                    or any(value is not None for value in routing_overrides)
+                ):
+                    raise ValueError("Recorded stream context recovery requires a saved stream on one direct text route")
+                if not self.can_record_context_stream(provider_name, target=target, model_name=model_name):
+                    raise ConfigError("The selected adapter cannot recover a recorded stream's context")
+        if scheduled_recorded_stream and completion_key is None:
+            raise ValueError("Scheduled streaming requires a guarded or saved native completion")
+        if spend_guard is not None:
+            if native_search or enable_rag or any(routing_overrides):
+                raise SpendError("A shared spending guard requires an exact text route")
+            if guarded_stream and target is None:
+                raise SpendError("Guarded streams require an explicit target")
+            if guarded_stream and (tools or tool_choice is not None) and completion_key is None:
+                raise SpendError("Guarded tool streams require a pinned completion")
+            if target is not None:
+                pinned = Target.parse(target)
+                if not pinned.model or (model_name and pinned.model != model_name):
+                    raise SpendError("Shared spending requires one explicit model")
+        return target, model_name, bound_recovery, recorded_context_stream
+
+    def _bind_chat_route(
+        self,
+        active_provider: BaseProvider,
+        actual_model: str,
+        routing_plan: RoutingPlan | None,
+        target: str | None,
+        provider_name: str | None,
+        *,
+        stream: bool,
+        completion_key: str | None,
+        guarded_stream: bool,
+        scheduled_recorded_stream: bool,
+        scheduled_result_proof: bool,
+        scheduled_destination: bool,
+        expected_destinations: Mapping[str, str] | None,
+        effort_provider: BaseProvider | None,
+        keyed_tool_stream: bool,
+        accept_tools_disabled_stream_rejection: bool,
+        routing_overrides: tuple[Any, ...],
+        context_recovery: ContextRecovery | None,
+        recorded_context_stream: bool,
+        bound_recovery: str | None,
+        openrouter_quote: OpenRouterTextQuote | None,
+        rendered_context_window: RenderedChatWindow | None,
+        timeout_target: Target | None,
+        provider_for_timeout: BaseProvider | None,
+    ) -> _ChatRouteBinding:
+        """Bind the selected provider's native capabilities and destination to this request."""
+        stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider, actual_model)
+        if scheduled_recorded_stream and not stream_receipt:
+            raise ValueError("Scheduled recorded streaming requires an adapter with terminal stream receipts")
+        native_scheduled_request = scheduled_result_proof or (
+            scheduled_destination and expected_destinations is not None
+        )
+        if native_scheduled_request and not self._can_observe_scheduled_stream_results(active_provider, actual_model):
+            raise ConfigError("The selected adapter cannot confirm tool results on a scheduled stream")
+        if effort_provider is not None and (not stream_receipt or active_provider is not effort_provider):
+            raise ValueError("The original pinned effort route cannot save a stream receipt")
+        if stream and completion_key is not None and not stream_receipt and (
+            keyed_tool_stream or callable(getattr(active_provider, "supports_recorded_stream", None))
+        ):
+            raise ValueError("A recorded stream requires an adapter with terminal stream receipts")
+        if accept_tools_disabled_stream_rejection and (
+            any(value is not None for value in routing_overrides)
+            or not stream_receipt
+        ):
+            raise ValueError("A recorded tools-disabled stream rejection requires a direct native stream")
+        if guarded_stream:
+            if openrouter_quote is None:
+                self._require_guarded_stream_provider(active_provider)
+            if completion_key is not None and not stream_receipt:
+                raise SpendError("The selected adapter cannot save a guarded stream")
+            if (context_recovery is not None
+                    and getattr(active_provider, "supports_guarded_context_recovery", False) is not True):
+                raise ConfigError("The selected adapter cannot recover a guarded stream's context")
+
+        chosen = routing_plan.chosen if routing_plan else None
+        preferred = (chosen.instance or chosen.provider) if chosen else provider_name
+        active_instance = self._provider_manager.configured_name(active_provider, preferred)
+        rendered_context_limit = None
+        if rendered_context_window is not None:
+            if routing_plan is not None and routing_plan.pool:
+                raise ValueError("A rendered context window cannot size a pool")
+            rendered_context_limit = rendered_context_window.require(active_provider, actual_model, active_instance)
+        if timeout_target is not None and (
+            (routing_plan is not None and (routing_plan.pool is not None or target is None))
+            or (active_provider is not provider_for_timeout)
+            or (active_instance, actual_model) != (timeout_target.instance, timeout_target.model)
+        ):
+            raise ConfigError("The read-timeout override no longer matches the selected provider instance and model")
+        if recorded_context_stream and (
+            not stream_receipt or not active_instance
+            or not supports_recovery_dispatch(active_provider, actual_model, stream=True)
+        ):
+            raise ConfigError("The selected adapter cannot recover a recorded stream's context")
+        destination_revision = None
+        if expected_destinations is not None or native_scheduled_request:
+            resolved = Target(provider=adapter_name(active_provider), instance=active_instance, model=actual_model)
+            destination_revision = active_provider.chat_destination_for_model(actual_model)
+            if not destination_revision or (
+                expected_destinations is not None and expected_destinations != {resolved.spec(): destination_revision}
+            ):
+                raise DestinationChanged()
+        if bound_recovery and Target(
+            provider=adapter_name(active_provider), instance=active_instance, model=actual_model,
+        ).spec() != bound_recovery:
+            raise ContextRetryRefused("The authorized context recovery route changed")
+        return _ChatRouteBinding(
+            active_instance, destination_revision, rendered_context_limit, stream_receipt, native_scheduled_request,
+        )
+
+    def _admit_chat_spending(
+        self,
+        active_provider: BaseProvider,
+        actual_model: str,
+        provider_kwargs: dict[str, Any],
+        spend_guard: SpendGuard | None,
+        *,
+        target: str | None,
+        active_instance: str | None,
+        destination_revision: str | None,
+        completion_key: str | None,
+        validate_tool_proposal: ToolProposalValidator | None,
+        openrouter_quote: OpenRouterTextQuote | None,
+        pool_member: _GuardedPoolMember | None,
+    ) -> GuardedAttempt | None:
+        """Bind spending to the selected model, tariff and expected destination."""
+        guarded_attempt = None
+        if spend_guard is not None:
+            limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
+            if type(limit) is not int or type(spend_guard.output_limit) is not int:
+                raise SpendError("Invalid shared output-token limit")
+            if openrouter_quote is not None:
+                if (getattr(active_provider, "requires_explicit_managed_quote", False) is not True
+                    or (active_instance, actual_model) != (openrouter_quote.configured_instance, openrouter_quote.model)
+                    or Target.parse(target).params or openrouter_quote.output_limit > spend_guard.output_limit):
+                    raise SpendError("The managed OpenRouter request differs from its pinned quote")
+                quote = openrouter_quote
+            else:
+                quote = self._quote_chat_request(active_provider, actual_model, min(limit, spend_guard.output_limit))
+            spend_attempt = completion_key
+            if pool_member:
+                expected = pool_member
+                if (
+                    (adapter_name(active_provider), active_instance, actual_model) != (
+                        expected.target.provider, expected.target.instance, expected.target.model,
+                    )
+                    or quote.price_revision != expected.quote.price_revision
+                    or quote.ceiling_nusd > expected.quote.ceiling_nusd
+                ):
+                    raise SpendError("The guarded pool member changed after local preview")
+                quote = replace(quote, configured_instance=active_instance)
+                spend_attempt = expected.spend_attempt_id
+            guarded_attempt = GuardedAttempt(
+                spend_guard, quote, completion_key=spend_attempt,
+                expected_destination_revision=destination_revision,
+                allow_tool_proposal_rejection=validate_tool_proposal is not None,
+                stage_native_openrouter=bool(
+                    openrouter_quote is not None and openrouter_quote.local_tools
+                    and callable(getattr(spend_guard, "stage_openrouter_native_completion", None))
+                ),
+            )
+        return guarded_attempt
+
+    async def _prepare_chat_dispatch(
+        self,
+        chat_session: ChatSession,
+        active_provider: BaseProvider,
+        actual_model: str,
+        active_instance: str | None,
+        current_query: Message,
+        *,
+        message: str,
+        stream: bool,
+        tools: list[Tool] | None,
+        enabled_rag: bool,
+        rag_k: int | None,
+        rag_collection: str | None,
+        rag_metadata_filter: dict[str, Any] | None,
+        active_context_item_ids: list[str] | None,
+        explicitly_staged_items: list[Message | ContextItem] | None,
+        prompt_template_values: dict[str, str] | None,
+        required_tool_result_ids: tuple[str, ...],
+        image_ids: tuple[str, ...],
+        handoff: ResolvedHistoryHandoff | None,
+        active_handoff: ResolvedHistoryHandoff | None,
+        request_guidance: str | None,
+        response_token_reserve: int | None,
+        context_reserves: ContextReserves | None,
+        extra_messages: list[Message] | None,
+        rendered_context_limit: int | None,
+        measured_input_count: Callable[[list[Message]], int] | None,
+        context_recovery: ContextRecovery | None,
+        bound_recovery: str | None,
+        routing_plan: RoutingPlan | None,
+        guarded_attempt: GuardedAttempt | None,
+        pool_member: _GuardedPoolMember | None,
+        result_ids: frozenset[str],
+        attempt_observer: AttemptObserver | None,
+        attempt_context: AttemptContextPolicy | None,
+    ) -> _PreparedChat:
+        """Prepare the first attempt and pass the same inputs to eligible fallback routes."""
+        local_limit = guarded_attempt.quote.input_limit if guarded_attempt else None
+        if bound_recovery:
+            local_limit = await self._memory_manager._get_precise_context_length(active_provider, actual_model)
+            if type(local_limit) is not int or local_limit <= 0:
+                raise ContextRetryRefused("The authorized route has no usable context window")
+        tool_schema_tokens = (
+            estimate_tool_schema_tokens(tools, model=actual_model, counter=EstimateCounter())
+            if local_limit is not None else estimate_tool_schema_tokens(tools, model=actual_model)
+        )
+
+        preparation_options: dict[str, Any] = {
+            "rag_enabled": enabled_rag,
+            "rag_k": rag_k,
+            "rag_collection": rag_collection,
+            "rag_metadata_filter": rag_metadata_filter,
+            "active_context_item_ids": active_context_item_ids,
+            "explicitly_staged_items": explicitly_staged_items,
+            "prompt_template_values": prompt_template_values,
+            "tool_schema_tokens": tool_schema_tokens,
+        }
+        if attempt_observer is not None and attempt_context is not None and (
+            attempt_context.capture_manifest or attempt_context.capture_preparation
+        ):
+            preparation_options["observe_preparation"] = True
+        if required_tool_result_ids:
+            preparation_options["required_tool_result_ids"] = required_tool_result_ids
+        if image_ids:
+            preparation_options["required_inline_image_ids"] = image_ids
+        if handoff is not None:
+            preparation_options["history_handoff"] = handoff
+        if active_handoff is not None:
+            preparation_options["active_history_handoff"] = active_handoff
+        if request_guidance is not None:
+            preparation_options["request_guidance"] = request_guidance
+        if response_token_reserve is not None:
+            preparation_options["response_token_reserve"] = response_token_reserve
+        if context_reserves is not None:
+            preparation_options["context_reserves"] = context_reserves
+        if rendered_context_limit is not None:
+            preparation_options["rendered_context_limit"] = rendered_context_limit
+        if measured_input_count is not None:
+            preparation_options["measured_input_count"] = measured_input_count
+        observations = None
+        if pool_member is not None:
+            observations = pool_member.observations
+        elif attempt_observer is not None:
+            observations = ObservationRequest(attempt_observer, routing_plan.pool if routing_plan else None, attempt_context)
+        pooled = routing_plan is not None and routing_plan.pool and not stream
+        initial_rejection = None
+        try:
+            context_details = await self._memory_manager.prepare_context(
+                session=chat_session,
+                provider_name=active_instance or active_provider.get_name(),
+                model_name=actual_model,
+                **preparation_options,
+                **({"local_context_limit": local_limit} if local_limit is not None else {}),
+            )
+        except RequiredContextOverflow as error:
+            if not pooled:
+                error.request_not_sent = True
+                if observations is not None:
+                    observations.reject_required_context(adapter_name(active_provider), active_instance, actual_model,
+                                                         streaming=stream, error=error)
+                raise
+            initial_rejection = error
+            context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
+        context_payload = context_details.prepared_messages
+
+        tool_result_capture = None
+        if result_ids:
+            tool_result_capture = NativeToolResultCapture(context_details, result_ids)
+            if guarded_attempt is not None:
+                guarded_attempt = replace(guarded_attempt, tool_result_capture=tool_result_capture)
+
+        # Pre-populate introspection fields that are known before the LLM call
+        context_details.provider = active_provider.get_name()
+        context_details.model = actual_model
+        context_details.rag_used = enabled_rag
+        context_details.max_context_length = (
+            context_details.max_tokens_for_model
+            or active_provider.get_max_context_length(actual_model)
+        )
+        if context_details.max_context_length_source is None:
+            context_details.max_context_length_source = self._context_window_source(
+                active_provider, actual_model, context_details.max_context_length,
+            )
+        context_details.tool_schema_tokens = tool_schema_tokens
+        context_details.prompt_tokens = context_details.final_token_count + tool_schema_tokens
+
+        if "context_truncation_applied" not in context_details.model_fields_set:
+            context_details.context_truncation_applied = bool(
+                context_details.truncation_actions_taken.get("details")
+            )
+
+        # Count RAG documents if present
+        if context_details.rag_documents_used:
+            context_details.rag_documents_retrieved = len(context_details.rag_documents_used)
         else:
-            full_content = self._extract_full_content(response_data, active_provider)
+            context_details.rag_documents_retrieved = 0 if enabled_rag else None
 
-            # Cache raw response for tool-call inspection by callers
-            self._transient_last_raw_response_cache[chat_session.id] = response_data
+        # Calculate available context tokens
+        reserves = context_reserves or self.default_context_reserves
+        prepared_fields = context_details.model_fields_set
+        budget = build_context_budget(
+            context_window_tokens=context_details.max_context_length,
+            reserved_output_tokens=(
+                context_details.reserved_response_tokens if "reserved_response_tokens" in prepared_fields
+                else (response_token_reserve if response_token_reserve is not None else reserves.reserved_response_tokens)
+            ),
+            tool_schema_tokens=tool_schema_tokens,
+            safety_margin_tokens=(
+                context_details.safety_margin_tokens if "safety_margin_tokens" in prepared_fields
+                else reserves.safety_margin_tokens
+            ),
+        )
+        context_details.reserved_response_tokens = budget.reserved_output_tokens
+        context_details.safety_margin_tokens = budget.safety_margin_tokens
+        context_details.available_context_tokens = budget.prompt_tokens_available
+        if bound_recovery or (context_recovery is not None and context_recovery.max_input_tokens is not None):
+            required = [m for m in chat_session.messages if m.role == Role.SYSTEM]
+            required.extend(m for m in extra_messages or () if m.role in (Role.USER, Role.TOOL))
+            query_text = prepend_request_guidance(message, request_guidance)
+            verify_recovery_input(context_payload, current_query.id, query_text, required)
+            if bound_recovery and context_details.final_token_count > budget.prompt_tokens_available:
+                raise ContextRetryRefused("The prepared input exceeds the authorized route's budget")
+        return _PreparedChat(
+            details=context_details, options=preparation_options, initial_rejection=initial_rejection,
+            observations=observations, tool_result_capture=tool_result_capture, guarded_attempt=guarded_attempt,
+            pooled=bool(pooled),
+        )
 
-            # Post-completion: Update token counts from actual response
+    async def _finish_buffered_chat(
+        self,
+        response_data: dict[str, Any],
+        active_provider: BaseProvider,
+        actual_model: str,
+        chat_session: ChatSession,
+        context_details: ContextPreparationDetails,
+        *,
+        active_instance: str | None,
+        destination_revision: str | None,
+        retain_tool_requests: bool,
+        validate_tool_proposal: ToolProposalValidator | None,
+        tools: list[Tool] | None,
+        save_session: bool,
+        completion_key: str | None,
+        session_input_pin: SessionInputPin | None,
+        spend_guard: SpendGuard | None,
+        guarded_attempt: GuardedAttempt | None,
+        openrouter_quote: OpenRouterTextQuote | None,
+        pool_member: _GuardedPoolMember | None,
+    ) -> str:
+        """Publish buffered text, native tool proposals and their saved receipt."""
+        received_calls = response_message(response_data).get("tool_calls")
+        proposed = received_calls if retain_tool_requests and tools else None
+        cutoff = None
+        choices = response_data.get("choices")
+        if proposed and isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            finish = choices[0].get("finish_reason")
+            if finish in ("length", "content_filter"):
+                if not (finish == "length" and len(choices) == 1 and isinstance(proposed, list)
+                        and validate_tool_proposal is not None and completion_key and session_input_pin is not None
+                        and save_session and spend_guard is None):
+                    raise ProviderError(active_provider.get_name(), f"Native tool proposal ended with {finish}",
+                                        retryable=False)
+                cutoff = ToolProposalRejection("rejected", ToolProposalIssue(ToolProposalIssueCode.OUTPUT_LIMIT, 1))
+
+        full_content = self._extract_full_content(response_data, active_provider)
+
+        # Cache raw response for tool-call inspection by callers
+        caller_response = response_data
+        if cutoff:
+            caller_response = {"choices": [{
+                "message": {"role": "assistant", "content": full_content}, "finish_reason": "length",
+            }]}
+        self._transient_last_raw_response_cache[chat_session.id] = caller_response
+
+        # Post-completion: Update token counts from actual response
+        if guarded_attempt or cutoff:
+            # The SDK receipt is the settlement authority. When usage is
+            # missing keep local introspection estimates, never a remote count.
+            usage = (response_data[OPENROUTER_CHARGE_METADATA]["usage"] if openrouter_quote is not None
+                     else reported_token_counts(response_data))
+            completion_tokens = EstimateCounter().count(full_content)
+            if usage is not None:
+                context_details.prompt_tokens = usage["prompt_tokens"]
+                completion_tokens = usage["completion_tokens"]
+            else:
+                completion_tokens += estimate_generated_tool_tokens(received_calls)
+        else:
             completion_tokens = await self._count_completion_tokens(
                 full_content, active_provider, actual_model
             )
-            context_details.completion_tokens = completion_tokens
-            context_details.total_tokens = context_details.prompt_tokens + completion_tokens
+            completion_tokens += estimate_generated_tool_tokens(received_calls)
+        context_details.completion_tokens = completion_tokens
+        context_details.total_tokens = context_details.prompt_tokens + completion_tokens
 
-            # Cache AFTER all fields are populated
-            self._transient_last_interaction_info_cache[chat_session.id] = context_details
+        # Cache AFTER all fields are populated
+        self._transient_last_interaction_info_cache[chat_session.id] = context_details
 
-            # One usage record for this call, in the session's interaction log.
-            self._record_chat_interaction(
-                chat_session,
-                active_provider,
-                actual_model,
-                response_data,
-                context_details.prompt_tokens,
-                completion_tokens,
-            )
+        # Build assistant message metadata (Issue 3 fix: track provider/model)
+        assistant_metadata: dict[str, Any] = {
+            **(active_provider.assistant_replay_metadata(response_data) if retain_tool_requests and not cutoff else {}),
+            "provider": active_provider.get_name(),
+            "model": actual_model,
+            "prompt_tokens": context_details.prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": context_details.total_tokens,
+        }
+        if active_instance:
+            assistant_metadata["configured_instance"] = active_instance
+        if destination_revision:
+            assistant_metadata["destination_revision"] = destination_revision
+        reported = response_data.get("model") if isinstance(response_data, dict) else None
+        if isinstance(reported, str) and reported.strip():
+            assistant_metadata["reported_model"] = reported
+        if guarded_attempt or cutoff:
+            assistant_metadata["token_usage_source"] = "provider" if usage is not None else "local_estimate"
+        if context_details.rag_used:
+            assistant_metadata["rag_used"] = True
+            if context_details.rag_documents_retrieved:
+                assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
 
-            # Build assistant message metadata (Issue 3 fix: track provider/model)
-            assistant_metadata: dict[str, Any] = {
-                "provider": active_provider.get_name(),
-                "model": actual_model,
-                "prompt_tokens": context_details.prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": context_details.total_tokens,
-            }
-            if context_details.rag_used:
-                assistant_metadata["rag_used"] = True
-                if context_details.rag_documents_retrieved:
-                    assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
+        assistant_metadata.pop(PROVIDER_USAGE_METADATA, None)
+        observed_usage = observed_provider_usage(
+            response_data, adapter_name(active_provider),
+            default_currency=getattr(active_provider, "usage_cost_currency", None),
+        )
+        if observed_usage is not None:
+            assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
+        self._record_chat_interaction(
+            chat_session, active_provider, actual_model, observed_usage,
+            context_details.prompt_tokens, completion_tokens,
+        )
+        assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
+        assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
+        assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
+        rejection = None
+        if retain_tool_requests and tools:
+            calls = response_tool_calls(caller_response)
+            rejection = cutoff or tool_proposal_rejection(proposed, calls, validate_tool_proposal, tools=tools)
+            if rejection:
+                # Native Anthropic replay can contain the rejected tool_use blocks.
+                assistant.metadata.pop("anthropic_content", None)
+                assistant.metadata.update(rejection.metadata())
+            else:
+                assistant.tool_calls = calls
+        receipt = _completion_receipt.get()
+        if receipt is not None and receipt.session_id != chat_session.id:
+            receipt = None
+        observed = (
+            observed_tool_results(context_details, receipt.requested_buffered_results)
+            if receipt is not None and receipt.requested_buffered_results else None
+        )
+        if save_session:
+            if completion_key is not None and session_input_pin is not None and (
+                not tools or not response_message(response_data).get("tool_calls") or assistant.tool_calls or rejection
+            ):
+                seal_completion(
+                    chat_session, session_input_pin, completion_key, adapter_name(active_provider),
+                    buffered_reason=buffered_finish_reason(caller_response) if openrouter_quote is None else None,
+                    tool_results=observed,
+                )
+            await self._session_manager.save_session(chat_session)
+        if receipt is not None:
+            receipt.details = context_details
+            receipt.tool_results = observed or ()
+            receipt.raw = caller_response
+            receipt.provider_usage = observed_usage
+            receipt.configured_instance = active_instance
+            receipt.destination_revision = destination_revision
+            receipt.adapter_provider = adapter_name(active_provider)
+            receipt.assistant_message_id = assistant.id if save_session else None
+            if pool_member:
+                receipt.pool = pool_member.pool
+                receipt.spend_attempt_id = pool_member.spend_attempt_id
+        return full_content
 
-            chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
-            if save_session:
-                await self._session_manager.save_session(chat_session)
-            return full_content
 
     # =========================================================================
     # Routing helpers
     # =========================================================================
+
+    def preview_guarded_pool(
+        self, pool: str, *, guarded_output_tokens: int, stream: bool = False, context_recovery: bool = False,
+    ) -> tuple[tuple[Target, SpendQuote], ...]:
+        """Resolve and quote every explicit member of a guarded pool locally."""
+        specs = self._routing_manager.pools().get(pool)
+        if not specs:
+            raise SpendError("Unknown guarded chat pool")
+        members = []
+        seen = set()
+        for spec in specs:
+            member = Target.parse(spec)
+            if not member.model:
+                raise SpendError("Guarded pool members require explicit models")
+            instance = member.instance or member.provider
+            pinned = Target(provider=member.provider, instance=instance, model=member.model)
+            provider = self._provider_manager.resolve_target(pinned, autoprovision=False)
+            instance = self._provider_manager.configured_name(provider, instance)
+            if not instance or (instance, member.model) in seen:
+                raise SpendError("Guarded pool members require distinct configured instance and model pairs")
+            seen.add((instance, member.model))
+            if stream:
+                self._require_guarded_stream_provider(provider)
+            if context_recovery and (
+                not stream or getattr(provider, "supports_guarded_context_recovery", False) is not True
+            ):
+                raise SpendError("Every pool member must support guarded stream context recovery")
+            quote = self._quote_chat_request(provider, member.model, guarded_output_tokens)
+            members.append((
+                Target(provider=adapter_name(provider), instance=instance, model=member.model),
+                replace(quote, configured_instance=instance),
+            ))
+        return tuple(members)
+
+    async def _chat_guarded_pool(
+        self, pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs, *,
+        options, expected_destinations, context_recovery=None,
+    ):
+        key = options["completion_key"]
+        if key is not None:
+            validate_completion_key(key)
+        request_id = key or uuid.uuid4().hex
+        observations = None
+        if observer := options["attempt_observer"]:
+            observations = ObservationRequest(observer, pool, options["attempt_context"])
+        limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
+        if type(limit) is not int or type(spend_guard.output_limit) is not int:
+            raise SpendError("Invalid guarded pool output-token limit")
+        members = {
+            (target.instance, target.model): _GuardedPoolMember(
+                pool, target, quote, pooled_spend_attempt(request_id, pool, target.instance, target.model), observations,
+            )
+            for target, quote in self.preview_guarded_pool(
+                pool, guarded_output_tokens=min(limit, spend_guard.output_limit), stream=stream,
+                context_recovery=context_recovery is not None,
+            )
+        }
+        if expected_destinations is not None:
+            current = {
+                member.target.spec(): self.preview_chat_destination(member.target.spec()).revision
+                for member in members.values()
+            }
+            if expected_destinations != current:
+                raise DestinationChanged()
+        retry_member = None
+        if context_recovery is not None and (proof := context_recovery.retry_after):
+            retry_member = members.get((proof.instance, proof.model))
+            if retry_member is None or retry_member.target.provider != proof.provider:
+                raise ContextRetryRefused("The rejected route is outside the guarded pool")
+        request = self._build_routing_request(
+            message, system_message=system_message, session_id=session_id, tools=tools,
+        )
+
+        async def select(stack=None):
+            async def run(provider, target, params):
+                instance = self._provider_manager.configured_name(provider, target.instance or target.provider)
+                member = members.get((instance, target.model))
+                if member is None or adapter_name(provider) != member.target.provider:
+                    raise SpendError("The selected route is outside the guarded pool preview")
+                if retry_member is not None and member is not retry_member:
+                    raise ContextRetryRefused("The guarded pool retry selected a different member")
+                reply = await self.chat(
+                    message, session_id=session_id, system_message=system_message, tools=tools,
+                    target=member.target.spec(), stream=stream, spend_guard=spend_guard,
+                    _guarded_pool_member=member,
+                    expected_destinations={member.target.spec(): expected_destinations[member.target.spec()]}
+                    if expected_destinations is not None else None,
+                    **({"context_recovery": context_recovery} if context_recovery is not None else {}),
+                    **options, **params,
+                )
+                if stack is None:
+                    return reply
+                source = await stack.enter_async_context(aclosing(reply))
+                # Keep the same iterator and slot once any text is exposed.
+                first = await anext(source, None)
+                return first, source
+
+            try:
+                return await self._routing_manager.execute(
+                    request, run, pool=pool, call_params=provider_kwargs, guarded_pool=True,
+                    guarded_member_key=retry_member.target.key if retry_member else None,
+                )
+            except NoTargetAvailableError as exc:
+                if retry_member is None:
+                    raise
+                raise ContextRetryRefused("The rejected guarded pool member is unavailable") from exc
+
+        async def consume():
+            async with AsyncExitStack() as stack:
+                (first, source) = (await select(stack)).value
+                if first is not None:
+                    yield first
+                async for part in source:
+                    yield part
+
+        if stream:
+            return consume()
+        return (await select()).value
+
+    def preview_chat_target(
+        self, target: str, *, guarded_output_tokens: int | None = None, guarded_stream: bool = False,
+    ) -> Target:
+        """Resolve a configured, exact text route locally. An optional cap validates its tariff.
+
+        The returned provider is the native adapter identity in ChatUsage.adapter_provider. The instance
+        pins dispatch to the selected configuration. Guarded stream preview also checks the
+        transport and requires an output cap. This makes no network or ledger calls.
+        """
+        requested = Target.parse(target)
+        if not requested.model or requested.params:
+            raise ValueError("An exact chat target requires a model and no routing parameters")
+        instance = requested.instance or requested.provider
+        pinned = Target(provider=requested.provider, model=requested.model, instance=instance)
+        provider = self._provider_manager.resolve_target(pinned, autoprovision=False)
+        if guarded_stream:
+            if guarded_output_tokens is None:
+                raise SpendError("Guarded stream preview requires an output cap")
+            self._require_guarded_stream_provider(provider)
+        if guarded_output_tokens is not None:
+            self._quote_chat_request(provider, requested.model, guarded_output_tokens)
+        return Target(provider=adapter_name(provider), model=requested.model,
+                      instance=self._provider_manager.configured_name(provider, instance))
+
+    def preview_chat_destination(self, target: str) -> ChatDestination:
+        """Resolve the configured native chat destination without transport or ledger use."""
+        selected = self.preview_chat_target(target)
+        provider = self._provider_manager.resolve_target(selected, autoprovision=False)
+        revision = provider.chat_destination_for_model(selected.model)
+        return ChatDestination(
+            provider=selected.provider, instance=selected.instance, model=selected.model,
+            status="resolved" if revision is not None else "unsupported", revision=revision,
+        )
+
+    def preview_context_retry_target(self, target: str, *, guarded: bool = False) -> Target:
+        """Resolve an already configured target that supports native context recovery."""
+        selected = self.preview_chat_target(target)
+        provider = self._provider_manager.resolve_target(selected, autoprovision=False)
+        if (
+            not selected.instance or not supports_recovery_dispatch(provider, selected.model)
+            or getattr(provider, "responses_api", None) == "always"
+            or (guarded and getattr(provider, "supports_guarded_context_recovery", False) is not True)
+        ):
+            raise ConfigError("The configured route does not support native context recovery")
+        return selected
+
+    def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int) -> SpendQuote:
+        name = provider.get_name()
+        if getattr(provider, "requires_explicit_managed_quote", False) is True:
+            raise SpendError(f"Provider {name} lacks guarded transport without an explicit managed OpenRouter quote")
+        if ("guarded_attempt" not in inspect.signature(provider.chat_completion).parameters
+                or getattr(provider, "supports_guarded_buffered_chat", True) is not True):
+            raise SpendError(f"Provider {name} lacks guarded transport")
+        card = self.get_chat_tariff_card(provider, model)
+        return SpendQuote.from_card(card.provider if card else name, model, card, limit)
 
     def _build_routing_request(
         self,
@@ -1921,6 +3206,95 @@ class LLMCore:
             session_id=session_id,
             tools=tuple(getattr(tool, "name", str(tool)) for tool in (tools or ())),
             hints={key: value for key, value in (hints or {}).items() if value is not None},
+        )
+
+    @staticmethod
+    def _can_seal_native_stream(provider: BaseProvider, model: str | None = None) -> bool:
+        capability = getattr(provider, "supports_recorded_stream", None)
+        if callable(capability):
+            return capability(model) is True
+        return (
+            getattr(provider, "supports_stream_completion_receipts", False) is True
+            and getattr(provider, "responses_api", None) != "always"
+        )
+
+    @classmethod
+    def _require_guarded_stream_provider(cls, provider: BaseProvider) -> None:
+        if (
+            getattr(provider, "supports_guarded_chat_stream", False) is not True
+            or not cls._can_seal_native_stream(provider)
+        ):
+            raise SpendError("Guarded streams require a native Chat Completions adapter")
+
+    @staticmethod
+    def _uses_default_routing(settings: RoutingSettings) -> bool:
+        return bool(settings.enabled and (settings.default_pool or settings.default_lane or settings.classifier_chain))
+
+    def _pinned_chat_provider(
+        self, target: str | None, provider_name: str | None, model_name: str | None,
+    ) -> BaseProvider | None:
+        if target is None:
+            return None
+        try:
+            pinned = Target.parse(target)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if (
+            not pinned.instance or not pinned.model or pinned.params
+            or (provider_name and provider_name != pinned.instance)
+            or (model_name and model_name != pinned.model)
+            or pinned.instance not in self._provider_manager.get_available_providers()
+        ):
+            return None
+        provider = self._provider_manager.get_provider(pinned.instance)
+        return provider if pinned.provider in (pinned.instance, adapter_name(provider)) else None
+
+    def can_record_tool_stream(
+        self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,
+    ) -> bool:
+        """Check direct stream receipts without planning, dispatching or provisioning a target."""
+        if target is not None:
+            provider = self._pinned_chat_provider(target, provider_name, model_name)
+            return provider is not None and self._can_seal_native_stream(provider, Target.parse(target).model)
+        return (
+            not self._uses_default_routing(self._routing_manager.settings)
+            and self._can_seal_native_stream(self._provider_manager.get_provider(provider_name), model_name)
+        )
+
+    @classmethod
+    def _can_observe_scheduled_stream_results(cls, provider: BaseProvider, model: str) -> bool:
+        destination = getattr(provider, "chat_destination_for_model", None)
+        return (
+            cls._can_seal_native_stream(provider, model)
+            and getattr(provider, "supports_chat_http_observation", False) is True
+            and callable(destination) and bool(destination(model))
+        )
+
+    def can_observe_scheduled_stream_results(self, target: str) -> bool:
+        """Check for terminal receipts and a pinned native request boundary."""
+        provider = self._pinned_chat_provider(target, None, None)
+        return provider is not None and self._can_observe_scheduled_stream_results(provider, Target.parse(target).model)
+
+    def can_record_context_stream(
+        self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,
+    ) -> bool:
+        """Check whether a configured text route can seal and recover saved streams."""
+        try:
+            if target is None:
+                if self._uses_default_routing(self._routing_manager.settings):
+                    return False
+                provider = self._provider_manager.get_provider(provider_name)
+            else:
+                selected = self.preview_chat_target(replace(Target.parse(target), params={}).spec())
+                if (provider_name and provider_name != selected.instance) or (model_name and model_name != selected.model):
+                    return False
+                provider = self._provider_manager.resolve_target(selected, autoprovision=False)
+                model_name = selected.model
+        except (ConfigError, ValueError):
+            return False
+        return (
+            supports_recovery_dispatch(provider, model_name, stream=True)
+            and self._can_seal_native_stream(provider, model_name)
         )
 
     async def _resolve_routing(
@@ -1953,10 +3327,7 @@ class LLMCore:
         asked = any(
             value is not None for value in (target, pool, lane, profile, complexity, effort)
         )
-        configured = bool(
-            settings.enabled
-            and (settings.default_pool or settings.default_lane or settings.classifier_chain)
-        )
+        configured = self._uses_default_routing(settings)
         if not asked and not configured:
             return settings, None, {}
 
@@ -2046,8 +3417,12 @@ class LLMCore:
         native_search: bool,
         native_search_call_kwargs: dict[str, Any],
         provider_kwargs: dict[str, Any],
+        request_schedule: RequestSchedule | None = None,
+        observations: ObservationRequest | None = None,
+        initial_rejection: RequiredContextOverflow | None = None,
+        context_recovery: ContextRecovery | None = None,
         **context_kwargs: Any,
-    ) -> tuple[Any, BaseProvider, str]:
+    ) -> tuple[Any, BaseProvider, str, str | None]:
         """Call the chosen target, moving to a peer where that makes sense.
 
         The context payload is re-prepared whenever the target changes, which
@@ -2071,26 +3446,51 @@ class LLMCore:
             "payload": context_payload,
             "kwargs": dict(provider_kwargs),
         }
+        adapter_attempts = 0
 
         async def runner(
             attempt_provider: BaseProvider, attempt_target: Target, params: dict[str, Any]
         ) -> Any:
+            nonlocal adapter_attempts
             attempt_model = attempt_target.model or attempt_provider.default_model
+            instance = self._provider_manager.configured_name(
+                attempt_provider, attempt_target.instance or attempt_target.provider
+            )
             same = (
-                attempt_provider.get_name() == runner_state["provider"].get_name()
+                attempt_provider is runner_state["provider"]
                 and attempt_model == runner_state["model"]
             )
             if same:
+                if initial_rejection is not None and runner_state["payload"] is context_payload:
+                    # The initial context was never admitted to the adapter.
+                    if observations is not None:
+                        observations.reject_required_context(adapter_name(attempt_provider), instance, attempt_model,
+                                                             streaming=False, error=initial_rejection)
+                    raise initial_rejection
                 payload = runner_state["payload"]
                 call_kwargs = runner_state["kwargs"]
+                details = runner_state.get("details", context_details)
             else:
                 # A different model means a different budget and tokenizer.
-                details = await self._memory_manager.prepare_context(
-                    session=chat_session,
-                    provider_name=attempt_provider.get_name(),
-                    model_name=attempt_model,
-                    **context_kwargs,
-                )
+                try:
+                    attempt_context_kwargs = context_kwargs
+                    if any(context_kwargs.get(field) for field in (
+                        "required_tool_result_ids", "history_handoff", "active_history_handoff", "request_guidance"
+                    )):
+                        attempt_context_kwargs = {
+                            **context_kwargs, "tool_schema_tokens": estimate_tool_schema_tokens(tools, model=attempt_model),
+                        }
+                    details = await self._memory_manager.prepare_context(
+                        session=chat_session,
+                        provider_name=instance or attempt_provider.get_name(),
+                        model_name=attempt_model,
+                        **attempt_context_kwargs,
+                    )
+                except RequiredContextOverflow as error:
+                    if observations is not None:
+                        observations.reject_required_context(adapter_name(attempt_provider), instance, attempt_model,
+                                                             streaming=False, error=error)
+                    raise
                 payload = details.prepared_messages
                 call_kwargs = self._filter_provider_kwargs(
                     attempt_provider,
@@ -2108,7 +3508,12 @@ class LLMCore:
             if native_search and attempt_provider.supports_native_search(attempt_model):
                 search_kwargs["native_search"] = True
 
-            return await attempt_provider.chat_completion(
+            runner_state["instance"] = instance
+            adapter_attempts += 1
+            return await call_provider(
+                attempt_provider, schedule=request_schedule, instance=instance,
+                observations=observations, observed_context=details,
+                **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 context=payload,
                 model=attempt_model,
                 stream=False,
@@ -2118,20 +3523,38 @@ class LLMCore:
                 **call_kwargs,
             )
 
-        result = await self._routing_manager.execute(
-            request,
-            runner,
-            settings=settings,
-            pool=plan.pool,
-            lane=plan.lane,
-            call_params=provider_kwargs,
-        )
+        try:
+            result = await self._routing_manager.execute(
+                request,
+                runner,
+                settings=settings,
+                pool=plan.pool,
+                lane=plan.lane,
+                call_params=provider_kwargs,
+            )
+        except (RequiredContextOverflow, ContextRequestRejected, NoTargetAvailableError) as exc:
+            overflow = exc.last_error if isinstance(exc, NoTargetAvailableError) else exc
+            if isinstance(overflow, ContextRequestRejected):
+                if adapter_attempts == 1:
+                    if overflow is exc:
+                        raise
+                    raise overflow from exc
+                if overflow is exc:
+                    raise ContextLengthError(overflow.model_name, overflow.limit, overflow.actual) from exc
+                raise
+            if not isinstance(overflow, RequiredContextOverflow):
+                raise
+            overflow.request_not_sent = not adapter_attempts
+            if exc is overflow:
+                raise
+            raise overflow from exc
 
         final_provider = runner_state["provider"]
         final_model = runner_state["model"]
         if result.failed_over:
             served = result.target.spec()
             logger.info("routing: %s served this request after %d attempt(s)", served, len(result.attempts))
+        if result.failed_over or runner_state.get("details") is not None:
             details = runner_state.get("details")
             if details is not None:
                 # Keep the caller's introspection honest about who answered.
@@ -2148,17 +3571,21 @@ class LLMCore:
                 )
                 context_details.prompt_tokens = (
                     getattr(details, "final_token_count", 0) or 0
-                ) + (context_kwargs.get("tool_schema_tokens") or 0)
+                ) + (
+                    details.tool_schema_tokens if "tool_schema_tokens" in details.model_fields_set
+                    else context_kwargs.get("tool_schema_tokens", 0)
+                )
             context_details.provider = final_provider.get_name()
             context_details.model = final_model
             context_details.max_context_length = (
                 getattr(details, "max_tokens_for_model", None)
                 or final_provider.get_max_context_length(final_model)
             )
-            context_details.max_context_length_source = self._context_window_source(
-                final_provider, final_model, context_details.max_context_length
-            )
-        return result.value, final_provider, final_model
+            if context_details.max_context_length_source is None:
+                context_details.max_context_length_source = self._context_window_source(
+                    final_provider, final_model, context_details.max_context_length,
+                )
+        return result.value, final_provider, final_model, runner_state["instance"]
 
     async def _routing_ask(self, prompt: str, *, target: str | None = None) -> str:
         """Single-shot completion for the ``llm`` classifier and verifier.
@@ -2186,6 +3613,7 @@ class LLMCore:
         system_message: str | None = None,
         provider_name: str | None = None,
         model_name: str | None = None,
+        stream: bool = False,
         save_session: bool = True,
         enable_rag: bool = False,
         rag_retrieval_k: int | None = None,
@@ -2205,12 +3633,33 @@ class LLMCore:
         complexity: str | None = None,
         effort: str | None = None,
         routing: dict[str, Any] | None = None,
+        spend_guard: SpendGuard | None = None,
+        openrouter_quote: OpenRouterTextQuote | None = None,
+        request_schedule: RequestSchedule | None = None,
+        attempt_observer: AttemptObserver | None = None,
+        attempt_context: AttemptContextPolicy | None = None,
+        retain_tool_requests: bool = False,
+        validate_tool_proposal: ToolProposalValidator | None = None,
+        required_tool_result_ids: tuple[str, ...] = (),
+        require_inline_images: bool = False,
+        history_handoff: HistoryHandoff | None = None,
+        active_history_handoff: HistoryHandoff | None = None,
+        request_guidance: str | None = None,
+        response_token_reserve: int | None = None,
+        context_reserves: ContextReserves | None = None,
+        rendered_context_window: RenderedChatWindow | None = None,
+        context_recovery: ContextRecovery | None = None,
+        session_input_pin: SessionInputPin | None = None,
+        completion_key: str | None = None,
+        observe_tool_results: tuple[str, ...] = (),
+        expected_destinations: Mapping[str, str] | None = None,
+        http_read_timeout: int | None = None,
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
         """Send a message and return both the response text and its usage.
 
         This is the **usage-returning** companion to :meth:`chat` (Part 3
-        §3.2.2, "Option A"). It is non-streaming only and additive: it runs
+        §3.2.2, "Option A"). It runs
         the *exact* same code path as :meth:`chat` (provider resolution,
         context preparation, the provider call, and ``llmcore``'s own
         prompt/completion token counting), then returns the per-call token
@@ -2260,6 +3709,30 @@ class LLMCore:
             prompt_template_values: Custom RAG prompt template values.
             tools: Optional tools available to the LLM for function calling.
             tool_choice: Optional tool choice strategy.
+            attempt_observer: Optional provider attempt metadata sink, as in :meth:`chat`.
+            attempt_context: Optional equality policy for adapter input manifests.
+            required_tool_result_ids: Pass a mandatory native exchange to
+                :meth:`chat`. A resolved route that cannot fit it is refused
+                before adapter entry.
+            require_inline_images: Require current extra user images on a direct vision route.
+            history_handoff: Pass a verified preparation-only history replacement
+                to :meth:`chat`.
+            active_history_handoff: Pass a verified replacement for settled active-turn history to :meth:`chat`.
+            request_guidance: Pass required guidance for the current query to :meth:`chat`.
+            response_token_reserve: Reserve this many tokens for generation during
+                context preparation. Forwarded to :meth:`chat` without changing provider options.
+            context_reserves: Forward pinned context defaults to :meth:`chat`.
+            rendered_context_window: Forward a bound serving window to :meth:`chat`.
+            context_recovery: Forward native input rejection and retry policy to :meth:`chat`.
+            session_input_pin: Require the saved session to match before routing.
+            completion_key: With a pin, record this buffered response for local recovery.
+            observe_tool_results: Text tool-result message IDs to fingerprint. Buffered chat
+                checks its completing adapter context. Pinned buffered calls save those observations;
+                pinned guarded streams verify and save observations from the native request body.
+            retain_tool_requests: Persist a recognized nonstreaming function request with the
+                actual assistant message. On feedback, supply one tool result per call, optionally
+                preceded by an echo of the saved request. Defaults to additive history.
+
             extra_messages: Optional fully-formed Message objects appended
                 before this turn's user message (tool-calling feedback turns;
                 see :meth:`chat`).
@@ -2273,8 +3746,14 @@ class LLMCore:
             complexity: Routing hint for the request's complexity.
             effort: Requested reasoning effort.
             routing: Per-call routing settings overrides.
+            spend_guard: The admission and settlement contract used by :meth:`chat`.
+            expected_destinations: Require the specified native SDK destinations, as in :meth:`chat`.
+            http_read_timeout: Per-request HTTP read timeout for one direct attempt, as in :meth:`chat`.
+            stream: Drain a guarded native text stream into one result. This
+                requires an exact target or explicit pool, and a spending guard.
+                Text remains local until the stream has drained and usage is settled.
             **provider_kwargs: Additional provider-specific parameters
-                (e.g. ``temperature``). ``stream`` is not accepted here.
+                (e.g. ``temperature``).
 
         Returns:
             A ``(text, usage)`` tuple where ``text`` is the complete
@@ -2283,10 +3762,9 @@ class LLMCore:
             :class:`ChatUsage` so downstream metering degrades to a no-op.
 
         Raises:
-            ValueError: If ``stream=True`` is passed (streaming is not
-                supported by this method), or if an unsupported
-                ``provider_kwargs`` key is passed (same validation as
-                :meth:`chat`).
+            ValueError: If streaming is requested without a guard, stream observations
+                lack a saved completion binding, or a provider argument is unsupported.
+            SpendUnconfirmed: If a guarded stream cannot confirm usage or route.
             ProviderError, ContextLengthError, SessionStorageError: As
                 raised by :meth:`chat`; these are *not* swallowed — only
                 missing usage degrades, not call failures.
@@ -2300,14 +3778,19 @@ class LLMCore:
             >>> usage.tokens_in, usage.tokens_out  # doctest: +SKIP
             (1200, 400)
         """
-        if provider_kwargs.pop("stream", False):
+        requested_results = tool_result_ids(observe_tool_results)
+        if stream and spend_guard is None:
             raise ValueError(
-                "chat_with_usage() does not support streaming; use "
+                "chat_with_usage() does not support streaming without a spend guard; use "
                 "chat(stream=True) and get_session_usage_stats() instead."
             )
 
         ephemeral = session_id is None
         effective_session_id = session_id or f"_usage_{uuid.uuid4().hex}"
+        receipt = _CompletionReceipt(
+            effective_session_id, requested_buffered_results=requested_results if not stream else frozenset(),
+        )
+        receipt_token = _completion_receipt.set(receipt)
         try:
             result = await self.chat(
                 message,
@@ -2315,7 +3798,7 @@ class LLMCore:
                 system_message=system_message,
                 provider_name=provider_name,
                 model_name=model_name,
-                stream=False,
+                stream=stream,
                 save_session=save_session,
                 enable_rag=enable_rag,
                 rag_retrieval_k=rag_retrieval_k,
@@ -2328,20 +3811,87 @@ class LLMCore:
                 tool_choice=tool_choice,
                 extra_messages=extra_messages,
                 native_search=native_search,
-                target=target,
-                pool=pool,
-                lane=lane,
-                profile=profile,
-                complexity=complexity,
-                effort=effort,
-                routing=routing,
+                **({"target": target} if target is not None else {}),
+                **({"pool": pool} if pool is not None else {}),
+                **({"lane": lane} if lane is not None else {}),
+                **({"profile": profile} if profile is not None else {}),
+                **({"complexity": complexity} if complexity is not None else {}),
+                **({"effort": effort} if effort is not None else {}),
+                **({"routing": routing} if routing is not None else {}),
+                **({"spend_guard": spend_guard} if spend_guard is not None else {}),
+                **({"openrouter_quote": openrouter_quote} if openrouter_quote is not None else {}),
+                **({"expected_destinations": expected_destinations} if expected_destinations is not None else {}),
+                **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
+                **({"request_schedule": request_schedule} if request_schedule is not None else {}),
+                **({"attempt_observer": attempt_observer} if attempt_observer is not None else {}),
+                **({"attempt_context": attempt_context} if attempt_context is not None else {}),
+                **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
+                **({"require_inline_images": True} if require_inline_images else {}),
+                **({"history_handoff": history_handoff} if history_handoff is not None else {}),
+                **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
+                **({"request_guidance": request_guidance} if request_guidance is not None else {}),
+                **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
+                **({"context_reserves": context_reserves} if context_reserves is not None else {}),
+                **({"rendered_context_window": rendered_context_window} if rendered_context_window is not None else {}),
+                **({"context_recovery": context_recovery} if context_recovery is not None else {}),
+                **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
+                **({"completion_key": completion_key} if completion_key is not None else {}),
+                **({"observe_tool_results": observe_tool_results} if stream and requested_results else {}),
+                **({"retain_tool_requests": True} if retain_tool_requests else {}),
+                **({"validate_tool_proposal": validate_tool_proposal} if validate_tool_proposal is not None else {}),
                 **provider_kwargs,
             )
-            # stream=False guarantees a str, but coerce defensively.
-            text = result if isinstance(result, str) else str(result)
-            details = self.get_last_interaction_context_info(effective_session_id)
-            return text, ChatUsage.from_context_details(details)
+            if stream:
+                if not hasattr(result, "aclose") or not hasattr(result, "__aiter__"):
+                    raise SpendUnconfirmed("Guarded model request returned no closeable stream")
+                async with aclosing(result):
+                    text = "".join([part async for part in result])
+            else:
+                text = result if isinstance(result, str) else str(result)
+            details, raw = receipt.details, receipt.raw
+            if details is None and target is None and spend_guard is None:
+                # Compatibility for chat overrides that only implement the original
+                # introspection hook. A pinned or billed route needs call-local evidence.
+                details = self.get_last_interaction_context_info(effective_session_id)
+            reported = raw.get("model") if isinstance(raw, dict) else None
+            reported = reported if isinstance(reported, str) and reported.strip() else None
+            if spend_guard is not None:
+                # Context sizing tolerates local estimates. A metered caller
+                # needs to distinguish those from an authoritative wire receipt.
+                managed = raw[OPENROUTER_CHARGE_METADATA] if openrouter_quote is not None else None
+                counts = managed["usage"] if managed is not None else reported_token_counts(raw or {})
+                if stream and (counts is None or details is None or not receipt.configured_instance):
+                    raise SpendUnconfirmed("Guarded stream returned no call-local usage and route receipt")
+                usage = ChatUsage(
+                    provider=details.provider if details else None,
+                    model=details.model if details else None,
+                    reported_model=reported,
+                    configured_instance=receipt.configured_instance,
+                    assistant_message_id=receipt.assistant_message_id,
+                    adapter_provider=receipt.adapter_provider,
+                    pool=receipt.pool,
+                    spend_attempt_id=managed["attempt"] if managed is not None else receipt.spend_attempt_id,
+                    openrouter_spend=managed_spend_proof(managed) if managed is not None else None,
+                    finish_reason=(raw.get(OPENROUTER_FINISH_REASON_METADATA)
+                                   if managed is not None and not openrouter_quote.local_tools else None),
+                    destination_revision=receipt.destination_revision,
+                    total_tokens=sum(counts.values()) if counts is not None else None,
+                    **(counts or {}),
+                )
+            else:
+                usage = ChatUsage.from_context_details(
+                    details, reported_model=reported, configured_instance=receipt.configured_instance,
+                    assistant_message_id=receipt.assistant_message_id, adapter_provider=receipt.adapter_provider,
+                )
+            if not stream and openrouter_quote is None and (finish := buffered_finish_reason(raw)):
+                usage = replace(usage, finish_reason=finish)
+            if receipt.provider_usage is not None:
+                usage = replace(usage, provider_usage=dict(receipt.provider_usage))
+            if requested_results:
+                usage = replace(usage, tool_results=receipt.tool_results)
+            return text, usage
         finally:
+            _completion_receipt.reset(receipt_token)
             if ephemeral:
                 # The session id was synthesised for this call only; drop the
                 # per-call transient caches it populated so they do not
@@ -2400,6 +3950,24 @@ class LLMCore:
         do_save: bool,
         context_details: ContextPreparationDetails,
         model: str,
+        *,
+        observation: ResolvedObservation | None = None,
+        completion: tuple[SessionInputPin, str] | None = None,
+        instance: str | None = None,
+        retain_stream_replay: bool = False,
+        allow_stream_tools: bool = False,
+        validate_tool_proposal: ToolProposalValidator | None = None,
+        proposal_tools: list[Tool] | None = None,
+        named_tool_stop: str | None = None,
+        guarded: bool = False,
+        managed_openrouter: bool = False,
+        native_openrouter_attempt: GuardedAttempt | None = None,
+        accept_truncated_tool_stream: bool = False,
+        accept_tools_disabled_stream_rejection: bool = False,
+        destination_revision: str | None = None,
+        tool_result_capture: NativeToolResultCapture | None = None,
+        pool_member: _GuardedPoolMember | None = None,
+        deferred_open: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -2417,25 +3985,93 @@ class LLMCore:
             Text chunks from the LLM response
         """
         full_response = ""
-        # Vendors report a stream's usage in its last chunk, or spread over
-        # several; later values replace earlier ones.
-        stream_usage: dict[str, Any] = {}
+        evidence = NativeStreamEvidence(
+            allow_tools=allow_stream_tools,
+            allow_usage_trailer=getattr(provider, "supports_usage_trailer_replay", False) is True,
+            accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
+            named_tool_stop=named_tool_stop,
+        ) if completion else None
+        finish_reason = None
+        tool_calls = None
+        replay_metadata = {}
+        stream_usage = None
+        managed_receipt = None
+        usage_observation = StreamUsageObservation(
+            adapter_name(provider), default_currency=getattr(provider, "usage_cost_currency", None),
+        )
+        tool_results = None
+        drained = False
+        observed_http = observation is not None and observation.http_capture is not None
         try:
-            async for chunk in provider_stream:
-                if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
-                    stream_usage.update(
-                        {key: value for key, value in chunk["usage"].items() if value is not None}
+            with observation.consume_stream(emit_consumed=not deferred_open) if observation is not None else nullcontext():
+                stream_close = aclosing(provider_stream) if evidence is not None or guarded or observed_http else nullcontext()
+                async with stream_close:
+                    async for chunk in provider_stream:
+                        if isinstance(chunk, OpenRouterStreamTerminal):
+                            if native_openrouter_attempt is None or evidence is None or completion is None:
+                                raise SpendUnconfirmed("The native OpenRouter stream has no staging scope")
+                            finish_reason, tool_calls = evidence.require_terminal(
+                                validate_tool_proposal, accept_truncated_tools=accept_truncated_tool_stream,
+                                proposal_tools=proposal_tools,
+                            )
+                            if evidence.truncated_tools:
+                                replay_metadata = {}
+                            if evidence.tool_rejection:
+                                replay_metadata.pop("anthropic_content", None)
+                            await self._stage_openrouter_native_reply(
+                                native_openrouter_attempt, session, completion, chunk, full_response, evidence,
+                                finish_reason, tool_calls, replay_metadata,
+                            )
+                            continue
+                        if observation is not None:
+                            observation.observe_chunk(chunk)
+                        text_delta = self._extract_delta_content(chunk, provider)
+                        counts = reported_token_counts(chunk) if evidence is not None or guarded else None
+                        if managed_openrouter and OPENROUTER_CHARGE_METADATA in chunk:
+                            managed_receipt = chunk
+                        if evidence is not None:
+                            terminal = evidence.observe(chunk, text_delta, reported_usage=counts is not None)
+                            if terminal and retain_stream_replay:
+                                replay_metadata = provider.assistant_replay_metadata(chunk)
+                        usage_observation.observe(chunk)
+                        if counts is not None:
+                            stream_usage = counts
+                        if text_delta:
+                            full_response += text_delta
+                            yield text_delta
+                if evidence is not None and finish_reason is None:
+                    finish_reason, tool_calls = evidence.require_terminal(
+                        validate_tool_proposal, accept_truncated_tools=accept_truncated_tool_stream,
+                        proposal_tools=proposal_tools,
                     )
-                text_delta = self._extract_delta_content(chunk, provider)
-                if text_delta:
-                    full_response += text_delta
-                    yield text_delta
+                    if evidence.truncated_tools:
+                        replay_metadata = {}
+                    if evidence.tool_rejection:
+                        replay_metadata.pop("anthropic_content", None)
+                if guarded and stream_usage is None:
+                    raise SpendUnconfirmed("Guarded stream returned without confirmed provider usage")
+                if managed_openrouter and managed_receipt is None:
+                    raise SpendUnconfirmed("OpenRouter stream returned without a managed charge receipt")
+                if tool_result_capture is not None:
+                    tool_results = tool_result_capture.results
+                    if tool_results is None:
+                        if guarded:
+                            raise SpendUnconfirmed("Guarded stream did not observe its native request body")
+                        raise StreamCompletionUnconfirmed("Scheduled stream did not observe its native request body")
+                drained = True
         finally:
-            if full_response:
-                # Update completion tokens after stream completes
-                completion_tokens = await self._count_completion_tokens(
-                    full_response, provider, model
-                )
+            legacy_partial = evidence is None and not guarded and bool(full_response)
+            if (drained and (finish_reason is not None or guarded)) or legacy_partial:
+                if drained and evidence is None and not guarded:
+                    stream_usage = usage_observation.latest
+                if stream_usage is not None:
+                    context_details.prompt_tokens = stream_usage["prompt_tokens"]
+                    completion_tokens = stream_usage["completion_tokens"]
+                elif evidence is not None:
+                    # Commit the terminal reply without another provider request for a token estimate.
+                    completion_tokens = EstimateCounter().count(full_response) + evidence.estimate_tool_tokens()
+                else:
+                    completion_tokens = await self._count_completion_tokens(full_response, provider, model)
                 context_details.completion_tokens = completion_tokens
                 context_details.total_tokens = context_details.prompt_tokens + completion_tokens
 
@@ -2446,105 +4082,153 @@ class LLMCore:
                     session,
                     provider,
                     model,
-                    {"usage": stream_usage} if stream_usage else None,
+                    (usage_observation.latest or stream_usage) if drained else None,
                     context_details.prompt_tokens,
                     completion_tokens,
                 )
 
                 # Build assistant message metadata (Issue 3 fix: track provider/model)
                 assistant_metadata: dict[str, Any] = {
+                    **replay_metadata,
                     "provider": provider.get_name(),
                     "model": model,
                     "prompt_tokens": context_details.prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "total_tokens": context_details.total_tokens,
                 }
+                assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
+                assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
+                assistant_metadata.pop(TRUNCATED_NATIVE_TOOL_STREAM, None)
+                assistant_metadata.pop(PROVIDER_USAGE_METADATA, None)
                 if context_details.rag_used:
                     assistant_metadata["rag_used"] = True
                     if context_details.rag_documents_retrieved:
                         assistant_metadata["rag_docs_count"] = (
                             context_details.rag_documents_retrieved
                         )
+                if instance:
+                    assistant_metadata["configured_instance"] = instance
+                if drained and usage_observation.latest is not None:
+                    assistant_metadata[PROVIDER_USAGE_METADATA] = usage_observation.latest
+                if evidence is not None or guarded or stream_usage is not None:
+                    assistant_metadata["token_usage_source"] = "provider" if stream_usage is not None else "local_estimate"
+                if evidence is not None or guarded:
+                    reported = managed_receipt["model"] if managed_receipt is not None else (
+                        model if guarded else evidence.reported_model
+                    )
+                    if reported:
+                        assistant_metadata["reported_model"] = reported
 
-                session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
+                if destination_revision:
+                    assistant_metadata["destination_revision"] = destination_revision
+                assistant = session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
+                if evidence and evidence.tool_rejection:
+                    assistant.metadata.update(evidence.tool_rejection.metadata())
+                if evidence and evidence.truncated_tools:
+                    assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] = True
+                if tool_calls:
+                    assistant.tool_calls = tool_calls
                 if do_save:
+                    if completion is not None and finish_reason is not None:
+                        pin, key = completion
+                        seal_completion(
+                            session, pin, key, adapter_name(provider),
+                            stream_finish_reason=finish_reason, guarded=guarded,
+                            tool_results=tool_results, pool=pool_member.pool if pool_member else None,
+                            openrouter_spend=(managed_spend_proof(managed_receipt[OPENROUTER_CHARGE_METADATA])
+                                              if managed_receipt is not None else None),
+                        )
                     await self._session_manager.save_session(session)
+                    if native_openrouter_attempt is not None and completion is not None:
+                        await self._discard_pending_openrouter_reply(native_openrouter_attempt.guard, completion[1])
+                if guarded:
+                    receipt = _completion_receipt.get()
+                    if receipt is not None and receipt.session_id == session.id:
+                        receipt.details = context_details
+                        receipt.raw = managed_receipt or {"model": model, "usage": stream_usage}
+                        receipt.provider_usage = usage_observation.latest if drained else None
+                        receipt.configured_instance = instance
+                        receipt.destination_revision = destination_revision
+                        receipt.adapter_provider = adapter_name(provider)
+                        receipt.assistant_message_id = assistant.id if do_save else None
+                        receipt.tool_results = tool_results or ()
+                        if pool_member:
+                            receipt.pool = pool_member.pool
+                            receipt.spend_attempt_id = pool_member.spend_attempt_id
+
+    async def _stage_openrouter_native_reply(
+        self, attempt, session, completion, terminal, text, evidence, finish_reason, tool_calls, replay_metadata,
+    ):
+        pin, key = completion
+        if attempt.tool_result_capture is None:
+            results = ()
+        else:
+            results = attempt.tool_result_capture.results
+            if results is None:
+                raise SpendUnconfirmed("Guarded stream did not observe its native request body")
+        draft = session.model_copy(deep=True)
+        assistant = draft.add_message(text, Role.ASSISTANT, metadata={
+            **replay_metadata, "provider": attempt.quote.configured_instance,
+            "configured_instance": attempt.quote.configured_instance, "model": attempt.quote.model,
+            "reported_model": evidence.reported_model, "destination_revision": attempt.expected_destination_revision,
+        })
+        if evidence.tool_rejection:
+            assistant.metadata.update(evidence.tool_rejection.metadata())
+        if evidence.truncated_tools:
+            assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] = True
+        if tool_calls:
+            assistant.tool_calls = tool_calls
+        prior = await self._session_manager.get_session_if_exists(pin.session_id)
+        payload = stage_payload(draft, prior, pin, key, attempt.quote, terminal, finish_reason, results)
+        terminal.staged = await attempt.guard.stage_openrouter_native_completion(key, terminal.generation_id, payload) is True
+
+    @staticmethod
+    async def _discard_pending_openrouter_reply(guard, key):
+        discard = getattr(guard, "discard_openrouter_native_completion", None)
+        if callable(discard):
+            try:
+                await discard(key)
+            except Exception:
+                logger.warning("Could not discard an already published OpenRouter draft")
 
     def _record_chat_interaction(
         self,
         session: ChatSession,
         provider: BaseProvider,
         model: str,
-        response: Any,
+        observed: dict | None,
         prompt_estimate: int,
         completion_estimate: int,
-    ) -> dict[str, Any] | None:
-        """Append one ``chat()`` call to the session's interaction log.
-
-        ``get_session_token_stats`` and ``estimate_session_cost`` read
-        ``session.metadata["interactions"]``. Nothing wrote to it for a plain
-        ``chat()``, so both reported a handful of tokens and no cost however
-        much a session had used.
-
-        The counts are the vendor's when the response carries a usage block
-        (``usage_source: "provider"``), which is the only place cached and
-        cache-write tokens are visible. Otherwise they are llmcore's own count
-        of the prepared prompt and of the reply (``usage_source:
-        "estimated"``). ``cost`` comes from the model card for the model that
-        answered, and is ``None`` when the card has no price.
-
-        Bookkeeping only: a failure here is logged and never fails the call.
-
-        Args:
-            session: The session the call belongs to.
-            provider: The provider that answered.
-            model: The model that answered.
-            response: The response dictionary, or ``{"usage": ...}`` collected
-                from a stream, or ``None``.
-            prompt_estimate: llmcore's token count of the prepared prompt.
-            completion_estimate: llmcore's token count of the reply.
-
-        Returns:
-            The record that was appended, or ``None`` when nothing was.
-        """
+        *,
+        timestamp: datetime | None = None,
+    ) -> None:
+        """Record the same verified counters used by the session's reply receipt."""
         try:
-            from .agents.cognitive.phases.usage import extract_usage
-
-            name = provider.get_name()
-            usage_source = "provider"
-            usage = extract_usage(response, name, model) if response is not None else None
-            if usage is None or usage.prompt_tokens <= 0:
-                usage_source = "estimated"
-                usage = extract_usage(
-                    {
-                        "usage": {
-                            "prompt_tokens": max(0, int(prompt_estimate or 0)),
-                            "completion_tokens": max(0, int(completion_estimate or 0)),
-                        }
-                    },
-                    name,
-                    model,
-                )
-            if usage is None:
-                return None
             record: dict[str, Any] = {
-                "timestamp": datetime.now(UTC).isoformat(),
-                "provider": str(name),
-                "model": str(model),
-                "prompt_tokens": usage.prompt_tokens,
-                "completion_tokens": usage.completion_tokens,
-                "total_tokens": usage.total_tokens,
-                "cached_tokens": usage.cached_tokens,
-                "cache_write_tokens": usage.cache_write_tokens,
-                "cost": usage.cost,
+                "timestamp": (timestamp or datetime.now(UTC)).isoformat(),
+                "provider": provider.get_name(),
+                "model": model,
                 "source": "chat",
-                "usage_source": usage_source,
+                "usage_source": "provider" if observed is not None else "estimated",
+                "prompt_tokens": max(0, int(prompt_estimate or 0)),
+                "completion_tokens": max(0, int(completion_estimate or 0)),
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
             }
+            if observed is not None:
+                record.update({name: count for name, count in observed.items() if name != "version"})
+            record["total_tokens"] = record["prompt_tokens"] + record["completion_tokens"]
+            record["cost"] = None
+            try:
+                estimate = self._estimate_recorded_interaction(record, record["provider"])
+            except Exception:
+                logger.debug("Could not price usage for session %s", session.id, exc_info=True)
+            else:
+                if estimate.pricing_source != "unavailable":
+                    record["cost"] = estimate.total_cost
             session.metadata.setdefault("interactions", []).append(record)
-            return record
         except Exception:
             logger.debug("Could not record usage for session %s", session.id, exc_info=True)
-            return None
 
     def _extract_full_content(self, response_data: dict[str, Any], provider: BaseProvider) -> str:
         """
@@ -2589,6 +4273,8 @@ class LLMCore:
         Returns:
             The token count for the completion
         """
+        if not content:
+            return 0
         try:
             return await provider.count_tokens(content, model)
         except Exception as e:
@@ -2668,7 +4354,7 @@ class LLMCore:
         Each record is normalized to::
 
             {timestamp, provider, model, prompt_tokens, completion_tokens,
-             total_tokens, cached_tokens, cache_write_tokens, cost,
+             total_tokens, cached_tokens, cache_write_tokens, cost, reported_cost_usd,
              source: "darwin"}
 
         The two cache counts matter for more than reporting: on cache-heavy
@@ -2683,7 +4369,8 @@ class LLMCore:
                 defaults to now), ``provider``/``model`` (default
                 ``"unknown"``), ``prompt_tokens``/``completion_tokens``/
                 ``total_tokens`` (default 0; a missing total is computed),
-                and ``cost`` (None when pricing is unknown). Non-dict
+                ``cost`` (model-card estimate), and optional
+                ``reported_cost_usd`` (a validated provider fee). Non-dict
                 entries are skipped.
 
         Raises:
@@ -2727,11 +4414,14 @@ class LLMCore:
             # of letting it inflate the cache-hit ratio past 100%.
             cached_tokens = min(_tokens(record.get("cached_tokens")), prompt_tokens)
             cache_write_tokens = _tokens(record.get("cache_write_tokens"))
+            retention = record.get("cache_write_12h_tokens")
+            write_scope = record.get("cache_write_in_prompt")
             raw_cost = record.get("cost")
             try:
                 cost = float(raw_cost) if raw_cost is not None else None
             except (TypeError, ValueError):
                 cost = None
+            fee = observed_usd(record.get("reported_cost_usd"))
             interactions.append(
                 {
                     "timestamp": str(record.get("timestamp") or now_iso),
@@ -2742,7 +4432,12 @@ class LLMCore:
                     "total_tokens": total_tokens,
                     "cached_tokens": cached_tokens,
                     "cache_write_tokens": cache_write_tokens,
+                    **({"cache_write_in_prompt": write_scope}
+                       if "cache_write_in_prompt" in record and (write_scope is None or type(write_scope) is bool) else {}),
+                    **({"cache_write_12h_tokens": retention}
+                       if type(retention) is int and 0 <= retention <= cache_write_tokens else {}),
                     "cost": cost,
+                    **({"reported_cost_usd": fee} if fee is not None else {}),
                     "source": "darwin",
                 }
             )
@@ -2880,6 +4575,7 @@ class LLMCore:
         *,
         cached_tokens: int = 0,
         cache_write_tokens: int = 0,
+        cache_write_12h_tokens: int = 0,
         reasoning_tokens: int = 0,
     ) -> CostEstimate:
         """
@@ -2902,6 +4598,7 @@ class LLMCore:
                 real agent traffic cache reads and writes are ~97% of all
                 input tokens, so omitting this term does not approximate
                 the cost, it answers a different question.
+            cache_write_12h_tokens: Subset of cache writes with 12-hour retention.
             reasoning_tokens: Reasoning/thinking tokens (special pricing).
 
         Returns:
@@ -2918,9 +4615,7 @@ class LLMCore:
             >>> print(f"  Input: ${cost.input_cost:.4f}")
             >>> print(f"  Output: ${cost.output_cost:.4f}")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         card = registry.get(provider_name, model_name)
         if card is None and provider_name.lower() in self._provider_manager.get_available_providers():
             provider = self._provider_manager.get_provider(provider_name)
@@ -2936,6 +4631,7 @@ class LLMCore:
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
             cache_write_tokens=cache_write_tokens,
+            cache_write_12h_tokens=cache_write_12h_tokens,
             reasoning_tokens=reasoning_tokens,
             provider=provider_name,
             model_id=model_name,
@@ -2952,6 +4648,14 @@ class LLMCore:
         # bracket first: the rates used below depend on it, and reading the
         # flat rates instead understates a long prompt by ~2x.
         pricing = card.pricing.rates_for(prompt_tokens + cache_write_tokens)
+        if pricing is None:
+            result.pricing_source = "unavailable"
+            return result
+        try:
+            result.cache_write_cost = pricing.cache_write_cost(cache_write_tokens, cache_write_12h_tokens)
+        except ValueError:
+            result.pricing_source = "unavailable"
+            return result
         applied_tier = card.pricing.tier_for(prompt_tokens + cache_write_tokens)
         if applied_tier is not None:
             result.context_tier_threshold = applied_tier.threshold_tokens
@@ -2963,6 +4667,7 @@ class LLMCore:
         result.output_price_per_million = pricing.output
         result.cached_price_per_million = pricing.cached_input
         result.cache_write_price_per_million = pricing.cache_write
+        result.cache_write_12h_price_per_million = pricing.cache_write_12h
 
         # Calculate input cost
         regular_input_tokens = max(0, prompt_tokens - cached_tokens)
@@ -2983,15 +4688,6 @@ class LLMCore:
                 result.cached_discount = full_input_cost - (
                     (cached_tokens / 1_000_000) * pricing.cached_input
                 )
-
-        # Cache writes are billed at their own premium rate. Without a
-        # stated rate, fall back to plain input: that understates the true
-        # cost, but inventing a multiplier would be worse.
-        if cache_write_tokens > 0:
-            write_rate = (
-                pricing.cache_write if pricing.cache_write is not None else pricing.input
-            )
-            result.cache_write_cost = (cache_write_tokens / 1_000_000) * write_rate
 
         # Calculate output cost
         regular_output_tokens = max(0, completion_tokens - reasoning_tokens)
@@ -3014,6 +4710,37 @@ class LLMCore:
         )
 
         return result
+
+    def _estimate_recorded_interaction(self, item: dict[str, Any], default_provider: str) -> CostEstimate:
+        """Price one request while preserving the provider's cache-write semantics."""
+        def count(name: str) -> int:
+            try:
+                return max(0, int(item.get(name) or 0))
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
+        provider = str(item.get("provider") or default_provider)
+        model = str(item.get("model") or "unknown")
+        prompt, output = count("prompt_tokens"), count("completion_tokens")
+        cached = min(count("cached_tokens"), prompt)
+        writes = count("cache_write_tokens")
+        inside = item.get("cache_write_in_prompt")
+        if writes and item.get("source") == "chat" and type(inside) is not bool:
+            return CostEstimate(
+                provider=provider, model_id=model, pricing_source="unavailable",
+                prompt_tokens=prompt, completion_tokens=output, cached_tokens=cached, cache_write_tokens=writes,
+            )
+        billed_input = max(cached, prompt - writes) if inside is True else prompt
+        estimate = self.estimate_cost(
+            provider_name=provider, model_name=model, prompt_tokens=billed_input, completion_tokens=output,
+            cached_tokens=cached, cache_write_tokens=writes,
+            cache_write_12h_tokens=min(count("cache_write_12h_tokens"), writes),
+            reasoning_tokens=min(count("reasoning_tokens"), output),
+        )
+        # The estimate's rate calculation uses the billable token categories.
+        # For the session totals, retain the original prompt count.
+        estimate.prompt_tokens = prompt
+        return estimate
 
     async def estimate_session_cost(self, session_id: str) -> CostEstimate:
         """
@@ -3075,28 +4802,8 @@ class LLMCore:
                 cached_tokens=stats.total_cached_tokens,
             )
 
-        def _count(value: Any) -> int:
-            try:
-                return max(0, int(value or 0))
-            except (TypeError, ValueError):
-                return 0
-
-        # Each call is priced on its own, with the model that answered it. A
-        # session can mix models, and a model that prices by context size is
-        # charged by the size of each prompt, not of their sum.
-        parts = [
-            self.estimate_cost(
-                provider_name=str(item.get("provider") or fallback_provider),
-                model_name=str(item.get("model") or "unknown"),
-                prompt_tokens=_count(item.get("prompt_tokens")),
-                completion_tokens=_count(item.get("completion_tokens")),
-                cached_tokens=min(
-                    _count(item.get("cached_tokens")), _count(item.get("prompt_tokens"))
-                ),
-                cache_write_tokens=_count(item.get("cache_write_tokens")),
-            )
-            for item in interactions
-        ]
+        # A session can mix models and per-request context pricing tiers.
+        parts = [self._estimate_recorded_interaction(item, fallback_provider) for item in interactions]
         priced = [part for part in parts if part.pricing_source != "unavailable"]
         served = {(part.provider, part.model_id) for part in parts}
         heaviest = max(parts, key=lambda part: part.prompt_tokens + part.completion_tokens)
@@ -3112,6 +4819,8 @@ class LLMCore:
             completion_tokens=sum(part.completion_tokens for part in parts),
             cached_tokens=sum(part.cached_tokens for part in parts),
             cache_write_tokens=sum(part.cache_write_tokens for part in parts),
+            cache_write_12h_tokens=sum(part.cache_write_12h_tokens for part in parts),
+            reasoning_tokens=sum(part.reasoning_tokens for part in parts),
             provider=heaviest.provider,
             model_id=heaviest.model_id,
         )
@@ -3131,6 +4840,50 @@ class LLMCore:
             total.cache_write_price_per_million = heaviest.cache_write_price_per_million
         return total
 
+    @property
+    def default_response_token_reserve(self) -> int:
+        """Configured output space used when a request supplies no override."""
+        return self._memory_manager.default_response_token_reserve
+
+    @property
+    def default_context_reserves(self) -> ContextReserves:
+        """Resolved response reserve and margin used by context preparation."""
+        return self._memory_manager.default_context_reserves
+
+    async def measure_rendered_chat_window(
+        self,
+        messages: list[Message],
+        *,
+        provider_name: str,
+        model_name: str,
+        response_format: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        near_limit: bool = False,
+    ) -> RenderedChatWindow | None:
+        """Measure rendered chat on an exact configured route without invoking generation.
+
+        The window can be reused for context packing. Use `for_exact_input()`
+        on a supporting adapter to require the same measured messages and settings.
+        """
+        provider = self._provider_manager.get_provider(provider_name)
+        measure = getattr(provider, "count_rendered_chat_tokens", None)
+        instance = self._provider_manager.configured_name(provider, provider_name)
+        if not instance or not callable(measure) or not (revision := provider.chat_destination_revision()):
+            return None
+        input_identity = getattr(provider, "rendered_chat_input_identity", None)
+        input_revision = input_identity(messages, model_name, response_format) if callable(input_identity) else None
+        measured = await measure(
+            messages, model_name, response_format=response_format,
+            reasoning_effort=reasoning_effort, near_limit=near_limit,
+        )
+        if not isinstance(measured, RenderedChatTokenCount):
+            return None
+        if input_revision is not None and input_identity(messages, model_name, response_format) != input_revision:
+            input_revision = None
+        window = RenderedChatWindow(measured, model_name, instance, provider, revision, input_revision)
+        window.require(provider, model_name, instance)
+        return window
+
     async def preview_context_for_chat(
         self,
         current_user_query: str,
@@ -3146,6 +4899,18 @@ class LLMCore:
         rag_collection_name: str | None = None,
         rag_metadata_filter: dict[str, Any] | None = None,
         prompt_template_values: dict[str, str] | None = None,
+        local_only: bool = False,
+        guarded_input_limit: int | None = None,
+        tools: list[Tool] | None = None,
+        extra_messages: list[Message] | None = None,
+        history_handoff: HistoryHandoff | None = None,
+        active_history_handoff: HistoryHandoff | None = None,
+        request_guidance: str | None = None,
+        response_token_reserve: int | None = None,
+        include_window_evidence: bool = False,
+        context_reserves: ContextReserves | None = None,
+        rendered_context_window: RenderedChatWindow | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Previews the context that would be sent to the LLM without making an API call.
@@ -3159,7 +4924,7 @@ class LLMCore:
         Args:
             current_user_query: The query to preview (not added to session)
             session_id: Optional session ID for loading history
-            system_message: Optional system message override
+            system_message: Initial system message for a session without one
             provider_name: Optional provider override
             model_name: Optional model override
             active_context_item_ids: Context items to include
@@ -3169,58 +4934,156 @@ class LLMCore:
             rag_collection_name: RAG collection to query
             rag_metadata_filter: RAG metadata filter
             prompt_template_values: Custom prompt template values
+            local_only: Use the adapter's cached/configured context limit and local
+                estimates. Skip model discovery, provider tokenizers and retrieval.
+                Include preparation evidence and the resolved configured instance.
+            guarded_input_limit: Use this positive SpendQuote input limit as the
+                total window for local preparation, as guarded chat does.
+                Requires local_only=True.
+            tools: Tool schemas to reserve space for
+            extra_messages: Already assembled messages before the draft user query
+            history_handoff: Optional replacement of a verified stored history prefix
+            active_history_handoff: Optional verified active-turn interval after the saved task.
+            request_guidance: Guidance prepended to this request's user query
+            response_token_reserve: Generation capacity to reserve as in :meth:`chat`.
+                Requires an ordinary model context window.
+            include_window_evidence: Report the window and discovery outcome used by
+                this preview. Context refusals expose it as `context_window_evidence`.
+                This makes no additional provider requests.
+            context_reserves: Use the same pinned defaults as the unguarded generation request.
+            rendered_context_window: Use an independently measured serving window for
+                the same configured route. Requires a regular, unguarded preview.
+            response_format: Native schema bound to an exact serving measurement.
 
         Returns:
             Dictionary containing:
                 - prepared_messages: List of messages that would be sent
                 - final_token_count: Total token count
                 - max_tokens_for_model: Model's context limit
+                - context_window_evidence: Selection evidence when requested
                 - truncation_actions_taken: Details of any truncation
                 - rag_documents_used: RAG documents if enable_rag=True
                 - rendered_rag_template_content: Formatted RAG prompt if applicable
         """
-        # Get provider and model
+        if local_only and enable_rag:
+            raise ValueError("Local context preview cannot run RAG retrieval")
+        validate_response_token_reserve(response_token_reserve)
+        if context_reserves is not None and (
+            not isinstance(context_reserves, ContextReserves) or guarded_input_limit is not None
+        ):
+            raise ValueError("Context reserves require an unguarded context preview")
+        if response_token_reserve is not None and guarded_input_limit is not None:
+            raise ValueError("A per-request response reserve requires an unguarded model context window")
+        if guarded_input_limit is not None and (
+            not local_only or type(guarded_input_limit) is not int or guarded_input_limit <= 0
+        ):
+            raise ValueError("A guarded input limit requires local_only=True and a positive integer")
+
         active_provider = self._provider_manager.get_provider(provider_name)
         actual_model = model_name or active_provider.default_model
+        instance = self._provider_manager.configured_name(active_provider, provider_name)
+        preparation_options: dict[str, Any] = {}
+        window_evidence: ContextWindowEvidence | None = None
 
-        # Load or create temporary session
+        def observe_window(evidence: ContextWindowEvidence) -> None:
+            nonlocal window_evidence
+            window_evidence = evidence
+
+        if rendered_context_window is not None:
+            if not isinstance(rendered_context_window, RenderedChatWindow) or local_only or guarded_input_limit is not None:
+                raise ValueError("A rendered context window requires an unguarded non-local preview")
+            limit = rendered_context_window.require(active_provider, actual_model, instance)
+            preparation_options["rendered_context_limit"] = limit
+            if rendered_context_window.uses_measured_input:
+                if response_token_reserve is None or tools or enable_rag:
+                    raise ValueError("Measured context requires a standalone text request with a response reserve")
+                preparation_options["measured_input_count"] = partial(
+                    rendered_context_window.require_input, response_format=response_format,
+                )
+            if include_window_evidence:
+                window_evidence = ContextWindowEvidence(limit, "provider_tokenizer")
+        elif local_only:
+            limit = guarded_input_limit
+            if include_window_evidence:
+                window_evidence = (
+                    ContextWindowEvidence(limit, "guarded_input") if limit is not None
+                    else adapter_context_window(active_provider, actual_model)
+                )
+                limit = window_evidence.tokens
+            if limit is None:
+                limit = active_provider.get_max_context_length(actual_model)
+            if type(limit) is not int or limit <= 0:
+                raise ConfigError("Local context preview requires a positive model context limit")
+            preparation_options.update(local_context_limit=limit, observe_preparation=True)
+        elif include_window_evidence:
+            preparation_options["observe_context_window"] = observe_window
+        if tools:
+            preparation_options["tool_schema_tokens"] = estimate_tool_schema_tokens(
+                tools, model=actual_model, counter=EstimateCounter() if local_only else None,
+            )
+
         if session_id:
             chat_session = await self._session_manager.load_or_create_session(
                 session_id, system_message
             )
+            chat_session = chat_session.model_copy(deep=True)
         else:
-            chat_session = ChatSession(
-                id=str(uuid.uuid4()), name="preview_session", system_message=system_message
-            )
-
-        # Create temporary message for preview
-        temp_message = Message(id=str(uuid.uuid4()), role=Role.USER, content=current_user_query)
-
-        # Temporarily add message to session for context preparation
-        original_messages = chat_session.messages.copy()
-        chat_session.messages.append(temp_message)
+            chat_session = ChatSession(id=str(uuid.uuid4()), name="preview_session")
+        handoff, active_handoff = resolve_history_handoffs(chat_session, history_handoff, active_history_handoff)
+        if handoff is not None:
+            preparation_options["history_handoff"] = handoff
+        if active_handoff is not None:
+            preparation_options["active_history_handoff"] = active_handoff
+        if request_guidance is not None:
+            preparation_options["request_guidance"] = request_guidance
+        if response_token_reserve is not None:
+            preparation_options["response_token_reserve"] = response_token_reserve
+        if context_reserves is not None:
+            preparation_options["context_reserves"] = context_reserves
+        chat_session = self._with_initial_system_message(chat_session, system_message)
+        for extra in extra_messages or ():
+            extra = extra.model_copy(deep=True)
+            extra.session_id = chat_session.id
+            chat_session.messages.append(extra)
+        chat_session.add_message(current_user_query, Role.USER)
 
         try:
-            # Prepare context using the same logic as chat()
             context_details = await self._memory_manager.prepare_context(
                 session=chat_session,
-                provider_name=active_provider.get_name(),
+                provider_name=instance or active_provider.get_name(),
                 model_name=actual_model,
                 rag_enabled=enable_rag,
                 rag_k=rag_retrieval_k,
                 rag_collection=rag_collection_name,
                 rag_metadata_filter=rag_metadata_filter,
                 active_context_item_ids=active_context_item_ids,
-                explicitly_staged_items=explicitly_staged_items,
+                explicitly_staged_items=[item.model_copy(deep=True) for item in explicitly_staged_items]
+                if explicitly_staged_items is not None else None,
                 prompt_template_values=prompt_template_values,
+                **preparation_options,
             )
+        except ContextLengthError as exc:
+            if window_evidence is not None and window_evidence.tokens == exc.limit:
+                exc.context_window_evidence = window_evidence
+            raise
+        selection = {}
+        if window_evidence is not None and window_evidence.tokens == context_details.max_tokens_for_model:
+            selection["context_window_evidence"] = window_evidence.to_record()
+        if local_only:
+            context_details.provider = adapter_name(active_provider)
+            context_details.model = actual_model
+            context_details.max_context_length = context_details.max_tokens_for_model
+            context_details.prompt_tokens = context_details.final_token_count + context_details.tool_schema_tokens
+            return {**context_details.model_dump(), "configured_instance": instance, **selection}
+        return {**context_details.model_dump(), **selection}
 
-            # Return as dictionary (model_dump will handle serialization)
-            return context_details.model_dump()
-
-        finally:
-            # Restore original messages (don't modify the actual session)
-            chat_session.messages = original_messages
+    @staticmethod
+    def _with_initial_system_message(session: ChatSession, instruction: str | None) -> ChatSession:
+        """Attach the first local instruction after an imported history prefix."""
+        if instruction and all(message.role != Role.SYSTEM for message in session.messages):
+            session = session.model_copy(update={"messages": list(session.messages)})
+            session.add_message(instruction, Role.SYSTEM)
+        return session
 
     # ==============================================================================
     # Session Management Methods
@@ -3252,6 +5115,96 @@ class LLMCore:
             SessionNotFoundError: If the session doesn't exist
         """
         return await self._session_manager.get_session(session_id)
+
+    async def get_session_input_pin(self, session_id: str) -> SessionInputPin:
+        """Inspect the stored input without creating a session or sending a model request."""
+        session = await self._session_manager.get_session_if_exists(session_id)
+        return SessionInputPin.from_session(session_id, session)
+
+    async def get_saved_chat_completion(
+        self, input_pin: SessionInputPin, completion_key: str,
+    ) -> SavedChatCompletion | None:
+        """Read the matching session head, or return None for the unchanged input.
+
+        A changed head without a verifiable completion raises SessionInputChanged.
+        Lookup does not call a provider, create a session or update the history.
+        """
+        if not isinstance(input_pin, SessionInputPin):
+            raise ValueError("Reading a saved completion requires a session input pin")
+        session = await self._session_manager.get_session_if_exists(input_pin.session_id)
+        return read_completion(session, input_pin, completion_key)
+
+    async def recover_openrouter_native_completion(
+        self, input_pin: SessionInputPin, completion_key: str, *, quote: OpenRouterTextQuote,
+        destination_revision: str, spend_guard, wait_for_accounting: bool = True,
+    ) -> SavedChatCompletion | None:
+        """Publish a staged reply after verifying its charge.
+
+        Hosts that pace their own recovery can ask for one accounting lookup.
+        """
+        saved = await self.get_saved_chat_completion(input_pin, completion_key)
+        if saved is not None:
+            return saved
+        lookup = getattr(spend_guard, "read_openrouter_native_completion", None)
+        if not callable(lookup):
+            return None
+        draft = await lookup(completion_key)
+        if draft is None:
+            return None
+        pending, generation_id, receipt = draft
+        provider = self.get_provider(quote.configured_instance)
+        if (
+            not quote.local_tools or adapter_name(provider) != "openrouter"
+            or provider.chat_destination_revision() != destination_revision
+            or pending.get("pin") != asdict(input_pin) or pending.get("key") != completion_key
+            or pending.get("destination") != destination_revision or pending.get("quote") != quote.record()
+        ):
+            raise SpendUnconfirmed("The pending OpenRouter reply differs from its admitted route or input")
+        generation = pending["generation"]
+        if receipt is None:
+            if generation_fingerprint(generation_id) != generation:
+                raise SpendUnconfirmed("The accounting lookup ID differs from the pending reply")
+            try:
+                charge = await provider.get_generation_usage(
+                    generation_id, wait_for_record=wait_for_accounting,
+                    **openrouter_lookup_options(spend_guard, completion_key),
+                )
+            except (ProviderError, TimeoutError) as exc:
+                if isinstance(exc, ProviderError) and exc.status_code not in {404, 429}:
+                    raise
+                raise OpenRouterAccountingPending(
+                    "OpenRouter accounting is pending for the saved native reply",
+                    provider_error=exc if isinstance(exc, ProviderError) else None,
+                ) from None
+            receipt, _ = managed_charge_receipt(quote.record(), generation, charge)
+            await spend_guard.finish(completion_key, usage=None, model=None, charge=charge)
+        if "openrouter_cancelled" in receipt:
+            raise SpendUnconfirmed("A cancelled OpenRouter generation cannot confirm a saved reply")
+        await spend_guard.require_settled(
+            attempt=completion_key, model=quote.model, quote=quote.record(), generation_sha256=generation,
+            reported_fee_usd=receipt["reported_fee_usd"], **receipt["usage"],
+        )
+        prior = await self._session_manager.get_session_if_exists(input_pin.session_id)
+        if saved := read_completion(prior, input_pin, completion_key):
+            return saved
+        session, tool_results = restore_payload(
+            pending, prior, input_pin, completion_key, quote, destination_revision, receipt,
+        )
+        assistant = session.messages[-1]
+        usage = assistant.metadata[PROVIDER_USAGE_METADATA]
+        self._record_chat_interaction(
+            session, provider, quote.model, usage, usage["prompt_tokens"], usage["completion_tokens"],
+            timestamp=assistant.timestamp,
+        )
+        seal_completion(
+            session, input_pin, completion_key, "openrouter", stream_finish_reason=pending["finish_reason"],
+            guarded=True, tool_results=tool_results,
+            openrouter_spend=managed_spend_proof({**receipt, "attempt": completion_key}),
+        )
+        saved = read_completion(session, input_pin, completion_key)
+        await self._session_manager.save_session(session)
+        await self._discard_pending_openrouter_reply(spend_guard, completion_key)
+        return saved
 
     async def delete_session(self, session_id: str) -> None:
         """
@@ -3331,7 +5284,10 @@ class LLMCore:
         message_ids: list[str] | None = None,
         message_range: tuple[int, int] | None = None,
         include_context_items: bool = True,
+        system_message: str | None = None,
         metadata: dict[str, Any] | None = None,
+        feedback_messages: list[Message] | None = None,
+        destination_id: str | None = None,
     ) -> str:
         """
         Fork a session to create an independent copy with selected messages.
@@ -3339,6 +5295,11 @@ class LLMCore:
         Fork creates a new session with selected messages from the source.
         The forked session is completely independent - changes to either
         session do not affect the other.
+
+        A caller can supply a settled native tool group in `feedback_messages`.
+        The fork then includes the matching results before the next user message.
+        Validation happens before creating the copy. The source retains its own
+        original request until its caller settles it.
 
         Fork modes (mutually exclusive, checked in order of priority):
         1. message_ids: Include only these specific messages
@@ -3354,7 +5315,12 @@ class LLMCore:
             message_ids: List of specific message IDs to include
             message_range: Tuple of (start_index, end_index), 0-based inclusive
             include_context_items: Whether to copy workspace items to fork
+            system_message: Replace inherited system messages with this instruction.
+                An empty string strips inherited system messages. None preserves them.
             metadata: Additional metadata to add to forked session
+            destination_id: Optional canonical UUID reserved by the caller. The
+                caller must serialize use of this destination and can inspect it
+                after interruption. An existing session cannot be replaced.
 
         Returns:
             ID of the newly created session
@@ -3390,6 +5356,12 @@ class LLMCore:
         """
         from datetime import datetime as dt
 
+        if destination_id is not None:
+            if str(uuid.UUID(destination_id)) != destination_id:
+                raise ValueError("Fork destination must be a canonical UUID")
+            if await self._session_manager.get_session_if_exists(destination_id) is not None:
+                raise ValueError("Fork destination already exists")
+
         # Get source session
         source_session = await self._session_manager.get_session(session_id)
         if not source_session:
@@ -3398,7 +5370,7 @@ class LLMCore:
         # Determine which messages to include (sorted by timestamp)
         source_messages = sorted(source_session.messages, key=lambda m: m.timestamp)
 
-        if message_ids:
+        if message_ids is not None:
             # Mode 1: Specific message IDs
             id_set = set(message_ids)
             messages_to_copy = [m for m in source_messages if m.id in id_set]
@@ -3441,6 +5413,32 @@ class LLMCore:
             messages_to_copy = source_messages
             fork_type = "full"
 
+        if system_message is not None:
+            messages_to_copy = [msg for msg in messages_to_copy if msg.role != Role.SYSTEM]
+
+        if feedback_messages is not None:
+            from .context.messages import sanitize_tool_message_pairs
+
+            if not feedback_messages:
+                raise ValueError("A feedback fork requires tool results")
+            echo = feedback_messages[0].role == Role.ASSISTANT
+            replies = feedback_messages[1:] if echo else feedback_messages
+            if not replies or any(m.role != Role.TOOL for m in replies):
+                raise ValueError("A feedback fork requires one group of tool results")
+            if echo:
+                if not feedback_messages[0].tool_calls:
+                    raise ValueError("A feedback echo requires native tool calls")
+                reconcile_feedback([feedback_messages[0]], replies)
+            appended = reconcile_feedback(messages_to_copy, feedback_messages)
+            group = [*messages_to_copy, *appended]
+            if sanitize_tool_message_pairs(group) != group:
+                raise ValueError("A feedback fork requires a complete native tool group")
+            if messages_to_copy and any(m.timestamp < messages_to_copy[-1].timestamp for m in appended):
+                raise ValueError("Feedback predates the selected history")
+            if any(left.timestamp > right.timestamp for left, right in zip(appended, appended[1:])):
+                raise ValueError("Feedback is out of timestamp order")
+            messages_to_copy = group
+
         # Generate name if not provided
         if not new_name:
             timestamp = dt.now().strftime("%Y%m%d_%H%M%S")
@@ -3464,21 +5462,24 @@ class LLMCore:
         if metadata:
             fork_metadata.update(metadata)
 
-        # Create new session
-        new_session = await self.create_session(name=new_name)
+        # A reserved destination is published only after the copy is complete.
+        if destination_id is None:
+            new_session = await self.create_session(name=new_name)
+        else:
+            new_session = ChatSession(id=destination_id, name=new_name)
         new_session.metadata = fork_metadata
+
+        if system_message:
+            instruction = Message(session_id=new_session.id, role=Role.SYSTEM, content=system_message)
+            if messages_to_copy:
+                # Keep the instruction first even for consumers sorting by timestamp.
+                instruction.timestamp = messages_to_copy[0].timestamp
+            new_session.messages.append(instruction)
 
         # Copy messages with new IDs
         for msg in messages_to_copy:
-            new_message = Message(
-                id=str(uuid.uuid4()),  # New ID for independence
-                session_id=new_session.id,
-                role=msg.role,
-                content=msg.content,
-                timestamp=msg.timestamp,  # Preserve original timestamp
-                tool_call_id=msg.tool_call_id,
-                tokens=msg.tokens,
-                metadata=msg.metadata.copy() if msg.metadata else {},
+            new_message = msg.model_copy(
+                deep=True, update={"id": str(uuid.uuid4()), "session_id": new_session.id}
             )
             new_session.messages.append(new_message)
 
@@ -3576,15 +5577,8 @@ class LLMCore:
         # Copy messages if requested
         if include_messages:
             for msg in source_session.messages:
-                new_message = Message(
-                    id=str(uuid.uuid4()),
-                    session_id=new_session.id,
-                    role=msg.role,
-                    content=msg.content,
-                    timestamp=msg.timestamp,
-                    tool_call_id=msg.tool_call_id,
-                    tokens=msg.tokens,
-                    metadata=msg.metadata.copy() if msg.metadata else {},
+                new_message = msg.model_copy(
+                    deep=True, update={"id": str(uuid.uuid4()), "session_id": new_session.id}
                 )
                 new_session.messages.append(new_message)
 
@@ -3698,19 +5692,16 @@ class LLMCore:
         new_ids: list[str] = []
         for msg in messages_to_copy:
             new_id = str(uuid.uuid4())
-            new_message = Message(
-                id=new_id,
-                session_id=target_session_id,
-                role=msg.role,
-                content=msg.content,
-                timestamp=msg.timestamp if preserve_timestamps else dt.now(UTC),
-                tool_call_id=msg.tool_call_id,
-                tokens=msg.tokens,
-                metadata={
-                    **msg.metadata,
-                    "copied_from_session": source_session_id,
-                    "copied_from_message": msg.id,
+            new_message = msg.model_copy(
+                deep=True,
+                update={
+                    "id": new_id,
+                    "session_id": target_session_id,
+                    "timestamp": msg.timestamp if preserve_timestamps else dt.now(UTC),
                 },
+            )
+            new_message.metadata.update(
+                copied_from_session=source_session_id, copied_from_message=msg.id
             )
             target_session.messages.append(new_message)
             new_ids.append(new_id)
@@ -4116,6 +6107,44 @@ class LLMCore:
     # Model Card Library Methods
     # ==========================================================================
 
+    def _bound_model_cards(self):
+        from pathlib import Path
+
+        from .model_cards import ModelCardRegistry, get_model_card_registry
+
+        config = getattr(self, "config", None)
+        path = config.get("model_cards.user_cards_path") if config is not None else None
+        if not path:
+            return get_model_card_registry()
+        path = Path(path).expanduser().resolve()
+        if path == ModelCardRegistry.get_default_user_path().resolve():
+            return get_model_card_registry()
+        saved = getattr(self, "_scoped_card_catalog", None)
+        if saved is None or saved[0] != path:
+            saved = (path, ModelCardRegistry.for_user_path(path))
+            self._scoped_card_catalog = saved
+        return saved[1]
+
+    def get_chat_model_card(self, provider: BaseProvider, model: str) -> Optional["ModelCard"]:
+        """Find an instance-local card first, then shared model metadata."""
+        return find_chat_model_card(provider, model, self.get_model_card)
+
+    def get_chat_tariff_card(self, provider: BaseProvider, model: str) -> Optional["ModelCard"]:
+        """Resolve a card eligible to quote the selected endpoint's tariff."""
+        card = self.get_chat_model_card(provider, model)
+        if card is not None and card.provider in (provider.get_name(), adapter_name(provider)):
+            return card
+        return None
+
+    def list_chat_model_cards(self, provider: BaseProvider) -> list["ModelCardSummary"]:
+        """List locally known models for one instance, retaining its overrides."""
+        merged = {
+            card.model_id: card
+            for namespace in reversed(chat_model_card_namespaces(provider))
+            for card in self.list_model_cards(provider_name=namespace)
+        }
+        return list(merged.values())
+
     def get_model_card(
         self,
         provider_name: str,
@@ -4125,7 +6154,7 @@ class LLMCore:
         Get model card for a specific model.
 
         Lookup order:
-        1. User override (~/.config/llmcore/model_cards/)
+        1. User override (the client's ``model_cards.user_cards_path``)
         2. Built-in cards (llmcore/model_cards/default_cards/)
         3. None if not found
 
@@ -4142,9 +6171,7 @@ class LLMCore:
             ...     print(f"Context: {card.get_context_length()}")
             ...     print(f"Supports vision: {card.capabilities.vision}")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.get(provider_name, model_id)
 
     def list_model_cards(
@@ -4176,9 +6203,9 @@ class LLMCore:
             >>> # List models with specific tags
             >>> cards = llm.list_model_cards(tags=["reasoning", "vision"])
         """
-        from .model_cards import ModelType, get_model_card_registry
+        from .model_cards import ModelType
 
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
 
         mt = None
         if model_type:
@@ -4326,19 +6353,21 @@ class LLMCore:
         """
         try:
             name = provider.get_name()
-            key = (name, model, window)
-            source = self._context_window_sources.get(key)
-            if source is not None:
-                return source
-            card = self.get_model_card(name, model)
-            if card is not None and card.get_context_length() == window:
-                source = "model_card"
+            measured = getattr(type(provider), "get_context_window_evidence", None)
+            evidence = measured(provider, model) if measured is not None else None
+            if isinstance(evidence, ContextWindowEvidence) and evidence.tokens == window:
+                source = {
+                    "model_card": "model_card", "default_fallback": "default", "configured_fallback": "default",
+                }.get(evidence.source, "provider")
             else:
-                describe = getattr(provider, "describe_max_context_length", None)
-                answer, known = describe(model) if callable(describe) else (window, True)
-                assumed = known is False and answer == window
-                source = "default" if assumed else "provider"
-            self._context_window_sources[key] = source
+                card = self.get_model_card(name, model)
+                if card is not None and card.get_context_length() == window:
+                    source = "model_card"
+                else:
+                    describe = getattr(provider, "describe_max_context_length", None)
+                    answer, known = describe(model) if callable(describe) else (window, True)
+                    assumed = known is False and answer == window
+                    source = "default" if assumed else "provider"
             if source == "default":
                 self._report_assumed_context(
                     name,
@@ -4371,9 +6400,7 @@ class LLMCore:
             ...     print(f"Input: ${pricing['input']}/1M tokens")
             ...     print(f"Output: ${pricing['output']}/1M tokens")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.get_pricing(provider_name, model_id)
 
     def estimate_model_cost(
@@ -4438,9 +6465,7 @@ class LLMCore:
             >>> path = llm.save_model_card(card)
             >>> print(f"Saved to: {path}")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.save_card(card, user_override=user_override)
 
     def get_model_card_providers(self) -> list[str]:
@@ -4454,9 +6479,7 @@ class LLMCore:
             >>> providers = llm.get_model_card_providers()
             >>> print("Available providers:", providers)
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.get_providers()
 
     def get_models_for_provider(self, provider_name: str) -> list[str]:
@@ -4477,9 +6500,7 @@ class LLMCore:
             >>> print("OpenAI models:", models)
             ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', ...]
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.get_models_for_provider(provider_name)
 
     def get_model_card_registry_stats(self) -> dict[str, Any]:
@@ -4497,9 +6518,7 @@ class LLMCore:
             >>> stats = llm.get_model_card_registry_stats()
             >>> print(f"Loaded {stats['total_cards']} model cards")
         """
-        from .model_cards import get_model_card_registry
-
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         return registry.stats()
 
     # ==========================================================================
@@ -4547,13 +6566,11 @@ class LLMCore:
             ConfigError: If provider_name is invalid
             ProviderError: If provider API call fails
         """
-        from .model_cards import get_model_card_registry
-
         if provider_name and provider_name not in self.get_available_providers():
             raise ConfigError(f"Provider '{provider_name}' is not loaded")
 
         providers_to_query = [provider_name] if provider_name else self.get_available_providers()
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
         result: dict[str, list[ModelDetails]] = {}
 
         for prov_name in providers_to_query:
@@ -4837,15 +6854,13 @@ class LLMCore:
             >>> else:
             ...     print(f"Using model: {result.canonical_name}")
         """
-        from .model_cards import get_model_card_registry
-
         if provider_name not in self.get_available_providers():
             return ModelValidationResult(
                 is_valid=False,
                 error_message=f"Provider '{provider_name}' is not loaded",
             )
 
-        registry = get_model_card_registry()
+        registry = self._bound_model_cards()
 
         # Get available models for this provider
         try:
@@ -5275,7 +7290,9 @@ class LLMCore:
                 }
                 if msg.tool_call_id:
                     msg_data["tool_call_id"] = msg.tool_call_id
-                if msg.tokens:
+                if msg.tool_calls is not None:
+                    msg_data["tool_calls"] = msg.model_dump(mode="json", include={"tool_calls"})["tool_calls"]
+                if msg.tokens is not None:
                     msg_data["tokens"] = msg.tokens
                 if include_metadata and msg.metadata:
                     msg_data["metadata"] = msg.metadata
@@ -5453,6 +7470,8 @@ class LLMCore:
         format: Literal["json", "yaml", "dict"] = "json",
         new_name: str | None = None,
         merge_into: str | None = None,
+        destination_id: str | None = None,
+        destination_metadata: dict[str, Any] | None = None,
     ) -> str:
         """
         Import a session from serialized data.
@@ -5466,6 +7485,9 @@ class LLMCore:
             new_name: Optional name for the imported session (uses original if None).
             merge_into: If provided, merge messages into this existing session ID
                         instead of creating a new session.
+            destination_id: Canonical UUID reserved for a new import. Serialize
+                            operations using the same reserved destination.
+            destination_metadata: Trusted caller metadata for the new session.
 
         Returns:
             ID of the imported or merged session.
@@ -5488,6 +7510,10 @@ class LLMCore:
 
         if format not in ("json", "yaml", "dict"):
             raise ValueError(f"Invalid format '{format}'. Must be 'json', 'yaml', or 'dict'.")
+        if merge_into is not None and (destination_id is not None or destination_metadata is not None):
+            raise ValueError("Reserved destinations and metadata require a new session")
+        if destination_id is not None and str(uuid.UUID(destination_id)) != destination_id:
+            raise ValueError("Import destination must be a canonical UUID")
 
         # Parse input data
         if format == "dict":
@@ -5528,125 +7554,93 @@ class LLMCore:
         messages_data = parsed_data.get("messages", [])
         context_items_data = parsed_data.get("context_items", [])
 
-        if self._storage_manager is None:
-            raise LLMCoreError("Storage manager not initialized")
+        if self._session_manager is None:
+            raise LLMCoreError("Session manager not initialized")
 
+        # Validate the complete import in memory. A rejected archive cannot leave
+        # an empty named session or a partially modified merge target on disk.
         if merge_into:
-            # Merge into existing session
-            existing_session = self._storage_manager.get_session(merge_into)
-            if existing_session is None:
-                raise LLMCoreError(f"Target session '{merge_into}' not found for merge")
-
-            # Add messages to existing session
-            for msg_data in messages_data:
-                role_str = msg_data.get("role", "user")
-                try:
-                    role = Role(role_str)
-                except ValueError:
-                    role = Role.USER
-
-                message = Message(
-                    id=str(uuid.uuid4()),  # Generate new ID to avoid conflicts
-                    session_id=merge_into,
-                    role=role,
-                    content=msg_data.get("content", ""),
-                    timestamp=datetime.fromisoformat(
-                        msg_data.get("timestamp", datetime.now(UTC).isoformat()).replace(
-                            "Z", "+00:00"
-                        )
-                    ),
-                    tool_call_id=msg_data.get("tool_call_id"),
-                    tokens=msg_data.get("tokens"),
-                    metadata=msg_data.get("metadata", {}),
-                )
-                existing_session.messages.append(message)
-
-            # Add context items
-            for item_data in context_items_data:
-                type_str = item_data.get("type", "user_text")
-                try:
-                    item_type = ContextItemType(type_str)
-                except ValueError:
-                    item_type = ContextItemType.USER_TEXT
-
-                context_item = ContextItem(
-                    id=str(uuid.uuid4()),  # Generate new ID
-                    type=item_type,
-                    source_id=item_data.get("source_id"),
-                    content=item_data.get("content", ""),
-                    tokens=item_data.get("tokens"),
-                    original_tokens=item_data.get("original_tokens"),
-                    is_truncated=item_data.get("is_truncated", False),
-                    metadata=item_data.get("metadata", {}),
-                    timestamp=datetime.fromisoformat(
-                        item_data.get("timestamp", datetime.now(UTC).isoformat()).replace(
-                            "Z", "+00:00"
-                        )
-                    ),
-                )
-                existing_session.add_context_item(context_item)
-
-            existing_session.updated_at = datetime.now(UTC)
-            self._storage_manager.save_session(existing_session)
-            return merge_into
-
+            existing = await self._session_manager.get_session(merge_into)
+            session = existing.model_copy(deep=True)
         else:
-            # Create new session
-            final_name = new_name or original_name
-            new_session = await self.create_session(name=final_name)
+            if destination_id is not None:
+                if await self._session_manager.get_session_if_exists(destination_id) is not None:
+                    raise ValueError("Import destination already exists")
+                session = ChatSession(id=destination_id, name=new_name or original_name)
+            else:
+                session = ChatSession(name=new_name or original_name)
+            if destination_metadata is not None:
+                session.metadata = dict(destination_metadata)
 
-            # Add messages
-            for msg_data in messages_data:
-                role_str = msg_data.get("role", "user")
-                try:
-                    role = Role(role_str)
-                except ValueError:
-                    role = Role.USER
+        existing_ids = {
+            call["id"]
+            for message in session.messages
+            for call in message.tool_calls or []
+            if isinstance(call.get("id"), str)
+        }
+        existing_ids.update(
+            message.tool_call_id for message in session.messages if message.tool_call_id
+        )
+        renamed: dict[str, str] = {}
 
-                message = Message(
-                    id=str(uuid.uuid4()),
-                    session_id=new_session.id,
-                    role=role,
-                    content=msg_data.get("content", ""),
-                    timestamp=datetime.fromisoformat(
-                        msg_data.get("timestamp", datetime.now(UTC).isoformat()).replace(
-                            "Z", "+00:00"
-                        )
-                    ),
-                    tool_call_id=msg_data.get("tool_call_id"),
-                    tokens=msg_data.get("tokens"),
-                    metadata=msg_data.get("metadata", {}),
+        def imported_call_id(value: str | None) -> str | None:
+            if value is None or value not in existing_ids:
+                return value
+            if value not in renamed:
+                renamed[value] = str(uuid.uuid4())
+            return renamed[value]
+
+        # A merged transcript is appended. Earlier source timestamps would otherwise
+        # interleave unrelated native call groups in timestamp-ordered storage.
+        append_after = max((msg.timestamp for msg in session.messages), default=None)
+        for raw in messages_data:
+            try:
+                role = Role(raw.get("role", "user"))
+            except ValueError:
+                role = Role.USER
+            fields = {
+                key: raw[key]
+                for key in ("timestamp", "tokens", "metadata", "tool_call_id", "tool_calls")
+                if key in raw
+            }
+            message = Message(
+                session_id=session.id, role=role, content=raw.get("content", ""), **fields
+            )
+            if merge_into and append_after is not None and message.timestamp <= append_after:
+                message.metadata["llmcore_archive_timestamp"] = message.timestamp.isoformat()
+                message.timestamp = append_after + timedelta(microseconds=1)
+            if merge_into:
+                append_after = message.timestamp
+            for call in message.tool_calls or []:
+                if isinstance(call.get("id"), str):
+                    call["id"] = imported_call_id(call["id"])
+            message.tool_call_id = imported_call_id(message.tool_call_id)
+            session.messages.append(message)
+
+        for raw in context_items_data:
+            try:
+                item_type = ContextItemType(raw.get("type", "user_text"))
+            except ValueError:
+                item_type = ContextItemType.USER_TEXT
+            fields = {
+                key: raw[key]
+                for key in (
+                    "source_id",
+                    "tokens",
+                    "original_tokens",
+                    "is_truncated",
+                    "metadata",
+                    "timestamp",
                 )
-                new_session.messages.append(message)
+                if key in raw
+            }
+            session.add_context_item(
+                ContextItem(type=item_type, content=raw.get("content", ""), **fields)
+            )
 
-            # Add context items
-            for item_data in context_items_data:
-                type_str = item_data.get("type", "user_text")
-                try:
-                    item_type = ContextItemType(type_str)
-                except ValueError:
-                    item_type = ContextItemType.USER_TEXT
-
-                context_item = ContextItem(
-                    id=str(uuid.uuid4()),
-                    type=item_type,
-                    source_id=item_data.get("source_id"),
-                    content=item_data.get("content", ""),
-                    tokens=item_data.get("tokens"),
-                    original_tokens=item_data.get("original_tokens"),
-                    is_truncated=item_data.get("is_truncated", False),
-                    metadata=item_data.get("metadata", {}),
-                    timestamp=datetime.fromisoformat(
-                        item_data.get("timestamp", datetime.now(UTC).isoformat()).replace(
-                            "Z", "+00:00"
-                        )
-                    ),
-                )
-                new_session.add_context_item(context_item)
-
-            new_session.updated_at = datetime.now(UTC)
-            self._storage_manager.save_session(new_session)
-            return new_session.id
+        session.updated_at = datetime.now(UTC)
+        await self._session_manager.save_session(session)
+        return session.id
 
     def export_context_items(
         self,

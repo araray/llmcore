@@ -18,6 +18,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from math import isfinite
 from types import MappingProxyType
 
 try:
@@ -27,10 +28,9 @@ try:
 except ImportError:  # pragma: no cover
     httpx_available = False
     httpx = None  # type: ignore
-from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar
-from urllib.parse import urlsplit
 
 try:
     import openai
@@ -83,15 +83,29 @@ except ImportError:
     tiktoken_available = False
     tiktoken = None  # type: ignore
 
-from ..exceptions import ConfigError, ContextLengthError, ProviderError
+from ..context.native_input import RESPONSES_API
+from ..context.recovery import (
+    ChatInputRejection,
+    ContextRecoveryDispatch,
+    ContextRequestRejected,
+    ContextRetryRefused,
+    is_native_context_rejection,
+    send_pinned_responses,
+)
+from ..exceptions import ConfigError, ContextLengthError, ProviderDependencyError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
+from ..routing.destination import native_chat_revision
+from ..routing.http_observation import (
+    HttpCapture, chat_http_hooks, has_scheduled_chat_request, http_scope, native_chat_http_client,
+)
 from ..tokens import cached_model_encoding
 from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
-from .base import BaseProvider, ContextPayload, carry_replay_to_tail
+from .base import BaseProvider, ContextPayload, carry_replay_to_tail, is_openai_api_endpoint
+from .openai_sdk import OPENAI_API_BASE_URL, resolve_openai_sdk_url, route_bound_openai
 from .retry_scope import retry_aware
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -457,7 +471,27 @@ class _ModelEntry:
 
 
 #: Public API root, used by the direct transport when no ``base_url`` is set.
-_OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+
+
+def _compatible_replay_metadata(response: dict[str, Any]) -> dict[str, Any]:
+    try:
+        choice = (response.get("choices") or [{}])[0]
+    except (AttributeError, IndexError, TypeError):
+        return {}
+    message = choice.get("message") or {}
+    delta = choice.get("delta") or {}
+    out: dict[str, Any] = {}
+    details = message.get("reasoning_details") or delta.get("replay_reasoning_details")
+    if details:
+        out["reasoning_details"] = list(details)
+    text = (
+        message.get("reasoning_content")
+        or message.get("reasoning")
+        or delta.get("replay_reasoning_content")
+    )
+    if isinstance(text, str) and text:
+        out["reasoning_content"] = text
+    return out
 
 
 class OpenAIProvider(BaseProvider):
@@ -471,9 +505,11 @@ class OpenAIProvider(BaseProvider):
     - metadata["name"]: participant name
     """
 
+    supports_inline_chat_image_data = True
     _client: AsyncOpenAI | None = None
     _encoding: Any | None = None
     _api_key_env_var: str | None = None
+    _whisper_timestamps_by_default = True
 
     #: Transport for chat and model listing: ``"sdk"`` (default) or ``"httpx"``.
     #: Declared at class level so instances built without ``__init__`` — which
@@ -494,50 +530,100 @@ class OpenAIProvider(BaseProvider):
     #: defaults keep instances built with ``object.__new__`` (as tests do) on
     #: the old behaviour: Chat Completions only, nothing adapted.
     _native_openai: bool = False
+    _VENDOR_PROFILE_NAME: ClassVar[str | None] = None
     _vendor: _VendorProfile | None = None
     _responses_policy: str = "never"
     _adaptive_params: bool = False
     _model_rules: dict[str, _ModelRules] | None = None
 
+    @property
+    def supports_chat_http_observation(self) -> bool:
+        return type(self) is OpenAIProvider
+
+    def chat_destination_for_model(self, model: str) -> str | None:
+        if type(self) is not OpenAIProvider:
+            return super().chat_destination_for_model(model)
+        if (
+            self._transport == "sdk" and self._responses_policy in ("auto", "always")
+            and str(getattr(self._client, "base_url", "")).rstrip("/") == OPENAI_API_BASE_URL
+            and self._use_responses(model, {}, [], None)
+        ):
+            return native_chat_revision(self._client, api=RESPONSES_API)
+        return None
+
+    @property
+    def supports_stream_completion_receipts(self) -> bool:
+        return type(self) is OpenAIProvider and (
+            self._responses_policy in ("auto", "always") or self.supports_native_stream_context_recovery
+        )
+
+    @property
+    def supports_native_context_recovery(self) -> bool:
+        return (
+            type(self) is OpenAIProvider
+            and self._transport == "sdk"
+            and (
+                self._responses_policy in ("auto", "always")
+                or str(getattr(self, "config", {}).get("responses_api", "")).lower() == "never"
+            )
+        )
+
+    @property
+    def supports_native_stream_context_recovery(self) -> bool:
+        return self.supports_native_context_recovery
+
+    def stream_receipt_options(self) -> dict[str, Any]:
+        return {"verify_stream_terminal": True}
+
+    @property
+    def supports_native_tool_cutoff_receipts(self) -> bool:
+        return type(self) is OpenAIProvider
+
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         super().__init__(config, log_raw_payloads)
         if not openai_available:
-            raise ImportError("OpenAI library not installed.")
+            raise ProviderDependencyError("openai", "openai")
         if not tiktoken_available:
-            raise ImportError("tiktoken library not installed.")
+            raise ProviderDependencyError("tiktoken", "openai")
 
         # Kept for the direct transport's organization/project headers, which
         # read it; without it those headers were silently never sent.
         self.config = dict(config)
+        self._whisper_timestamps_by_default = config.get(
+            "whisper_timestamps_by_default", self._whisper_timestamps_by_default,
+        )
+        if type(self._whisper_timestamps_by_default) is not bool:
+            raise ConfigError("whisper_timestamps_by_default must be a boolean")
         self._api_key_env_var = config.get("api_key_env_var")
         api_key = config.get("api_key")
         if not api_key and self._api_key_env_var:
             api_key = os.environ.get(self._api_key_env_var)
-        # OPENAI_API_KEY is OpenAI's key. This class also serves xAI, Groq,
-        # Together, gpu.ai, DeepInfra and any other compatible endpoint, and
-        # falling back to that variable for them sent the OpenAI key to
-        # another company whenever their own variable was unset.
-        if not api_key and self._openai_key_applies(config):
+        self.base_url = resolve_openai_sdk_url(config.get("base_url"))
+        openai_key_applies = (
+            type(self) is OpenAIProvider and config.get("_provider_type", "openai") == "openai"
+            and (self._provider_instance_name == "openai" or is_openai_api_endpoint(self.base_url))
+        )
+        if not api_key and openai_key_applies:
             api_key = os.environ.get("OPENAI_API_KEY")
 
         self.api_key = api_key
-        self.base_url = config.get("base_url")
         self.default_model = config.get("default_model", DEFAULT_MODEL)
         self.timeout = float(config.get("timeout", 60.0))
         self.max_retries = int(config.get("max_retries", 2))
 
         if not self.api_key:
-            if self._openai_key_applies(config):
-                raise ConfigError(
-                    "OpenAI API key not found. Set OPENAI_API_KEY or configure api_key."
-                )
+            if openai_key_applies and not self._api_key_env_var:
+                raise ConfigError("OpenAI API key not found. Set OPENAI_API_KEY or configure api_key.")
             name = self.get_name()
-            variable = self._api_key_env_var or f"{name.upper()}_API_KEY"
-            raise ConfigError(
-                f"No API key for provider '{name}' ({self.base_url}). Set {variable}, "
-                f"or configure api_key or api_key_env_var. OPENAI_API_KEY is used only "
-                f"for OpenAI and is not sent to this endpoint."
+            variable = self._api_key_env_var
+            if not variable and (openai_key_applies or name != "openai"):
+                variable = f"{name.upper()}_API_KEY"
+            alternative = f"Set {variable} or configure api_key or api_key_env_var." if variable else (
+                "Configure api_key or api_key_env_var for this endpoint."
             )
+            if not openai_key_applies:
+                alternative += " OPENAI_API_KEY is used only for OpenAI and is not sent to this endpoint."
+            raise ConfigError(f"No API key for provider '{name}'. {alternative}")
 
         try:
             client_kwargs: dict[str, Any] = {
@@ -563,7 +649,9 @@ class OpenAIProvider(BaseProvider):
             headers = config.get("default_headers")
             if headers:
                 client_kwargs["default_headers"] = dict(headers)
-            self._client = retry_aware(AsyncOpenAI)(**client_kwargs)
+            if self.supports_chat_http_observation:
+                client_kwargs["http_client"] = native_chat_http_client(self.timeout, observe_responses=True)
+            self._client = route_bound_openai(retry_aware(AsyncOpenAI))(**client_kwargs)
             logger.debug("AsyncOpenAI client initialized.")
         except Exception as e:
             raise ConfigError(f"OpenAI client initialization failed: {e}")
@@ -611,8 +699,10 @@ class OpenAIProvider(BaseProvider):
         # /responses and word their errors differently, so for them both stay
         # off unless configured.
         base = str(self.base_url or "")
-        self._native_openai = not base or "api.openai.com" in base
-        self._vendor = None if self._native_openai else _vendor_profile(self.get_name(), base)
+        self._native_openai = is_openai_api_endpoint(base)
+        self._vendor = None if self._native_openai else _vendor_profile(
+            self._VENDOR_PROFILE_NAME or self.get_name(), base,
+        )
         if self._vendor is not None:
             # Instance-level, so OpenAI's own declaration stays on the class.
             self._MEDIA_CAPABILITIES = self._vendor.media
@@ -639,7 +729,7 @@ class OpenAIProvider(BaseProvider):
 
     def _direct_base_url(self) -> str:
         """Return the REST root for the direct transport."""
-        return str(self.base_url or _OPENAI_DEFAULT_BASE_URL).rstrip("/")
+        return str(self.base_url or OPENAI_API_BASE_URL).rstrip("/")
 
     def _get_http(self) -> Any:
         """Return the lazily-built direct HTTP client."""
@@ -655,10 +745,14 @@ class OpenAIProvider(BaseProvider):
             project = self.config.get("project") if hasattr(self, "config") else None
             if project:
                 headers["OpenAI-Project"] = str(project)
+            options = {}
+            if self.supports_chat_http_observation:
+                options["event_hooks"] = chat_http_hooks(httpx, observe_responses=True)
             self._http = httpx.AsyncClient(
                 base_url=self._direct_base_url(),
                 headers=headers,
                 timeout=self.timeout,
+                **options,
             )
         return self._http
 
@@ -727,6 +821,10 @@ class OpenAIProvider(BaseProvider):
         messages_payload: list[dict[str, Any]],
         stream: bool,
         api_kwargs: dict[str, Any],
+        *,
+        verify_stream_terminal: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
+        http_read_timeout: int | None = None,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Run a chat completion over the direct transport.
 
@@ -738,6 +836,8 @@ class OpenAIProvider(BaseProvider):
         api_kwargs = dict(api_kwargs)
         extra_body = api_kwargs.pop("extra_body", None) or {}
         api_kwargs.pop("extra_headers", None)
+        if context_recovery is not None and {"model", "messages", "stream", "tools", "tool_choice"} & extra_body.keys():
+            context_recovery.refuse_configuration("Native context recovery requires the prepared chat request fields")
         body: dict[str, Any] = {
             "model": model_name,
             "messages": messages_payload,
@@ -749,16 +849,24 @@ class OpenAIProvider(BaseProvider):
             **dict(extra_body),
         }
         client = self._get_http()
+        context_evidence = context_recovery.check(body) if context_recovery is not None else None
+        transport_options = {"follow_redirects": False} if context_evidence is not None else {}
+        timeout = None
+        if http_read_timeout is not None:
+            timeout = httpx.Timeout(**{**client.timeout.as_dict(), "read": http_read_timeout})
+            transport_options.update(timeout=timeout, follow_redirects=False)
 
         if not stream:
             try:
-                resp = await client.post("/chat/completions", json=body)
+                resp = await client.post("/chat/completions", json=body, **transport_options)
             except httpx.TimeoutException as e:
                 raise ProviderError(self.get_name(), f"Timeout: {e}") from e
             except httpx.HTTPError as e:
                 raise ProviderError(self.get_name(), f"Connection error: {e}") from e
-            if resp.status_code >= 400:
-                self._raise_direct_status(resp.status_code, resp.text, model_name, headers=getattr(resp, "headers", None))
+            if resp.status_code >= 400 or (context_evidence is not None and not resp.is_success):
+                if context_evidence is not None and (rejection := self._httpx_context_rejection(resp, context_evidence)):
+                    raise rejection
+                self._raise_http_error(resp, model_name)
             response_dict = resp.json()
             if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
@@ -768,41 +876,67 @@ class OpenAIProvider(BaseProvider):
                 )
             return response_dict
 
-        return self._stream_via_httpx(client, body, model_name)
+        return self._stream_via_httpx(
+            client, body, model_name, verify_stream_terminal=verify_stream_terminal,
+            **({"context_evidence": context_evidence} if context_evidence is not None else {}),
+            **({"timeout": timeout} if timeout is not None else {}),
+        )
 
     async def _stream_via_httpx(
-        self, client: Any, body: dict[str, Any], model_name: str
+        self, client: Any, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
+        context_evidence: ChatInputRejection | None = None,
+        timeout: httpx.Timeout | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield chunk dicts from a server-sent-event stream."""
         try:
-            async with client.stream("POST", "/chat/completions", json=body) as resp:
-                if resp.status_code >= 400:
+            transport_options = {"follow_redirects": False} if context_evidence is not None else {}
+            if timeout is not None:
+                transport_options.update(timeout=timeout, follow_redirects=False)
+            async with client.stream("POST", "/chat/completions", json=body, **transport_options) as resp:
+                if resp.status_code >= 400 or (context_evidence is not None and not resp.is_success):
                     await resp.aread()
-                    self._raise_direct_status(resp.status_code, resp.text, model_name, headers=getattr(resp, "headers", None))
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    payload = line[5:].strip()
-                    # The terminator is a sentinel string, not JSON; parsing it
-                    # would raise on the last chunk of every successful stream.
-                    if payload == "[DONE]":
-                        return
-                    try:
-                        chunk = json.loads(payload)
-                    except ValueError:
-                        logger.warning("Skipping unparseable SSE chunk from %s.", self.get_name())
-                        continue
-                    if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
-                        logger.debug(
-                            "RAW STREAM CHUNK (%s, direct): %s", self.get_name(), payload
-                        )
-                    yield chunk
+                    if context_evidence is not None and (rejection := self._httpx_context_rejection(resp, context_evidence)):
+                        raise rejection
+                    self._raise_http_error(resp, model_name)
+                async with aclosing(self._httpx_chat_chunks(
+                    resp, verify_stream_terminal=verify_stream_terminal,
+                )) as chunks:
+                    async for chunk in chunks:
+                        yield chunk
         except ProviderError:
             raise
         except httpx.TimeoutException as e:
             raise ProviderError(self.get_name(), f"Timeout: {e}") from e
         except httpx.HTTPError as e:
             raise ProviderError(self.get_name(), f"Connection error: {e}") from e
+
+    supports_httpx_context_recovery = False
+
+    def _httpx_context_rejection(self, response: Any, evidence: ChatInputRejection) -> ContextRequestRejected | None:
+        return None
+
+    async def _httpx_chat_chunks(
+        self, response: Any, *, verify_stream_terminal: bool = False, require_done: bool = False,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Decode the native chat stream without rewriting its usage trailer."""
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                return
+            try:
+                chunk = json.loads(payload)
+            except ValueError:
+                if verify_stream_terminal:
+                    raise ProviderError(self.get_name(), "Invalid Chat Completions stream event") from None
+                logger.warning("Skipping unparseable SSE chunk from %s.", self.get_name())
+                continue
+            if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
+                logger.debug("RAW STREAM CHUNK (%s, direct): %s", self.get_name(), payload)
+            yield chunk
+        if require_done:
+            raise ProviderError(self.get_name(), "Chat Completions stream ended without its terminator")
 
     def _load_tokenizer(self, model_name: str):
         # Gateways prefix the vendor ("openai/gpt-5.4-mini"); tiktoken knows
@@ -811,22 +945,6 @@ class OpenAIProvider(BaseProvider):
 
     def get_name(self) -> str:
         return self._provider_instance_name or "openai"
-
-    def _openai_key_applies(self, config: Mapping[str, Any]) -> bool:
-        """Whether ``OPENAI_API_KEY`` is this instance's own key.
-
-        It is for OpenAI's endpoint (no ``base_url``, or one on openai.com),
-        and for the instance named ``openai``, where a ``base_url`` is the
-        user's own gateway in front of OpenAI. For any other name with any
-        other endpoint the variable belongs to a different vendor.
-        """
-        base_url = str(config.get("base_url") or "")
-        if not base_url:
-            return True
-        host = (urlsplit(base_url).hostname or "").lower()
-        if host == "openai.com" or host.endswith(".openai.com"):
-            return True
-        return self.get_name() == "openai"
 
     def _is_openai_itself(self) -> bool:
         """True for OpenAI's own API (also for test stubs built without __init__)."""
@@ -838,7 +956,7 @@ class OpenAIProvider(BaseProvider):
         """This instance's vendor profile (by name when built without __init__)."""
         if self._vendor is not None or self._is_openai_itself():
             return self._vendor
-        return _VENDOR_PROFILES.get(self.get_name())
+        return _VENDOR_PROFILES.get(self._VENDOR_PROFILE_NAME or self.get_name())
 
     def supports_native_search(self, model: str | None = None) -> bool:
         """Whether this instance has a native web-search surface for ``model``.
@@ -1049,6 +1167,8 @@ class OpenAIProvider(BaseProvider):
 
     def _build_message_payload(self, msg: Message, model_name: str) -> dict[str, Any]:
         """Build an OpenAI-format message dict from an llmcore Message."""
+        from llmcore.providers.inline_media import inline_image_data_url
+
         role_str = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
         metadata = msg.metadata or {}
 
@@ -1066,7 +1186,7 @@ class OpenAIProvider(BaseProvider):
                 if isinstance(img, str):
                     parts.append({"type": "image_url", "image_url": {"url": img}})
                 elif isinstance(img, dict):
-                    img_p: dict[str, Any] = {"url": img.get("url", "")}
+                    img_p: dict[str, Any] = {"url": img.get("url") or inline_image_data_url(img) or ""}
                     if "detail" in img:
                         img_p["detail"] = img["detail"]
                     parts.append({"type": "image_url", "image_url": img_p})
@@ -1126,6 +1246,13 @@ class OpenAIProvider(BaseProvider):
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
         native_search: bool = False,
+        verify_stream_terminal: bool = False,
+        accept_truncated_native_tools: bool = False,
+        http_capture: HttpCapture | None = None,
+        disable_sdk_retries: bool = False,
+        http_read_timeout: int | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
+        _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request over Chat Completions or the Responses API.
@@ -1164,41 +1291,100 @@ class OpenAIProvider(BaseProvider):
                 prefer = True
             elif (profile := self._profile()) is not None and profile.search_route == "responses":
                 prefer = True  # xAI: search exists only on /responses
+        native_recovery = context_recovery
+        scheduled_responses = type(self) is OpenAIProvider and has_scheduled_chat_request()
         supported = self.get_supported_parameters(model_name)
         unknown = [key for key in kwargs if key not in supported]
         if unknown:
             # Checked before routing, so neither route sends anything for a
             # parameter this provider does not know.
             raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
-        attempts = 3 if self._adaptive_params else 1
+        verify_stream_terminal = verify_stream_terminal or (stream and _http_dispatch is not None)
+        stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
+        if disable_sdk_retries:
+            stream_options["disable_sdk_retries"] = True
+        reasoning = kwargs.get("reasoning")
+        exact_effort = verify_stream_terminal and (
+            kwargs.get("effort") is not None or kwargs.get("reasoning_effort") is not None
+            or (isinstance(reasoning, Mapping) and reasoning.get("effort") is not None)
+        )
+        attempts = 3 if self._adaptive_params and not (exact_effort or scheduled_responses) else 1
+        if http_read_timeout is not None:
+            if (getattr(self, "supports_chat_read_timeout", False) is not True or _http_dispatch is not None
+                    or type(http_read_timeout) is not int or not 0 < http_read_timeout <= 2**31 - 1):
+                raise ValueError("An HTTP read timeout requires a supported direct text route and positive integer seconds")
+            stream_options["http_read_timeout"] = http_read_timeout
+            attempts = 1
+        if _http_dispatch is not None:
+            if native_recovery is not None or self._transport != "httpx":
+                raise ValueError("This dispatch requires direct Chat Completions over HTTP")
+            attempts = 1
+        if native_recovery is not None:
+            responses_recovery = self._use_responses(
+                model_name, self._apply_model_rules(model_name, kwargs.copy()), context, prefer,
+            )
+            if not self.supports_native_context_recovery:
+                native_recovery.refuse_configuration("Context recovery requires a supported native model transport")
+            if responses_recovery and self._responses_policy == "never":
+                native_recovery.refuse_configuration("Context recovery requires a compatible native Chat Completions route")
+            extensions = kwargs.get("extra_body")
+            if isinstance(extensions, Mapping):
+                protected = {"model", "stream", "tools", "tool_choice", "messages", "response_format"}
+                if responses_recovery:
+                    protected.update(("input", "instructions", "text"))
+                if protected & extensions.keys():
+                    api = "Responses" if responses_recovery else "Chat Completions"
+                    native_recovery.refuse_configuration(f"Context recovery requires the prepared {api} fields")
+            if responses_recovery and "instructions" in kwargs:
+                native_recovery.refuse_configuration("Responses recovery requires the prepared system instructions")
+            kwargs["_context_recovery"] = native_recovery
+            attempts = 1
         last_error: ProviderError | None = None
         for _attempt in range(attempts):
-            call_kwargs = self._apply_model_rules(model_name, dict(kwargs))
+            call_kwargs = dict(kwargs) if exact_effort else self._apply_model_rules(model_name, dict(kwargs))
             use_responses = self._use_responses(model_name, call_kwargs, context, prefer)
+            if scheduled_responses and not use_responses:
+                raise ConfigError("The scheduled OpenAI worker requires its pinned Responses route")
+            if _http_dispatch is not None and use_responses:
+                raise ValueError("This dispatch requires Chat Completions")
+            if http_read_timeout is not None and use_responses:
+                raise ValueError("A read-timeout override requires Chat Completions")
             try:
-                if use_responses:
-                    result = await self._responses_completion(
-                        context, model_name, stream, tools, tool_choice, native_search, **call_kwargs
-                    )
-                else:
-                    result = await self._chat_completions_once(
-                        context, model_name, stream, tools, tool_choice, native_search, **call_kwargs
-                    )
-                if not use_responses and not self._is_openai_itself():
-                    if stream:
-                        result = self._compat_stream(result, model_name)  # type: ignore[arg-type]
+                scope = http_scope(http_capture) if http_capture is not None else nullcontext()
+                with scope:
+                    if use_responses:
+                        result = await self._responses_completion(
+                            context, model_name, stream, tools, tool_choice, native_search,
+                            **({"accept_truncated_tools": True}
+                               if verify_stream_terminal and accept_truncated_native_tools else {}),
+                            **stream_options, **call_kwargs,
+                        )
                     else:
-                        self._raise_in_band(result, model_name)  # type: ignore[arg-type]
-                if stream and self._transport == "httpx":
-                    # The direct stream is lazy: pull its first chunk now so a
-                    # rejected request fails here, where it can be adapted.
-                    result = await self._primed(result)  # type: ignore[arg-type]
+                        result = await self._chat_completions_once(
+                            context, model_name, stream, tools, tool_choice, native_search,
+                            **({"_http_dispatch": _http_dispatch} if _http_dispatch is not None else {}),
+                            **stream_options, **call_kwargs,
+                        )
+                    if not use_responses and not self._is_openai_itself():
+                        if stream:
+                            result = self._compat_stream(  # type: ignore[arg-type]
+                                result, model_name, verify_stream_terminal=verify_stream_terminal,
+                            )
+                        else:
+                            self._raise_in_band(result, model_name)  # type: ignore[arg-type]
+                    if stream and self._transport == "httpx" and _http_dispatch is None:
+                        # The direct stream is lazy: pull its first chunk now so a
+                        # rejected request fails here, where it can be adapted.
+                        result = await self._primed(result)  # type: ignore[arg-type]
                 return result
             except ContextLengthError:
                 raise
             except ProviderError as exc:
                 last_error = exc
-                if not self._learn_from_error(model_name, exc, call_kwargs, use_responses):
+                if (
+                    _http_dispatch is not None or native_recovery is not None or exact_effort or scheduled_responses
+                    or not self._learn_from_error(model_name, exc, call_kwargs, use_responses)
+                ):
                     raise
         assert last_error is not None
         raise last_error
@@ -1346,10 +1532,11 @@ class OpenAIProvider(BaseProvider):
             first = None
 
         async def replay() -> AsyncGenerator[dict[str, Any], None]:
-            if first is not None:
-                yield first
-            async for chunk in stream:
-                yield chunk
+            async with aclosing(stream):
+                if first is not None:
+                    yield first
+                async for chunk in stream:
+                    yield chunk
 
         return replay()
 
@@ -1379,7 +1566,8 @@ class OpenAIProvider(BaseProvider):
                 raise self._in_band_error(choice.get("error") or response.get("error") or {}, model_name)
 
     async def _compat_stream(
-        self, stream: AsyncGenerator[dict[str, Any], None], model_name: str
+        self, stream: AsyncGenerator[dict[str, Any], None], model_name: str, *,
+        verify_stream_terminal: bool = False,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """An OpenAI-compatible vendor's stream, made replayable and honest.
 
@@ -1394,28 +1582,38 @@ class OpenAIProvider(BaseProvider):
         text: list[str] = []
         details: list[dict[str, Any]] = []
         _replay_tail: dict[str, Any] = {}
-        async for chunk in stream:
-            if check_errors and chunk.get("error"):
-                raise self._in_band_error(chunk["error"], model_name)
-            for choice in chunk.get("choices") or []:
-                if choice.get("index", 0) != 0:
-                    continue
-                delta = choice.get("delta") or {}
-                piece = delta.get("reasoning_content") or delta.get("reasoning")
-                if isinstance(piece, str) and piece:
-                    text.append(piece)
-                for item in delta.get("reasoning_details") or []:
-                    _merge_reasoning_detail(details, item)
-                if check_errors and choice.get("finish_reason") == "error":
-                    raise self._in_band_error(choice.get("error") or {}, model_name)
-                if choice.get("finish_reason") and (text or details):
-                    delta = choice.setdefault("delta", delta)
-                    if text:
-                        delta["replay_reasoning_content"] = "".join(text)
-                    if details:
-                        delta["replay_reasoning_details"] = [dict(d) for d in details]
-            carry_replay_to_tail(chunk, _replay_tail)
-            yield chunk
+        terminal = False
+        async with aclosing(stream):
+            async for chunk in stream:
+                if check_errors and chunk.get("error"):
+                    raise self._in_band_error(chunk["error"], model_name)
+                for choice in chunk.get("choices") or []:
+                    if choice.get("index", 0) != 0:
+                        continue
+                    delta = choice.get("delta") or {}
+                    piece = delta.get("reasoning_content") or delta.get("reasoning")
+                    fragments = delta.get("reasoning_details") or []
+                    if terminal and (piece or fragments):
+                        raise ProviderError(self.get_name(), "Reasoning arrived after the terminal stream choice")
+                    if verify_stream_terminal and choice.get("finish_reason"):
+                        terminal = True
+                    if isinstance(piece, str) and piece:
+                        text.append(piece)
+                    for item in fragments:
+                        _merge_reasoning_detail(details, item)
+                    if check_errors and choice.get("finish_reason") == "error":
+                        raise self._in_band_error(choice.get("error") or {}, model_name)
+                    if choice.get("finish_reason") and (text or details):
+                        delta = choice.setdefault("delta", delta)
+                        if text:
+                            delta["replay_reasoning_content"] = "".join(text)
+                        if details:
+                            delta["replay_reasoning_details"] = [dict(d) for d in details]
+                # Recorded streams take replay metadata from the terminal choice.
+                # Keep a usage-only wire trailer choice-less for verification.
+                if not verify_stream_terminal:
+                    carry_replay_to_tail(chunk, _replay_tail)
+                yield chunk
 
     # ------------------------------------------------------------------
     # Responses API
@@ -1429,6 +1627,12 @@ class OpenAIProvider(BaseProvider):
         self._raise_direct_status(
             response.status_code, response.text, model_name, headers=getattr(response, "headers", None),
         )
+
+    def _sdk_rate_limit_error(self, error: OpenAIAPIStatusError, model_name: str) -> ProviderError | None:
+        """Hook: interpret vendor-specific metadata on an SDK HTTP 429."""
+        return None
+
+    _is_context_input_rejection = staticmethod(is_native_context_rejection)
 
     def _responses_failed(self, exc: rsp.ResponsesFailed, model_name: str) -> ProviderError:
         """Hook: the error for a response whose ``status`` is ``failed``."""
@@ -1459,9 +1663,14 @@ class OpenAIProvider(BaseProvider):
         tools: list[Tool] | None,
         tool_choice: str | None,
         native_search: bool,
+        *,
+        verify_stream_terminal: bool = False,
+        disable_sdk_retries: bool = False,
+        accept_truncated_tools: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One call to ``POST /responses``, normalized to the Chat shape."""
+        native_recovery = kwargs.pop("_context_recovery", None)
         if not (isinstance(context, list) and all(isinstance(m, Message) for m in context)):
             raise ProviderError(self.get_name(), "Unsupported context type.")
         extra_tools = list(kwargs.pop("extra_tools", None) or [])
@@ -1470,6 +1679,10 @@ class OpenAIProvider(BaseProvider):
         elif native_search and (profile := self._profile()) is not None and profile.search_route == "responses":
             extra_tools.extend(dict(t) for t in profile.search_tools)
         kwargs.pop("stream_options", None)
+        input_indices: list[int] | None = (
+            [] if native_recovery is not None and (native_recovery.policy.image_limits or native_recovery.prepared_media)
+            else None
+        )
         body = rsp.build_responses_request(
             model_name,
             context,
@@ -1477,6 +1690,7 @@ class OpenAIProvider(BaseProvider):
             tools=tools,
             tool_choice=tool_choice,
             extra_tools=extra_tools,
+            input_indices=input_indices,
             **kwargs,
         )
         if not body["input"]:
@@ -1487,11 +1701,18 @@ class OpenAIProvider(BaseProvider):
                 self.get_name(),
                 json.dumps(body, indent=2, default=str),
             )
+        normalizer = rsp.ResponsesStreamNormalizer(
+            verify_terminal=verify_stream_terminal, accept_truncated_tools=accept_truncated_tools,
+        ) if stream else None
         if self._transport == "httpx":
-            if stream:
-                return self._responses_stream_httpx(body, model_name)
+            if normalizer is not None:
+                return self._responses_stream_httpx(body, model_name, normalizer)
             return await self._responses_httpx(body, model_name)
-        return await self._responses_sdk(body, model_name, stream)
+        return await self._responses_sdk(
+            body, model_name, normalizer,
+            disable_sdk_retries=disable_sdk_retries, context_recovery=native_recovery,
+            input_indices=tuple(input_indices or ()),
+        )
 
     async def _responses_httpx(self, body: dict[str, Any], model_name: str) -> dict[str, Any]:
         try:
@@ -1516,9 +1737,8 @@ class OpenAIProvider(BaseProvider):
             raise self._responses_failed(exc, model_name) from None
 
     async def _responses_stream_httpx(
-        self, body: dict[str, Any], model_name: str
+        self, body: dict[str, Any], model_name: str, normalizer: rsp.ResponsesStreamNormalizer,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        normalizer = rsp.ResponsesStreamNormalizer()
         try:
             async with self._get_http().stream("POST", "/responses", json=body) as resp:
                 self._on_http_response(resp)
@@ -1534,6 +1754,8 @@ class OpenAIProvider(BaseProvider):
                     try:
                         event = json.loads(payload)
                     except ValueError:
+                        if normalizer.verify_terminal:
+                            raise ProviderError(self.get_name(), "Invalid Responses stream event") from None
                         logger.warning("Skipping unparseable Responses event from %s.", self.get_name())
                         continue
                     try:
@@ -1553,15 +1775,29 @@ class OpenAIProvider(BaseProvider):
     _SDK_RESPONSES_KWARGS: ClassVar[frozenset[str]] = rsp.SDK_RESPONSES_KWARGS
 
     async def _responses_sdk(
-        self, body: dict[str, Any], model_name: str, stream: bool
+        self, body: dict[str, Any], model_name: str, normalizer: rsp.ResponsesStreamNormalizer | None, *,
+        disable_sdk_retries: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
+        input_indices: tuple[int, ...] = (),
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
-        sdk_kwargs = {k: v for k, v in body.items() if k in self._SDK_RESPONSES_KWARGS}
-        extra = {k: v for k, v in body.items() if k not in self._SDK_RESPONSES_KWARGS}
-        if extra:
-            sdk_kwargs["extra_body"] = extra
+        stream = normalizer is not None
         try:
-            result = await self._client.responses.create(**sdk_kwargs)  # type: ignore[union-attr]
+            if context_recovery is not None:
+                result = await context_recovery.send_responses(
+                    self._client, body, stream=stream, input_indices=input_indices,
+                )
+            elif type(self) is OpenAIProvider and has_scheduled_chat_request():
+                result = await send_pinned_responses(self._client, body, stream=stream)
+            else:
+                sdk_kwargs = {k: v for k, v in body.items() if k in self._SDK_RESPONSES_KWARGS}
+                extra = {k: v for k, v in body.items() if k not in self._SDK_RESPONSES_KWARGS}
+                if extra:
+                    sdk_kwargs["extra_body"] = extra
+                client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+                result = await client.responses.create(**sdk_kwargs)  # type: ignore[union-attr]
         except OpenAIAPIStatusError as e:
+            if e.status_code == 429 and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None:
+                raise throttle from None
             if self._is_context_overflow(e.status_code, str(e), getattr(e, "code", None)):
                 raise ContextLengthError(
                     model_name=model_name,
@@ -1582,24 +1818,24 @@ class OpenAIProvider(BaseProvider):
             raise ProviderError(self.get_name(), f"Connection error: {e}", model_name=model_name) from e
         except OpenAIError as e:
             raise ProviderError(self.get_name(), f"Error: {e}", model_name=model_name) from e
-        if not stream:
+        if normalizer is None:
             try:
                 return rsp.normalize_response(result.model_dump(exclude_none=True))
             except rsp.ResponsesFailed as exc:
                 raise self._responses_failed(exc, model_name) from None
-        return self._responses_stream_sdk(result, model_name)
+        return self._responses_stream_sdk(result, model_name, normalizer)
 
     async def _responses_stream_sdk(
-        self, events: Any, model_name: str
+        self, events: Any, model_name: str, normalizer: rsp.ResponsesStreamNormalizer,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        normalizer = rsp.ResponsesStreamNormalizer()
-        async for event in events:
-            try:
-                chunks = normalizer.feed(event.model_dump(exclude_none=True))
-            except rsp.ResponsesFailed as exc:
-                raise self._responses_failed(exc, model_name) from None
-            for chunk in chunks:
-                yield chunk
+        async with events if hasattr(events, "__aenter__") else nullcontext():
+            async for event in events:
+                try:
+                    chunks = normalizer.feed(event.model_dump(exclude_none=True))
+                except rsp.ResponsesFailed as exc:
+                    raise self._responses_failed(exc, model_name) from None
+                for chunk in chunks:
+                    yield chunk
 
     # ------------------------------------------------------------------
     # Chat Completions
@@ -1613,6 +1849,10 @@ class OpenAIProvider(BaseProvider):
         tools: list[Tool] | None = None,
         tool_choice: str | None = None,
         native_search: bool = False,
+        verify_stream_terminal: bool = False,
+        disable_sdk_retries: bool = False,
+        http_read_timeout: int | None = None,
+        _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One Chat Completions call (no routing, no adaptation)."""
@@ -1620,6 +1860,7 @@ class OpenAIProvider(BaseProvider):
             raise ProviderError(self.get_name(), "Client not initialized.")
 
         model_name = model or self.default_model
+        native_recovery = kwargs.pop("_context_recovery", None)
         supported_params = self.get_supported_parameters(model_name)
         for key in kwargs:
             if key not in supported_params:
@@ -1685,7 +1926,13 @@ class OpenAIProvider(BaseProvider):
             # Every request-shaping decision above is transport-independent, so
             # the direct path picks up native search, reasoning-model parameter
             # renaming and tool payloads unchanged.
-            return await self._chat_via_httpx(model_name, messages_payload, stream, api_kwargs)
+            if _http_dispatch is not None:
+                return await _http_dispatch(messages_payload, api_kwargs)
+            return await self._chat_via_httpx(
+                model_name, messages_payload, stream, api_kwargs, verify_stream_terminal=verify_stream_terminal,
+                **({"context_recovery": native_recovery} if native_recovery is not None else {}),
+                **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
+            )
 
         if self._vendor is not None and self._vendor.extra_params:
             # The OpenAI SDK has no keyword for these; it sends extra_body.
@@ -1694,16 +1941,24 @@ class OpenAIProvider(BaseProvider):
                 api_kwargs["extra_body"] = {**(api_kwargs.get("extra_body") or {}), **moved}
 
         try:
-            resp = await self._client.chat.completions.create(
-                model=model_name, messages=messages_payload, stream=stream, **api_kwargs
-            )  # type: ignore
+            if native_recovery is not None:
+                resp = await native_recovery.send(
+                    self._client, messages_payload, api_kwargs, stream=stream,
+                    classify_rejection=self._is_context_input_rejection,
+                )
+            else:
+                client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+                resp = await client.chat.completions.create(
+                    model=model_name, messages=messages_payload, stream=stream, **api_kwargs
+                )  # type: ignore
             if stream:
 
                 async def stream_wrapper():
                     try:
                         # The SDK closes on exhaustion, but a caller can stop
                         # before an additional read advances the SDK iterator.
-                        async with resp if isinstance(resp, openai.AsyncStream) else nullcontext():
+                        owns_response = verify_stream_terminal or isinstance(resp, openai.AsyncStream)
+                        async with resp if owns_response else nullcontext():
                             async for chunk in resp:  # type: ignore
                                 if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
                                     logger.debug(
@@ -1715,6 +1970,9 @@ class OpenAIProvider(BaseProvider):
                     except OpenAIError as e:
                         # The SDK raises from inside iteration; without this a
                         # raw openai exception reached the caller mid-stream.
+                        if (isinstance(e, OpenAIAPIStatusError) and e.status_code == 429
+                                and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None):
+                            raise throttle from None
                         raise ProviderError(
                             self.get_name(),
                             f"Stream error: {e}",
@@ -1734,8 +1992,12 @@ class OpenAIProvider(BaseProvider):
                     )
                 return response_dict
 
+        except (ContextRequestRejected, ContextRetryRefused):
+            raise
         except OpenAIAPIStatusError as e:
             status = e.status_code
+            if status == 429 and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None:
+                raise throttle from None
             msg = str(e)
             code = getattr(e, "code", None)
             # Debug, not error: the caller gets the exception, and a rejected
@@ -1962,24 +2224,7 @@ class OpenAIProvider(BaseProvider):
             return {"reasoning_items": items}
         if self._is_openai_itself():
             return {}
-        try:
-            choice = (response.get("choices") or [{}])[0]
-        except (AttributeError, IndexError, TypeError):
-            return {}
-        message = choice.get("message") or {}
-        delta = choice.get("delta") or {}
-        out: dict[str, Any] = {}
-        details = message.get("reasoning_details") or delta.get("replay_reasoning_details")
-        if details:
-            out["reasoning_details"] = list(details)
-        text = (
-            message.get("reasoning_content")
-            or message.get("reasoning")
-            or delta.get("replay_reasoning_content")
-        )
-        if isinstance(text, str) and text:
-            out["reasoning_content"] = text
-        return out
+        return _compatible_replay_metadata(response)
 
     async def count_tokens(self, text: str, model: str | None = None) -> int:
         if not text:
@@ -2137,8 +2382,8 @@ class OpenAIProvider(BaseProvider):
             response_format: json, text, srt, verbose_json, vtt.
             temperature: Sampling temperature.
             timestamp_granularities: ``["word"]`` and/or ``["segment"]``.
-                Whisper models default to both (with ``verbose_json``) when
-                neither is given, so segments carry word timings.
+                When the provider enables Whisper timings by default, both
+                granularities are requested with ``verbose_json``.
             **kwargs: Extra API parameters (e.g. ``chunking_strategy``).
 
         Returns:
@@ -2186,11 +2431,10 @@ class OpenAIProvider(BaseProvider):
             api_kwargs["language"] = language
         if prompt is not None:
             api_kwargs["prompt"] = prompt
-        # Whisper models return word and segment timings at no extra cost when
-        # asked for verbose_json, so a plain request gets them by default; the
-        # gpt-4o-*-transcribe models accept only json (diarize: diarized_json).
+        # Some compatible servers implement only the plain JSON contract.
         if (
-            response_format == "json"
+            self._whisper_timestamps_by_default
+            and response_format == "json"
             and timestamp_granularities is None
             and "whisper" in stt_model.lower()
         ):
@@ -2229,7 +2473,30 @@ class OpenAIProvider(BaseProvider):
                     return obj.get(key, default)
                 return getattr(obj, key, default)
 
+            def _score(obj: Any, key: str, *, lower: float, upper: float) -> float | None:
+                value = _field(obj, key)
+                if type(value) not in (int, float):
+                    return None
+                try:
+                    number = float(value)
+                except OverflowError:
+                    return None
+                return number if isfinite(number) and lower <= number <= upper else None
+
+            def _word(value: Any) -> TranscriptionWord:
+                speaker = _field(value, "speaker")
+                return TranscriptionWord(
+                    word=_field(value, "word", "") or "",
+                    start=float(_field(value, "start", 0.0) or 0.0),
+                    end=float(_field(value, "end", 0.0) or 0.0),
+                    probability=_score(value, "probability", lower=0.0, upper=1.0),
+                    speaker=str(speaker) if speaker is not None else None,
+                )
+
             # Extract segments if available (verbose_json / diarized_json).
+            # OpenAI returns flat words; some compatible peers put their timings
+            # on each segment instead. Use one representation to avoid duplicates.
+            flat_words = getattr(response, "words", None) or []
             segments: list[TranscriptionSegment] = []
             for seg in getattr(response, "segments", None) or []:
                 speaker = _field(seg, "speaker")
@@ -2239,19 +2506,15 @@ class OpenAIProvider(BaseProvider):
                         start=float(_field(seg, "start", 0.0) or 0.0),
                         end=float(_field(seg, "end", 0.0) or 0.0),
                         speaker=str(speaker) if speaker is not None else None,
+                        words=[] if flat_words else [_word(value) for value in _field(seg, "words", []) or []],
+                        average_log_probability=_score(seg, "avg_logprob", lower=float("-inf"), upper=0.0),
+                        no_speech_probability=_score(seg, "no_speech_prob", lower=0.0, upper=1.0),
                     )
                 )
 
             # Word timings (verbose_json with the "word" granularity) come as a
             # separate flat list; place each word in its segment.
-            words = [
-                TranscriptionWord(
-                    word=_field(w, "word", "") or "",
-                    start=float(_field(w, "start", 0.0) or 0.0),
-                    end=float(_field(w, "end", 0.0) or 0.0),
-                )
-                for w in getattr(response, "words", None) or []
-            ]
+            words = [_word(value) for value in flat_words]
             segments = attach_words_to_segments(segments, words, text=text)
 
             duration = None
