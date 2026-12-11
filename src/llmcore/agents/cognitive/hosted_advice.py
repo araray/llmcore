@@ -66,9 +66,15 @@ def _prompt_identity(registry, template_id):
     return digest
 
 
-def describe_hosted_darwin_advice(registry, *, replayable: bool = False) -> dict:
+def describe_hosted_darwin_advice(
+    registry, *, replayable: bool = False, reflect_initial_context: bool = False,
+) -> dict:
     """Describe the available advice surface without constructing a runner."""
+    if type(reflect_initial_context) is not bool:
+        raise ValueError("Hosted reflection context requires a boolean")
     descriptor = _describe_hosted(registry, _PROMPTS)
+    if reflect_initial_context:
+        descriptor["reflect_initial_context"] = True
     if replayable:
         descriptor.update(protocol="llmcore.hosted-darwin-advice.v2", recovery="phase_prefix")
     return descriptor
@@ -326,6 +332,7 @@ async def _run_hosted_cycle(
         async with aclosing(cycle.run_streaming(
             agent_state=state, session_id=state.session_id, max_iterations=max_iterations,
             provider_name=provider, model_name=model, skip_validation=True, agents_config=config,
+            reflect_initial_context=descriptor.get("reflect_initial_context") is True,
         )) as updates:
             async for update in updates:
                 if update.is_final and state.final_answer:
@@ -362,7 +369,9 @@ async def run_hosted_darwin_advice(
 ) -> HostedAdviceResult:
     """Run the cognitive cycle without shared storage, tools, or provider access."""
     replayable = descriptor.get("protocol") == "llmcore.hosted-darwin-advice.v2"
-    if descriptor != describe_hosted_darwin_advice(registry, replayable=replayable):
+    if descriptor != describe_hosted_darwin_advice(
+        registry, replayable=replayable, reflect_initial_context=descriptor.get("reflect_initial_context") is True,
+    ):
         return HostedAdviceResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
     adapter = _HostModel(provider, model, request_model, max_model_attempts)

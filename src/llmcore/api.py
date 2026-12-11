@@ -607,7 +607,9 @@ class LLMCore:
         )
         return instance
 
-    def describe_hosted_advice_engine(self, engine: str, *, replayable: bool = False) -> dict:
+    def describe_hosted_advice_engine(
+        self, engine: str, *, replayable: bool = False, reflect_initial_context: bool = False,
+    ) -> dict:
         """Describe a host-governed advice engine using the effective prompt registry."""
         from .agents.cognitive.hosted_advice import describe_hosted_darwin_advice
 
@@ -615,7 +617,9 @@ class LLMCore:
             raise ValueError(f"Unknown hosted advice engine {engine!r}")
         if getattr(self, "_prompt_registry", None) is None:
             raise ValueError("Hosted Darwin requires an active Grimoire prompt registry")
-        return describe_hosted_darwin_advice(self._prompt_registry, replayable=replayable)
+        return describe_hosted_darwin_advice(
+            self._prompt_registry, replayable=replayable, reflect_initial_context=reflect_initial_context,
+        )
 
     async def run_hosted_advice_engine(self, engine: str, **admission: Any) -> Any:
         """Execute advice with a caller-provided model dispatcher and pinned descriptor."""
@@ -636,6 +640,7 @@ class LLMCore:
         finalize_on_tool_limit: bool = False,
         allow_host_handoff: bool = False,
         retry_history_iterations: int = 0,
+        reflect_initial_context: bool = False,
     ) -> dict:
         """Describe an engine that submits native tool proposals to the host."""
         from .agents.cognitive.hosted_tools import describe_hosted_darwin_tools
@@ -651,7 +656,7 @@ class LLMCore:
             compact_observation_actions=compact_observation_actions,
             finalize_on_tool_limit=finalize_on_tool_limit,
             allow_host_handoff=allow_host_handoff,
-            retry_history_iterations=retry_history_iterations,
+            retry_history_iterations=retry_history_iterations, reflect_initial_context=reflect_initial_context,
         )
 
     async def run_hosted_tool_engine(self, engine: str, **admission: Any) -> Any:

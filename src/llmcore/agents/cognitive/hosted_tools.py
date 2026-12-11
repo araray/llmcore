@@ -117,9 +117,11 @@ def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
     compact_context=False, max_calls_per_reply=1, history_limits=None, max_proposal_repairs=0,
     compact_observation_actions=False, finalize_on_tool_limit=False, allow_host_handoff=False,
-    retry_history_iterations=0,
+    retry_history_iterations=0, reflect_initial_context=False,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
+    if type(reflect_initial_context) is not bool:
+        raise ValueError("Hosted reflection context requires a boolean")
     if type(require_final_answer) is not bool:
         raise ValueError("The hosted completion policy requires a boolean")
     if type(compact_context) is not bool:
@@ -160,6 +162,7 @@ def describe_hosted_darwin_tools(
         "native_calls_per_reply": max_calls_per_reply,
         **({"recovery": "host_phase_replay"} if replayable else {}),
         **({"reflection_mode": reflection.value} if reflection != ReflectMode.ON_ACTION else {}),
+        **({"reflect_initial_context": True} if reflect_initial_context else {}),
         **({"require_final_answer": True} if require_final_answer else {}),
         **({"compact_context": True} if compact_context else {}),
         **({"compact_observation_actions": True} if compact_observation_actions else {}),
@@ -512,6 +515,7 @@ async def run_hosted_darwin_tools(
     allow_host_handoff: bool = False,
     request_handoff: Callable[[HostedToolLimit], Awaitable[bool]] | None = None,
     retry_history_iterations: int = 0,
+    reflect_initial_context: bool = False,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -530,7 +534,7 @@ async def run_hosted_darwin_tools(
         history_limits=history_limits, max_proposal_repairs=max_proposal_repairs,
         compact_observation_actions=compact_observation_actions,
         finalize_on_tool_limit=finalize_on_tool_limit, allow_host_handoff=allow_host_handoff,
-        retry_history_iterations=retry_history_iterations,
+        retry_history_iterations=retry_history_iterations, reflect_initial_context=reflect_initial_context,
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)

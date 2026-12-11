@@ -23,13 +23,13 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any, Optional
 
+from ....models import Message, Role
 from ..models import EnhancedAgentState, ReflectInput, ReflectOutput
 from ._prompting import messages_from_registry, record_template_use, require_prompt_registry
 from .usage import extract_usage
 
 if TYPE_CHECKING:
     from ....config.agents_config import AgentsConfig
-    from ....models import Message
     from ....providers.manager import ProviderManager
 
 logger = logging.getLogger(__name__)
@@ -375,7 +375,7 @@ def _generate_reflection_messages(
     )
     current_step_display = f"{reflect_input.current_step_index + 1}. {current_step}"
 
-    return messages_from_registry(
+    messages = messages_from_registry(
         prompt_registry,
         "reflection_prompt",
         {
@@ -389,6 +389,17 @@ def _generate_reflection_messages(
             "matches_expectation": _bool_variable(reflect_input.matches_expectation),
         },
     )
+
+    if reflect_input.initial_context:
+        context = "Context supplied for this run:\n" + reflect_input.initial_context
+        # Preserve the rendered roles and keep context at the same authority as the task.
+        for index, message in enumerate(messages):
+            if message.role == Role.USER:
+                messages[index] = message.model_copy(update={"content": f"{context}\n\n{message.content}"})
+                break
+        else:
+            messages.append(Message(role=Role.USER, content=context))
+    return messages
 
 
 def _bool_variable(value: bool | None) -> str:

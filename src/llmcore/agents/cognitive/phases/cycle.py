@@ -416,6 +416,7 @@ class CognitiveCycle:
     """
 
     supports_initial_context_in_decisions = True
+    supports_initial_context_in_reflection = True
     supports_progress_stall_finalization = True
     supports_act_resume = True
     supports_native_decision_resume = True
@@ -624,6 +625,8 @@ class CognitiveCycle:
         act_resume: ActResumeCheckpoint | None = None,
         decision_resume: NativeDecisionCheckpoint | None = None,
         observe_resume: ObserveResumeCheckpoint | None = None,
+        *,
+        reflect_initial_context: bool = False,
     ) -> CycleIteration:
         """
         Run a single complete cognitive iteration.
@@ -649,6 +652,7 @@ class CognitiveCycle:
             act_resume: Saved action at the validated execution boundary.
             decision_resume: Saved buffered native decision requiring normal validation.
             observe_resume: Saved native result for OBSERVE in the original iteration.
+            reflect_initial_context: Include the state's admitted context in REFLECT.
 
         Returns:
             Completed CycleIteration with all phase outputs
@@ -910,6 +914,7 @@ class CognitiveCycle:
                 else:
                     reflect_input = ReflectInput(
                         goal=agent_state.goal,
+                        initial_context=(agent_state.context or "") if reflect_initial_context else "",
                         plan=agent_state.plan,
                         current_step_index=agent_state.current_plan_step_index,
                         last_action=iteration.think_output.proposed_action
@@ -998,6 +1003,8 @@ class CognitiveCycle:
         skip_validation: bool = False,
         agents_config: Optional["AgentsConfig"] = None,
         approval_callback: Callable[[str], bool] | None = None,
+        *,
+        reflect_initial_context: bool = False,
     ) -> str:
         """
         Run cognitive iterations until task is complete or max iterations reached.
@@ -1011,6 +1018,7 @@ class CognitiveCycle:
             model_name: Optional model override
             skip_validation: If True, auto-approve all actions (bypass VALIDATE phase)
             agents_config: Optional agents configuration (G3)
+            reflect_initial_context: Include the state's admitted context in REFLECT.
 
         Returns:
             Final answer or status message
@@ -1111,6 +1119,7 @@ class CognitiveCycle:
                     skip_validation=skip_validation,
                     approval_callback=approval_callback,
                     remaining_iterations=remaining_iterations,
+                    **({"reflect_initial_context": True} if reflect_initial_context else {}),
                 )
                 actual_iterations = iteration_num + 1
                 last_error = None  # Clear error on success
@@ -1309,6 +1318,8 @@ class CognitiveCycle:
         act_resume: ActResumeCheckpoint | None = None,
         decision_resume: NativeDecisionCheckpoint | None = None,
         observe_resume: ObserveResumeCheckpoint | None = None,
+        *,
+        reflect_initial_context: bool = False,
     ) -> AsyncIterator[StreamingIterationResult]:
         """
         Run cognitive iterations with streaming updates after each iteration.
@@ -1329,6 +1340,7 @@ class CognitiveCycle:
             act_resume: Validated native proposal for the first iteration of this segment.
             decision_resume: Buffered native decision validated during the first iteration.
             observe_resume: Settled native result observed during the first iteration.
+            reflect_initial_context: Include the state's admitted context in REFLECT.
 
         Yields:
             StreamingIterationResult after each iteration
@@ -1453,6 +1465,7 @@ class CognitiveCycle:
                     skip_validation=skip_validation,
                     approval_callback=approval_callback,
                     remaining_iterations=remaining_iterations,
+                    **({"reflect_initial_context": True} if reflect_initial_context else {}),
                     **saved_boundary,
                 )
 

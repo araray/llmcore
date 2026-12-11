@@ -776,9 +776,12 @@ async def test_read_after_write_gets_a_fresh_effect_coordinate_when_the_argument
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_error", [False, True])
 @pytest.mark.parametrize("mode", ["on_action", "on_failure"])
-async def test_hosted_reflection_policy_requires_and_replays_an_evidence_bearing_answer(tool_error, mode):
+@pytest.mark.parametrize("reflect_initial_context", [False, True])
+async def test_hosted_reflection_policy_requires_and_replays_an_evidence_bearing_answer(
+    tool_error, mode, reflect_initial_context,
+):
     registry = Prompts()
-    policy = {"reflection_mode": mode, "require_final_answer": True}
+    policy = {"reflection_mode": mode, "require_final_answer": True, "reflect_initial_context": reflect_initial_context}
     descriptor = describe_hosted_darwin_tools(registry, replayable=True, **policy)
     rows, phases, effects = [], [], {}
     feedback = "The receipt contains value 23." if not tool_error else "The assigned receipt cannot be read."
@@ -789,6 +792,10 @@ async def test_hosted_reflection_policy_requires_and_replays_an_evidence_bearing
             return HostedToolModelReply("Plan:\n1. Verify the receipt.")
         if request.operation == "cognitive.reflect":
             assert feedback in request.messages[-1].content
+            assert request.messages[0].role == "system"
+            assert request.messages[0].content == "reflection_prompt"
+            assert request.messages[-1].role == "user"
+            assert request.messages[-1].content.count("Only assigned.json is admitted.") == int(reflect_initial_context)
             if not tool_error:
                 assert mode == "on_action"
                 return HostedToolModelReply("Evaluation: Read passed.\nProgress: 100%\nStep_Completed: yes")

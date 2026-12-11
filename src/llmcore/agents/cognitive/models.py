@@ -611,6 +611,7 @@ class ReflectInput(BaseModel):
         default=None, description="Last action taken (None if no action was proposed)"
     )
     observation: str = Field(..., description="Observation from OBSERVE phase")
+    initial_context: str = Field(default="", description="Context already supplied for this run")
     iteration_number: int = Field(..., description="Current iteration number")
     action_success: bool | None = Field(
         default=None,
