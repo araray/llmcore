@@ -123,6 +123,25 @@ def test_load_config_resolves_provider_aliases_without_startup_or_dotenv(tmp_pat
     constructor.assert_not_called()
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_packaged_vector_default_respects_installed_support(tmp_path, monkeypatch, available):
+    from llmcore.api import LLMCore
+    from llmcore.storage import chromadb_vector
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(chromadb_vector, "chromadb_available", available)
+    profile = tmp_path / "profile.toml"
+    profile.write_text('[storage.vector]\npath="store"\n', encoding="utf-8")
+    config = LLMCore.load_config(str(profile), env_prefix=None, load_dotenv_file=False)
+    assert config.get("storage.vector.type") == ("chromadb" if available else "")
+    assert config.get("storage.vector.path") == "store"
+
+    profile.write_text('[storage.vector]\ntype="chromadb"\n', encoding="utf-8")
+    explicit = LLMCore.load_config(str(profile), env_prefix=None, load_dotenv_file=False)
+    assert explicit.get("storage.vector.type") == "chromadb"
+
+
 # ==============================================================================
 # get_runtime_config() Tests
 # ==============================================================================

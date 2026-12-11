@@ -805,7 +805,14 @@ class LLMCore:
     @classmethod
     def _config_sources(cls, config_file_path: str | None) -> dict[str, Any]:
         """Supply the same file layers and defaults to inspection and startup."""
+        from .storage.chromadb_vector import chromadb_available
+
         defaults = cls._load_package_defaults()
+        vector = defaults.get("storage", {}).get("vector", {})
+        if vector.get("type") == "chromadb" and not chromadb_available:
+            # Apply this only to packaged defaults. An explicit backend must
+            # retain its configuration and report failures opening that store.
+            vector["type"] = ""
         file_paths = []
         user_config = pathlib.Path("~/.config/llmcore/config.toml").expanduser()
         if user_config.exists():
