@@ -607,16 +607,10 @@ class LLMCore:
                 defer_grimoire_rune_requirement=defer_grimoire_rune_requirement,
                 validate_config=validate_config,
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancellation:
             # The caller does not own a client yet. Finish releasing its
             # resources even if a second cancellation arrives during cleanup.
-            cleanup = asyncio.create_task(instance._abort_initialization())
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    continue
-            cleanup.result()
+            await instance._drain_managers(cancellation=cancellation)
             raise
         return instance
 
@@ -1053,27 +1047,29 @@ class LLMCore:
 
         except Exception as e:
             logger.error("LLMCore initialization failed during %s (%s)", stage, type(e).__name__)
-            await self._abort_initialization()
+            await self._close_managers()
             raise InitializationError(stage, e) from e
 
-    async def _abort_initialization(self) -> None:
-        """Release whatever initialization opened, before the error propagates.
+    async def _drain_managers(self, *, cancellation: asyncio.CancelledError | None = None) -> Exception | None:
+        """Wait for resource cleanup even if the caller is cancelled."""
+        cleanup = asyncio.create_task(self._close_managers())
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as request:
+                if cancellation is None:
+                    cancellation = request
+        error = cleanup.result()
+        if cancellation is not None:
+            raise cancellation
+        return error
 
-        A half-built instance is not merely wasted memory. ``StorageManager``
-        is constructed *before* the providers, and its aiosqlite backend starts
-        a **non-daemon** worker thread — so when provider setup then fails,
-        that thread outlives the exception. A caller that catches the
-        ``ConfigError`` and carries on therefore cannot exit: interpreter
-        shutdown blocks forever joining it.
-
-        That was not hypothetical. ``llmcore-runtimes estimate`` falls back to
-        a runtimes-only path when the full library cannot start, and it
-        produced its answer and then hung until killed — with the work done and
-        stdout never flushed.
-
-        Cancellation also goes through this path. Finish each best-effort
-        close before returning the startup error or cancellation to the caller.
-        """
+    async def _close_managers(self) -> Exception | None:
+        """Close every opened manager and retain the first error for the caller."""
+        failure = None
+        # Media can report unfinished jobs before the provider clients close.
+        # RuntimeManager.close detaches local handles and leaves remote compute running.
+        # SQLite must be drained even after an earlier failure so its worker can exit.
         for attribute, method in (
             ("_media_manager", "close"),
             ("_runtime_manager", "close"),
@@ -1092,13 +1088,15 @@ class LLMCore:
                 result = closer()
                 if inspect.isawaitable(result):
                     await result
-            except Exception as cleanup_error:  # pragma: no cover - defensive
+            except Exception as cleanup_error:
+                if failure is None:
+                    failure = cleanup_error
                 logger.debug(
-                    "Ignoring %s while aborting initialization of %s: %s",
+                    "%s while closing %s",
                     type(cleanup_error).__name__,
                     attribute,
-                    cleanup_error,
                 )
+        return failure
 
     @staticmethod
     def _resolve_observability_event_logger(observability: Any | None) -> Any | None:
@@ -1126,30 +1124,10 @@ class LLMCore:
         or use the async context manager (async with) for automatic cleanup.
         """
         logger.info("Closing LLMCore instance...")
-        try:
-            # Media holds no connections of its own (adapters are the chat
-            # providers), but it logs any job left running so an expensive
-            # generation is not silently abandoned.
-            media_mgr = getattr(self, "_media_manager", None)
-            if media_mgr is not None:
-                await media_mgr.close()
-            # Runtimes are detached, NOT torn down: a process exiting is not a
-            # reason to destroy compute someone is paying for and may still
-            # want. State files survive so the next session can find and stop
-            # it; llm.runtimes.down_all() is the explicit way to stop spending.
-            runtime_mgr = getattr(self, "_runtime_manager", None)
-            if runtime_mgr is not None:
-                await runtime_mgr.close()
-            await self._provider_manager.close_all()
-            # Search manager may not exist if init failed very early; guard it.
-            search_mgr = getattr(self, "_search_provider_manager", None)
-            if search_mgr is not None:
-                await search_mgr.close_all()
-            await self._storage_manager.close()
-            logger.info("LLMCore instance closed and resources released")
-        except Exception as e:
-            logger.error(f"Error during LLMCore close: {e}", exc_info=True)
-            raise
+        if (failure := await self._drain_managers()) is not None:
+            logger.error("LLMCore close failed (%s)", type(failure).__name__)
+            raise failure
+        logger.info("LLMCore instance closed and resources released")
 
     async def reload_config(self) -> None:
         """
