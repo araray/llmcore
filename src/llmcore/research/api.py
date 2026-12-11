@@ -65,6 +65,11 @@ from .transport import Transport
 from .types import FetchRequest, PassageAnchor, PassagePage, Snapshot, SourceRevalidation
 
 
+def _is_sqlite_contention(error: sqlite3.OperationalError) -> bool:
+    code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+    return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def _verified_passage_page(record: StoredSnapshot, page: ExtractedPage, start: int, limit: int) -> PassagePage:
     end = min(start + limit, len(page.text))
     anchor = make_anchor(page, start, end, context_chars=0)
@@ -1025,24 +1030,7 @@ class ResearchClient:
                 )
                 if not admitted:
                     return True
-                try:
-                    result, followups = await self._execute_owned(lease, broker, policy, binding)
-                except JobStateError:
-                    raise
-                except (ConfigError, SearchProviderError, ResearchError) as error:
-                    await asyncio.to_thread(
-                        self.ledger.finish,
-                        lease,
-                        {
-                            "error": type(error).__name__,
-                            "message": "Search provider request failed"
-                            if isinstance(error, SearchProviderError)
-                            else str(error),
-                        },
-                        success=False,
-                    )
-                else:
-                    await asyncio.to_thread(self.ledger.finish, lease, result, followups=followups)
+                await self._execute_owned(lease, broker, policy, binding)
             except LeaseLostError:
                 return False
             except JobStateError:
@@ -1057,12 +1045,15 @@ class ResearchClient:
         broker: FetchBroker,
         policy: FetchPolicy,
         binding: SearchBinding | None,
-    ) -> tuple[dict, tuple[TaskSpec, ...]]:
+    ) -> None:
+        """Run one admitted attempt and settle its result under the same lease."""
+        expires_at = lease.expires_at
+
         async def watch_lease() -> None:
+            nonlocal expires_at
             interval = self.ledger.lease_s / 3
             loop = asyncio.get_running_loop()
             renew_at = loop.time() + interval
-            expires_at = lease.expires_at
             delay = min(interval, self._cancel_poll_s)
             while True:
                 await asyncio.sleep(min(delay, self.ledger._lease_time_left(expires_at)))
@@ -1075,8 +1066,7 @@ class ResearchClient:
                     else:
                         await asyncio.to_thread(self.ledger.check_lease, lease)
                 except sqlite3.OperationalError as exc:
-                    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-                    if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    if not _is_sqlite_contention(exc):
                         raise
                     # A failed read or heartbeat leaves the last confirmed
                     # expiry in force. An overdue heartbeat retries at poll speed.
@@ -1086,15 +1076,41 @@ class ResearchClient:
 
         operation = asyncio.create_task(self._execute(lease, broker, policy, binding))
         watcher = asyncio.create_task(watch_lease())
+        success = True
         try:
             done, _ = await asyncio.wait((operation, watcher), return_when=asyncio.FIRST_COMPLETED)
             if watcher in done:
                 watcher.result()
-            return operation.result()
+            result, followups = operation.result()
+        except JobStateError:
+            raise
+        except (ConfigError, SearchProviderError, ResearchError) as error:
+            success = False
+            followups = ()
+            result = {
+                "error": type(error).__name__,
+                "message": "Search provider request failed"
+                if isinstance(error, SearchProviderError)
+                else str(error),
+            }
         finally:
             operation.cancel()
             watcher.cancel()
             await asyncio.gather(operation, watcher, return_exceptions=True)
+
+        while True:
+            try:
+                await asyncio.to_thread(
+                    self.ledger.finish, lease, result, success=success, followups=followups,
+                )
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_sqlite_contention(exc):
+                    raise
+            # The failed transaction rolled back. Retry only its buffered outcome.
+            await asyncio.sleep(min(self._cancel_poll_s, self.ledger._lease_time_left(expires_at)))
+            if not self.ledger._lease_time_left(expires_at):
+                raise LeaseLostError("Research lease expired before result settlement")
 
     async def _execute(
         self,

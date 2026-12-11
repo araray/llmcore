@@ -6,6 +6,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from datetime import datetime, timedelta
+from threading import Event
 from unittest.mock import AsyncMock
 
 import httpx
@@ -370,6 +371,103 @@ async def test_ambiguous_metered_attempt_is_not_replayed(tmp_path):
             if event.kind == "budget.assumed_billed"
         ]
         assert len(outcomes) == 1 and outcomes[0]["reason"] == "lease_expired"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "expired"])
+@respx.mock
+async def test_metered_search_settles_once_through_a_real_sqlite_write_lock(
+    tmp_path, monkeypatch, outcome,
+):
+    config = _serper_config(2)
+    config["research"].update(
+        parallelism=1, lease_s=10.0, sqlite_timeout_s=0.025, cancel_poll_s=0.02,
+    )
+    site = ResearchSite()
+    client = ResearchClient.from_config(tmp_path, config, transport=site)
+    control = ResearchLedger(tmp_path)
+    job = client.create_job((TaskSpec("search", "public query"),))
+    now = 100.0
+    for ledger in (client.ledger, control):
+        monkeypatch.setattr(ledger, "_clock", lambda: now)
+    observed_busy = asyncio.Event()
+    retry_allowed = Event()
+    if outcome != "cancelled":
+        retry_allowed.set()
+    loop = asyncio.get_running_loop()
+    errors = []
+    finish = client.ledger.finish
+
+    def observe_finish(lease, *args, **kwargs):
+        if lease.task.kind == "search" and errors:
+            assert retry_allowed.wait(timeout=5)
+        try:
+            finish(lease, *args, **kwargs)
+        except sqlite3.OperationalError as error:
+            errors.append(error.sqlite_errorcode)
+            loop.call_soon_threadsafe(observed_busy.set)
+            raise
+
+    monkeypatch.setattr(client.ledger, "finish", observe_finish)
+    try:
+        with closing(sqlite3.connect(client.ledger.path)) as lock:
+            def respond(request):
+                # WAL readers keep working. A different writer holds the result transaction.
+                lock.execute("BEGIN IMMEDIATE")
+                if outcome == "failed":
+                    return httpx.Response(400, json={"message": "untrusted response detail"})
+                return httpx.Response(200, json={
+                    "organic": [{"link": SITE + "/guide", "title": "Guide", "snippet": "Source"}],
+                    "credits": 2,
+                })
+
+            route = respx.post("https://google.serper.dev/search").mock(side_effect=respond)
+            run = asyncio.create_task(client.run(job))
+            try:
+                await asyncio.wait_for(observed_busy.wait(), 15)
+                assert errors[0] & 0xFF == sqlite3.SQLITE_BUSY
+                assert route.call_count == 1
+                assert [event.kind for event in control.events(job)].count("search.result") == 0
+                if outcome == "expired":
+                    now += 11.0
+                    # The terminal read stays possible even with the write lock held.
+                    assert await asyncio.wait_for(run, 5) == "running"
+                lock.rollback()
+                if outcome == "cancelled":
+                    await asyncio.to_thread(control.cancel, job)
+                    retry_allowed.set()
+                assert await asyncio.wait_for(run, 10) == ("running" if outcome == "expired" else outcome)
+            finally:
+                lock.rollback()
+                retry_allowed.set()
+                await asyncio.gather(run, return_exceptions=True)
+
+        if outcome == "expired":
+            assert (await client.resume(job)).job_status == "failed"
+        events = control.events(job)
+        attempts = [event.payload for event in events if event.kind == "search.attempted"]
+        [attempt] = attempts
+        [reservation] = [event.payload for event in events if event.kind == "budget.reserved"]
+        assert reservation["attempt_id"] == attempt["attempt_id"]
+        [charge] = [event for event in events if event.kind in {"budget.settled", "budget.assumed_billed"}]
+        assert charge.payload["attempt_id"] == attempt["attempt_id"]
+        assert charge.kind == ("budget.settled" if outcome == "completed" else "budget.assumed_billed")
+        results = [event.payload for event in events if event.kind == "search.result"]
+        if outcome == "completed":
+            [result] = results
+            assert result["attempt_id"] == attempt["attempt_id"]
+            assert result["outcome"]["reported_credits"] == charge.payload["reported_credits"] == 2
+            assert site.requests == ["/robots.txt", "/guide"]
+        elif outcome == "failed":
+            [result] = results
+            assert result["status"] == "failed" and result["attempt_id"] == attempt["attempt_id"]
+            assert result["outcome"]["message"] == "Search provider request failed"
+            assert site.requests == []
+        else:
+            assert not results
+            assert site.requests == []
+        assert route.call_count == 1
     finally:
         await client.aclose()
 

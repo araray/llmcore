@@ -561,8 +561,11 @@ A busy or locked SQLite lease check is retried at the cancellation poll
 interval while the last confirmed lease is valid. A successful heartbeat
 advances that expiry. Once a worker observes cancellation or expiry, it
 stops the active attempt. Each SQLite operation uses the configured busy
-timeout, and final settlement still verifies the token and expiry in the
-ledger.
+timeout. If SQLite is busy when a result is ready to commit, the worker
+retries that transaction with the original outcome and lease. It neither
+sends a new request nor opens a second budget reservation. The ledger
+checks the token and expiry before accepting the result, accounting receipt
+and follow-up tasks together.
 
 ### A job keeps the policy it was created with
 
