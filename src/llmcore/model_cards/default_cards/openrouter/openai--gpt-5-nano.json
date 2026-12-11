@@ -8,7 +8,7 @@
   },
   "context": {
     "max_input_tokens": 400000,
-    "max_output_tokens": 128000
+    "max_output_tokens": 360000
   },
   "capabilities": {
     "streaming": true,
@@ -40,7 +40,7 @@
     "per_million_tokens": {
       "input": 0.05,
       "output": 0.4,
-      "cached_input": 0.005
+      "cached_input": 0.01
     }
   },
   "provider_extension": {
@@ -74,13 +74,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/openai/gpt-5-nano",
     "match": "exact key match",
-    "fetched_at": "2026-12-09T03:17:02+00:00",
+    "fetched_at": "2026-12-11T15:17:03+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/openai/gpt-5-nano",
-      "fetched_at": "2026-12-09T03:17:15+00:00"
+      "fetched_at": "2026-12-11T15:17:12+00:00"
     }
   }
 }

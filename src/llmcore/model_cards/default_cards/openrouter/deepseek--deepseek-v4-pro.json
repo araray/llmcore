@@ -33,9 +33,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.81641,
-      "output": 1.5581,
-      "cached_input": 0.2
+      "input": 0.69473,
+      "output": 1.531,
+      "cached_input": 0.21
     }
   },
   "lifecycle": {
@@ -54,13 +54,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/deepseek/deepseek-v4-pro",
     "match": "exact key match",
-    "fetched_at": "2026-12-11T11:17:03+00:00",
+    "fetched_at": "2026-12-11T15:17:03+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/deepseek/deepseek-v4-pro",
-      "fetched_at": "2026-12-11T11:17:12+00:00"
+      "fetched_at": "2026-12-11T15:17:12+00:00"
     }
   }
 }
