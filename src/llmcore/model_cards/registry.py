@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from collections.abc import Iterable
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from typing import Any
 
 from .schema import (
@@ -34,6 +36,9 @@ from .schema import (
 )
 
 logger = logging.getLogger(__name__)
+_BUILTIN_PATH = Path(__file__).parent / "default_cards"
+_PROVIDER_DIR = re.compile(r"[a-z0-9_-]+")
+_METADATA_FILES = frozenset({"index.json", "manifest.json"})
 
 
 class ModelCardRegistry:
@@ -59,40 +64,46 @@ class ModelCardRegistry:
 
     def __new__(cls) -> ModelCardRegistry:
         """Thread-safe singleton creation."""
-        if cls._instance is None:
-            with cls._lock:
-                # Double-check locking pattern
-                if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-                    cls._instance._initialized = False
-        return cls._instance
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = super().__new__(cls)
+                cls._instance._initialized = False
+            return cls._instance
 
     def __init__(self) -> None:
         """Initialize the registry (only once for singleton)."""
-        if self._initialized:
-            return
+        with self._lock:
+            if self._initialized:
+                return
 
-        # Provider -> model_id -> ModelCard
-        self._cards: dict[str, dict[str, ModelCard]] = {}
+            # Provider -> model_id -> ModelCard
+            self._cards: dict[str, dict[str, ModelCard]] = {}
 
-        # Alias -> (provider, model_id)
-        self._aliases: dict[str, tuple[str, str]] = {}
+            # Alias -> (provider, model_id)
+            self._aliases: dict[str, tuple[str, str]] = {}
 
-        # Lowercase model_id -> (provider, original_model_id) for case-insensitive lookup
-        self._lowercase_index: dict[str, list[tuple[str, str]]] = {}
-        # (provider, model_id) -> the `source` the winning card file
-        # declared, used to break same-tier duplicate collisions.
-        self._origins: dict[tuple[str, str], str | None] = {}
-        #: Same-tier duplicate model_ids seen during the last load.
-        self._collisions: list[str] = []
+            # Lowercase model_id -> (provider, original_model_id) for case-insensitive lookup
+            self._lowercase_index: dict[str, list[tuple[str, str]]] = {}
+            # (provider, model_id) -> the `source` the winning card file
+            # declared, used to break same-tier duplicate collisions.
+            self._origins: dict[tuple[str, str], str | None] = {}
+            #: Same-tier duplicate model_ids seen during the last load.
+            self._collisions: list[str] = []
 
-        self._loaded = False
-        self._builtin_path: Path | None = None
-        self._user_path: Path | None = None
-        self._config: Any = None  # Optional llmcore config object
+            self._data_lock = RLock()
+            self._loaded = False
+            self._provider_files: dict[str, tuple[Path, ...]] | None = None
+            self._scoped_providers: set[str] = set()
+            self._provider_aliases: dict[str, set[str]] = {}
+            self._parsed_files: dict[tuple[str, Path], list[tuple[ModelCard, str | None]]] = {}
+            self._user_files: tuple[Path, ...] | None = None
+            self._bound_user_path: Path | None = None
+            self._builtin_path: Path | None = None
+            self._user_path: Path | None = None
+            self._config: Any = None  # Optional llmcore config object
 
-        self._initialized = True
-        logger.debug("ModelCardRegistry instance created")
+            self._initialized = True
+            logger.debug("ModelCardRegistry instance created")
 
     @classmethod
     def get_instance(cls) -> ModelCardRegistry:
@@ -106,11 +117,11 @@ class ModelCardRegistry:
 
     @classmethod
     def for_user_path(cls, path: Path) -> ModelCardRegistry:
-        """Load a client-specific card library without changing the process default."""
+        """Bind a client-specific card library without scanning built-ins yet."""
         registry = object.__new__(cls)
         registry._initialized = False
         registry.__init__()
-        registry.load(user_path=path)
+        registry._bound_user_path = path
         return registry
 
     @classmethod
@@ -122,12 +133,14 @@ class ModelCardRegistry:
         to be created on next access.
         """
         with cls._lock:
-            if cls._instance is not None:
-                cls._instance._cards.clear()
-                cls._instance._aliases.clear()
-                cls._instance._lowercase_index.clear()
-                cls._instance._loaded = False
-            cls._instance = None
+            instance, cls._instance = cls._instance, None
+            if instance is None or not instance._initialized:
+                return
+        with instance._data_lock:
+            instance._clear_indexes()
+            instance._discard_scoped_reads()
+            instance._builtin_path = instance._user_path = None
+            instance._loaded = False
 
     def configure_from_config(self, config: Any) -> None:
         """
@@ -144,7 +157,8 @@ class ModelCardRegistry:
             >>> registry = ModelCardRegistry.get_instance()
             >>> registry.configure_from_config(llmcore_instance.config)
         """
-        self._config = config
+        with self._data_lock:
+            self._config = config
         logger.debug("ModelCardRegistry configured with llmcore config")
 
     def _get_configured_user_path(self) -> Path | None:
@@ -200,124 +214,134 @@ class ModelCardRegistry:
             >>> registry.load(force_reload=True)  # Force refresh
             >>> registry.load(user_path=Path("/custom/path"))  # Custom path
         """
-        if self._loaded and not force_reload:
-            logger.debug("Registry already loaded, skipping (use force_reload=True to reload)")
-            return
+        with self._data_lock:
+            if self._loaded and not force_reload:
+                return
+            builtin_path = builtin_path or (None if force_reload else self._builtin_path) or _BUILTIN_PATH
+            user_path = user_path or (None if force_reload else self._user_path) or self._default_user_path()
+            if force_reload or (builtin_path, user_path) != (self._builtin_path, self._user_path):
+                self._discard_scoped_reads()
+            self._builtin_path, self._user_path = builtin_path, user_path
+            self._clear_indexes()
 
-        # Clear existing data
+            # Rebuild global alias precedence in the same sorted order as a fresh full load.
+            builtin_count = self._register_files(self._card_paths(builtin_path), "builtin")
+            user_count = self._register_files(self._card_paths(user_path), "user")
+            self._loaded = True
+            self._discard_scoped_reads()
+            self._report_collisions()
+            logger.info(
+                "ModelCardRegistry loaded %d built-in and %d user cards from %s and %s",
+                builtin_count, user_count, builtin_path, user_path,
+            )
+
+    def _default_user_path(self) -> Path:
+        return self._bound_user_path or self._get_configured_user_path() or self.get_default_user_path()
+
+    def _clear_indexes(self) -> None:
         self._cards.clear()
         self._aliases.clear()
         self._lowercase_index.clear()
+        self._provider_aliases.clear()
+        self._origins.clear()
+        self._collisions.clear()
 
-        # Determine builtin path
-        if builtin_path is None:
-            builtin_path = Path(__file__).parent / "default_cards"
-        self._builtin_path = builtin_path
+    def _discard_scoped_reads(self) -> None:
+        self._provider_files = None
+        self._scoped_providers.clear()
+        self._parsed_files.clear()
+        self._user_files = None
 
-        # Determine user path with resolution order:
-        # 1. Explicit argument
-        # 2. Config value
-        # 3. Default
-        if user_path is None:
-            # Try to get from config
-            user_path = self._get_configured_user_path()
-        if user_path is None:
-            # Fall back to default
-            user_path = self.get_default_user_path()
-        self._user_path = user_path
-
-        self._collisions = []
-
-        # Load built-in cards first (lower priority)
-        builtin_count = 0
-        if builtin_path.exists():
-            builtin_count = self._load_directory(builtin_path, source="builtin")
-            logger.info(f"Loaded {builtin_count} built-in model cards from {builtin_path}")
-        else:
-            logger.debug(f"Built-in cards directory not found: {builtin_path}")
-
-        # Load user cards (override built-in)
-        user_count = 0
-        if user_path.exists():
-            user_count = self._load_directory(user_path, source="user")
-            logger.info(f"Loaded {user_count} user model cards from {user_path}")
-        else:
-            logger.debug(f"User cards directory not found: {user_path}")
-
-        if self._collisions:
+    def _report_collisions(self, start: int = 0) -> None:
+        collisions = self._collisions[start:]
+        if collisions:
             logger.warning(
-                f"{len(self._collisions)} model_id(s) appear in more than one "
-                f"card file within the same tier; resolved by declared origin "
-                f"(hand-written beats generated). First few: "
-                f"{'; '.join(self._collisions[:3])}"
-                f"{' ...' if len(self._collisions) > 3 else ''}. "
-                f"Enable debug logging for the full list."
+                "%d same-tier duplicate model cards resolved by declared origin. First few: %s",
+                len(collisions), "; ".join(collisions[:3]),
             )
-            for note in self._collisions:
-                logger.debug(f"Duplicate model card: {note}")
+            for note in collisions:
+                logger.debug("Duplicate model card: %s", note)
 
-        self._loaded = True
-        total_cards = sum(len(cards) for cards in self._cards.values())
-        logger.info(
-            f"ModelCardRegistry loaded: {total_cards} cards, "
-            f"{len(self._aliases)} aliases across {len(self._cards)} providers"
-        )
+    @staticmethod
+    def _card_paths(root: Path) -> list[Path]:
+        # Equal-tier/equal-origin winners depend on sorted paths.
+        return sorted(path for path in root.rglob("*.json") if path.name not in _METADATA_FILES)
 
-    def _load_directory(self, path: Path, source: str) -> int:
-        """
-        Load all cards from a directory tree.
+    def _read_card_file(self, path: Path, source: str) -> list[tuple[ModelCard, str | None]]:
+        key = (source, path)
+        if key in self._parsed_files:
+            return self._parsed_files[key]
+        entries = []
+        try:
+            with open(path, encoding="utf-8") as stream:
+                data = json.load(stream)
+            for item in data if isinstance(data, list) else [data]:
+                if not isinstance(item, dict):
+                    logger.warning("Invalid model card record in %s", path)
+                    continue
+                try:
+                    fields = {**item, "source": source}
+                    fields.setdefault("last_updated", datetime.now().isoformat())
+                    origin = item.get("source")
+                    entries.append((ModelCard.model_validate(fields), origin if isinstance(origin, str) else None))
+                except Exception as exc:
+                    logger.warning("Failed to validate model card in %s: %s", path, exc)
+        except (OSError, ValueError) as exc:
+            logger.warning("Failed to load model cards in %s: %s", path, exc)
+        self._parsed_files[key] = entries
+        return entries
 
-        Args:
-            path: Root directory to scan
-            source: Source label ("builtin" or "user")
-
-        Returns:
-            Number of cards loaded
-        """
+    def _register_files(self, paths: Iterable[Path], source: str, provider: str | None = None) -> int:
         count = 0
-        # Sorted, because unsorted rglob made loading order filesystem
-        # dependent -- and the tree contains 87 model_ids that appear in two
-        # files under different filename spellings (`vendor--model.json` from
-        # the generator, `vendor__model.json` hand-written). Two of those
-        # disagreed about whether the model had pricing, and which one won
-        # differed per model: Llama-3.3-70B kept its price, Llama-3.2-11B
-        # silently lost it. Order must be a rule, not an accident.
-        for json_file in sorted(path.rglob("*.json")):
-            # Skip index files and non-card files
-            if json_file.name in ("index.json", "manifest.json"):
-                continue
-
-            try:
-                with open(json_file, encoding="utf-8") as f:
-                    data = json.load(f)
-
-                # Handle single card or array of cards
-                cards_data = data if isinstance(data, list) else [data]
-
-                for card_data in cards_data:
-                    # The file's own `source` says how it was produced
-                    # ("builtin", "generated", ...), which is what cardctl's
-                    # refresh convention keys off. Injecting the *tier* here
-                    # destroys it, so remember it before overwriting.
-                    declared = card_data.get("source")
-                    card_data["source"] = source
-                    if "last_updated" not in card_data:
-                        card_data["last_updated"] = datetime.now().isoformat()
-
-                    try:
-                        card = ModelCard.model_validate(card_data)
-                        self._register_card(card, declared_origin=declared,
-                                            path=json_file)
-                        count += 1
-                    except Exception as e:
-                        logger.warning(f"Failed to validate model card in {json_file}: {e}")
-
-            except json.JSONDecodeError as e:
-                logger.warning(f"Invalid JSON in {json_file}: {e}")
-            except Exception as e:
-                logger.warning(f"Failed to load model card from {json_file}: {e}")
-
+        for path in paths:
+            for card, origin in self._read_card_file(path, source):
+                if provider is None or card.provider.lower() == provider:
+                    self._register_card(card, declared_origin=origin, path=path)
+                    count += 1
         return count
+
+    @staticmethod
+    def _read_packaged_layout(root: Path) -> dict[str, tuple[Path, ...]] | None:
+        """Read the extra paths for cards stored outside their declared provider."""
+        try:
+            layout = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+            if type(layout["layout"]) is not int or layout["layout"] != 1:
+                return None
+            extras = layout["additional_files"]
+            if not isinstance(extras, dict):
+                return None
+            paths = {}
+            for provider, files in extras.items():
+                if not _PROVIDER_DIR.fullmatch(provider) or not isinstance(files, list):
+                    return None
+                relative = tuple(Path(name) for name in files)
+                if any(p.is_absolute() or ".." in p.parts or len(p.parts) < 2
+                       or p.suffix != ".json" or p.name in _METADATA_FILES for p in relative):
+                    return None
+                paths[provider] = tuple(root / p for p in relative)
+            return paths
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
+
+    def _ensure_provider(self, provider: str) -> None:
+        if self._loaded or provider in self._scoped_providers:
+            return
+        if self._user_files is None:
+            self._builtin_path = self._builtin_path or _BUILTIN_PATH
+            self._user_path = self._user_path or self._default_user_path()
+            self._provider_files = self._read_packaged_layout(self._builtin_path)
+            if self._provider_files is None:
+                self.load()
+                return
+            self._user_files = tuple(self._card_paths(self._user_path))
+
+        paths = self._card_paths(_BUILTIN_PATH / provider) if _PROVIDER_DIR.fullmatch(provider) else []
+        extra = self._provider_files.get(provider, ())
+        previous_collisions = len(self._collisions)
+        self._register_files(sorted(set(paths).union(extra)), "builtin", provider)
+        self._register_files(self._user_files, "user", provider)
+        self._scoped_providers.add(provider)
+        self._report_collisions(previous_collisions)
 
     #: Hand-curated cards outrank generated ones when two files claim the
     #: same model_id in the same tier. This mirrors cardctl's rule, where
@@ -391,6 +415,7 @@ class ModelCardRegistry:
         for alias in card.aliases:
             alias_lower = alias.lower()
             self._aliases[alias_lower] = (provider_lower, card.model_id)
+            self._provider_aliases.setdefault(provider_lower, set()).add(alias_lower)
 
             # Also add alias to case-insensitive index
             if alias_lower not in self._lowercase_index:
@@ -418,7 +443,7 @@ class ModelCardRegistry:
 
     def _ensure_loaded(self) -> None:
         """
-        Ensure cards are loaded before any query operation.
+        Ensure the full library is available to queries that span providers.
 
         Uses configured user_cards_path if available, otherwise
         uses the default path (~/.config/llmcore/model_cards).
@@ -449,31 +474,25 @@ class ModelCardRegistry:
             >>> card = registry.get("anthropic", "claude-sonnet-4")  # alias
             >>> card = registry.get("openai", "GPT-4O", case_sensitive=False)
         """
-        self._ensure_loaded()
-
         provider_lower = provider.lower()
-
-        # Try direct lookup first
-        if provider_lower in self._cards:
-            if model_id in self._cards[provider_lower]:
-                return self._cards[provider_lower][model_id]
-
-        # Try alias lookup
         alias_key = model_id.lower()
-        if alias_key in self._aliases:
-            alias_provider, alias_model = self._aliases[alias_key]
-            if alias_provider == provider_lower:
-                return self._cards[alias_provider].get(alias_model)
+        with self._data_lock:
+            self._ensure_provider(provider_lower)
+            if card := self._cards.get(provider_lower, {}).get(model_id):
+                return card
 
-        # Try case-insensitive lookup if allowed
-        if not case_sensitive:
-            model_id_lower = model_id.lower()
-            if model_id_lower in self._lowercase_index:
-                for idx_provider, idx_model_id in self._lowercase_index[model_id_lower]:
+            # Alias ownership is global and can change when a different provider has the same alias.
+            if alias_key in self._provider_aliases.get(provider_lower, ()):
+                self._ensure_loaded()
+                pair = self._aliases.get(alias_key)
+                if pair is not None and pair[0] == provider_lower:
+                    return self._cards[provider_lower].get(pair[1])
+
+            if not case_sensitive:
+                for idx_provider, idx_model in self._lowercase_index.get(alias_key, ()):
                     if idx_provider == provider_lower:
-                        return self._cards[idx_provider][idx_model_id]
-
-        return None
+                        return self._cards[provider_lower][idx_model]
+            return None
 
     def get_by_alias(self, alias: str) -> ModelCard | None:
         """
@@ -485,13 +504,12 @@ class ModelCardRegistry:
         Returns:
             ModelCard if found, None otherwise
         """
-        self._ensure_loaded()
-
-        alias_lower = alias.lower()
-        if alias_lower in self._aliases:
-            provider, model_id = self._aliases[alias_lower]
-            return self._cards[provider].get(model_id)
-        return None
+        with self._data_lock:
+            self._ensure_loaded()
+            if pair := self._aliases.get(alias.lower()):
+                provider, model_id = pair
+                return self._cards[provider].get(model_id)
+            return None
 
     def list_cards(
         self,
@@ -521,12 +539,15 @@ class ModelCardRegistry:
             >>> # List OpenAI models with vision
             >>> cards = registry.list_cards(provider="openai", tags=["vision"])
         """
-        self._ensure_loaded()
-
+        with self._data_lock:
+            if provider:
+                provider = provider.lower()
+                self._ensure_provider(provider)
+                cards = tuple(self._cards.get(provider, {}).values())
+            else:
+                self._ensure_loaded()
+                cards = tuple(card for group in self._cards.values() for card in group.values())
         summaries: list[ModelCardSummary] = []
-
-        # Normalize filters
-        providers_to_check = [provider.lower()] if provider else list(self._cards.keys())
 
         target_type: str | None = None
         if model_type:
@@ -536,35 +557,31 @@ class ModelCardRegistry:
         if status:
             target_status = status if isinstance(status, str) else status.value
 
-        for prov in providers_to_check:
-            if prov not in self._cards:
+        for card in cards:
+            # Apply type filter
+            card_type = (
+                card.model_type if isinstance(card.model_type, str) else card.model_type.value
+            )
+            if target_type and card_type != target_type:
                 continue
 
-            for card in self._cards[prov].values():
-                # Apply type filter
-                card_type = (
-                    card.model_type if isinstance(card.model_type, str) else card.model_type.value
-                )
-                if target_type and card_type != target_type:
-                    continue
+            # Apply status filter
+            card_status = card.lifecycle.status
+            if isinstance(card_status, ModelStatus):
+                card_status = card_status.value
 
-                # Apply status filter
-                card_status = card.lifecycle.status
-                if isinstance(card_status, ModelStatus):
-                    card_status = card_status.value
+            if target_status and card_status != target_status:
+                continue
 
-                if target_status and card_status != target_status:
-                    continue
+            # Apply deprecated filter
+            if not include_deprecated and card_status in ("deprecated", "legacy", "retired"):
+                continue
 
-                # Apply deprecated filter
-                if not include_deprecated and card_status in ("deprecated", "legacy", "retired"):
-                    continue
+            # Apply tags filter (any match)
+            if tags and not any(t in card.tags for t in tags):
+                continue
 
-                # Apply tags filter (any match)
-                if tags and not any(t in card.tags for t in tags):
-                    continue
-
-                summaries.append(ModelCardSummary.from_card(card))
+            summaries.append(ModelCardSummary.from_card(card))
 
         return summaries
 
@@ -639,8 +656,9 @@ class ModelCardRegistry:
         Returns:
             List of provider names
         """
-        self._ensure_loaded()
-        return list(self._cards.keys())
+        with self._data_lock:
+            self._ensure_loaded()
+            return list(self._cards)
 
     def get_models_for_provider(self, provider: str) -> list[str]:
         """
@@ -652,11 +670,10 @@ class ModelCardRegistry:
         Returns:
             List of model IDs
         """
-        self._ensure_loaded()
         provider_lower = provider.lower()
-        if provider_lower in self._cards:
-            return list(self._cards[provider_lower].keys())
-        return []
+        with self._data_lock:
+            self._ensure_provider(provider_lower)
+            return list(self._cards.get(provider_lower, {}))
 
     def save_card(
         self,
@@ -683,39 +700,44 @@ class ModelCardRegistry:
             ... )
             >>> path = registry.save_card(card)
         """
-        # Determine base path
-        if user_override:
-            base_path = self._user_path or (Path.home() / ".config" / "llmcore" / "model_cards")
-        else:
-            base_path = self._builtin_path or (Path(__file__).parent / "default_cards")
+        with self._data_lock:
+            # Determine base path
+            if user_override:
+                base_path = self._user_path or self._default_user_path()
+            else:
+                base_path = self._builtin_path or _BUILTIN_PATH
 
-        # Get provider string
-        provider = card.provider if isinstance(card.provider, str) else card.provider.value
-        provider_lower = provider.lower()
+            # Get provider string
+            provider = card.provider if isinstance(card.provider, str) else card.provider.value
+            provider_lower = provider.lower()
 
-        # Create provider directory
-        provider_dir = base_path / provider_lower
-        provider_dir.mkdir(parents=True, exist_ok=True)
+            # Create provider directory
+            provider_dir = base_path / provider_lower
+            provider_dir.mkdir(parents=True, exist_ok=True)
 
-        # Create safe filename from model_id
-        safe_id = card.model_id.replace("/", "_").replace(":", "_").replace("\\", "_")
-        file_path = provider_dir / f"{safe_id}.json"
+            # Create safe filename from model_id
+            safe_id = card.model_id.replace("/", "_").replace(":", "_").replace("\\", "_")
+            file_path = provider_dir / f"{safe_id}.json"
 
-        # Update source and timestamp
-        card_data = card.model_dump(exclude_none=True, mode="json")
-        card_data["source"] = "user" if user_override else "builtin"
-        card_data["last_updated"] = datetime.now().isoformat()
+            # Update source and timestamp
+            card_data = card.model_dump(exclude_none=True, mode="json")
+            card_data["source"] = "user" if user_override else "builtin"
+            card_data["last_updated"] = datetime.now().isoformat()
 
-        # Write to file
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(card_data, f, indent=2, default=str)
+            # Write to file
+            with open(file_path, "w", encoding="utf-8") as f:
+                json.dump(card_data, f, indent=2, default=str)
 
-        # Update in-memory registry
-        card.source = card_data["source"]
-        self._register_card(card)
+            card.source = card_data["source"]
+            if self._loaded:
+                self._register_card(card)
+            else:
+                # New or edited files must participate in the next ordered provider load.
+                self._clear_indexes()
+                self._discard_scoped_reads()
 
-        logger.info(f"Saved model card to {file_path}")
-        return file_path
+            logger.info(f"Saved model card to {file_path}")
+            return file_path
 
     def remove_card(
         self,
@@ -735,39 +757,40 @@ class ModelCardRegistry:
         Returns:
             True if card was removed
         """
-        self._ensure_loaded()
+        with self._data_lock:
+            self._ensure_loaded()
 
-        provider_lower = provider.lower()
-        if provider_lower not in self._cards:
-            return False
+            provider_lower = provider.lower()
+            if provider_lower not in self._cards:
+                return False
 
-        if model_id not in self._cards[provider_lower]:
-            return False
+            if model_id not in self._cards[provider_lower]:
+                return False
 
-        card = self._cards[provider_lower][model_id]
+            card = self._cards[provider_lower][model_id]
 
-        # Remove aliases
-        for alias in card.aliases:
-            alias_lower = alias.lower()
-            if alias_lower in self._aliases:
-                del self._aliases[alias_lower]
+            # Remove aliases
+            for alias in card.aliases:
+                alias_lower = alias.lower()
+                if alias_lower in self._aliases:
+                    del self._aliases[alias_lower]
 
-        # Remove from main index
-        del self._cards[provider_lower][model_id]
+            # Remove from main index
+            del self._cards[provider_lower][model_id]
 
-        # Remove from case-insensitive index
-        model_id_lower = model_id.lower()
-        if model_id_lower in self._lowercase_index:
-            self._lowercase_index[model_id_lower] = [
-                entry
-                for entry in self._lowercase_index[model_id_lower]
-                if entry != (provider_lower, model_id)
-            ]
-            if not self._lowercase_index[model_id_lower]:
-                del self._lowercase_index[model_id_lower]
+            # Remove from case-insensitive index
+            model_id_lower = model_id.lower()
+            if model_id_lower in self._lowercase_index:
+                self._lowercase_index[model_id_lower] = [
+                    entry
+                    for entry in self._lowercase_index[model_id_lower]
+                    if entry != (provider_lower, model_id)
+                ]
+                if not self._lowercase_index[model_id_lower]:
+                    del self._lowercase_index[model_id_lower]
 
-        logger.info(f"Removed model card: {provider_lower}/{model_id}")
-        return True
+            logger.info(f"Removed model card: {provider_lower}/{model_id}")
+            return True
 
     def stats(self) -> dict[str, Any]:
         """
@@ -776,20 +799,21 @@ class ModelCardRegistry:
         Returns:
             Dict with statistics about the registry
         """
-        self._ensure_loaded()
+        with self._data_lock:
+            self._ensure_loaded()
 
-        total_cards = sum(len(cards) for cards in self._cards.values())
-        cards_by_provider = {provider: len(cards) for provider, cards in self._cards.items()}
+            total_cards = sum(len(cards) for cards in self._cards.values())
+            cards_by_provider = {provider: len(cards) for provider, cards in self._cards.items()}
 
-        return {
-            "total_cards": total_cards,
-            "providers": len(self._cards),
-            "aliases": len(self._aliases),
-            "cards_by_provider": cards_by_provider,
-            "loaded": self._loaded,
-            "builtin_path": str(self._builtin_path) if self._builtin_path else None,
-            "user_path": str(self._user_path) if self._user_path else None,
-        }
+            return {
+                "total_cards": total_cards,
+                "providers": len(self._cards),
+                "aliases": len(self._aliases),
+                "cards_by_provider": cards_by_provider,
+                "loaded": self._loaded,
+                "builtin_path": str(self._builtin_path) if self._builtin_path else None,
+                "user_path": str(self._user_path) if self._user_path else None,
+            }
 
 
 # =============================================================================
