@@ -135,6 +135,31 @@ async def test_missing_explicit_variable_does_not_substitute_a_different_vendor_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("setting", "private_key", "expected"), [
+    (None, None, "fixture-instance"),
+    ("", None, "EMPTY"),
+    ("", "fixture-private", "fixture-private"),
+    ("GATEWAY_SELECTED_KEY", None, "fixture-explicit"),
+], ids=["implicit", "disabled", "private", "explicit"])
+async def test_vllm_distinguishes_blank_and_missing_key_sources(monkeypatch, setting, private_key, expected):
+    monkeypatch.setenv("TEST_GATEWAY_API_KEY", "fixture-instance")
+    monkeypatch.setenv("GATEWAY_SELECTED_KEY", "fixture-explicit")
+    settings = {"type": "vllm", "base_url": "http://127.0.0.1:5009/v1", "default_model": "fixture"}
+    if setting is not None:
+        settings["api_key_env_var"] = setting
+
+    def resolve(instance, _kind, _settings):
+        return private_key if instance == "test_gateway" else None
+
+    manager = ProviderManager(_config({"openai": {}, "test_gateway": settings}), api_key_resolver=resolve)
+    try:
+        assert manager.get_provider("test_gateway").api_key == expected
+        assert "api_key" not in settings
+    finally:
+        await manager.close_providers()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("embedding", "settings", "variable"),
     [

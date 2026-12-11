@@ -1934,7 +1934,7 @@
           "title": "Api Key Env Var",
           "type": "string",
           "required": false,
-          "description": "Environment variable that holds the API key.",
+          "description": "Explicit API key variable. Unset allows named-instance discovery. An empty string disables discovery and leaves the host key resolver available.",
           "placeholder": "VLLM_API_KEY"
         },
         {

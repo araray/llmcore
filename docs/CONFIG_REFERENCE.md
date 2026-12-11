@@ -386,7 +386,7 @@ Self-hosted vLLM server (or llama.cpp server) behind an OpenAI-compatible API. B
 | `providers.vllm.type` | string |  | *(unset)* | Provider class for this table. Detected from the table name; set `type = "vllm"` to use this provider under another table name. |
 | `providers.vllm.base_url` | url | yes | *(unset)* | Server root including `/v1`, for example `http://localhost:8000/v1`. There is no default; without it the provider raises `ConfigError` and is not loaded. |
 | `providers.vllm.api_key` | secret |  | *(unset)* | Key for a server started with `--api-key`. Resolution order: this key, then `api_key_env_var`; with neither, the literal string `EMPTY` is sent. |
-| `providers.vllm.api_key_env_var` | string |  | *(unset)* | Environment variable that holds the API key. |
+| `providers.vllm.api_key_env_var` | string |  | *(unset)* | Explicit API key variable. Named instances can discover their instance variable when this field is unset. An empty string disables discovery and leaves the host resolver available. The vLLM adapter uses `EMPTY` when no credential is supplied. |
 | `providers.vllm.default_model` | string |  | *(unset)* | Model name: the Hugging Face repo id or the name given to `vllm serve`. Unset starts as `meta-llama/Llama-3.1-8B-Instruct` and is replaced by the first model the server lists once `get_models_details()` has run. |
 | `providers.vllm.default_embedding_model` | string |  | *(unset)* | Model for embeddings. Unset uses the served model. |
 | `providers.vllm.timeout` | integer |  | `240` | Request timeout in seconds. |

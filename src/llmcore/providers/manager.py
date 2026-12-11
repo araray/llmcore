@@ -180,7 +180,8 @@ def _configured_provider_settings(instance: str, provider_type: str, settings: d
         config.setdefault("base_url", compatible["base_url"])
     if provider_type == "openai" or compatible:
         config["_provider_type"] = compatible_type
-    if config.get("api_key") or config.get("api_key_env_var"):
+    # An empty variable name deliberately disables conventional lookup here.
+    if config.get("api_key") or config.get("api_key_env_var") is not None:
         return config
 
     candidates = []

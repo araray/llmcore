@@ -1204,9 +1204,10 @@ max_retries = 2
   # base_url = "http://localhost:8000/v1"
 
   # API key — only needed if vLLM was launched with --api-key <secret>.
-  # vLLM ignores the key when --api-key is not configured. If neither
-  # `api_key` nor `api_key_env_var` is set, the provider sends the
-  # literal string "EMPTY" (the OpenAI SDK refuses empty keys).
+  # vLLM ignores the key when --api-key is not configured. An omitted
+  # api_key_env_var allows named instances to look up INSTANCE_API_KEY.
+  # Set api_key_env_var = "" to disable that lookup and allow a host key
+  # resolver to supply the credential. Without a key the provider sends "EMPTY".
   # Environment Variable (via indirection): VLLM_API_KEY
   # api_key = "EMPTY"
   # api_key_env_var = "VLLM_API_KEY"
