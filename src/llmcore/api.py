@@ -600,6 +600,57 @@ class LLMCore:
             )
             return {"llmcore": {"default_provider": "ollama"}}
 
+    @classmethod
+    def load_config(
+        cls,
+        config_file_path: str | None = None,
+        *,
+        config_overrides: dict[str, Any] | None = None,
+        env_prefix: str | None = "LLMCORE",
+        load_dotenv_file: bool = True,
+    ) -> ConfyConfig:
+        """Read effective configuration without opening providers or storage.
+
+        Pass ``load_dotenv_file=False`` to use the inherited environment
+        without discovering a dotenv file or adding its entries to the process.
+        """
+        from confy.loader import Config as ActualConfyConfig
+
+        return ActualConfyConfig(
+            **cls._config_sources(config_file_path),
+            prefix=env_prefix,
+            overrides_dict=config_overrides,
+            load_dotenv_file=load_dotenv_file,
+        )
+
+    @classmethod
+    def _config_sources(cls, config_file_path: str | None) -> dict[str, Any]:
+        """Supply the same file layers and defaults to inspection and startup."""
+        defaults = cls._load_package_defaults()
+        file_paths = []
+        user_config = pathlib.Path("~/.config/llmcore/config.toml").expanduser()
+        if user_config.exists():
+            file_paths.append(str(user_config))
+        if config_file_path:
+            file_paths.append(config_file_path)
+
+        app_defaults: dict[str, dict[str, Any]] = {}
+        app_prefixes: dict[str, str] = {}
+        try:
+            from semantiscan.config.loader import DEFAULT_CONFIG as SS_DEFAULTS
+
+            app_defaults["semantiscan"] = SS_DEFAULTS
+            app_prefixes["semantiscan"] = "SEMANTISCAN"
+        except ImportError:
+            pass
+
+        return {
+            "defaults": defaults,
+            "file_paths": file_paths or None,
+            "app_defaults": app_defaults or None,
+            "app_prefixes": app_prefixes or None,
+        }
+
     async def _initialize_from_config(
         self,
         config_overrides: dict[str, Any] | None,
@@ -640,59 +691,19 @@ class LLMCore:
             if not tomllib:
                 raise ImportError("tomli (for Python < 3.11) or tomllib is required.")
 
-            # --- Load package defaults ---
-            default_config_dict = self._load_package_defaults()
-
-            # --- Build ordered file paths list ---
-            # Confy merges files in order; later files override earlier ones.
-            effective_file_paths: list[str | tuple[str, str]] = []
-
-            # User config (~/.config/llmcore/config.toml) if it exists
-            user_config = pathlib.Path("~/.config/llmcore/config.toml").expanduser()
-            if user_config.exists():
-                effective_file_paths.append(str(user_config))
-
-            # Custom config file (if provided by caller)
-            if config_file_path:
-                effective_file_paths.append(config_file_path)
-
-            # --- Discover downstream app defaults (optional imports) ---
-            app_defaults: dict[str, dict[str, Any]] = {}
-            app_prefixes: dict[str, str] = {}
-
-            try:
-                from semantiscan.config.loader import DEFAULT_CONFIG as SS_DEFAULTS
-
-                app_defaults["semantiscan"] = SS_DEFAULTS
-                app_prefixes["semantiscan"] = "SEMANTISCAN"
-            except ImportError:
-                pass  # semantiscan not installed — fine
-
-            # --- Build unified Config ---
-            # CRITICAL: Parameter names must match confy.Config.__init__ exactly:
-            #   file_paths  (multi-file list, Phase 1)
-            #   prefix      (env var prefix)
-            #   overrides_dict (highest-precedence overrides)
+            sources = self._config_sources(config_file_path)
             self._dotenv_file_path = self._find_dotenv_file() if self._load_dotenv_file else None
             if self._dotenv_file_path:
                 # The path only. What the file holds is never logged.
                 logger.info("Loading environment variables from %s", self._dotenv_file_path)
             self.config = ActualConfyConfig(
-                defaults=default_config_dict,
-                file_paths=effective_file_paths if effective_file_paths else None,
+                **sources,
                 prefix=env_prefix,
                 overrides_dict=config_overrides,
                 load_dotenv_file=self._load_dotenv_file,
-                app_defaults=app_defaults if app_defaults else None,
-                app_prefixes=app_prefixes if app_prefixes else None,
             )
             self._ignored_environment_variables = self._find_ignored_environment_variables(
-                ActualConfyConfig,
-                env_prefix,
-                defaults=default_config_dict,
-                file_paths=effective_file_paths if effective_file_paths else None,
-                app_defaults=app_defaults if app_defaults else None,
-                app_prefixes=app_prefixes if app_prefixes else None,
+                ActualConfyConfig, env_prefix, **sources,
             )
             for ignored in self._ignored_environment_variables:
                 logger.warning("%s", ignored.describe())

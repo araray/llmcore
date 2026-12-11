@@ -41,6 +41,7 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
         [
             "create",
             "close",
+            "load_config",
             "reload_config",
             "reload_config_from_file",
             "get_runtime_config",

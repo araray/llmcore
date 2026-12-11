@@ -18,6 +18,7 @@ Create one instance per application and close it when done. Runtime configuratio
 |---|---|---|
 | `create` | async classmethod | Asynchronously creates and initializes an LLMCore instance. |
 | `close` | async | Closes all connections and cleans up resources. |
+| `load_config` | classmethod | Read effective configuration without opening providers or storage. |
 | `reload_config` | async | Performs a live, state-aware reload of the configuration. |
 | `reload_config_from_file` | async | Reload configuration from file, discarding runtime changes. |
 | `get_runtime_config` | sync | Get current runtime configuration as a dictionary. |
@@ -43,6 +44,13 @@ async create(
     load_dotenv_file: bool = True,
 ) -> "LLMCore"
 async close() -> None
+load_config(
+    config_file_path: str | None = None,
+    *,
+    config_overrides: dict[str, Any] | None = None,
+    env_prefix: str | None = "LLMCORE",
+    load_dotenv_file: bool = True,
+) -> ConfyConfig
 async reload_config() -> None
 async reload_config_from_file(path: str | None = None) -> None
 get_runtime_config(section: str | None = None) -> dict[str, Any]

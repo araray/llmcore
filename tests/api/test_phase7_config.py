@@ -3,6 +3,7 @@
 Phase 7: Configuration Management API Tests.
 
 Tests for llmcore's configuration management APIs:
+- load_config()
 - get_runtime_config()
 - set_runtime_config()
 - diff_config()
@@ -88,6 +89,38 @@ def _get_nested(d: Dict, key: str, default: Any = None) -> Any:
         else:
             return default
     return current
+
+
+def test_load_config_resolves_provider_aliases_without_startup_or_dotenv(tmp_path, monkeypatch):
+    from llmcore.api import LLMCore
+    from llmcore.providers.manager import ProviderManager
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LLMCORE_PROVIDERS__REVIEW__DEFAULT_MODEL", "inherited-model")
+    dotenv_name = "LLMCORE_PROVIDERS__REVIEW__TEMPERATURE"
+    monkeypatch.delenv(dotenv_name, raising=False)
+    (tmp_path / ".env").write_text(f"{dotenv_name}=0.75\n")
+    user = tmp_path / ".config" / "llmcore"
+    user.mkdir(parents=True)
+    (user / "config.toml").write_text('[providers.review]\ntype="deepseek"\ntimeout=45\n')
+    profile = tmp_path / "profile.toml"
+    profile.write_text('[providers.review]\ndefault_model="file-model"\ntimeout=60\n')
+    constructor = MagicMock(side_effect=AssertionError("Provider construction is forbidden during config inspection."))
+    monkeypatch.setattr(ProviderManager, "__init__", constructor)
+
+    config = LLMCore.load_config(
+        str(profile),
+        config_overrides={"providers.review.timeout": 90},
+        load_dotenv_file=False,
+    )
+    assert config.get("providers.review.type") == "deepseek"
+    assert config.get("providers.review.default_model") == "inherited-model"
+    assert config.get("providers.review.timeout") == 90
+    assert config.get("providers.review.temperature") is None
+    assert dotenv_name not in os.environ
+    constructor.assert_not_called()
 
 
 # ==============================================================================
