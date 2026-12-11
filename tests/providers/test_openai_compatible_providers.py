@@ -15,6 +15,9 @@ from __future__ import annotations
 import os
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from llmcore.exceptions import ConfigError, InitializationError, ProviderDependencyError
 from llmcore.providers.manager import (
     _OPENAI_COMPATIBLE_DEFAULTS,
     PROVIDER_MAP,
@@ -62,6 +65,70 @@ def _patch_provider_map(overrides: dict[str, MagicMock]):
         "llmcore.providers.manager.PROVIDER_MAP",
         overrides,
     )
+
+
+@pytest.mark.parametrize(("adapter", "extra"), [("openai", "openai"), ("deepseek", "openai"), ("kimi", "kimi")])
+def test_selected_missing_sdk_reports_the_exact_configured_instance(monkeypatch, adapter, extra):
+    monkeypatch.setattr(f"llmcore.providers.{adapter}_provider.openai_available", False)
+    providers = {"work": {"type": adapter}}
+    with pytest.raises(ProviderDependencyError) as error:
+        ProviderManager(_make_config(providers, default_provider="work"))
+    assert isinstance(error.value, ConfigError)
+    assert isinstance(error.value, ImportError)
+    assert error.value.instance == "work"
+    assert error.value.package == "openai"
+    assert error.value.extra == extra
+
+
+@pytest.mark.asyncio
+async def test_missing_sdk_diagnosis_survives_lookup_and_clears_on_retry(monkeypatch):
+    monkeypatch.setattr("llmcore.providers.kimi_provider.openai_available", False)
+    working = _mock_provider_cls()
+    with _patch_provider_map({"ollama": working}):
+        manager = ProviderManager(_make_config({"ollama": {}, "kimi": {}}, default_provider="ollama"))
+    assert manager.get_provider() is working.return_value
+    with pytest.raises(ProviderDependencyError) as error:
+        manager.get_provider("moonshot")
+    assert (error.value.instance, error.value.package, error.value.extra) == ("kimi", "openai", "kimi")
+    with pytest.raises(ProviderDependencyError) as registration:
+        manager.register_instance("second-kimi", "kimi", {})
+    assert registration.value.instance == "second-kimi"
+
+    loaded = _mock_provider_cls()
+    with _patch_provider_map({"kimi": loaded}):
+        assert manager.ensure_configured_provider("kimi")
+    assert manager.get_provider("moonshot") is loaded.return_value
+    assert await manager.unregister_instance("kimi", close=False)
+    with _patch_provider_map({"kimi": MagicMock(side_effect=ConfigError("No credential"))}):
+        assert not manager.ensure_configured_provider("kimi")
+    with pytest.raises(ConfigError) as retry_error:
+        manager.get_provider("moonshot")
+    assert type(retry_error.value) is ConfigError
+
+
+@pytest.mark.asyncio
+async def test_facade_startup_retains_missing_sdk_as_the_typed_cause(tmp_path, monkeypatch):
+    from llmcore import LLMCore
+
+    monkeypatch.setattr("llmcore.providers.deepseek_provider.openai_available", False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    with pytest.raises(InitializationError) as error:
+        await LLMCore.create(
+            config_overrides={
+                "llmcore.default_provider": "deepseek",
+                "storage.vector.type": "",
+                "storage.session.type": "json",
+                "storage.session.path": str(tmp_path / "sessions"),
+                "embedding.enabled": False,
+            },
+            env_prefix=None,
+            load_dotenv_file=False,
+        )
+    assert error.value.stage == "providers"
+    cause = error.value.__cause__
+    assert isinstance(cause, ProviderDependencyError)
+    assert (cause.instance, cause.package, cause.extra) == ("deepseek", "openai", "openai")
 
 
 # ---------------------------------------------------------------------------

@@ -619,6 +619,7 @@ meets:
 | Exception | Raised when | Useful attributes |
 |---|---|---|
 | `ConfigError` | Configuration is invalid, or a named provider is not configured | — |
+| `ProviderDependencyError` | A selected adapter requires a missing local library | `instance`, `package`, `extra` |
 | `ProviderError` | The vendor refused or failed the request | `provider_name`, `model_name`, `status_code`, `retryable`, `retry_after_seconds`, `original_exception` |
 | `ContextLengthError` | The prompt does not fit the model even after trimming | `model_name`, `limit`, `actual` |
 | `SessionNotFoundError` | A session id does not exist | — |
@@ -640,6 +641,13 @@ except ConfigError as error:
 limits, timeouts, server errors) or never will (bad request, unknown model,
 missing permission). The full hierarchy is under
 [Exceptions in the API reference](reference/api.md#exceptions).
+
+For OpenAI, DeepSeek, and Kimi, read `ProviderDependencyError` from
+`llmcore.exceptions`. If client creation fails, `InitializationError`
+carries this error as its cause. Looking up an unavailable instance on
+an existing client raises it directly. The `extra` names the llmcore
+installation extra that supplies the dependency. The error also inherits
+`ConfigError` and `ImportError` for callers that already handle either.
 
 A retryable failure is retried for you, by one layer only:
 

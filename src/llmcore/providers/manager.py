@@ -24,7 +24,7 @@ except ImportError:
     ConfyConfig = dict[str, Any]  # type: ignore
 
 
-from ..exceptions import ConfigError, ProviderError
+from ..exceptions import ConfigError, ProviderDependencyError, ProviderError
 from .anthropic_provider import AnthropicProvider
 from .commandcode_provider import CommandCodeProvider
 from .base import BaseProvider, ContextPayload, ModelCardLookup
@@ -247,6 +247,7 @@ class ProviderManager:
         """
         self._config = config
         self._providers = {}
+        self._missing_dependencies: dict[str, tuple[str, str]] = {}
         # Instances registered at runtime by a subsystem (media adapters, remote
         # compute runtimes) rather than loaded from [providers.*].
         self._ephemeral_instances: set[str] = set()
@@ -264,6 +265,8 @@ class ProviderManager:
         self._load_configured_providers()
 
         if self._default_provider_name not in self._providers:
+            if dependency := self._missing_dependencies.get(self._default_provider_name):
+                raise ProviderDependencyError(*dependency, instance=self._default_provider_name)
             raise ConfigError(
                 f"Default provider '{self._default_provider_name}' is not configured or failed to load. "
                 f"Loaded provider instances: {list(self._providers.keys())}"
@@ -742,6 +745,7 @@ class ProviderManager:
             self._log_raw_payloads_override or self._config.get("llmcore.log_raw_payloads", False)
         )
         current_section_name_lower = section_name.lower()
+        self._missing_dependencies.pop(current_section_name_lower, None)
         if not isinstance(provider_specific_config, dict):
             logger.warning(
                 f"Config for provider '{current_section_name_lower}' is not a dict. Skipping."
@@ -807,6 +811,9 @@ class ProviderManager:
                 f"Provider instance '{current_section_name_lower}' (type: '{provider_type_key}') initialized."
             )
             return True
+        except ProviderDependencyError as exc:
+            self._missing_dependencies[current_section_name_lower] = (exc.package, exc.extra)
+            logger.warning("Failed to initialize '%s'. %s", current_section_name_lower, exc)
         except ImportError:
             logger.warning(
                 "Failed to init '%s': install the missing provider library with 'pip install llmcore[%s]'.",
@@ -892,11 +899,14 @@ class ProviderManager:
             provider = provider_cls(instance_config, log_raw_payloads=log_raw)
             if isinstance(provider, BaseProvider):
                 provider._model_card_lookup = self._model_card_lookup
+        except ProviderDependencyError as exc:
+            raise ProviderDependencyError(exc.package, exc.extra, instance=key) from None
         except Exception as e:
             raise ConfigError(f"Failed to register provider '{key}': {e}") from e
 
         previous = self._providers.get(key)
         self._providers[key] = provider
+        self._missing_dependencies.pop(key, None)
         if ephemeral:
             self._ephemeral_instances.add(key)
         else:
@@ -969,10 +979,10 @@ class ProviderManager:
         """
         target_name_lower = name.lower() if name else self._default_provider_name
         provider_instance = self._providers.get(target_name_lower)
+        canonical = _PROVIDER_INSTANCE_ALIASES.get(target_name_lower)
 
         # Alias resolution: try canonical name if direct lookup failed
         if provider_instance is None:
-            canonical = _PROVIDER_INSTANCE_ALIASES.get(target_name_lower)
             if canonical:
                 provider_instance = self._providers.get(canonical)
                 if provider_instance is not None:
@@ -983,6 +993,9 @@ class ProviderManager:
                     )
 
         if provider_instance is None:
+            for instance in (target_name_lower, canonical):
+                if instance and (dependency := self._missing_dependencies.get(instance)):
+                    raise ProviderDependencyError(*dependency, instance=instance)
             raise ConfigError(
                 f"Provider instance '{target_name_lower}' not configured or failed to load. "
                 f"Available instances: {list(self._providers.keys())}"

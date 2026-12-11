@@ -92,7 +92,7 @@ from ..context.recovery import (
     is_native_context_rejection,
     send_pinned_responses,
 )
-from ..exceptions import ConfigError, ContextLengthError, ProviderError
+from ..exceptions import ConfigError, ContextLengthError, ProviderDependencyError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
@@ -582,9 +582,9 @@ class OpenAIProvider(BaseProvider):
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
         super().__init__(config, log_raw_payloads)
         if not openai_available:
-            raise ImportError("OpenAI library not installed.")
+            raise ProviderDependencyError("openai", "openai")
         if not tiktoken_available:
-            raise ImportError("tiktoken library not installed.")
+            raise ProviderDependencyError("tiktoken", "openai")
 
         # Kept for the direct transport's organization/project headers, which
         # read it; without it those headers were silently never sent.

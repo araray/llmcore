@@ -81,7 +81,7 @@ except ImportError:
     tiktoken = None  # type: ignore
 
 from ..context.recovery import ContextRecoveryDispatch, ContextRequestRejected, ContextRetryRefused
-from ..exceptions import ConfigError, ContextLengthError, ProviderError
+from ..exceptions import ConfigError, ContextLengthError, ProviderDependencyError, ProviderError
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
@@ -225,10 +225,7 @@ class DeepSeekProvider(BaseProvider):
         super().__init__(config, log_raw_payloads)
 
         if not openai_available:
-            raise ConfigError(
-                "The 'openai' package is required for the DeepSeek provider. "
-                "Install with: pip install openai"
-            )
+            raise ProviderDependencyError("openai", "openai")
 
         # --- API key ---
         api_key = config.get("api_key") or os.environ.get(

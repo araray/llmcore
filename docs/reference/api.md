@@ -687,7 +687,12 @@ create_enhanced_agent_manager(
     context_synthesizer: Any | None = None,
     memory_backend: Any | None = None,
 ) -> Any
-describe_hosted_advice_engine(engine: str, *, replayable: bool = False) -> dict
+describe_hosted_advice_engine(
+    engine: str,
+    *,
+    replayable: bool = False,
+    reflect_initial_context: bool = False,
+) -> dict
 async run_hosted_advice_engine(engine: str, **admission: Any) -> Any
 describe_hosted_tool_engine(
     engine: str,
@@ -703,6 +708,7 @@ describe_hosted_tool_engine(
     finalize_on_tool_limit: bool = False,
     allow_host_handoff: bool = False,
     retry_history_iterations: int = 0,
+    reflect_initial_context: bool = False,
 ) -> dict
 async run_hosted_tool_engine(engine: str, **admission: Any) -> Any
 ```
@@ -1570,6 +1576,7 @@ All in `src/llmcore/exceptions.py`; every one derives from `LLMCoreError`. Catch
   - `RequestScheduleError`: Admission or release failed in the caller's request schedule.
   - `ConfigError`: Raised for errors related to configuration loading or validation.
     - `InitializationError`: A component failed to start. Hosts can report the stage and field names.
+    - `ProviderDependencyError`: An adapter requires a missing library. Also catchable by either legacy base.
   - `ProviderError`: Raised for errors originating from an LLM provider.
   - `StreamCompletionUnconfirmed`: A streamed chat ended without proof of one complete text response.
   - `SearchProviderError`: Raised for errors originating from a web/data **search** provider.
@@ -1617,6 +1624,7 @@ RequestScheduleError(
 )
 ConfigError(message: str = "Configuration error.", *, fields: tuple[str, ...] = ())
 InitializationError(stage: str, cause: Exception)
+ProviderDependencyError(package: str, extra: str, *, instance: str | None = None)
 ProviderError(
     provider_name: str = "Unknown",
     message: str = "Provider error.",

@@ -81,6 +81,17 @@ class InitializationError(ConfigError):
         self.stage = stage
 
 
+class ProviderDependencyError(ConfigError, ImportError):
+    """An adapter requires a missing library. Also catchable by either legacy base."""
+
+    def __init__(self, package: str, extra: str, *, instance: str | None = None):
+        self.package = package
+        self.extra = extra
+        self.instance = instance
+        subject = f"Provider '{instance}'" if instance is not None else "The provider"
+        super().__init__(f"{subject} requires the '{package}' package. Install the llmcore '{extra}' extra.")
+
+
 # =============================================================================
 # PROVIDER EXCEPTIONS
 # =============================================================================

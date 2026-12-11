@@ -1025,6 +1025,7 @@ class TestProviderManagerAliasResolution:
         mgr = object.__new__(ProviderManager)
         mgr._providers = {"openai": MagicMock()}
         mgr._default_provider_name = "openai"
+        mgr._missing_dependencies = {}
 
         import pytest
 
