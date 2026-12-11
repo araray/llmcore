@@ -2187,6 +2187,13 @@ class LLMCore:
         tool_choice: str | None = None,
         extra_messages: list[Message] | None = None,
         native_search: bool = False,
+        target: str | None = None,
+        pool: str | None = None,
+        lane: str | None = None,
+        profile: str | None = None,
+        complexity: str | None = None,
+        effort: str | None = None,
+        routing: dict[str, Any] | None = None,
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
         """Send a message and return both the response text and its usage.
@@ -2248,6 +2255,13 @@ class LLMCore:
             native_search: Forwarded verbatim to :meth:`chat`; requests
                 provider-native web-search/grounding when supported and is a
                 silent no-op otherwise. Defaults to ``False``.
+            target: Exact route specification, including an optional configured instance.
+            pool: Named routing pool.
+            lane: Named routing lane.
+            profile: Routing profile and its parameter defaults.
+            complexity: Routing hint for the request's complexity.
+            effort: Requested reasoning effort.
+            routing: Per-call routing settings overrides.
             **provider_kwargs: Additional provider-specific parameters
                 (e.g. ``temperature``). ``stream`` is not accepted here.
 
@@ -2303,6 +2317,13 @@ class LLMCore:
                 tool_choice=tool_choice,
                 extra_messages=extra_messages,
                 native_search=native_search,
+                target=target,
+                pool=pool,
+                lane=lane,
+                profile=profile,
+                complexity=complexity,
+                effort=effort,
+                routing=routing,
                 **provider_kwargs,
             )
             # stream=False guarantees a str, but coerce defensively.

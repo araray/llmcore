@@ -120,6 +120,13 @@ async chat_with_usage(
     tool_choice: str | None = None,
     extra_messages: list[Message] | None = None,
     native_search: bool = False,
+    target: str | None = None,
+    pool: str | None = None,
+    lane: str | None = None,
+    profile: str | None = None,
+    complexity: str | None = None,
+    effort: str | None = None,
+    routing: dict[str, Any] | None = None,
     **provider_kwargs,
 ) -> tuple[str, ChatUsage]
 async preview_context_for_chat(

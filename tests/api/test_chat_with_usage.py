@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -94,26 +95,32 @@ class FakeProvider(BaseProvider):
 
 
 @pytest.fixture
-async def fake_llm(tmp_path):
+async def fake_llm(tmp_path, monkeypatch):
     """An :class:`LLMCore` wired to an injected :class:`FakeProvider`.
 
     Vector storage is disabled and session storage points at a temp dir, so
     construction and ``chat()`` run entirely offline.
     """
+    from llmcore.providers.manager import PROVIDER_MAP
+
+    monkeypatch.setitem(PROVIDER_MAP, "fake", FakeProvider)
     llm = await LLMCore.create(
         config_overrides={
+            "llmcore": {
+                "default_provider": "fake",
+                "provider_warm_up_enabled": False,
+                "embedding_warm_up_enabled": False,
+            },
+            "providers": {"fake": {"type": "fake"}},
             "storage": {
                 "vector": {"type": ""},
                 "session": {"type": "json", "path": str(tmp_path / "sessions")},
-            }
-        }
+            },
+        },
+        load_dotenv_file=False,
     )
-    fake = FakeProvider()
-    # Inject as a resolvable, default provider (manager keys are lower-cased).
-    llm._provider_manager._providers["fake"] = fake
-    llm._provider_manager._default_provider_name = "fake"
     try:
-        yield llm, fake
+        yield llm, llm.get_provider("fake")
     finally:
         await llm.close()
 
@@ -189,6 +196,13 @@ class TestUsageSurfaceContract:
             "model_name",
             "enable_rag",
             "save_session",
+            "target",
+            "pool",
+            "lane",
+            "profile",
+            "complexity",
+            "effort",
+            "routing",
         }
         assert required <= params, required - params
 
@@ -229,6 +243,28 @@ class TestChatWithUsageBehaviour:
         text, usage = await llm.chat_with_usage(message="hi", save_session=False)
         assert text == _FAKE_REPLY
         assert usage.provider == "fake"
+
+    async def test_exact_pinned_instance_keeps_model_and_effort_in_metered_chat(self, fake_llm, monkeypatch):
+        llm, default = fake_llm
+        review = FakeProvider()
+        llm._provider_manager._providers["review"] = review
+        monkeypatch.setattr(review, "get_supported_parameters", lambda model=None: {"effort": ["high"]})
+        request = AsyncMock(wraps=review.chat_completion)
+        monkeypatch.setattr(review, "chat_completion", request)
+
+        text, usage = await llm.chat_with_usage(
+            "Review the example.",
+            target="fake:review-model#review",
+            effort="high",
+            save_session=False,
+        )
+
+        assert text == _FAKE_REPLY and usage.is_available
+        assert usage.model == "review-model"
+        assert default.chat_completion_calls == 0
+        request.assert_awaited_once()
+        assert request.await_args.kwargs["model"] == "review-model"
+        assert request.await_args.kwargs["effort"] == "high"
 
     async def test_ephemeral_session_leaves_no_residue(self, fake_llm):
         llm, _ = fake_llm
