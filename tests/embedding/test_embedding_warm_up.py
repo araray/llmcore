@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from typing import Any, ClassVar
 
 import pytest
@@ -95,6 +97,61 @@ def _manager(
     event_logger: CapturingEventLogger | None = None,
 ) -> EmbeddingManager:
     return EmbeddingManager(SimpleConfig(values), event_logger=event_logger)
+
+
+async def test_debug_embedding_startup_keeps_the_credential_private(caplog):
+    secret = "embedding-fixture-private-key"
+    manager = _manager({"embedding.test": {"api_key": secret}})
+    with caplog.at_level(logging.DEBUG, logger="llmcore.embedding.manager"):
+        model = await manager.get_model("test:private")
+    assert model.config["api_key"] == secret
+    assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["warm-up-failed", "cancelled-twice"])
+async def test_unpublished_embedding_is_closed_when_warm_up_stops(monkeypatch, interrupted):
+    warming = asyncio.Event()
+    closing = asyncio.Event()
+    allow_close = asyncio.Event()
+    closed = []
+
+    class HeldEmbedding(WarmEmbedding):
+        async def warm_up(self):
+            if not interrupted:
+                raise RuntimeError("warm-up fixture failed")
+            warming.set()
+            await asyncio.Future()
+
+        async def close(self):
+            closing.set()
+            await allow_close.wait()
+            closed.append(self)
+
+    monkeypatch.setitem(EMBEDDING_PROVIDER_CLASS_MAP, "test", HeldEmbedding)
+    manager = _manager({"llmcore.embedding_warm_up_enabled": True, "llmcore.embedding_warm_up_strict": True})
+    if not interrupted:
+        allow_close.set()
+        with pytest.raises(EmbeddingError, match="warm-up fixture failed"):
+            await manager.get_model("test:held")
+    else:
+        startup = asyncio.create_task(manager.get_model("test:held"))
+        try:
+            await asyncio.wait_for(warming.wait(), timeout=5)
+            startup.cancel("first cancellation")
+            await asyncio.wait_for(closing.wait(), timeout=5)
+            startup.cancel("second cancellation")
+            await asyncio.sleep(0)
+            assert not startup.done()
+            allow_close.set()
+            with pytest.raises(asyncio.CancelledError, match="first cancellation"):
+                await startup
+        finally:
+            allow_close.set()
+            if not startup.done():
+                startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
+    assert len(closed) == 1
+    assert manager.get_cached_models() == []
 
 
 @pytest.mark.asyncio

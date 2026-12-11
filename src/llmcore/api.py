@@ -33,6 +33,7 @@ from typing import (
     runtime_checkable,
 )
 
+from ._cleanup import finish_cleanup
 from .context.budgeting import (
     ContextReserves,
     ContextWindowEvidence,
@@ -610,7 +611,7 @@ class LLMCore:
         except asyncio.CancelledError as cancellation:
             # The caller does not own a client yet. Finish releasing its
             # resources even if a second cancellation arrives during cleanup.
-            await instance._drain_managers(cancellation=cancellation)
+            await finish_cleanup(instance._close_managers(), cancellation=cancellation)
             raise
         return instance
 
@@ -1050,20 +1051,6 @@ class LLMCore:
             await self._close_managers()
             raise InitializationError(stage, e) from e
 
-    async def _drain_managers(self, *, cancellation: asyncio.CancelledError | None = None) -> Exception | None:
-        """Wait for resource cleanup even if the caller is cancelled."""
-        cleanup = asyncio.create_task(self._close_managers())
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError as request:
-                if cancellation is None:
-                    cancellation = request
-        error = cleanup.result()
-        if cancellation is not None:
-            raise cancellation
-        return error
-
     async def _close_managers(self) -> Exception | None:
         """Close every opened manager and retain the first error for the caller."""
         failure = None
@@ -1124,7 +1111,7 @@ class LLMCore:
         or use the async context manager (async with) for automatic cleanup.
         """
         logger.info("Closing LLMCore instance...")
-        if (failure := await self._drain_managers()) is not None:
+        if (failure := await finish_cleanup(self._close_managers())) is not None:
             logger.error("LLMCore close failed (%s)", type(failure).__name__)
             raise failure
         logger.info("LLMCore instance closed and resources released")

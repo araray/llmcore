@@ -22,6 +22,7 @@ except ImportError:
     ConfyConfig = dict[str, Any]  # type: ignore [no-redef]
 
 
+from .._cleanup import finish_cleanup
 from ..exceptions import ConfigError, EmbeddingError
 from ..storage.manager import StorageManager
 from .base import BaseEmbeddingModel
@@ -216,11 +217,10 @@ class EmbeddingManager:
                 # OpenAI, Google, Ollama, Cohere, VoyageAI all use 'default_model'
                 instance_config["default_model"] = actual_model_name_for_class
 
-            logger.debug(
-                f"Instantiating {EmbeddingCls.__name__} with model '{actual_model_name_for_class}' "
-                f"using derived config: {instance_config}"
-            )
+            logger.debug("Instantiating %s with model %r", EmbeddingCls.__name__, actual_model_name_for_class)
 
+            model_instance = None
+            cancellation = None
             try:
                 model_instance = EmbeddingCls(instance_config)
                 await model_instance.initialize()
@@ -230,6 +230,9 @@ class EmbeddingManager:
                     f"Successfully initialized and cached embedding model for identifier: '{model_identifier}' ({EmbeddingCls.__name__})"
                 )
                 return model_instance
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+                raise
             except ImportError as e_imp:
                 logger.error(
                     f"Failed to initialize model '{model_identifier}': Missing library for {provider_type_for_map}. Error: {e_imp}"
@@ -248,6 +251,11 @@ class EmbeddingManager:
                 raise EmbeddingError(
                     model_name=model_identifier, message=f"Initialization failed: {e_init}"
                 ) from e_init
+            finally:
+                if model_instance is not None and model_identifier not in self._initialized_models:
+                    await finish_cleanup(
+                        self._close_model(model_identifier, model_instance), cancellation=cancellation,
+                    )
 
     def _embedding_warm_up_enabled(self) -> bool:
         """Return whether embedding warm-up is enabled in llmcore config."""
@@ -518,18 +526,24 @@ class EmbeddingManager:
         """Returns a list of currently cached model identifiers."""
         return list(self._initialized_models.keys())
 
+    @staticmethod
+    async def _close_model(model_id: str, model: BaseEmbeddingModel) -> None:
+        close = getattr(model, "close", None)
+        if close is None:
+            return
+        try:
+            await close()
+            logger.debug("Closed embedding model %r", model_id)
+        except Exception as exc:
+            logger.error("Could not close embedding model %r (%s)", model_id, type(exc).__name__)
+
     async def close(self) -> None:
         """
         Closes all cached embedding model instances and releases resources.
         """
         logger.info("Closing EmbeddingManager and all cached models...")
         for model_id, model_instance in self._initialized_models.items():
-            try:
-                if hasattr(model_instance, "close"):
-                    await model_instance.close()
-                logger.debug(f"Closed embedding model: {model_id}")
-            except Exception as e:
-                logger.error(f"Error closing embedding model '{model_id}': {e}", exc_info=True)
+            await self._close_model(model_id, model_instance)
         self._initialized_models.clear()
         self._warmed_models.clear()
         self._warm_up_failures_logged.clear()
