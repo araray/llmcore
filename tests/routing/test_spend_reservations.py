@@ -45,7 +45,9 @@ async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
         yield {**envelope, "choices": [{"delta": {"content": "a€"}, "finish_reason": None}]}
         yield {**envelope, "choices": [{"delta": {}, "finish_reason": "stop"}]}
         if outcome != "missing_usage":
-            yield {**envelope, "choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": tok}}
+            yield {**envelope, "choices": [], "usage": {
+                "prompt_tokens": 1, "completion_tokens": tok, "completion_tokens_details": {"reasoning_tokens": 1},
+            }}
 
     @asynccontextmanager
     async def prepared():
@@ -53,7 +55,7 @@ async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
 
     async def invoke():
         stream = dispatch._verified_stream(
-            {"messages": []}, prepared,
+            {"messages": [], "max_tokens": 2, "thinking_token_budget": 0}, prepared,
             extract_text=lambda chunk: (chunk["choices"][0]["delta"].get("content", "") if chunk["choices"] else ""),
         )
         return [chunk async for chunk in stream]
@@ -66,8 +68,10 @@ async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
     attempt = guard.admit.await_args.args[0]
     if outcome in ("confirmed", "settlement_failure"):
         guard.stage_verified_text_reply.assert_awaited_once_with(
-            attempt, VerifiedTextReply("a€", "stop", "review", "test-destination", 1, 2),
+            attempt, VerifiedTextReply("a€", "stop", "review", "test-destination", 1, 2,
+                                       output_limit=2, reasoning_limit=0, reasoning_tokens=1),
         )
+        guard.finish.assert_awaited_once_with(attempt, usage={"prompt_tokens": 1, "completion_tokens": 2}, model="review")
         calls = [call[0] for call in guard.mock_calls]
         assert calls.index("stage_verified_text_reply") < calls.index("finish")
     else:
@@ -104,7 +108,7 @@ async def test_pinned_buffered_http_text_reply_only_stages_terminal_text(termina
     guard.finish.assert_awaited_once_with(attempt, usage=usage, model="review")
     if terminal:
         guard.stage_verified_text_reply.assert_awaited_once_with(
-            attempt, VerifiedTextReply("a", "stop", "review", revision, 2, 1),
+            attempt, VerifiedTextReply("a", "stop", "review", revision, 2, 1, output_limit=2),
         )
     else:
         guard.stage_verified_text_reply.assert_not_awaited()

@@ -17,6 +17,7 @@ from llmcore.exceptions import ProviderError
 from llmcore.model_cards.schema import ModelCard
 from llmcore.routing.http_observation import http_scope
 from llmcore.sessions.completion import NativeStreamEvidence
+from llmcore.usage import reported_reasoning_tokens
 
 if TYPE_CHECKING:
     from llmcore.context.recovery import ContextRecoveryDispatch
@@ -162,6 +163,9 @@ class VerifiedTextReply:
     destination_revision: str
     prompt_tokens: int
     completion_tokens: int
+    output_limit: int | None = None
+    reasoning_limit: int | None = None
+    reasoning_tokens: int | None = None
 
 
 def reported_token_counts(response: dict[str, Any]) -> dict[str, int] | None:
@@ -272,13 +276,18 @@ class GuardedAttempt:
             return limit
         return 0
 
-    async def _stage_text_reply(self, attempt, text, reason, usage):
+    async def _stage_text_reply(self, attempt, text, reason, usage, body, reported_usage):
         if (reason not in ("stop", "length") or usage is None
                 or usage["prompt_tokens"] > self.quote.input_limit or usage["completion_tokens"] > self.quote.output_limit):
             return
         try:
+            limit = body.get("max_completion_tokens", body.get("max_tokens", self.quote.output_limit))
+            thinking = body.get("thinking_token_budget")
             await self.guard.stage_verified_text_reply(attempt, VerifiedTextReply(
                 text, reason, self.quote.model, self.expected_destination_revision, **usage,
+                output_limit=limit,
+                reasoning_limit=thinking if type(thinking) is int and 0 <= thinking <= limit else None,
+                reasoning_tokens=reported_reasoning_tokens(reported_usage, usage["completion_tokens"]),
             ))
         except Exception as exc:
             raise SpendUnconfirmed("Dispatched text reply could not be saved for settlement") from exc
@@ -369,7 +378,7 @@ class GuardedAttempt:
                         and not any(message.get(key) for key in ("tool_calls", "function_call", "refusal"))
                         and isinstance(content := message.get("content"), str)
                         and len(content.encode(errors="surrogatepass")) <= limit):
-                    await self._stage_text_reply(attempt, content, choice.get("finish_reason"), usage)
+                    await self._stage_text_reply(attempt, content, choice.get("finish_reason"), usage, body, raw.get("usage"))
         await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
@@ -495,6 +504,7 @@ class GuardedAttempt:
                 named_tool_stop=named_tool_stop,
             )
             usage = None
+            reported_usage = None
             attempt = await self._admit()
             responded = False
             try:
@@ -521,6 +531,7 @@ class GuardedAttempt:
                                 text_parts = None
                         if has_usage:
                             usage = counts
+                            reported_usage = chunk["usage"]
                             if usage is None or not evidence.finish_reason:
                                 raise SpendUnconfirmed("Stream did not supply a valid terminal usage receipt")
                         yield chunk
@@ -549,9 +560,9 @@ class GuardedAttempt:
                     rejected_before_response=not responded and sdk_rejection,
                 ) from exc
             if self.observation is not None:
-                self.observation.received({"model": self.quote.model, "usage": usage}, sdk=sdk)
+                self.observation.received({"model": self.quote.model, "usage": reported_usage}, sdk=sdk)
             if text_parts is not None:
-                await self._stage_text_reply(attempt, "".join(text_parts), reason, usage)
+                await self._stage_text_reply(attempt, "".join(text_parts), reason, usage, body, reported_usage)
             await self._finish(attempt, usage=usage, model=self.quote.model)
             self._confirm_pool_usage(usage)
 

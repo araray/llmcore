@@ -42,6 +42,13 @@ from .models import ContextPreparationDetails
 __all__ = ["ChatUsage", "ObservedToolResult"]
 
 
+def reported_reasoning_tokens(usage: dict, completion_tokens: int) -> int | None:
+    """Read a measured reasoning subset of a provider completion total."""
+    details = usage.get("completion_tokens_details")
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    return reasoning if type(reasoning) is int and 0 <= reasoning <= min(completion_tokens, 2**63 - 1) else None
+
+
 @dataclass(frozen=True, slots=True)
 class ObservedToolResult:
     """One requested text result observed on the completing adapter's request path."""

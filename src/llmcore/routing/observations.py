@@ -24,6 +24,7 @@ from llmcore.routing.context_manifest import (
 )
 from llmcore.routing.http_observation import HttpCapture
 from llmcore.routing.reservations import SpendUnconfirmed
+from llmcore.usage import reported_reasoning_tokens
 
 Phase = Literal[
     "resolved", "adapter_entered", "budget_denied", "sdk_entered", "sdk_returned",
@@ -291,13 +292,12 @@ class ResolvedObservation:
                 if cached is None:
                     cached = usage.get("prompt_cache_hit_tokens", usage.get("cache_read_input_tokens"))
                 output = _count(usage.get("completion_tokens", usage.get("output_tokens")))
-                output_details = usage.get("completion_tokens_details")
                 if output is not None:
                     if output != self.completion_tokens:
                         self.reasoning_tokens = None
-                    if isinstance(output_details, dict) and output_details.get("reasoning_tokens") is not None:
-                        reasoning = _count(output_details["reasoning_tokens"])
-                        self.reasoning_tokens = reasoning if reasoning is not None and reasoning <= output else None
+                    details = usage.get("completion_tokens_details")
+                    if isinstance(details, dict) and details.get("reasoning_tokens") is not None:
+                        self.reasoning_tokens = reported_reasoning_tokens(usage, output)
                     self.completion_tokens = output
                 for name, value in (
                     ("prompt_tokens", usage.get("prompt_tokens", usage.get("input_tokens"))),
