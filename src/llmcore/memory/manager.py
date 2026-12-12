@@ -189,6 +189,20 @@ class MemoryManager:
         observe(evidence)
         return evidence.tokens
 
+    async def guarded_context_window(self, provider, model: str, priced_limit: int) -> ContextWindowEvidence:
+        """Combine the priced bound with a verified serving window for a guarded request."""
+        observed: ContextWindowEvidence | None = None
+
+        def observe(evidence: ContextWindowEvidence) -> None:
+            nonlocal observed
+            observed = evidence
+
+        await self._get_precise_context_length(provider, model, observe=observe)
+        if (observed is not None and observed.discovery == "advertised"
+                and type(observed.tokens) is int and 0 < observed.tokens < priced_limit):
+            return observed
+        return ContextWindowEvidence(priced_limit, "guarded_input", observed.discovery if observed else "unavailable")
+
     async def retrieve_relevant_context(self, goal: str) -> list[ContextItem]:
         """
         Primary method for retrieving relevant context from all memory tiers.

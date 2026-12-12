@@ -1564,6 +1564,7 @@ class LLMCore:
         effort: str | None = None,
         routing: dict[str, Any] | None = None,
         spend_guard: SpendGuard | None = None,
+        require_guarded_context: bool = False,
         openrouter_quote: OpenRouterTextQuote | None = None,
         request_schedule: RequestSchedule | None = None,
         attempt_observer: AttemptObserver | None = None,
@@ -1851,6 +1852,9 @@ class LLMCore:
                 HTTP 429 before response opening can select a separately reserved peer.
                 A guarded tool stream also requires a pinned completion with retained
                 tools. Unconfirmed usage retains its allocation.
+            require_guarded_context: Preserve the full system and current query in a
+                guarded request. Use the priced ceiling and any smaller verified serving
+                window. A local refusal occurs before any spend hold for that candidate.
             expected_destinations: Optional map from canonical resolved target specs to the
                 approved revisions returned by preview_chat_destination. A guarded pool must
                 supply the complete map. Native dispatch rechecks the selected SDK destination.
@@ -1902,6 +1906,8 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         routing_overrides = (pool, lane, profile, complexity, routing)
+        if type(require_guarded_context) is not bool or (require_guarded_context and spend_guard is None):
+            raise ValueError("require_guarded_context must be boolean and requires a spend guard when enabled")
         admission = self._admit_chat_input(
             target, provider_name, model_name,
             routing_overrides=routing_overrides, pool=pool, effort=effort, provider_kwargs=provider_kwargs,
@@ -1943,6 +1949,7 @@ class LLMCore:
                     "validate_tool_proposal": validate_tool_proposal,
                     "history_handoff": history_handoff, "active_history_handoff": active_history_handoff,
                     "request_guidance": request_guidance,
+                    **({"require_guarded_context": True} if require_guarded_context else {}),
                     "session_input_pin": session_input_pin, "completion_key": completion_key,
                     "observe_tool_results": observe_tool_results,
                 },
@@ -2087,8 +2094,8 @@ class LLMCore:
         # Load or create session
         if chat_session is None:
             chat_session = await self._session_manager.load_or_create_session(session_id, system_message)
-        if _guarded_pool_member is not None:
-            # A losing candidate must leave the pinned session untouched even
+        if _guarded_pool_member is not None or require_guarded_context:
+            # A candidate can fail before dispatch. Keep the pinned session untouched even
             # with a storage implementation that returns shared objects.
             chat_session = chat_session.model_copy(deep=True)
         handoff, active_handoff = resolve_history_handoffs(chat_session, history_handoff, active_history_handoff)
@@ -2144,6 +2151,7 @@ class LLMCore:
             context_recovery=context_recovery, bound_recovery=bound_recovery, routing_plan=routing_plan,
             guarded_attempt=guarded_attempt, pool_member=_guarded_pool_member, result_ids=result_ids,
             attempt_observer=attempt_observer, attempt_context=attempt_context,
+            require_guarded_context=require_guarded_context,
         )
         context_details = prepared.details
         context_payload = context_details.prepared_messages
@@ -2709,6 +2717,7 @@ class LLMCore:
         result_ids: frozenset[str],
         attempt_observer: AttemptObserver | None,
         attempt_context: AttemptContextPolicy | None,
+        require_guarded_context: bool,
     ) -> _PreparedChat:
         """Prepare the first attempt and pass the same inputs to eligible fallback routes."""
         local_limit = guarded_attempt.quote.input_limit if guarded_attempt else None
@@ -2716,6 +2725,11 @@ class LLMCore:
             local_limit = await self._memory_manager._get_precise_context_length(active_provider, actual_model)
             if type(local_limit) is not int or local_limit <= 0:
                 raise ContextRetryRefused("The authorized route has no usable context window")
+        guarded_window = None
+        if require_guarded_context:
+            guarded_window = await self._memory_manager.guarded_context_window(active_provider, actual_model, local_limit)
+            local_limit = guarded_window.tokens
+            response_token_reserve = max(self.default_response_token_reserve, guarded_attempt.quote.output_limit)
         tool_schema_tokens = (
             estimate_tool_schema_tokens(tools, model=actual_model, counter=EstimateCounter())
             if local_limit is not None else estimate_tool_schema_tokens(tools, model=actual_model)
@@ -2769,6 +2783,8 @@ class LLMCore:
                 **({"local_context_limit": local_limit} if local_limit is not None else {}),
             )
         except RequiredContextOverflow as error:
+            if guarded_window is not None:
+                error.context_window_evidence = guarded_window
             if not pooled:
                 error.request_not_sent = True
                 if observations is not None:
@@ -3619,6 +3635,7 @@ class LLMCore:
         effort: str | None = None,
         routing: dict[str, Any] | None = None,
         spend_guard: SpendGuard | None = None,
+        require_guarded_context: bool = False,
         openrouter_quote: OpenRouterTextQuote | None = None,
         request_schedule: RequestSchedule | None = None,
         attempt_observer: AttemptObserver | None = None,
@@ -3704,6 +3721,7 @@ class LLMCore:
                 to :meth:`chat`.
             active_history_handoff: Pass a verified replacement for settled active-turn history to :meth:`chat`.
             request_guidance: Pass required guidance for the current query to :meth:`chat`.
+            require_guarded_context: Require the complete guarded query and system input before dispatch.
             response_token_reserve: Reserve this many tokens for generation during
                 context preparation. Forwarded to :meth:`chat` without changing provider options.
             context_reserves: Forward pinned context defaults to :meth:`chat`.
@@ -3804,6 +3822,7 @@ class LLMCore:
                 **({"effort": effort} if effort is not None else {}),
                 **({"routing": routing} if routing is not None else {}),
                 **({"spend_guard": spend_guard} if spend_guard is not None else {}),
+                **({"require_guarded_context": require_guarded_context} if require_guarded_context is not False else {}),
                 **({"openrouter_quote": openrouter_quote} if openrouter_quote is not None else {}),
                 **({"expected_destinations": expected_destinations} if expected_destinations is not None else {}),
                 **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),

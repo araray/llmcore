@@ -586,6 +586,16 @@ purpose: those events are guarded by `has_sinks()`, so a budget built on them
 would silently stop counting whenever nobody was listening. A spend guard must
 not depend on observability being switched on.
 
+### Guarded prompt fit
+
+For `chat` or `chat_with_usage` calls with a `spend_guard`, pass
+`require_guarded_context=True` to preserve the full system instructions and
+current query. Preparation uses the priced ceiling and any smaller verified
+serving window. The output reserve is the larger of the configured reserve
+and the quoted generation limit. A fit failure raises `RequiredContextOverflow`
+before a generation request or spending hold for that candidate. For a pool,
+`request_not_sent` is false if an earlier member already dispatched.
+
 ---
 
 ## Inspecting what routing did

@@ -1042,6 +1042,62 @@ def priced_guard(native, monkeypatch):
     return guard
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("route", ["direct", "pool", "fallback"])
+async def test_guarded_context_checks_mandatory_input_before_spend(native, priced_guard, monkeypatch, stream, route):
+    from llmcore.context.budgeting import ContextWindowEvidence
+
+    llm, sent, failures = native
+
+    async def context_window(_self, _provider, model, *, observe):
+        window = 8192 if route == "fallback" and model == "kimi-fixture" else 128
+        observe(ContextWindowEvidence(window, "provider_catalog", "advertised"))
+        return window
+
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", context_window)
+    if route == "fallback":
+        failures.append((429, "rate_limit"))
+    options = {"target": "kimi:kimi-fixture"} if route == "direct" else {"pool": "proof"}
+    with pytest.raises(RequiredContextOverflow) as rejected:
+        await llm.chat_with_usage(
+            "Keep the full assignment. " + "word " * 300, system_message="Retain the role instructions.",
+            stream=stream, spend_guard=priced_guard, require_guarded_context=True, save_session=False, **options,
+        )
+
+    assert rejected.value.source == "chat_request"
+    assert rejected.value.required_input > rejected.value.available_input == 0
+    assert rejected.value.context_window_evidence == ContextWindowEvidence(128, "provider_catalog", "advertised")
+    assert rejected.value.request_not_sent is (route != "fallback")
+    assert len(sent) == priced_guard.admit.await_count == (1 if route == "fallback" else 0)
+    if sent:
+        assert sent[0]["model"] == "kimi-fixture"
+        priced_guard.finish.assert_awaited_once_with(priced_guard.admit.await_args.args[0], model=None, usage=None)
+
+
+@pytest.mark.parametrize("advertised,served,window", [(True, 4096, 4096), (True, 16384, 8192), (False, 4096, 8192)])
+async def test_guarded_context_keeps_complete_input_and_priced_quote(native, priced_guard, monkeypatch, advertised, served, window):
+    from llmcore.context.budgeting import ContextWindowEvidence
+
+    llm, sent, _ = native
+
+    async def context_window(_self, _provider, _model, *, observe):
+        source = "provider_cache" if advertised else "default_fallback"
+        observe(ContextWindowEvidence(served, source, "advertised" if advertised else "unavailable"))
+        return served
+
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", context_window)
+    await llm.chat_with_usage(
+        "Read the exact paragraph.", system_message="Act as the original reviewer.", session_id="guarded-input",
+        target="deepseek:deepseek-fixture", spend_guard=priced_guard, require_guarded_context=True,
+    )
+    assert [(msg["role"], msg["content"]) for msg in sent[0]["messages"]] == [
+        ("system", "Act as the original reviewer."), ("user", "Read the exact paragraph."),
+    ]
+    _, quote = priced_guard.admit.await_args.args
+    assert quote.input_limit == 8192 and quote.output_limit == 40
+    assert llm.get_last_interaction_context_info("guarded-input").max_context_length == window
+
+
 async def test_metered_guarded_streams_keep_receipts_call_local(native, priced_guard, monkeypatch):
     llm, sent, _ = native
     other_guard = AsyncMock()
