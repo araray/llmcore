@@ -576,8 +576,9 @@ class LLMCore:
                 typed unresolved required-rune diagnostic. An embedding host may provide it with
                 ``grimoire_instance`` when it validates late-bound dependencies at admission.
             provider_api_key_resolver: Optional host callback that resolves missing provider API
-                keys from a private store. The returned key is used only to construct that
-                provider instance and is absent from the exported configuration.
+                keys from a private store. The callback runs in a worker thread. The returned
+                key is used only to construct that provider instance and is absent from the
+                exported configuration.
             load_dotenv_file: Whether to discover dotenv files during construction and
                 subsequent configuration reloads. The inherited environment remains available.
                 get_dotenv_file_path() reports the file that was loaded.
@@ -929,13 +930,14 @@ class LLMCore:
 
             stage = "providers"
             logger.debug("Initializing ProviderManager...")
-            self._provider_manager = ProviderManager(
-                self.config,
-                self._log_raw_payloads_enabled,
-                event_logger=event_logger,
-                api_key_resolver=self._provider_api_key_resolver,
-                model_card_lookup=self.get_model_card,
-            )
+            provider_options = {"event_logger": event_logger, "model_card_lookup": self.get_model_card}
+            if self._provider_api_key_resolver is None:
+                self._provider_manager = ProviderManager(self.config, self._log_raw_payloads_enabled, **provider_options)
+            else:
+                self._provider_manager = await ProviderManager.create(
+                    self.config, self._log_raw_payloads_enabled,
+                    api_key_resolver=self._provider_api_key_resolver, **provider_options,
+                )
             await self._provider_manager.initialize()
 
             stage = "search"
@@ -1178,6 +1180,19 @@ class LLMCore:
     ) -> bool:
         """Retry a configured provider unavailable at startup, without replacing live clients."""
         return self._provider_manager.ensure_configured_provider(name, api_key_resolver=api_key_resolver)
+
+    async def ensure_configured_provider_async(
+        self, name: str, *, api_key_resolver: ProviderAPIKeyResolver | None = None
+    ) -> bool:
+        """Retry a configured provider while any private credential is read off the event loop.
+
+        Returns true for an existing provider or a successful registration. An in-flight
+        lookup is discarded if the manager closes, the settings change, or another call
+        registers the provider first. Cancellation prevents publication of its result.
+        """
+        manager = self._provider_manager
+        ready = await manager.ensure_configured_provider_async(name, api_key_resolver=api_key_resolver)
+        return ready and manager is self._provider_manager
 
     def get_available_providers(self) -> list[str]:
         """

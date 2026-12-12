@@ -13,6 +13,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from copy import deepcopy
 from functools import partial
 from types import MappingProxyType
 from typing import Any
@@ -226,6 +227,7 @@ class ProviderManager:
         *,
         api_key_resolver: ProviderAPIKeyResolver | None = None,
         model_card_lookup: ModelCardLookup | None = None,
+        _defer_configured_load: bool = False,
     ):
         """
         Initializes the ProviderManager and loads configured providers.
@@ -256,6 +258,7 @@ class ProviderManager:
         self._event_logger = event_logger
         self._initialized = False
         self._warm_up_complete = False
+        self._closing = False
         self._default_provider_name = self._config.get("llmcore.default_provider", "ollama").lower()
         logger.debug(
             f"ProviderManager initialized. Default provider set to '{self._default_provider_name}'."
@@ -263,8 +266,43 @@ class ProviderManager:
 
         self._api_key_resolver = api_key_resolver
         self._model_card_lookup = model_card_lookup
-        self._load_configured_providers()
+        if not _defer_configured_load:
+            self._load_configured_providers()
+            self._validate_default_provider()
 
+    @classmethod
+    async def create(
+        cls,
+        config: ConfyConfig,
+        log_raw_payloads: bool = False,
+        event_logger: Any | None = None,
+        *,
+        api_key_resolver: ProviderAPIKeyResolver,
+        model_card_lookup: ModelCardLookup | None = None,
+    ) -> "ProviderManager":
+        """Construct configured providers with blocking credential reads off the event loop."""
+        from .._cleanup import finish_cleanup
+
+        manager = cls(
+            config, log_raw_payloads, event_logger,
+            api_key_resolver=api_key_resolver, model_card_lookup=model_card_lookup,
+            _defer_configured_load=True,
+        )
+        try:
+            for section_name, settings in tuple(manager._configured_providers().items()):
+                await manager._load_configured_provider_async(section_name, settings, api_key_resolver, replace=True)
+            manager._validate_default_provider()
+        except asyncio.CancelledError as cancellation:
+            await finish_cleanup(manager.close_providers(), cancellation=cancellation)
+            raise
+        except Exception:
+            await finish_cleanup(manager.close_providers())
+            raise
+        return manager
+
+    def _validate_default_provider(self) -> None:
+        if not self._providers:
+            logger.warning("No provider instances were successfully loaded.")
         if self._default_provider_name not in self._providers:
             if dependency := self._missing_dependencies.get(self._default_provider_name):
                 raise ProviderDependencyError(*dependency, instance=self._default_provider_name)
@@ -278,7 +316,7 @@ class ProviderManager:
     async def initialize(self) -> None:
         """Run optional async provider setup tasks.
 
-        Providers are constructed synchronously in ``__init__``. This method is
+        Providers are constructed in ``__init__`` or ``create``. This method is
         reserved for additive async lifecycle work such as provider warm-up. It
         is idempotent and safe to call multiple times.
         """
@@ -711,15 +749,22 @@ class ProviderManager:
         1. The explicitly passed parameter to __init__ (if True)
         2. Otherwise, the config value 'llmcore.log_raw_payloads'
         """
-        providers_config = self._config.get("providers", {})
-        if not isinstance(providers_config, dict):
-            logger.warning("'[providers]' section is not a valid dictionary. No providers loaded.")
-            return
-
-        for section_name, settings in providers_config.items():
+        for section_name, settings in self._configured_providers().items():
             self._load_configured_provider(section_name, settings, self._api_key_resolver)
-        if not self._providers:
-            logger.warning("No provider instances were successfully loaded.")
+
+    def _configured_providers(self) -> dict[str, Any]:
+        providers = self._config.get("providers", {})
+        if isinstance(providers, dict):
+            return providers
+        logger.warning("'[providers]' section is not a valid dictionary. No providers loaded.")
+        return {}
+
+    def _configured_provider_entry(self, name: str) -> tuple[str, Any] | None:
+        return next(
+            ((section, settings) for section, settings in self._configured_providers().items()
+             if section.lower() == name),
+            None,
+        )
 
     def ensure_configured_provider(
         self, name: str, *, api_key_resolver: ProviderAPIKeyResolver | None = None
@@ -728,109 +773,137 @@ class ProviderManager:
         name = name.lower()
         if name in self._providers:
             return True
-        providers = self._config.get("providers", {})
-        if not isinstance(providers, dict):
+        if entry := self._configured_provider_entry(name):
+            return self._load_configured_provider(*entry, api_key_resolver or self._api_key_resolver)
+        return False
+
+    async def ensure_configured_provider_async(
+        self, name: str, *, api_key_resolver: ProviderAPIKeyResolver | None = None
+    ) -> bool:
+        """Retry one provider and discard unfinished credential reads on cancellation or close."""
+        name = name.lower()
+        if self._closing:
             return False
-        for section_name, settings in providers.items():
-            if section_name.lower() == name:
-                return self._load_configured_provider(
-                    section_name, settings, api_key_resolver or self._api_key_resolver
-                )
+        if name in self._providers:
+            return True
+        if entry := self._configured_provider_entry(name):
+            return await self._load_configured_provider_async(*entry, api_key_resolver or self._api_key_resolver)
         return False
 
     def _load_configured_provider(
         self, section_name: str, provider_specific_config: Any,
         api_key_resolver: ProviderAPIKeyResolver | None,
     ) -> bool:
-        log_raw_payloads = bool(
-            self._log_raw_payloads_override or self._config.get("llmcore.log_raw_payloads", False)
-        )
-        current_section_name_lower = section_name.lower()
-        self._missing_dependencies.pop(current_section_name_lower, None)
-        if not isinstance(provider_specific_config, dict):
-            logger.warning(
-                f"Config for provider '{current_section_name_lower}' is not a dict. Skipping."
-            )
+        name = section_name.lower()
+        self._missing_dependencies.pop(name, None)
+        prepared = self._prepare_configured_provider(name, provider_specific_config)
+        if prepared is None:
             return False
+        provider_type, settings = prepared
+        private_key = self._resolve_private_key(name, provider_type, settings, api_key_resolver)
+        return self._initialize_configured_provider(name, provider_type, settings, private_key)
 
-        provider_type_key = provider_specific_config.get(
-            "type", current_section_name_lower
-        ).lower()
-        provider_cls = PROVIDER_MAP.get(provider_type_key)
-
-        if not provider_cls:
-            logger.warning(
-                f"Provider type '{provider_type_key}' for section '{current_section_name_lower}' is not supported. Skipping."
-            )
+    async def _load_configured_provider_async(
+        self, section_name: str, raw_settings: Any, resolver: ProviderAPIKeyResolver | None, *, replace: bool = False,
+    ) -> bool:
+        name = section_name.lower()
+        prepared = self._prepare_configured_provider(name, raw_settings)
+        if prepared is None:
+            self._missing_dependencies.pop(name, None)
             return False
-
-        provider_specific_config = _configured_provider_settings(
-            current_section_name_lower, provider_type_key, provider_specific_config,
-        )
-
-        # Handle flexible API key loading
-        if not provider_specific_config.get("api_key") and (env_var_name := provider_specific_config.get("api_key_env_var")):
-            api_key = os.environ.get(env_var_name)
-            if api_key:
-                provider_specific_config["api_key"] = api_key
-                logger.info(
-                    f"Loaded API key for provider '{current_section_name_lower}' from environment variable '{env_var_name}'."
-                )
-            else:
-                logger.warning(
-                    f"Environment variable '{env_var_name}' specified for provider '{current_section_name_lower}' but it is not set."
-                )
-
+        provider_type, settings = prepared
         private_key = None
-        if api_key_resolver is not None and not provider_specific_config.get("api_key"):
-            try:
-                private_key = api_key_resolver(
-                    current_section_name_lower, provider_type_key,
-                    MappingProxyType(provider_specific_config),
-                )
-            except Exception:
-                # Host resolvers may use vault clients whose errors contain sensitive data.
-                logger.warning("Private API key lookup failed for '%s'.", current_section_name_lower)
-            if private_key:
-                provider_specific_config["api_key"] = private_key
+        if resolver is not None and not settings.get("api_key"):
+            # The worker owns a snapshot and cannot mutate or publish an adapter.
+            snapshot = deepcopy(settings)
+            private_key = await asyncio.to_thread(self._resolve_private_key, name, provider_type, snapshot, resolver)
+            if self._closing or (not replace and name in self._providers):
+                return False
+            current = self._configured_providers().get(section_name)
+            if self._prepare_configured_provider(name, current, report=False) != (provider_type, snapshot):
+                return False
+            settings = snapshot
+        self._missing_dependencies.pop(name, None)
+        return self._initialize_configured_provider(name, provider_type, settings, private_key)
 
-        compatible = _OPENAI_COMPATIBLE_DEFAULTS.get(provider_specific_config.get("_provider_type"))
-        if compatible and not provider_specific_config.get("api_key"):
-            variable = provider_specific_config.get("api_key_env_var") or compatible["env_var"]
-            logger.warning("No API key for compatible provider '%s'. Set %s.", current_section_name_lower, variable)
+    @staticmethod
+    def _prepare_configured_provider(name: str, raw: Any, *, report: bool = True) -> tuple[str, dict[str, Any]] | None:
+        if not isinstance(raw, dict):
+            if report:
+                logger.warning("Config for provider '%s' is not a dict. Skipping.", name)
+            return None
+        kind = raw.get("type", name)
+        if not isinstance(kind, str):
+            if report:
+                logger.warning("Provider type for section '%s' must be a string. Skipping.", name)
+            return None
+        provider_type = kind.lower()
+        if provider_type not in PROVIDER_MAP:
+            if report:
+                logger.warning("Provider type '%s' for section '%s' is not supported. Skipping.", provider_type, name)
+            return None
+        settings = _configured_provider_settings(name, provider_type, raw)
+        if not settings.get("api_key") and (variable := settings.get("api_key_env_var")):
+            if api_key := os.environ.get(variable):
+                settings["api_key"] = api_key
+                if report:
+                    logger.info("Loaded API key for provider '%s' from environment variable '%s'.", name, variable)
+            elif report:
+                logger.warning("Environment variable '%s' specified for provider '%s' but it is not set.", variable, name)
+        return provider_type, settings
+
+    @staticmethod
+    def _resolve_private_key(
+        name: str, provider_type: str, settings: dict[str, Any], resolver: ProviderAPIKeyResolver | None,
+    ) -> str | None:
+        if resolver is None or settings.get("api_key"):
+            return None
+        try:
+            return resolver(name, provider_type, MappingProxyType(settings))
+        except Exception:
+            # Vault errors can include sensitive data.
+            logger.warning("Private API key lookup failed for '%s'.", name)
+            return None
+
+    def _initialize_configured_provider(
+        self, name: str, provider_type: str, settings: dict[str, Any], private_key: str | None,
+    ) -> bool:
+        if private_key:
+            settings["api_key"] = private_key
+        compatible = _OPENAI_COMPATIBLE_DEFAULTS.get(settings.get("_provider_type"))
+        if compatible and not settings.get("api_key"):
+            variable = settings.get("api_key_env_var") or compatible["env_var"]
+            logger.warning("No API key for compatible provider '%s'. Set %s.", name, variable)
             return False
 
+        log_raw_payloads = bool(self._log_raw_payloads_override or self._config.get("llmcore.log_raw_payloads", False))
         try:
-            provider_specific_config["_instance_name"] = current_section_name_lower
-            provider = provider_cls(
-                provider_specific_config, log_raw_payloads=log_raw_payloads
-            )
+            settings["_instance_name"] = name
+            provider = PROVIDER_MAP[provider_type](settings, log_raw_payloads=log_raw_payloads)
             if isinstance(provider, BaseProvider):
                 provider._model_card_lookup = self._model_card_lookup
-            self._providers[current_section_name_lower] = provider
-            logger.debug(
-                f"Provider instance '{current_section_name_lower}' (type: '{provider_type_key}') initialized."
-            )
+            self._providers[name] = provider
+            logger.debug("Provider instance '%s' (type: '%s') initialized.", name, provider_type)
             return True
         except ProviderDependencyError as exc:
-            self._missing_dependencies[current_section_name_lower] = (exc.package, exc.extra)
-            logger.warning("Failed to initialize '%s'. %s", current_section_name_lower, exc)
+            self._missing_dependencies[name] = (exc.package, exc.extra)
+            logger.warning("Failed to initialize '%s'. %s", name, exc)
         except ImportError:
             logger.warning(
                 "Failed to init '%s': install the missing provider library with 'pip install llmcore[%s]'.",
-                current_section_name_lower, provider_type_key,
+                name, provider_type,
             )
         except Exception as e:
             if private_key:
                 logger.warning(
                     "Could not initialize provider '%s' with its private credential.",
-                    current_section_name_lower,
+                    name,
                 )
             elif isinstance(e, ConfigError):
-                logger.warning(f"Provider '{current_section_name_lower}' not configured: {e}")
+                logger.warning("Provider '%s' not configured: %s", name, e)
             else:
                 logger.error(
-                    f"Failed to initialize provider '{current_section_name_lower}': {e}",
+                    "Failed to initialize provider '%s': %s", name, e,
                     exc_info=True,
                 )
         return False
@@ -1270,6 +1343,7 @@ class ProviderManager:
 
     async def close_providers(self) -> None:
         """Closes connections or cleans up resources for all loaded providers."""
+        self._closing = True
         logger.info("Closing provider connections...")
         close_tasks = [
             self._close_single_provider(name, provider)

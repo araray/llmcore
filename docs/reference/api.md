@@ -243,6 +243,7 @@ What is configured, what each provider serves, and direct access to a provider i
 | `get_available_providers` | sync | Returns a list of provider names that are currently configured and available. |
 | `get_provider` | sync | Return an LLM-provider instance by name, or the default. |
 | `ensure_configured_provider` | sync | Retry a configured provider unavailable at startup, without replacing live clients. |
+| `ensure_configured_provider_async` | async | Retry a configured provider while any private credential is read off the event loop. |
 | `get_provider_details` | sync | Gets detailed information about a specific provider or the default provider. |
 | `get_provider_model_details` | async | Get detailed model information for one or all providers. |
 | `validate_model_for_provider` | async | Validate if a model is available for a provider. |
@@ -253,6 +254,11 @@ What is configured, what each provider serves, and direct access to a provider i
 get_available_providers() -> list[str]
 get_provider(provider_name: str | None = None) -> BaseProvider
 ensure_configured_provider(
+    name: str,
+    *,
+    api_key_resolver: ProviderAPIKeyResolver | None = None,
+) -> bool
+async ensure_configured_provider_async(
     name: str,
     *,
     api_key_resolver: ProviderAPIKeyResolver | None = None,
