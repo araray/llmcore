@@ -1187,12 +1187,15 @@ class LLMCore:
         """Retry a configured provider while any private credential is read off the event loop.
 
         Returns true for an existing provider or a successful registration. An in-flight
-        lookup is discarded if the manager closes, the settings change, or another call
-        registers the provider first. Cancellation prevents publication of its result.
+        lookup is discarded if the manager closes, the client is reconfigured, or another
+        call registers the provider first. Cancellation prevents publication of its result.
         """
         manager = self._provider_manager
-        ready = await manager.ensure_configured_provider_async(name, api_key_resolver=api_key_resolver)
-        return ready and manager is self._provider_manager
+        config = self.config
+        return await manager.ensure_configured_provider_async(
+            name, api_key_resolver=api_key_resolver,
+            _is_current=lambda: manager is self._provider_manager and config is self.config,
+        )
 
     def get_available_providers(self) -> list[str]:
         """

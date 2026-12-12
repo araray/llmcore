@@ -2,10 +2,12 @@
 
 import asyncio
 import threading
+from types import SimpleNamespace
 
 import pytest
 from confy.loader import Config
 
+from llmcore.api import LLMCore
 from llmcore.exceptions import ConfigError
 from llmcore.providers.manager import PROVIDER_MAP, ProviderManager
 
@@ -84,7 +86,7 @@ def test_compatible_cloud_provider_does_not_borrow_openai_environment_key(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["attach", "cancel", "profile", "environment", "race", "close"])
+@pytest.mark.parametrize("outcome", ["attach", "cancel", "profile", "environment", "race", "close", "reload"])
 async def test_async_private_key_is_published_only_to_the_current_provider(monkeypatch, outcome):
     closed = []
 
@@ -98,7 +100,9 @@ async def test_async_private_key_is_published_only_to_the_current_provider(monke
         "keyed": {"api_key": "fixture-configured"},
         "Work": {"type": "keyed", "base_url": "https://first.invalid", "api_key_env_var": "ASYNC_TEST_KEY"},
     }
-    manager = ProviderManager({"llmcore.default_provider": "keyed", "providers": settings})
+    config = {"llmcore.default_provider": "keyed", "providers": settings}
+    manager = ProviderManager(config)
+    client = SimpleNamespace(config=config, _provider_manager=manager)
     original = manager.get_provider("keyed")
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
@@ -115,7 +119,7 @@ async def test_async_private_key_is_published_only_to_the_current_provider(monke
         finally:
             loop.call_soon_threadsafe(finished.set)
 
-    loading = asyncio.create_task(manager.ensure_configured_provider_async("work", api_key_resolver=resolve))
+    loading = asyncio.create_task(LLMCore.ensure_configured_provider_async(client, "work", api_key_resolver=resolve))
     try:
         await asyncio.wait_for(entered.wait(), 5)
         assert manager.get_available_providers() == ["keyed"]
@@ -131,6 +135,8 @@ async def test_async_private_key_is_published_only_to_the_current_provider(monke
             assert manager.ensure_configured_provider("work", api_key_resolver=lambda *_: "fixture-winner")
         elif outcome == "close":
             await manager.close_providers()
+        elif outcome == "reload":
+            client.config = {**config, "providers": {"keyed": settings["keyed"]}}
         release.set()
         await asyncio.wait_for(finished.wait(), 5)
         if outcome != "cancel":

@@ -778,7 +778,8 @@ class ProviderManager:
         return False
 
     async def ensure_configured_provider_async(
-        self, name: str, *, api_key_resolver: ProviderAPIKeyResolver | None = None
+        self, name: str, *, api_key_resolver: ProviderAPIKeyResolver | None = None,
+        _is_current: Callable[[], bool] | None = None,
     ) -> bool:
         """Retry one provider and discard unfinished credential reads on cancellation or close."""
         name = name.lower()
@@ -787,7 +788,9 @@ class ProviderManager:
         if name in self._providers:
             return True
         if entry := self._configured_provider_entry(name):
-            return await self._load_configured_provider_async(*entry, api_key_resolver or self._api_key_resolver)
+            return await self._load_configured_provider_async(
+                *entry, api_key_resolver or self._api_key_resolver, is_current=_is_current,
+            )
         return False
 
     def _load_configured_provider(
@@ -805,6 +808,7 @@ class ProviderManager:
 
     async def _load_configured_provider_async(
         self, section_name: str, raw_settings: Any, resolver: ProviderAPIKeyResolver | None, *, replace: bool = False,
+        is_current: Callable[[], bool] | None = None,
     ) -> bool:
         name = section_name.lower()
         prepared = self._prepare_configured_provider(name, raw_settings)
@@ -817,7 +821,7 @@ class ProviderManager:
             # The worker owns a snapshot and cannot mutate or publish an adapter.
             snapshot = deepcopy(settings)
             private_key = await asyncio.to_thread(self._resolve_private_key, name, provider_type, snapshot, resolver)
-            if self._closing or (not replace and name in self._providers):
+            if self._closing or (not replace and name in self._providers) or (is_current and not is_current()):
                 return False
             current = self._configured_providers().get(section_name)
             if self._prepare_configured_provider(name, current, report=False) != (provider_type, snapshot):
