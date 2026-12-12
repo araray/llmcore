@@ -295,6 +295,20 @@ class GuardedAttempt:
         except Exception as exc:
             raise SpendUnconfirmed("Dispatched text reply could not be saved for settlement") from exc
 
+    async def _stage_buffered_text_reply(self, attempt, body, raw, usage) -> None:
+        limit = self._text_reply_limit(body)
+        if not limit or raw.get("error"):
+            return
+        choices = raw.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choice := choices[0], dict):
+            return
+        message = choice.get("message")
+        if (choice.get("index", 0) == 0 and isinstance(message, dict) and message.get("role") == "assistant"
+                and not any(message.get(key) for key in ("tool_calls", "function_call", "refusal"))
+                and isinstance(content := message.get("content"), str)
+                and len(content.encode(errors="surrogatepass")) <= limit):
+            await self._stage_text_reply(attempt, content, choice.get("finish_reason"), usage, body, raw.get("usage"))
+
     def _confirm_pool_usage(self, usage: dict[str, int] | None) -> None:
         if self.quote.configured_instance is None:
             return
@@ -337,6 +351,7 @@ class GuardedAttempt:
                     rejected_before_response=isinstance(exc, APIStatusError),
                 ) from exc
             raise
+        await self._stage_buffered_text_reply(attempt, body, raw, usage)
         await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
@@ -373,15 +388,7 @@ class GuardedAttempt:
         except BaseException:
             await self._finish(attempt, usage=None, model=None)
             raise
-        if (limit := self._text_reply_limit(body)) and not raw.get("error"):
-            choices = raw.get("choices")
-            if isinstance(choices, list) and len(choices) == 1 and isinstance(choice := choices[0], dict):
-                message = choice.get("message")
-                if (choice.get("index", 0) == 0 and isinstance(message, dict) and message.get("role") == "assistant"
-                        and not any(message.get(key) for key in ("tool_calls", "function_call", "refusal"))
-                        and isinstance(content := message.get("content"), str)
-                        and len(content.encode(errors="surrogatepass")) <= limit):
-                    await self._stage_text_reply(attempt, content, choice.get("finish_reason"), usage, body, raw.get("usage"))
+        await self._stage_buffered_text_reply(attempt, body, raw, usage)
         await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
@@ -496,7 +503,7 @@ class GuardedAttempt:
     ) -> AsyncGenerator[dict[str, Any], None]:
         if self.tool_result_capture is not None:
             self.tool_result_capture.observe(body["messages"])
-        size_limit = self._text_reply_limit(body) if not sdk else 0
+        size_limit = self._text_reply_limit(body)
 
         async def consume() -> AsyncGenerator[dict[str, Any], None]:
             opened = prepare()

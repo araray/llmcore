@@ -28,8 +28,9 @@ def quote():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sdk", [False, True], ids=["httpx", "sdk"])
 @pytest.mark.parametrize("outcome", ["confirmed", "settlement_failure", "missing_usage", "over_limit", "oversized"])
-async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
+async def test_pinned_streamed_text_reply_is_staged_before_settlement(outcome, sdk):
     from contextlib import asynccontextmanager
 
     guard = MagicMock()
@@ -56,7 +57,7 @@ async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
 
     async def invoke():
         stream = dispatch._verified_stream(
-            {"messages": [], "max_tokens": 2, "thinking_token_budget": 0}, prepared,
+            {"messages": [], "max_tokens": 2, "thinking_token_budget": 0}, prepared, sdk=sdk,
             extract_text=lambda chunk: (chunk["choices"][0]["delta"].get("content", "") if chunk["choices"] else ""),
         )
         return [chunk async for chunk in stream]
@@ -80,6 +81,7 @@ async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sdk", [False, True], ids=["httpx", "sdk"])
 @pytest.mark.parametrize("terminal", [True, False])
 @pytest.mark.parametrize(("cache_usage", "expected_cached"), [
     ({"prompt_cache_hit_tokens": 2}, 2),
@@ -89,7 +91,7 @@ async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
     ({"prompt_cache_hit_tokens": True}, None),
     ({}, None),
 ], ids=["cache-hit", "cache-read", "zero", "excessive", "invalid", "missing"])
-async def test_pinned_buffered_http_text_reply_only_stages_terminal_text(terminal, cache_usage, expected_cached):
+async def test_pinned_buffered_text_reply_only_stages_terminal_text(terminal, cache_usage, expected_cached, sdk):
     import httpx
 
     from llmcore.routing.destination import native_chat_request_revision
@@ -106,13 +108,19 @@ async def test_pinned_buffered_http_text_reply_only_stages_terminal_text(termina
     def request(req):
         reply = {"role": "assistant", "content": "a", "reasoning_content": "private reasoning"}
         return httpx.Response(200, json={
-            "model": "review", "usage": {**usage, **cache_usage},
-            "choices": [{"message": reply, "finish_reason": "stop" if terminal else "tool_calls"}],
+            "id": "response", "object": "chat.completion", "created": 0, "model": "review",
+            "usage": {"total_tokens": 3, **usage, **cache_usage},
+            "choices": [{"index": 0, "message": reply, "finish_reason": "stop" if terminal else "tool_calls"}],
         })
 
     async with httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(request)) as client:
         dispatch = GuardedAttempt(guard, quote(), expected_destination_revision=revision)
-        await dispatch.create_httpx(client, [], {}, output_key="max_tokens", check_response=MagicMock())
+        if sdk:
+            openai = pytest.importorskip("openai")
+            sdk_client = openai.AsyncOpenAI(api_key="fixture", base_url=base_url, http_client=client)
+            await dispatch.create(sdk_client, [], {}, output_key="max_tokens")
+        else:
+            await dispatch.create_httpx(client, [], {}, output_key="max_tokens", check_response=MagicMock())
     attempt = guard.admit.await_args.args[0]
     guard.finish.assert_awaited_once_with(attempt, usage=usage, model="review")
     if terminal:
