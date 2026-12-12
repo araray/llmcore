@@ -17,7 +17,7 @@ from llmcore.exceptions import ProviderError
 from llmcore.model_cards.schema import ModelCard
 from llmcore.routing.http_observation import http_scope
 from llmcore.sessions.completion import NativeStreamEvidence
-from llmcore.usage import reported_reasoning_tokens
+from llmcore.usage import reported_cache_read_tokens, reported_reasoning_tokens
 
 if TYPE_CHECKING:
     from llmcore.context.recovery import ContextRecoveryDispatch
@@ -155,7 +155,7 @@ class SpendGuard(Protocol):
 
 @dataclass(frozen=True)
 class VerifiedTextReply:
-    """Visible text and provider usage from one terminal, destination-bound stream."""
+    """Visible text and provider usage from a destination-bound terminal reply."""
 
     text: str
     finish_reason: str
@@ -166,6 +166,7 @@ class VerifiedTextReply:
     output_limit: int | None = None
     reasoning_limit: int | None = None
     reasoning_tokens: int | None = None
+    cached_prompt_tokens: int | None = None
 
 
 def reported_token_counts(response: dict[str, Any]) -> dict[str, int] | None:
@@ -283,11 +284,13 @@ class GuardedAttempt:
         try:
             limit = body.get("max_completion_tokens", body.get("max_tokens", self.quote.output_limit))
             thinking = body.get("thinking_token_budget")
+            cached = reported_cache_read_tokens(reported_usage)
             await self.guard.stage_verified_text_reply(attempt, VerifiedTextReply(
                 text, reason, self.quote.model, self.expected_destination_revision, **usage,
                 output_limit=limit,
                 reasoning_limit=thinking if type(thinking) is int and 0 <= thinking <= limit else None,
                 reasoning_tokens=reported_reasoning_tokens(reported_usage, usage["completion_tokens"]),
+                cached_prompt_tokens=cached if cached is not None and cached <= usage["prompt_tokens"] else None,
             ))
         except Exception as exc:
             raise SpendUnconfirmed("Dispatched text reply could not be saved for settlement") from exc

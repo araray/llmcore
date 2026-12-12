@@ -24,7 +24,7 @@ from llmcore.routing.context_manifest import (
 )
 from llmcore.routing.http_observation import HttpCapture
 from llmcore.routing.reservations import SpendUnconfirmed
-from llmcore.usage import reported_reasoning_tokens
+from llmcore.usage import reported_cache_read_tokens, reported_reasoning_tokens
 
 Phase = Literal[
     "resolved", "adapter_entered", "budget_denied", "sdk_entered", "sdk_returned",
@@ -287,10 +287,6 @@ class ResolvedObservation:
                     self.reported_model = reported
             usage = response.get("usage")
             if isinstance(usage, dict):
-                details = usage.get("prompt_tokens_details")
-                cached = details.get("cached_tokens") if isinstance(details, dict) else None
-                if cached is None:
-                    cached = usage.get("prompt_cache_hit_tokens", usage.get("cache_read_input_tokens"))
                 output = _count(usage.get("completion_tokens", usage.get("output_tokens")))
                 if output is not None:
                     if output != self.completion_tokens:
@@ -299,12 +295,10 @@ class ResolvedObservation:
                     if isinstance(details, dict) and details.get("reasoning_tokens") is not None:
                         self.reasoning_tokens = reported_reasoning_tokens(usage, output)
                     self.completion_tokens = output
-                for name, value in (
-                    ("prompt_tokens", usage.get("prompt_tokens", usage.get("input_tokens"))),
-                    ("cached_prompt_tokens", cached),
-                ):
-                    if (count := _count(value)) is not None:
-                        setattr(self, name, count)
+                if (prompt := _count(usage.get("prompt_tokens", usage.get("input_tokens")))) is not None:
+                    self.prompt_tokens = prompt
+                if (cached := reported_cache_read_tokens(usage)) is not None:
+                    self.cached_prompt_tokens = cached
         if sdk:
             self.emit("sdk_returned", reservation_id=self.reservation_id, **self._response_fields())
 

@@ -47,6 +47,7 @@ async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
         if outcome != "missing_usage":
             yield {**envelope, "choices": [], "usage": {
                 "prompt_tokens": 1, "completion_tokens": tok, "completion_tokens_details": {"reasoning_tokens": 1},
+                "prompt_tokens_details": {"cached_tokens": 0},
             }}
 
     @asynccontextmanager
@@ -69,7 +70,7 @@ async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
     if outcome in ("confirmed", "settlement_failure"):
         guard.stage_verified_text_reply.assert_awaited_once_with(
             attempt, VerifiedTextReply("a€", "stop", "review", "test-destination", 1, 2,
-                                       output_limit=2, reasoning_limit=0, reasoning_tokens=1),
+                                       output_limit=2, reasoning_limit=0, reasoning_tokens=1, cached_prompt_tokens=0),
         )
         guard.finish.assert_awaited_once_with(attempt, usage={"prompt_tokens": 1, "completion_tokens": 2}, model="review")
         calls = [call[0] for call in guard.mock_calls]
@@ -80,7 +81,15 @@ async def test_pinned_http_text_reply_is_staged_before_settlement(outcome):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terminal", [True, False])
-async def test_pinned_buffered_http_text_reply_only_stages_terminal_text(terminal):
+@pytest.mark.parametrize(("cache_usage", "expected_cached"), [
+    ({"prompt_cache_hit_tokens": 2}, 2),
+    ({"cache_read_input_tokens": 1}, 1),
+    ({"prompt_tokens_details": {"cached_tokens": 0}}, 0),
+    ({"prompt_tokens_details": {"cached_tokens": 3}}, None),
+    ({"prompt_cache_hit_tokens": True}, None),
+    ({}, None),
+], ids=["cache-hit", "cache-read", "zero", "excessive", "invalid", "missing"])
+async def test_pinned_buffered_http_text_reply_only_stages_terminal_text(terminal, cache_usage, expected_cached):
     import httpx
 
     from llmcore.routing.destination import native_chat_request_revision
@@ -97,7 +106,7 @@ async def test_pinned_buffered_http_text_reply_only_stages_terminal_text(termina
     def request(req):
         reply = {"role": "assistant", "content": "a", "reasoning_content": "private reasoning"}
         return httpx.Response(200, json={
-            "model": "review", "usage": usage,
+            "model": "review", "usage": {**usage, **cache_usage},
             "choices": [{"message": reply, "finish_reason": "stop" if terminal else "tool_calls"}],
         })
 
@@ -108,7 +117,8 @@ async def test_pinned_buffered_http_text_reply_only_stages_terminal_text(termina
     guard.finish.assert_awaited_once_with(attempt, usage=usage, model="review")
     if terminal:
         guard.stage_verified_text_reply.assert_awaited_once_with(
-            attempt, VerifiedTextReply("a", "stop", "review", revision, 2, 1, output_limit=2),
+            attempt, VerifiedTextReply("a", "stop", "review", revision, 2, 1, output_limit=2,
+                                       cached_prompt_tokens=expected_cached),
         )
     else:
         guard.stage_verified_text_reply.assert_not_awaited()

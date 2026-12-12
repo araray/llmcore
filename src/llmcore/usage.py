@@ -49,6 +49,15 @@ def reported_reasoning_tokens(usage: dict, completion_tokens: int) -> int | None
     return reasoning if type(reasoning) is int and 0 <= reasoning <= min(completion_tokens, 2**63 - 1) else None
 
 
+def reported_cache_read_tokens(usage: dict) -> int | None:
+    """Read a provider's reported prompt cache-hit count, including zero."""
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if cached is None:
+        cached = usage.get("prompt_cache_hit_tokens", usage.get("cache_read_input_tokens"))
+    return cached if type(cached) is int and 0 <= cached <= 2**63 - 1 else None
+
+
 @dataclass(frozen=True, slots=True)
 class ObservedToolResult:
     """One requested text result observed on the completing adapter's request path."""
