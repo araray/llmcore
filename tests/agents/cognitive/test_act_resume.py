@@ -65,6 +65,7 @@ async def test_act_resume_only_dispatches_the_saved_native_proposal(monkeypatch,
     prepare.assert_not_awaited()
     tools.execute_tool.assert_awaited_once_with(tool_call=action)
     assert state.iterations[-1].observe_output is not None
+    assert state.total_tool_calls == 1
 
 
 @pytest.mark.parametrize("allowed", [True, False])
@@ -105,6 +106,7 @@ async def test_resume_buffered_decision_runs_validation(monkeypatch, bundled_pro
     gate.assert_awaited_once()
     assert gate.await_args.kwargs["validate_input"].proposed_action == saved.action
     assert tools.execute_tool.await_count == int(allowed)
+    assert state.total_tool_calls == int(allowed)
 
 
 def test_incomplete_buffered_decision_cannot_create_a_resume_checkpoint():
@@ -120,14 +122,18 @@ def test_incomplete_buffered_decision_cannot_create_a_resume_checkpoint():
 
 @pytest.mark.parametrize("is_error", [False, True])
 @pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("already_counted", [False, True])
 async def test_native_result_is_observed_in_the_original_iteration(
-    monkeypatch, bundled_prompt_registry, is_error, registered,
+    monkeypatch, bundled_prompt_registry, is_error, registered, already_counted,
 ):
     state = EnhancedAgentState(goal="Run the check and report", session_id="saved-exit")
     state.update_plan(["Run the check", "Report the evidence"])
+    state.total_tool_calls = int(already_counted)
+    state = EnhancedAgentState.from_resume_snapshot(state.to_resume_snapshot())
     action = ToolCall(id="original-command", name="run_command", arguments={"command": "make check"})
     result = ToolResult(tool_call_id=action.id, content="Saved check exit", is_error=is_error)
-    saved = ObserveResumeCheckpoint(session_id=state.session_id, iteration=1, action=action, result=result)
+    saved = ObserveResumeCheckpoint(session_id=state.session_id, iteration=1, action=action, result=result,
+                                    tool_call_already_counted=already_counted)
     with pytest.raises(ValueError, match="different tool call"):
         ObserveResumeCheckpoint(session_id=state.session_id, iteration=1, action=action,
                                 result=result.model_copy(update={"tool_call_id": "different-command"}))

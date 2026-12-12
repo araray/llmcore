@@ -89,6 +89,7 @@ async def act_phase(
     from ....models import ToolResult
     from ....tracing import add_span_attributes, create_span, record_span_exception
 
+    tool_calls = 0
     with create_span(tracer, "cognitive.act") as span:
         try:
             # =================================================================
@@ -135,7 +136,7 @@ async def act_phase(
                             "act.is_final": agent_state.is_finished,
                         },
                     )
-                return ActOutput(
+                output = ActOutput(
                     tool_result=ToolResult(
                         tool_call_id=act_input.tool_call.id,
                         content=answer
@@ -146,6 +147,7 @@ async def act_phase(
                     execution_time_ms=0.0,
                     success=True,
                 )
+                return agent_state.account_act_output(output, 0)
 
             # =================================================================
             # Normal Tool Execution Path
@@ -155,7 +157,7 @@ async def act_phase(
             # 1. Check validation (if provided)
             if act_input.validation_result == ValidationResult.REJECTED:
                 logger.warning("Attempted to execute rejected action")
-                return ActOutput(
+                output = ActOutput(
                     tool_result=ToolResult(
                         tool_call_id=act_input.tool_call.id,
                         content="Action was rejected by validation",
@@ -164,10 +166,11 @@ async def act_phase(
                     execution_time_ms=0.0,
                     success=False,
                 )
+                return agent_state.account_act_output(output, 0)
 
             if act_input.validation_result == ValidationResult.REQUIRES_HUMAN_APPROVAL:
                 logger.info("Action requires human approval - pausing")
-                return ActOutput(
+                output = ActOutput(
                     tool_result=ToolResult(
                         tool_call_id=act_input.tool_call.id,
                         content="Action requires human approval",
@@ -176,6 +179,7 @@ async def act_phase(
                     execution_time_ms=0.0,
                     success=False,
                 )
+                return agent_state.account_act_output(output, 0)
 
             # 2. Execute tool with retry logic
             start_time = time.time()
@@ -189,6 +193,7 @@ async def act_phase(
 
                     # Execute through ToolManager
                     # Note: ToolManager handles sandbox routing automatically
+                    tool_calls = 1
                     tool_result = await tool_manager.execute_tool(tool_call=act_input.tool_call)
 
                     # Success - break retry loop
@@ -220,15 +225,10 @@ async def act_phase(
             # 4. Determine success
             success = tool_result is not None and not tool_result.is_error
 
-            # 5. Update agent state
-            agent_state.total_tool_calls += 1
-
-            # 6. Create output
             output = ActOutput(
                 tool_result=tool_result, execution_time_ms=execution_time_ms, success=success
             )
 
-            # 7. Add tracing
             if span:
                 add_span_attributes(
                     span,
@@ -246,7 +246,7 @@ async def act_phase(
                 f"success={success}, time={execution_time_ms:.1f}ms"
             )
 
-            return output
+            return agent_state.account_act_output(output, tool_calls)
 
         except Exception as e:
             logger.error(f"ACT phase failed: {e}", exc_info=True)
@@ -256,7 +256,7 @@ async def act_phase(
             # Return error output
             from ....models import ToolResult
 
-            return ActOutput(
+            output = ActOutput(
                 tool_result=ToolResult(
                     tool_call_id=act_input.tool_call.id,
                     content=f"ACT phase error: {e!s}",
@@ -265,6 +265,7 @@ async def act_phase(
                 execution_time_ms=0.0,
                 success=False,
             )
+            return agent_state.account_act_output(output, tool_calls)
 
 
 # =============================================================================
@@ -302,6 +303,7 @@ async def _act_phase_with_activities(
     logger.info("Executing via activity fallback")
 
     start_time = time.time()
+    tool_calls = 0
 
     # Get pending activities from working memory
     pending_text = agent_state.get_working_memory("pending_activities_text", "")
@@ -309,7 +311,7 @@ async def _act_phase_with_activities(
 
     if not pending_text and not parsed_requests:
         logger.warning("No pending activities to execute")
-        return ActOutput(
+        output = ActOutput(
             tool_result=ToolResult(
                 tool_call_id="activity_fallback",
                 content="No activities to execute",
@@ -318,6 +320,7 @@ async def _act_phase_with_activities(
             execution_time_ms=0.0,
             success=True,
         )
+        return agent_state.account_act_output(output, tool_calls)
 
     # =========================================================================
     # HITL Configuration: Check auto-approve flag and retrieve callback
@@ -386,6 +389,7 @@ async def _act_phase_with_activities(
             context=context,
             approval_callback=approval_callback,
         )
+        tool_calls = len(result.executions)
 
         # Calculate execution time
         end_time = time.time()
@@ -407,9 +411,6 @@ async def _act_phase_with_activities(
             agent_state.is_finished = True
             agent_state.final_answer = observation
 
-        # Update agent state
-        agent_state.total_tool_calls += len(result.executions) if result.executions else 1
-
         # Add tracing
         if span:
             add_span_attributes(
@@ -430,7 +431,7 @@ async def _act_phase_with_activities(
             f"success={success}, time={execution_time_ms:.1f}ms"
         )
 
-        return ActOutput(
+        output = ActOutput(
             tool_result=ToolResult(
                 tool_call_id="activity_fallback",
                 content=observation,
@@ -439,6 +440,7 @@ async def _act_phase_with_activities(
             execution_time_ms=execution_time_ms,
             success=success,
         )
+        return agent_state.account_act_output(output, tool_calls)
 
     except Exception as e:
         logger.error(f"Activity fallback execution failed: {e}", exc_info=True)
@@ -446,7 +448,7 @@ async def _act_phase_with_activities(
         end_time = time.time()
         execution_time_ms = (end_time - start_time) * 1000
 
-        return ActOutput(
+        output = ActOutput(
             tool_result=ToolResult(
                 tool_call_id="activity_fallback",
                 content=f"Activity execution failed: {e!s}",
@@ -455,6 +457,7 @@ async def _act_phase_with_activities(
             execution_time_ms=execution_time_ms,
             success=False,
         )
+        return agent_state.account_act_output(output, tool_calls)
 
 
 # =============================================================================

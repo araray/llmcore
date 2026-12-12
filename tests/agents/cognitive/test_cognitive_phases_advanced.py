@@ -269,6 +269,9 @@ class TestActPhase:
         assert not output.tool_result.is_error
         assert output.execution_time_ms > 0
         assert state.total_tool_calls == 1
+        state.start_iteration(1).act_output = output
+        state.complete_iteration()
+        assert state.total_tool_calls == 1
 
     @pytest.mark.asyncio
     async def test_act_phase_rejected(self):
@@ -287,6 +290,10 @@ class TestActPhase:
         assert not output.success
         assert output.tool_result.is_error
         assert "rejected" in output.tool_result.content.lower()
+        state.start_iteration(1).act_output = output
+        state.complete_iteration()
+        assert state.total_tool_calls == 0
+        tool_manager.execute_tool.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_act_phase_with_retry(self):
@@ -312,6 +319,10 @@ class TestActPhase:
         # Should succeed on retry
         assert output.success
         assert output.tool_result.content == "Success"
+        assert tool_manager.execute_tool.await_count == 2
+        state.start_iteration(1).act_output = output
+        state.complete_iteration()
+        assert state.total_tool_calls == 1
 
 
 # =============================================================================

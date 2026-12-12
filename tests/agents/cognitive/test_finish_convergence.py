@@ -408,6 +408,9 @@ class TestActFinishDefense:
         assert state.final_answer == "done deal"
         assert state.termination_reason == TerminationReason.FINISH_TOOL.value
         tool_manager.execute_tool.assert_not_awaited()
+        state.start_iteration(1).act_output = output
+        state.complete_iteration()
+        assert state.total_tool_calls == 0
 
     @pytest.mark.asyncio
     async def test_finish_alias_short_circuits_act(self):

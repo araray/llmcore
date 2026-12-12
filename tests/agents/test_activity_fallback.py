@@ -8,6 +8,7 @@ the think_phase and act_phase when native tools fail.
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -325,6 +326,26 @@ class TestActivityFallback:
         # Verify tool execution happened
         assert output.success
         assert "42" in output.tool_result.content
+
+    @pytest.mark.parametrize("count", [0, 2])
+    async def test_iteration_keeps_the_reported_activity_count(self, agent_state, monkeypatch, count):
+        from llmcore.agents.activities.loop import ActivityLoop
+        from llmcore.agents.cognitive.models import ActInput
+        from llmcore.agents.cognitive.phases import act_phase
+        from llmcore.models import ToolCall
+
+        agent_state.set_working_memory("using_activity_fallback", True)
+        agent_state.set_working_memory("pending_activities_text", "Inspect the assigned files.")
+        result = SimpleNamespace(executions=[object() for _ in range(count)], observation="Inspected", is_final_answer=False)
+        monkeypatch.setattr(ActivityLoop, "process_output", AsyncMock(return_value=result))
+        iteration = agent_state.start_iteration(1)
+        iteration.act_output = await act_phase(
+            agent_state, ActInput(tool_call=ToolCall(id="batch", name="activity:read", arguments={})), MagicMock(),
+        )
+        assert iteration.act_output.success
+        assert agent_state.total_tool_calls == count
+        agent_state.complete_iteration()
+        assert agent_state.total_tool_calls == count
 
 
 class TestActivityPrompts:

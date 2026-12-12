@@ -557,6 +557,9 @@ class ObserveResumeCheckpoint(ActResumeCheckpoint):
     """A host-attested native result ready for the original iteration's OBSERVE phase."""
 
     result: ToolResult
+    tool_call_already_counted: bool = Field(
+        default=False, strict=True, description="The accompanying state already counts this native call"
+    )
 
     @model_validator(mode="after")
     def _matches_action(self) -> "ObserveResumeCheckpoint":
@@ -580,6 +583,7 @@ class ActOutput(BaseModel):
     tool_result: ToolResult = Field(..., description="Result of tool execution")
     execution_time_ms: float = Field(default=0.0, description="Execution time in milliseconds")
     success: bool = Field(..., description="Whether execution succeeded")
+    _tool_calls_accounted: bool = PrivateAttr(default=False)
 
 
 class ObserveInput(BaseModel):
@@ -1338,6 +1342,13 @@ class EnhancedAgentState(AgentState):
             return True
         return (self.iteration_count - last_iteration) >= max(0, min_iterations_between)
 
+    def account_act_output(self, output: ActOutput, count: int = 1) -> ActOutput:
+        """Account for logical calls once across ACT and iteration completion."""
+        if not output._tool_calls_accounted:
+            self.total_tool_calls += count
+            output._tool_calls_accounted = True
+        return output
+
     def add_iteration(self, iteration: CycleIteration) -> None:
         """
         Add a completed iteration to history.
@@ -1354,7 +1365,7 @@ class EnhancedAgentState(AgentState):
         self.total_cached_tokens += iteration.total_cached_tokens
         self.total_cache_write_tokens += iteration.total_cache_write_tokens
         if iteration.act_output:
-            self.total_tool_calls += 1
+            self.account_act_output(iteration.act_output)
 
     def start_iteration(self, iteration_number: int) -> CycleIteration:
         """

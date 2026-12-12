@@ -672,8 +672,11 @@ class CognitiveCycle:
         saved = boundaries[0] if boundaries else None
         if saved is not None:
             self._check_native_resume(agent_state, session_id, saved, skip_validation)
-        if observe_resume is not None and observe_resume.action.id != observe_resume.result.tool_call_id:
-            raise ActResumeError("The saved native result belongs to a different tool call.")
+        if observe_resume is not None:
+            if observe_resume.action.id != observe_resume.result.tool_call_id:
+                raise ActResumeError("The saved native result belongs to a different tool call.")
+            if observe_resume.tool_call_already_counted and agent_state.total_tool_calls < 1:
+                raise ActResumeError("The state does not include the counted native call.")
         with create_span(self.tracer, "cognitive.iteration") as span:
             # Start new iteration
             iteration_number = agent_state.iteration_count + 1
@@ -829,9 +832,12 @@ class CognitiveCycle:
                     # Phase 5: ACT
                     # ========================================================
                     if observe_resume is not None:
-                        iteration.act_output = ActOutput(
+                        output = ActOutput(
                             tool_result=observe_resume.result,
                             success=not observe_resume.result.is_error,
+                        )
+                        iteration.act_output = agent_state.account_act_output(
+                            output, 0 if observe_resume.tool_call_already_counted else 1,
                         )
                     else:
                         act_input = ActInput(
