@@ -197,6 +197,10 @@ class GuardedAttempt:
     stage_native_openrouter: bool = False
     verified_chat_capture: VerifiedChatCapture | None = None
 
+    def __post_init__(self):
+        if self.verified_chat_capture is not None and getattr(self.quote, "charge_basis", None) is not None:
+            raise SpendError("Verified chat capture requires a card-priced native transport")
+
     def _sdk_sender(self, client: Any):
         sdk = client.with_options(max_retries=0)
         if expected := self.expected_destination_revision:

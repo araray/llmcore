@@ -11,6 +11,7 @@ import pytest
 from llmcore.providers.openrouter_endpoint_prices import OpenRouterEndpointPrice
 from llmcore.providers.openrouter_spending import OpenRouterTextQuote
 from llmcore.routing.reservations import GuardedAttempt, SpendError
+from llmcore.routing.verified_chat import VerifiedChatCapture
 
 
 @pytest.fixture
@@ -21,6 +22,12 @@ def endpoint():
         pricing=(("prompt", Decimal("0.0000000356")), ("completion", Decimal("0.0000000815")),
                  ("input_cache_write", Decimal("0.0000000375")), ("web_search", Decimal("0.01"))),
     )
+
+
+def test_native_reply_capture_refuses_managed_generation_accounting(endpoint):
+    quote = OpenRouterTextQuote.from_catalog([endpoint], endpoint.model, endpoint.tag, 64)
+    with pytest.raises(SpendError, match="card-priced native transport"):
+        GuardedAttempt(AsyncMock(), quote, verified_chat_capture=VerifiedChatCapture(4096, AsyncMock()))
 
 
 def test_openrouter_quote_rounds_tariffs_up_and_pins_economic_identity(endpoint):
