@@ -1,3 +1,5 @@
+import hashlib
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -6,6 +8,7 @@ from llmcore.model_cards.schema import ModelCard
 from llmcore.routing.observations import ObservationRequest, TransportFailure
 from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendQuote, SpendUnconfirmed, VerifiedTextReply
 from llmcore.routing.scheduling import call_provider
+from llmcore.routing.verified_chat import VerifiedChatCapture
 
 
 def card():
@@ -25,6 +28,132 @@ def card():
 
 def quote():
     return SpendQuote.from_card("deepseek", "review", card(), 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("destination,key", [(None, "0" * 32), ("pinned", None), ("pinned", "invalid")])
+async def test_native_chat_capture_requires_exact_attempt_and_destination(destination, key):
+    guard, sdk, save = AsyncMock(), MagicMock(), AsyncMock()
+    dispatch = GuardedAttempt(guard, quote(), completion_key=key, expected_destination_revision=destination,
+                              verified_chat_capture=VerifiedChatCapture(4096, save))
+    with pytest.raises(SpendError, match="pinned destination and charge ID|encoded for recovery"):
+        await dispatch.create(sdk, [], {}, output_key="max_tokens")
+    sdk.with_options.assert_not_called()
+    guard.admit.assert_not_awaited()
+    save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize("sdk", [False, True], ids=["httpx", "sdk"])
+@pytest.mark.parametrize("outcome", ["confirmed", "save-failure", "settlement-failure", "oversized", "wrong-tool",
+                                     "missing-usage", "over-limit", "wrong-destination"])
+async def test_native_chat_reply_handoff_is_bound_to_wire_before_settlement(stream, sdk, outcome):
+    import httpx
+
+    from llmcore.routing.destination import native_chat_request_revision
+    from llmcore.routing.reservations import DestinationChanged
+
+    guard = MagicMock()
+    guard.admit = AsyncMock()
+    guard.finish = AsyncMock(side_effect=OSError if outcome == "settlement-failure" else None)
+    guard.stage_native = AsyncMock(side_effect=OSError if outcome == "save-failure" else None)
+    base_url = "http://127.0.0.1:9100/v1/"
+    destination = native_chat_request_revision(base_url + "chat/completions")
+    pinned = "wrong" if outcome == "wrong-destination" else destination
+    capture = VerifiedChatCapture(32 if outcome == "oversized" else 4096, guard.stage_native)
+    key = "0" * 32
+    envelope = {"id": "response", "model": "review", "created": 0}
+    overrun = outcome == "over-limit"
+    counts = {"prompt_tokens": 5, "completion_tokens": 2 if overrun else 1}
+    usage = {**counts, "total_tokens": sum(counts.values()),
+             "completion_tokens_details": {"reasoning_tokens": 1},
+             "prompt_tokens_details": {"cached_tokens": 3}}
+    arguments = '{ "path": "café.txt" }'
+    tool_call = {"id": "a", "type": "function", "function": {
+        "name": "other" if outcome == "wrong-tool" else "read", "arguments": arguments,
+    }}
+    observed = []
+
+    def request(req):
+        observed.append(json.loads(req.content))
+        if stream:
+            chunks = [
+                {"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "do not retain",
+                 "tool_calls": [{"index": 0, **tool_call, "function": {**tool_call["function"],
+                                "arguments": arguments[:10]}}]}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {
+                    "arguments": arguments[10:],
+                }}]}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            ]
+            if outcome != "missing-usage":
+                chunks.append({"choices": [], "usage": usage})
+            frames = ["data: " + json.dumps({**envelope, "object": "chat.completion.chunk", **chunk}) + "\n\n"
+                      for chunk in chunks]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content="".join(frames) + "data: [DONE]\n\n")
+        reply = {**envelope, "object": "chat.completion", "choices": [{"index": 0, "finish_reason": "tool_calls",
+                 "message": {"role": "assistant", "reasoning_content": "do not retain", "tool_calls": [tool_call]}}]}
+        if outcome != "missing-usage":
+            reply["usage"] = usage
+        return httpx.Response(200, json=reply)
+
+    async def sdk_chunks(source, model):
+        async for chunk in source:
+            yield chunk.model_dump(exclude_none=True)
+
+    async def httpx_chunks(response):
+        async for line in response.aiter_lines():
+            if line.startswith("data: {"):
+                yield json.loads(line[6:])
+
+    async def invoke(client):
+        dispatch = GuardedAttempt(guard, quote(), completion_key=key, expected_destination_revision=pinned,
+                                  verified_chat_capture=capture)
+        messages = [{"role": "user", "content": "Read the file"}]
+        params = {"tools": [{"type": "function", "function": {"name": "read"}}], "max_tokens": 1}
+        if sdk:
+            openai = pytest.importorskip("openai")
+            transport = openai.AsyncOpenAI(api_key="fixture", base_url=base_url, http_client=client)
+            if not stream:
+                return await dispatch.create(transport, messages, params, output_key="max_tokens")
+            reply = dispatch.stream(transport, messages, params, output_key="max_tokens", chunks=sdk_chunks,
+                                    extract_text=lambda _: "", map_error=lambda exc, _: exc)
+        elif not stream:
+            return await dispatch.create_httpx(client, messages, params, output_key="max_tokens", check_response=MagicMock())
+        else:
+            reply = dispatch.stream_httpx(client, messages, params, output_key="max_tokens", chunks=httpx_chunks,
+                                          extract_text=lambda _: "", check_response=MagicMock())
+        return [chunk async for chunk in reply]
+
+    async with httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(request)) as client:
+        if outcome == "confirmed":
+            await invoke(client)
+        else:
+            with pytest.raises(DestinationChanged if pinned != destination else SpendUnconfirmed):
+                await invoke(client)
+    if outcome == "wrong-destination":
+        assert observed == []
+        guard.admit.assert_not_awaited()
+        return
+
+    guard.admit.assert_awaited_once_with(key, quote())
+    guard.finish.assert_awaited_once_with(key, usage=None if outcome == "missing-usage" else counts,
+                                          model=None if stream and outcome == "missing-usage" else "review")
+    if outcome not in {"confirmed", "settlement-failure", "save-failure"}:
+        guard.stage_native.assert_not_awaited()
+        return
+    saved_key, proof = guard.stage_native.await_args.args
+    assert saved_key == key and len(observed) == 1
+    assert proof.destination_revision == destination
+    actual = json.dumps(observed[0], sort_keys=True, separators=(",", ":"))
+    assert proof.request_sha256 == hashlib.sha256(actual.encode()).hexdigest()
+    assert proof.response()["choices"][0]["message"]["tool_calls"] == [tool_call]
+    assert proof.response()["usage"] == usage
+    assert "do not retain" not in proof.response_json
+    calls = [call[0] for call in guard.mock_calls]
+    assert calls.index("stage_native") < calls.index("finish")
 
 
 @pytest.mark.asyncio

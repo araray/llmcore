@@ -16,7 +16,8 @@ from llmcore.context.recovery import ContextRequestRejected, is_native_context_r
 from llmcore.exceptions import ProviderError
 from llmcore.model_cards.schema import ModelCard
 from llmcore.routing.http_observation import http_scope
-from llmcore.sessions.completion import NativeStreamEvidence
+from llmcore.routing.verified_chat import VerifiedChatCapture
+from llmcore.sessions.completion import NativeStreamEvidence, validate_completion_key
 from llmcore.usage import reported_cache_read_tokens, reported_reasoning_tokens
 
 if TYPE_CHECKING:
@@ -194,6 +195,7 @@ class GuardedAttempt:
     expected_destination_revision: str | None = None
     allow_tool_proposal_rejection: bool = False
     stage_native_openrouter: bool = False
+    verified_chat_capture: VerifiedChatCapture | None = None
 
     def _sdk_sender(self, client: Any):
         sdk = client.with_options(max_retries=0)
@@ -270,6 +272,38 @@ class GuardedAttempt:
         except Exception as exc:
             raise SpendUnconfirmed("Dispatched attempt could not be settled") from exc
 
+    def _capture_request(self, body: dict) -> str | None:
+        capture = self.verified_chat_capture
+        if capture is None:
+            return None
+        if not self.expected_destination_revision or self.completion_key is None:
+            raise SpendError("Verified chat capture requires a pinned destination and charge ID")
+        try:
+            validate_completion_key(self.completion_key)
+            return capture.prepare(body)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise SpendError("The guarded request cannot be encoded for recovery") from exc
+
+    async def _finish_reply(self, attempt, *, body, digest, raw, usage, model):
+        capture = self.verified_chat_capture
+        capture_error = None
+        if capture is not None:
+            try:
+                reply = None
+                limit = body.get("max_completion_tokens", body.get("max_tokens", self.quote.output_limit))
+                if (raw is not None and usage is not None and usage["prompt_tokens"] <= self.quote.input_limit
+                        and usage["completion_tokens"] <= limit):
+                    reply = capture.verify(body, digest, self.expected_destination_revision, raw, usage)
+                if reply is None:
+                    raise ValueError("The provider did not supply a bounded verified reply")
+                await capture.save(attempt, reply)
+            except Exception as exc:
+                capture_error = exc
+        # A failure to retain a reply does not erase valid provider usage.
+        await self._finish(attempt, usage=usage, model=model)
+        if capture_error is not None:
+            raise SpendUnconfirmed("Dispatched chat reply could not be retained for recovery") from capture_error
+
     def _text_reply_limit(self, body: dict) -> int:
         limit = getattr(self.guard, "verified_text_reply_limit", 0)
         if (type(limit) is int and limit > 0 and self.expected_destination_revision and not body.get("tools")
@@ -322,6 +356,7 @@ class GuardedAttempt:
         map_error: Callable[[Exception, str], ProviderError] | None = None,
     ) -> Any:
         body = self._body(messages, params, output_key, stream=False)
+        digest = self._capture_request(body)
         from openai import APIStatusError
         from openai.types.chat import ChatCompletion
 
@@ -352,7 +387,8 @@ class GuardedAttempt:
                 ) from exc
             raise
         await self._stage_buffered_text_reply(attempt, body, raw, usage)
-        await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
+        await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage,
+                                 model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
         self._confirm_pool_usage(usage)
@@ -366,6 +402,7 @@ class GuardedAttempt:
         from llmcore.routing.destination import native_chat_request_revision
 
         body = self._body(messages, params, output_key, stream=False, text_extensions=text_extensions)
+        digest = self._capture_request(body)
         request = client.build_request("POST", "chat/completions", json=body)
         actual = native_chat_request_revision(str(request.url))
         expected = self.expected_destination_revision
@@ -389,7 +426,8 @@ class GuardedAttempt:
             await self._finish(attempt, usage=None, model=None)
             raise
         await self._stage_buffered_text_reply(attempt, body, raw, usage)
-        await self._finish(attempt, usage=usage, model=model if isinstance(model, str) else None)
+        await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage,
+                                 model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
         self._confirm_pool_usage(usage)
@@ -504,10 +542,13 @@ class GuardedAttempt:
         if self.tool_result_capture is not None:
             self.tool_result_capture.observe(body["messages"])
         size_limit = self._text_reply_limit(body)
+        digest = self._capture_request(body)
+        capture_limit = self.verified_chat_capture.max_bytes if self.verified_chat_capture else 0
 
         async def consume() -> AsyncGenerator[dict[str, Any], None]:
             opened = prepare()
-            text_parts: list[str] | None = [] if size_limit else None
+            text_limit = max(size_limit, capture_limit)
+            text_parts: list[str] | None = [] if text_limit else None
             size = 0
             evidence = NativeStreamEvidence(
                 allow_tools=bool(body.get("tools")), allow_usage_trailer=allow_usage_trailer,
@@ -535,7 +576,7 @@ class GuardedAttempt:
                             raise SpendUnconfirmed("Stream frames did not confirm a single charged reply")
                         if text_parts is not None and text:
                             size += len(text.encode(errors="surrogatepass"))
-                            if size <= size_limit:
+                            if size <= text_limit:
                                 text_parts.append(text)
                             else:
                                 text_parts = None
@@ -545,7 +586,7 @@ class GuardedAttempt:
                             if usage is None or not evidence.finish_reason:
                                 raise SpendUnconfirmed("Stream did not supply a valid terminal usage receipt")
                         yield chunk
-                reason, _ = evidence.require_terminal(allow_rejection=self.allow_tool_proposal_rejection)
+                reason, calls = evidence.require_terminal(allow_rejection=self.allow_tool_proposal_rejection)
                 if usage is None:
                     raise SpendUnconfirmed("Stream ended without a provider usage receipt")
             except BaseException as exc:
@@ -571,9 +612,16 @@ class GuardedAttempt:
                 ) from exc
             if self.observation is not None:
                 self.observation.received({"model": self.quote.model, "usage": reported_usage}, sdk=sdk)
-            if text_parts is not None:
+            if size_limit and text_parts is not None and size <= size_limit:
                 await self._stage_text_reply(attempt, "".join(text_parts), reason, usage, body, reported_usage)
-            await self._finish(attempt, usage=usage, model=self.quote.model)
+            raw = None
+            if digest is not None and text_parts is not None and size <= capture_limit:
+                message = {"role": "assistant", "content": "".join(text_parts)}
+                if calls is not None:
+                    message["tool_calls"] = calls
+                raw = {"id": evidence.response_id, "usage": reported_usage,
+                       "choices": [{"message": message, "finish_reason": reason}]}
+            await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage, model=self.quote.model)
             self._confirm_pool_usage(usage)
 
         return consume()
