@@ -1,6 +1,8 @@
 """Shared SQLite session storage under overlapping worker operations."""
 
 import asyncio
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -14,6 +16,23 @@ pytest.importorskip("aiosqlite")
 
 def _session(name, reply):
     return ChatSession(id=name, messages=[Message(role="assistant", content=reply)])
+
+
+@pytest.mark.asyncio
+async def test_failed_schema_setup_keeps_only_preexisting_tables(tmp_path):
+    path = tmp_path / "sessions.db"
+    with closing(sqlite3.connect(path)) as database:
+        database.execute("CREATE TABLE messages (id TEXT PRIMARY KEY)")
+
+    storage = SqliteSessionStorage()
+    try:
+        with pytest.raises(SessionStorageError, match="no such column: session_id"):
+            await storage.initialize({"path": str(path)})
+        with closing(sqlite3.connect(path)) as database:
+            tables = database.execute("SELECT name FROM sqlite_schema WHERE type = 'table'").fetchall()
+            assert tables == [("messages",)]
+    finally:
+        await storage.close()
 
 
 @pytest.mark.asyncio
