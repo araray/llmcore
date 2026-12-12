@@ -297,8 +297,8 @@ class FeedbackManager:
 
     def _init_db(self) -> None:
         """Initialize database schema."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.executescript(self.SCHEMA)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executescript(f"BEGIN;\n{self.SCHEMA}")
 
     # -------------------------------------------------------------------------
     # Feedback Recording
@@ -548,7 +548,7 @@ class FeedbackManager:
 
         adjustments: dict[str, float] = {}
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
                 """SELECT item_id, recent_score, total_feedback_count
                    FROM aggregated_feedback
@@ -588,7 +588,7 @@ class FeedbackManager:
         adjustments: dict[str, float] = {}
         min_count = self._config.min_feedback_for_adjustment
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             placeholders = ",".join("?" * len(item_ids))
             rows = conn.execute(
                 f"""SELECT item_id, recent_score, total_feedback_count
@@ -626,7 +626,7 @@ class FeedbackManager:
         if not self.enabled:
             return None
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             row = conn.execute(
                 """SELECT item_id, collection, total_feedback_count, average_score,
                           recent_score, positive_count, negative_count, trend,
@@ -672,7 +672,7 @@ class FeedbackManager:
         if not self.enabled:
             return []
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
                 """SELECT id, item_id, collection, query, relevance_score,
                           feedback_type, provider_id, session_id, created_at
@@ -716,7 +716,7 @@ class FeedbackManager:
         if not self.enabled:
             return {}
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             # Total feedbacks
             total = conn.execute(
                 "SELECT COUNT(*) FROM feedback_records WHERE collection = ?",
@@ -802,7 +802,7 @@ class FeedbackManager:
         cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)
 
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
                 cursor = conn.execute(
                     "DELETE FROM feedback_records WHERE created_at < ?",
                     (cutoff.isoformat(),),
@@ -833,7 +833,7 @@ class FeedbackManager:
             return 0
 
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
                 cursor = conn.execute(
                     "DELETE FROM feedback_records WHERE item_id = ? AND collection = ?",
                     (item_id, collection),
@@ -862,7 +862,7 @@ class FeedbackManager:
             return 0
 
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
                 cursor = conn.execute(
                     "DELETE FROM feedback_records WHERE collection = ?",
                     (collection,),

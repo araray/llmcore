@@ -251,6 +251,45 @@ class TestFeedbackManagerBasic:
         assert manager.enabled == feedback_config.enabled
         assert manager.db_path == Path(feedback_config.db_path).expanduser()
 
+    def test_schema_setup_failure_does_not_publish_partial_tables(self, temp_db_path, monkeypatch):
+        monkeypatch.setattr(FeedbackManager, "SCHEMA", FeedbackManager.SCHEMA + """
+            CREATE INDEX fixture_invalid ON feedback_records(unknown_fixture_column);
+        """)
+        with pytest.raises(sqlite3.OperationalError, match="no such column: unknown_fixture_column"):
+            FeedbackManager(db_path=temp_db_path)
+
+        with closing(sqlite3.connect(temp_db_path)) as conn:
+            assert conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'").fetchall() == []
+
+    def test_operations_close_their_database_connections(self, temp_db_path, monkeypatch):
+        connect = sqlite3.connect
+        opened = []
+
+        def track_connection(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            opened.append(conn)
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", track_connection)
+        try:
+            manager = FeedbackManager(db_path=temp_db_path)
+            manager.record_feedback("item", "project", "query", 8.0)
+            manager.get_score_adjustments("project")
+            manager.get_item_adjustments(["item"], "project")
+            manager.get_aggregated_feedback("item", "project")
+            manager.get_feedback_history("item", "project")
+            manager.get_collection_stats("project")
+            manager.cleanup_old_feedback(days=1)
+            assert manager.delete_item_feedback("item", "project") == 1
+            assert manager.delete_collection_feedback("project") == 0
+
+            for conn in opened:
+                with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                    conn.execute("SELECT 1")
+        finally:
+            for conn in opened:
+                conn.close()
+
     def test_record_feedback_basic(self, feedback_manager):
         """Test basic feedback recording."""
         record = feedback_manager.record_feedback(
