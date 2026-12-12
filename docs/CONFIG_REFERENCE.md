@@ -392,6 +392,7 @@ Self-hosted vLLM server (or llama.cpp server) behind an OpenAI-compatible API. B
 | `providers.vllm.timeout` | integer |  | `240` | Request timeout in seconds. |
 | `providers.vllm.fallback_context_length` | integer |  | *(unset)* | Context length used before `/v1/models` has been read, or when the server does not report `max_model_len`. Unset falls back to 4096 with a warning. |
 | `providers.vllm.chat_tokenizer` | enum |  | `vllm` | Token counting endpoint: `vllm` or `llama_cpp` (native counts from a llama.cpp server). Any other value raises `ConfigError`. |
+| `providers.vllm.rendered_chat_tokenizer_timeout_ms` | integer |  | `5000` | Total milliseconds for a serving tokenizer measurement. Both llama.cpp HTTP operations share this limit. |
 | `providers.vllm.supports_thinking_token_budget` | boolean |  | `true` | Whether the server accepts `thinking_token_budget`. Set `false` when it has no reasoning parser. A non-boolean value raises `ConfigError`. |
 
 ## 🌊 Provider: Mistral AI

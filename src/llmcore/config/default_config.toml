@@ -1248,6 +1248,9 @@ max_retries = 2
   # whenever measurement is requested (true), or only estimate locally
   # (false). Measurement sends the prepared messages to the same instance.
   rendered_chat_tokenizer = "auto"
+  # Total time in milliseconds for one serving tokenizer measurement.
+  # Both HTTP operations in the llama.cpp flow share this limit.
+  # rendered_chat_tokenizer_timeout_ms = 5000
 
   # Reuse a successful model catalog for prompt preparation. 0 refreshes
   # on each preparation, with concurrent lookups sharing one HTTP request.

@@ -1952,6 +1952,18 @@
           "description": "Context length used before /v1/models has been read, or when the server does not report max_model_len. Unset falls back to 4096 with a warning."
         },
         {
+          "key": "providers.vllm.rendered_chat_tokenizer_timeout_ms",
+          "title": "Serving Tokenizer Timeout",
+          "type": "integer",
+          "required": false,
+          "description": "Total time in milliseconds for one serving tokenizer measurement. Both llama.cpp HTTP operations share this limit.",
+          "default": 5000,
+          "validation": {
+            "min": 1,
+            "max": 2147483647
+          }
+        },
+        {
           "key": "providers.vllm.chat_tokenizer",
           "title": "Chat Tokenizer",
           "type": "enum",

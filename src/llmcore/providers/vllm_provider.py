@@ -260,6 +260,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     _stream_include_usage = True
     _allow_named_tool_stop = True
     _rendered_chat_tokenizer: bool | str = "auto"
+    _rendered_chat_tokenizer_timeout_ms = 5000
     _chat_tokenizer = "vllm"
     _chat_template_defaults: Mapping[str, Any] | None = None
     _context_catalog_ttl_ms = 15000
@@ -300,6 +301,8 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
                     ``rendered_chat_tokenizer``: Use the serving tokenizer when
                         a caller marks tight context ("auto"), always when
                         requested (true), or only estimate locally (false).
+                    ``rendered_chat_tokenizer_timeout_ms``: Total wall-clock
+                        limit for one serving tokenizer measurement. Defaults to 5000.
                     ``whisper_timestamps_by_default``: Request verbose word and
                         segment timings on compatible Whisper deployments (default false).
                     ``chat_tokenizer``: ``"vllm"`` (default) or
@@ -343,6 +346,10 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         self._rendered_chat_tokenizer = config.get("rendered_chat_tokenizer", "auto")
         if type(self._rendered_chat_tokenizer) is not bool and self._rendered_chat_tokenizer != "auto":
             raise ConfigError('vLLM rendered_chat_tokenizer must be a boolean or "auto"')
+        tokenizer_timeout = config.get("rendered_chat_tokenizer_timeout_ms", self._rendered_chat_tokenizer_timeout_ms)
+        if type(tokenizer_timeout) is not int or not 0 < tokenizer_timeout <= 2**31 - 1:
+            raise ConfigError("vLLM rendered_chat_tokenizer_timeout_ms must be a positive integer")
+        self._rendered_chat_tokenizer_timeout_ms = tokenizer_timeout
         self._context_catalog_ttl_ms = config.get("context_catalog_ttl_ms", self._context_catalog_ttl_ms)
         self._catalog_timeout_ms = config.get("catalog_timeout_ms", self._catalog_timeout_ms)
         if type(self._context_catalog_ttl_ms) is not int or not 0 <= self._context_catalog_ttl_ms <= 2**31 - 1:
@@ -692,14 +699,18 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             payload["chat_template_kwargs"] = template
         if tools:
             payload["tools"] = [{"type": "function", "function": tool.model_dump()} for tool in tools]
-        if self._chat_tokenizer == "llama_cpp":
-            if response_format is not None:
-                return None
-            return await self._count_llama_cpp_chat(payload, model_name)
-        if response_format is not None:
-            payload["response_format"] = response_format
-        payload["return_token_strs"] = False
-        result = await self._tokenizer_response("tokenize", payload, model_name)
+        try:
+            async with asyncio.timeout(self._rendered_chat_tokenizer_timeout_ms / 1000):
+                if self._chat_tokenizer == "llama_cpp":
+                    if response_format is not None:
+                        return None
+                    return await self._count_llama_cpp_chat(payload, model_name)
+                if response_format is not None:
+                    payload["response_format"] = response_format
+                payload["return_token_strs"] = False
+                result = await self._tokenizer_response("tokenize", payload, model_name)
+        except TimeoutError:
+            raise ProviderError(self.get_name(), "Serving chat tokenizer measurement timed out", model_name=model_name) from None
         if result is None:
             return None
         count, window = result.get("count"), result.get("max_model_len")

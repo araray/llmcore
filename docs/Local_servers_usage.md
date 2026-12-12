@@ -706,6 +706,12 @@ if rendered is not None:
 | Another HTTP error | `ProviderError` with `status_code` |
 | The request cannot be sent | `ProviderError`: `Chat tokenizer request failed` |
 | The answer has no valid `count` and `max_model_len` | `ProviderError`: `Invalid vLLM chat tokenizer response` |
+| The measurement exceeds `rendered_chat_tokenizer_timeout_ms` | `ProviderError` with the timeout reason |
+
+The independent measurement deadline defaults to 5,000 ms. Both llama.cpp
+HTTP operations share this deadline. Set it on the selected provider
+instance to match its latency. Callers can use their local estimate after a
+measurement timeout. Generation keeps its configured request timeout.
 
 `fallback_context_length` and `chat_tokenizer` change no estimate.
 `fallback_context_length` only feeds `get_max_context_length()`, and

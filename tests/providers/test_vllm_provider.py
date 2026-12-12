@@ -20,6 +20,7 @@ All tests use mocking — no live API calls.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -235,6 +236,68 @@ async def test_rendered_tokenizer_policy_for_tight_context(mode, tight_context, 
 def minimal_config() -> dict[str, Any]:
     """The smallest config that should construct a VLLMProvider."""
     return {"base_url": VLLM_BASE_URL}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["vllm", "llama_cpp"])
+async def test_rendered_tokenizer_deadline_cancels_the_measurement(kind):
+    import httpx
+
+    provider = VLLMProvider({
+        "base_url": VLLM_BASE_URL, "chat_tokenizer": kind,
+        "rendered_chat_tokenizer": True, "rendered_chat_tokenizer_timeout_ms": 100,
+    })
+    paths = []
+    cancelled = asyncio.Event()
+
+    async def respond(request):
+        paths.append(request.url.path)
+        if request.url.path == "/apply-template":
+            return httpx.Response(200, json={"prompt": "Rendered fixture"})
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            provider._http = client
+            messages = [Message(role=LLMCoreRole.USER, content="Fixture")]
+            with pytest.raises(ProviderError, match="Serving chat tokenizer measurement timed out"):
+                await asyncio.wait_for(provider.count_rendered_chat_tokens(messages), timeout=2)
+        assert paths == (["/apply-template", "/tokenize"] if kind == "llama_cpp" else ["/tokenize"])
+        assert cancelled.is_set()
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_of_the_rendered_tokenizer_propagates():
+    import httpx
+
+    provider = VLLMProvider({"base_url": VLLM_BASE_URL, "rendered_chat_tokenizer": True})
+    entered = asyncio.Event()
+
+    async def respond(request):
+        entered.set()
+        await asyncio.Event().wait()
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            provider._http = client
+            task = asyncio.create_task(provider.count_rendered_chat_tokens([Message(role=LLMCoreRole.USER, content="Fixture")]))
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        await provider.close()
+
+
+@pytest.mark.parametrize("timeout", [True, 0, -1, "5000", 2**31])
+def test_invalid_rendered_tokenizer_deadline_is_refused(timeout):
+    with pytest.raises(ConfigError, match="rendered_chat_tokenizer_timeout_ms"):
+        VLLMProvider({"base_url": VLLM_BASE_URL, "rendered_chat_tokenizer_timeout_ms": timeout})
 
 
 def test_chat_response_schema_capability_distinguishes_json_only_and_instance_overrides(provider_no_init):
