@@ -693,6 +693,8 @@ class RoutingManager:
         cascade: str | None = None,
         guarded_pool: bool = False,
         guarded_member_key: str | None = None,
+        guarded_rejected_members: tuple[tuple[str, str], ...] = (),
+        guarded_served_member: tuple[str, str] | None = None,
     ) -> RoutingResult:
         """Route and call, failing over as the failure taxonomy dictates.
 
@@ -707,6 +709,9 @@ class RoutingManager:
             call_params: Per-call parameters — the highest precedence layer.
             cascade: Name of a cascade to run after a successful answer.
             guarded_member_key: Restrict a guarded request to one member of its pool.
+            guarded_rejected_members: Previously dispatched members whose verified
+                pre-answer rate-limit rejections the guarded host recovered.
+            guarded_served_member: Last verified member in this session, for pool affinity.
 
         Returns:
             A :class:`RoutingResult`.
@@ -729,6 +734,23 @@ class RoutingManager:
                 attempts_limit = min(attempts_limit, self._pools[pool].max_attempts)
         attempts: list[Outcome] = []
         tried: set[str] = set()
+        if guarded_rejected_members or guarded_served_member is not None:
+            if not guarded_pool or guarded_member_key is not None:
+                raise SpendError("Recorded members require an unpinned guarded pool walk")
+            members = {(target.instance or target.provider, target.model): target
+                       for target in self._pools[pool].targets}
+            if len(set(guarded_rejected_members)) != len(guarded_rejected_members) or any(
+                member not in members for member in guarded_rejected_members
+            ):
+                raise SpendError("Recorded rejections differ from the guarded pool members")
+            attempts_limit -= len(guarded_rejected_members)
+            if guarded_rejected_members and (attempts_limit <= 0 or not settings.should_failover(FailureKind.RATE_LIMIT)):
+                raise SpendUnconfirmed("The recorded guarded pool has no authorized fallback attempts")
+            tried.update(members[member].key for member in guarded_rejected_members)
+            if guarded_served_member is not None:
+                if guarded_served_member not in members:
+                    raise SpendError("The recorded serving member is outside the guarded pool")
+                self._remember_pin(request, pool, members[guarded_served_member])
         if guarded_member_key is not None:
             if not guarded_pool or not any(target.key == guarded_member_key for target in self._pools[pool].targets):
                 raise SpendError("A pinned guarded member must belong to the configured pool")

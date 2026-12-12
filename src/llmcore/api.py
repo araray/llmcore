@@ -18,7 +18,7 @@ import pathlib
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -213,7 +213,7 @@ except ImportError:
 # annotations`), and routing imports nothing from here, so a plain import is
 # safe and keeps a missing-routing failure from silently reconfiguring
 # ConfyConfig above.
-from llmcore.routing import RoutingPlan, RoutingRequest, RoutingSettings, Target
+from llmcore.routing import RoutingPlan, RoutingRequest, RoutingResult, RoutingSettings, Target
 from llmcore.routing.context_manifest import AttemptContextPolicy
 from llmcore.routing.destination import ChatDestination
 from llmcore.routing.observations import AttemptObserver, ObservationRequest, ResolvedObservation
@@ -479,9 +479,9 @@ class LLMCore:
     def routing(self) -> Any:
         """Routing: pools, lanes, failover and complexity-based destinations.
 
-        The accessor is for *inspection*; routing itself happens inside
-        ``chat()`` via its ``target=``/``pool=``/``lane=``/``profile=``
-        arguments::
+        Use the accessor to inspect routing, or to route host-prepared
+        requests through a guarded pool. Normal chat accepts
+        ``target=``, ``pool=``, ``lane=`` and ``profile=``::
 
             await llm.chat("hi", target="xai:grok-4.1?effort=high")
             await llm.chat("hi", pool="main")
@@ -8551,7 +8551,7 @@ class LLMCore:
 
 
 class RoutingFacade:
-    """``llm.routing`` — inspect and explain routing without making a call.
+    """Inspect routing and dispatch host-prepared guarded phases.
 
     Exists because opaque routing is a support burden. A feature that silently
     changes which vendor served a request has to be able to answer "why did it
@@ -8561,6 +8561,33 @@ class RoutingFacade:
 
     def __init__(self, core: LLMCore) -> None:
         self._core = core
+
+    async def execute_prepared_guarded_pool(
+        self,
+        pool: str,
+        request: RoutingRequest,
+        runner: Callable[[BaseProvider, Target, dict[str, Any]], Awaitable[Any]],
+        *,
+        rejected_members: tuple[tuple[str, str], ...] = (),
+        served_member: tuple[str, str] | None = None,
+    ) -> RoutingResult:
+        """Route a host-prepared phase without reconstructing its messages.
+
+        The runner uses guarded dispatch and waits for the full verified reply.
+        Supply rejected members only after verifying durable evidence of a
+        pre-answer SDK rate-limit rejection for this exact request. Recover
+        affinity by supplying the last member confirmed for the same session.
+        """
+        manager = self._core._routing_manager
+
+        async def dispatch(provider, target, params):
+            options = self._core._filter_provider_kwargs(provider, target.model, params, settings=manager.settings, from_pool=True)
+            return await runner(provider, target, options)
+
+        return await manager.execute(
+            request, dispatch, pool=pool, guarded_pool=True, guarded_rejected_members=rejected_members,
+            guarded_served_member=served_member,
+        )
 
     # -- introspection ---------------------------------------------------
 

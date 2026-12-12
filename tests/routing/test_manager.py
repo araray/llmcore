@@ -56,6 +56,42 @@ def manager(provider_manager, config, **kwargs) -> RoutingManager:
     return RoutingManager(provider_manager, config=config, **kwargs)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [1, 2])
+async def test_prepared_guarded_pool_retains_the_original_attempt_ceiling(provider_manager, make_config, cap):
+    from types import SimpleNamespace
+
+    from llmcore.api import LLMCore, RoutingFacade
+    from llmcore.routing.reservations import SpendError, SpendUnconfirmed
+
+    config = make_config(BASIC.replace('strategy = "priority"', f'strategy = "priority"\nmax_attempts = {cap}', 1))
+    mgr = manager(provider_manager, config)
+    filter_params = LLMCore._filter_provider_kwargs.__get__(SimpleNamespace())
+    facade = RoutingFacade(SimpleNamespace(_routing_manager=mgr, _filter_provider_kwargs=filter_params))
+    targets = []
+
+    async def run(provider, target, params):
+        targets.append(target.spec())
+        return "saved"
+
+    request = RoutingRequest(messages=({"role": "user", "content": "Use the prepared input."},), session_id="fixture")
+    with pytest.raises(SpendError, match="differ from"):
+        await facade.execute_prepared_guarded_pool("main", request, run, rejected_members=(("unknown", "small"),))
+    assert not targets
+    if cap == 1:
+        with pytest.raises(SpendUnconfirmed, match="no authorized fallback"):
+            await facade.execute_prepared_guarded_pool("main", request, run, rejected_members=(("alpha", "big"),))
+        assert not targets
+    else:
+        answer = await facade.execute_prepared_guarded_pool("main", request, run, rejected_members=(("alpha", "big"),))
+        assert answer.value == "saved" and targets == ["beta:mid"]
+        restored = manager(provider_manager, config)
+        answer = await RoutingFacade(SimpleNamespace(_routing_manager=restored, _filter_provider_kwargs=filter_params)).execute_prepared_guarded_pool(
+            "main", request, run, served_member=("gamma", "small"),
+        )
+        assert answer.value == "saved" and targets == ["beta:mid", "gamma:small"]
+
+
 # ---------------------------------------------------------------------------
 # Config loading
 # ---------------------------------------------------------------------------

@@ -970,10 +970,11 @@ async interpolate(
 
 Reached as `llm.routing`. Inspection only: routing itself happens inside `chat()` through `target=`, `pool=`, `lane=` and `profile=`.
 
-`RoutingFacade` in `src/llmcore/api.py`. `llm.routing` — inspect and explain routing without making a call.
+`RoutingFacade` in `src/llmcore/api.py`. Inspect routing and dispatch host-prepared guarded phases.
 
 | Member | Kind | Summary |
 |---|---|---|
+| `execute_prepared_guarded_pool` | async | Route a host-prepared phase without reconstructing its messages. |
 | `pools` | sync | Configured pools and their members. |
 | `lanes` | sync | Configured lanes and what each one points at. |
 | `profiles` | sync | Configured parameter profiles. |
@@ -987,6 +988,14 @@ Reached as `llm.routing`. Inspection only: routing itself happens inside `chat()
 | `why` | async | :meth:`explain`, rendered as readable lines. |
 
 ```python
+async execute_prepared_guarded_pool(
+    pool: str,
+    request: RoutingRequest,
+    runner: Callable[[BaseProvider, Target, dict[str, Any]], Awaitable[Any]],
+    *,
+    rejected_members: tuple[tuple[str, str], ...] = (),
+    served_member: tuple[str, str] | None = None,
+) -> RoutingResult
 pools() -> dict[str, list[str]]
 lanes() -> dict[str, str]
 profiles() -> dict[str, dict[str, Any]]
