@@ -32,7 +32,15 @@
     "sfx_generation": false,
     "voice_design": false
   },
-  "pricing": null,
+  "pricing": {
+    "currency": "USD",
+    "per_million_tokens": {
+      "input": 5.0,
+      "output": 30.0,
+      "cached_input": 0.5,
+      "cache_write": 6.25
+    }
+  },
   "lifecycle": {
     "status": "active",
     "release_date": "2026-06-23"
@@ -42,5 +50,13 @@
   "aliases": [],
   "description": "Openai model: gpt-5.6-sol",
   "tags": [],
-  "source": "generated"
+  "source": "generated",
+  "x_pricewatch": {
+    "feed": "scrape:openai",
+    "method": "scrape",
+    "url": "https://platform.openai.com/docs/pricing",
+    "matched_key": "gpt-5.6-sol",
+    "match": "display-name slug match",
+    "fetched_at": "2026-12-13T21:37:43+00:00"
+  }
 }

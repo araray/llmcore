@@ -59,5 +59,16 @@
     "supports_predicted_outputs": false,
     "fine_tuning_available": false
   },
-  "source": "builtin"
+  "source": "builtin",
+  "x_pricewatch": {
+    "feed": "scrape:openai",
+    "method": "scrape",
+    "url": "https://platform.openai.com/docs/pricing",
+    "matched_key": "gpt-5.4",
+    "match": "display-name slug match",
+    "fetched_at": "2026-12-13T21:37:43+00:00",
+    "preserved_from_packaged_card": [
+      "batch_discount_percent"
+    ]
+  }
 }

@@ -26,8 +26,7 @@
       "input": 2.0,
       "output": 10.0,
       "cached_input": 0.1,
-      "cache_write": 2.5,
-      "cache_write_12h": 5.0
+      "cache_write": 2.5
     },
     "context_tiers": [
       {
@@ -61,10 +60,9 @@
     "url": "https://platform.openai.com/docs/pricing",
     "matched_key": "gpt-6.2-sol",
     "match": "display-name slug match",
-    "fetched_at": "2026-12-04T23:17:35+00:00",
+    "fetched_at": "2026-12-13T21:37:43+00:00",
     "preserved_from_packaged_card": [
-      "context_tiers",
-      "cache_write_12h"
+      "context_tiers"
     ]
   }
 }

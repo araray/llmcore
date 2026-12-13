@@ -6,7 +6,7 @@
   "architecture": null,
   "context": {
     "max_input_tokens": 1048576,
-    "max_output_tokens": 943718
+    "max_output_tokens": 32768
   },
   "capabilities": {
     "streaming": true,
@@ -55,13 +55,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/google/gemini-4-argon:batch",
     "match": "exact key match",
-    "fetched_at": "2026-12-09T03:17:02+00:00",
+    "fetched_at": "2026-12-13T21:37:08+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/google/gemini-4-argon:batch",
-      "fetched_at": "2026-12-09T03:17:15+00:00"
+      "fetched_at": "2026-12-13T21:37:48+00:00"
     }
   }
 }

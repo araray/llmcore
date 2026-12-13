@@ -32,7 +32,13 @@
     "sfx_generation": false,
     "voice_design": false
   },
-  "pricing": null,
+  "pricing": {
+    "currency": "USD",
+    "per_million_tokens": {
+      "input": 30.0,
+      "output": 180.0
+    }
+  },
   "lifecycle": {
     "status": "active",
     "release_date": "2026-04-22"
@@ -42,5 +48,13 @@
   "aliases": [],
   "description": "Openai model: gpt-5.5-pro",
   "tags": [],
-  "source": "generated"
+  "source": "generated",
+  "x_pricewatch": {
+    "feed": "scrape:openai",
+    "method": "scrape",
+    "url": "https://platform.openai.com/docs/pricing",
+    "matched_key": "gpt-5.5-pro",
+    "match": "display-name slug match",
+    "fetched_at": "2026-12-13T21:37:43+00:00"
+  }
 }

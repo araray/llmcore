@@ -7,7 +7,8 @@
     "family": "Openrouter"
   },
   "context": {
-    "max_input_tokens": 2000000
+    "max_input_tokens": 2000000,
+    "max_output_tokens": 128000
   },
   "capabilities": {
     "streaming": true,
@@ -79,6 +80,6 @@
     "method": "api",
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/openrouter/auto",
-    "fetched_at": "2026-10-12T01:52:26+00:00"
+    "fetched_at": "2026-12-13T21:37:48+00:00"
   }
 }
