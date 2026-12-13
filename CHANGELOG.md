@@ -98,6 +98,13 @@ prompt. What changes for an existing program is listed first.
   in `retry_after=` to retry smaller on the same route, or name a configured
   route with a larger window in `target=`. It works with OpenAI, Anthropic,
   OpenRouter, Kimi, DeepSeek, vLLM and Command Code.
+- **Guarded dispatch checks the input ceiling before it opens a spending
+  hold.** A host that sends a prepared request through a guarded adapter can
+  pass a `ContextRecoveryDispatch` for buffered DeepSeek, Kimi and direct
+  HTTPX vLLM Chat Completions. A request over the local input ceiling raises
+  `ContextRequestRejected` with `request_not_sent` set, and the spending
+  guard is left untouched. DeepSeek and Kimi refuse a context recovery policy
+  when they are configured for the Responses API.
 - **`llm.measure_rendered_chat_window(...)`** asks a vLLM or llama.cpp server
   for the token count of the rendered prompt, to pass as
   `rendered_context_window=`. `preview_context_for_chat(local_only=True)`
