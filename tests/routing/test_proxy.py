@@ -479,6 +479,20 @@ class TestHarnessEnv:
     def test_the_real_token_is_used_when_one_is_set(self):
         assert ProxyConfig(api_key="secret").harness_env()["OPENAI_API_KEY"] == "secret"
 
+    def test_the_form_for_a_log_never_contains_the_token(self):
+        """The startup lines go to a log, which is copied to places the token must not reach."""
+        env = ProxyConfig(port=9999, api_key="secret-proxy-token").harness_env_for_log()
+
+        assert "secret-proxy-token" not in repr(env)
+        assert env["OPENAI_API_KEY"] == "<the token set as routing.proxy.api_key or --api-key>"
+        # Everything else is what the harness needs, unchanged.
+        assert env["OPENAI_BASE_URL"] == "http://127.0.0.1:9999/v1"
+        assert env["OPENAI_MODEL"] == "auto"
+
+    def test_the_form_for_a_log_shows_the_loopback_placeholder(self):
+        """The placeholder opens nothing, so it is printed ready to paste."""
+        assert ProxyConfig().harness_env_for_log() == ProxyConfig().harness_env()
+
 
 # ---------------------------------------------------------------------------
 # The per-turn step budget
