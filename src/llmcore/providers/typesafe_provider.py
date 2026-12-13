@@ -176,7 +176,7 @@ JSONContent = str | dict[str, Any] | list[Any]
 def _llmcore_version() -> str:
     """Return the installed llmcore version for the ``User-Agent`` header."""
     try:
-        return _pkg_version("llmcore")
+        return _pkg_version("namandu-llmcore")
     except PackageNotFoundError:  # pragma: no cover - source-tree runs
         return "unknown"
 
