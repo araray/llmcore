@@ -391,6 +391,7 @@ class ContextPreparationDetails(BaseModel):
     Attributes:
         prepared_messages: The final list of messages sent to the LLM.
         final_token_count: The token count of the prepared context (prompt tokens).
+        mandatory_input_tokens: Message tokens required before optional context is selected, when measured.
         max_tokens_for_model: The maximum context window for the model used.
         rag_documents_used: Optional list of RAG documents included in context.
         rendered_rag_template_content: The formatted RAG prompt if RAG was used.
@@ -417,6 +418,7 @@ class ContextPreparationDetails(BaseModel):
         default_factory=list, description="The final list of messages prepared for the LLM"
     )
     final_token_count: int = Field(default=0, description="The token count of the prepared context")
+    mandatory_input_tokens: int | None = None
     max_tokens_for_model: int = Field(
         default=0, description="The maximum context window for the model used"
     )

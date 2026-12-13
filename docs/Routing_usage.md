@@ -611,6 +611,17 @@ before HTTP. A local cap refusal leaves the pinned conversation unchanged.
 A successful stream uses the usual saved completion receipt. Use
 `can_record_context_stream` with the selected target to check availability.
 
+With native input checking enabled, a direct text route can raise
+`PreparationInputRejected` before the adapter serializes the request.
+Saved guarded pools can retain this proof by setting `include_preparation=True`
+on `GuardedPoolInputRecovery`. Pass its
+`PreparationInputRejection` receipt as `ContextRecovery.retry_after` when
+retrying with smaller mandatory input. Use the original configured route
+and input-limit policy. llmcore measures mandatory messages against the
+original allowance, then checks the serialized retry against its native
+limit before dispatch. The receipt contains preparation token counts and
+their source. Pool retries after exhaustion pin the refused member.
+
 ---
 
 ## Inspecting what routing did

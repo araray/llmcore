@@ -2772,6 +2772,69 @@ async def test_saved_guarded_pool_preserves_preparation_refusal_evidence(native,
         assert len(sent) == priced_guard.admit.await_count == int(boundary == "after-send")
 
 
+@pytest.mark.parametrize("pooled", [False, True], ids=["direct", "pool"])
+async def test_preparation_retry_rechecks_original_mandatory_allowance(native, priced_guard, monkeypatch, pooled):
+    from llmcore.context.budgeting import ContextWindowEvidence
+    from llmcore.context.recovery import GuardedPoolInputRecovery, PreparationInputRejected
+
+    llm, sent, _ = native
+    window = 1024
+
+    async def context_window(_self, _provider, _model, *, observe):
+        observe(ContextWindowEvidence(window, "provider_catalog", "advertised"))
+        return window
+
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", context_window)
+    pin = await llm.get_session_input_pin("retained-preparation-retry")
+    key = "a" * 32
+    target = "kimi:kimi-fixture#kimi"
+    specs = [target]
+    retain = AsyncMock()
+    if pooled:
+        specs = [offer.spec() for offer, _ in llm.preview_guarded_pool(
+            "proof", guarded_output_tokens=priced_guard.output_limit, stream=True,
+        )]
+    options = {
+        **({"pool": "proof"} if pooled else {"target": target}),
+        "stream": True, "spend_guard": priced_guard, "require_guarded_context": True,
+        "session_id": pin.session_id, "session_input_pin": pin, "completion_key": key,
+        "expected_destinations": {spec: llm.preview_chat_destination(spec).revision for spec in specs},
+    }
+    initial = {"guarded_pool_input_recovery": GuardedPoolInputRecovery(retain, include_preparation=True)} if pooled else {}
+
+    async def send(message, policy, **kwargs):
+        stream = await llm.chat(message, system_message="Keep the instructions.", context_recovery=policy, **options, **kwargs)
+        return [part async for part in stream]
+
+    large_input = "Keep the assignment. " + "word " * 1100
+    with pytest.raises(PreparationInputRejected) as refused:
+        await send(large_input, ContextRecovery(enforce_input_window=True), **initial)
+    proof = refused.value.receipt
+    assert refused.value.request_not_sent and not sent
+    assert proof.input_tokens > proof.input_limit > 0
+    assert "input_bytes" not in proof.record()
+    if pooled:
+        assert retain.await_count == 2 and retain.await_args.args == (proof,)
+
+    # A larger advertised window cannot turn the original mandatory payload into a valid retry.
+    window = 12_000
+    policy = ContextRecovery(retry_after=proof, enforce_input_window=True)
+    with pytest.raises(ContextRetryRefused, match="original preparation allowance"):
+        await send(large_input, policy)
+    with pytest.raises(ContextRequestRejected) as native_refusal:
+        await send("Use the retained evidence.", replace(policy, max_input_tokens=10))
+    assert native_refusal.value.request_not_sent and native_refusal.value.receipt.input_limit == 10
+    assert not sent and await llm.get_saved_chat_completion(pin, key) is None
+    priced_guard.admit.assert_not_awaited()
+
+    window = 1024
+    assert await send("Use the retained evidence.", policy) == ["Saved stream."]
+    assert [wire["model"] for wire in sent] == [proof.model]
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.usage.configured_instance == proof.instance
+    priced_guard.admit.assert_awaited_once()
+
+
 async def test_saved_guarded_completion_preserves_its_destination_revision(native, priced_guard):
     llm, sent, _ = native
     route = "deepseek:deepseek-fixture#deepseek"

@@ -378,6 +378,7 @@ class LLMCore:
     supports_guarded_pool_context_recovery = True
     supports_guarded_chat_pools = True
     supports_guarded_pool_input_recovery = True
+    supports_preparation_input_retry = True
     supports_guarded_pool_preparation_recovery = True
     supports_guarded_pool_window_recovery = True
     supports_saved_stream_tool_results = True
@@ -2762,6 +2763,13 @@ class LLMCore:
         require_guarded_context: bool,
     ) -> _PreparedChat:
         """Prepare the first attempt and pass the same inputs to eligible fallback routes."""
+        prior = context_recovery.retry_after if context_recovery is not None else None
+        preparation_retry = prior if isinstance(prior, PreparationInputRejection) else None
+        route = (adapter_name(active_provider), active_instance, actual_model)
+        if preparation_retry is not None and route != (
+            preparation_retry.provider, preparation_retry.instance, preparation_retry.model,
+        ):
+            raise ContextRetryRefused("The preparation retry route changed")
         local_limit = guarded_attempt.quote.input_limit if guarded_attempt else None
         if bound_recovery:
             local_limit = await self._memory_manager._get_precise_context_length(active_provider, actual_model)
@@ -2832,12 +2840,16 @@ class LLMCore:
                 if observations is not None:
                     observations.reject_required_context(adapter_name(active_provider), active_instance, actual_model,
                                                          streaming=stream, error=error)
-                if (pool_member is not None and pool_member.retain_preparation_refusal
+                retain_refusal = (
+                    context_recovery is not None and context_recovery.checks_input_limit
+                    and context_recovery.image_limits is None and context_recovery.target is None
+                    and (pool_member is None or preparation_retry is not None)
+                ) or (pool_member is not None and pool_member.retain_preparation_refusal)
+                if (retain_refusal and active_instance and measured_input_count is None
                         and error.model_name == actual_model and error.required_input > error.available_input
                         and error.source != "inline_images"):
-                    target = pool_member.target
                     proof = PreparationInputRejection(
-                        target.provider, target.instance, actual_model, error.required_input, error.available_input,
+                        *route, error.required_input, error.available_input,
                         error.limit, error.actual - error.required_input, error.source,
                     )
                     refusal = PreparationInputRejected(proof)
@@ -2846,6 +2858,11 @@ class LLMCore:
                 raise
             initial_rejection = error
             context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
+        if preparation_retry is not None and (
+            context_details.mandatory_input_tokens is None
+            or context_details.mandatory_input_tokens > preparation_retry.input_limit
+        ):
+            raise ContextRetryRefused("Mandatory input still exceeds the original preparation allowance")
         context_payload = context_details.prepared_messages
 
         tool_result_capture = None

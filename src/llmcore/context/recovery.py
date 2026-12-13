@@ -235,14 +235,14 @@ def is_native_context_rejection(error: BaseException) -> bool:
 class ContextRecovery:
     """Opt in to rejection evidence and, optionally, pin a configured recovery route."""
 
-    retry_after: ChatInputRejection | None = None
+    retry_after: ChatInputRejection | PreparationInputRejection | None = None
     target: str | None = None
     image_limits: ImageRequestLimits | None = None
     max_input_tokens: int | None = None
     enforce_input_window: bool = False
 
     def __post_init__(self) -> None:
-        if self.retry_after is not None and not isinstance(self.retry_after, ChatInputRejection):
+        if self.retry_after is not None and not isinstance(self.retry_after, (ChatInputRejection, PreparationInputRejection)):
             raise ValueError("A context retry needs the original rejection receipt")
         if self.target is not None and (
             not isinstance(self.target, str) or not self.target.strip()
@@ -256,10 +256,12 @@ class ContextRecovery:
             raise ValueError("A native input limit must be a positive estimated token count")
         if type(self.enforce_input_window) is not bool:
             raise ValueError("Native input window enforcement must be boolean")
-        if isinstance(self.retry_after, LocalInputLimitRejection) and (
+        if isinstance(self.retry_after, (LocalInputLimitRejection, PreparationInputRejection)) and (
             not self.checks_input_limit or self.target is not None
         ):
             raise ValueError("A local input retry needs an input limit on the same route")
+        if isinstance(self.retry_after, PreparationInputRejection) and self.image_limits is not None:
+            raise ValueError("A preparation retry requires a text request without a native image limit")
         if isinstance(self.retry_after, ImageLimitRejection) and (
             self.target is not None or self.image_limits != self.retry_after.limits
         ):
@@ -302,7 +304,7 @@ class ContextRecoveryDispatch:
     ) -> ChatInputRejection:
         """Check and measure the final native body before any spend admission."""
         prior = self.policy.retry_after
-        if prior is not None and prior.api != api:
+        if isinstance(prior, ChatInputRejection) and prior.api != api:
             self.refuse_configuration("The context retry's native API changed")
         messages = body.get("messages", ())
         sources = self.prepared_sources
@@ -393,7 +395,7 @@ class ContextRecoveryDispatch:
                 prior.model,
             ):
                 raise ContextRetryRefused("The context retry route changed")
-            if not isinstance(prior, ImageLimitRejection) and (
+            if isinstance(prior, ChatInputRejection) and not isinstance(prior, ImageLimitRejection) and (
                 evidence.input_tokens >= prior.input_tokens
                 or evidence.input_bytes >= prior.input_bytes
             ):

@@ -407,6 +407,7 @@ async def build_context_payload(
     return ContextPreparationDetails(
         prepared_messages=final_payload_messages,
         final_token_count=final_token_count,
+        mandatory_input_tokens=essential_count if preserve_query else None,
         max_tokens_for_model=max_model_tokens,
         reserved_response_tokens=budget.reserved_output_tokens,
         tool_schema_tokens=budget.tool_schema_tokens,
