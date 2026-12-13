@@ -16,7 +16,7 @@ Search is OPTIONAL in LLMCore: if you do not configure a search provider, the
 LLM features keep working and only the search methods raise a clear error.
 
 To run this example:
-- Install the search extra:  pip install "llmcore[semanticscholar]"
+- Install the search extra:  pip install "namandu-llmcore[semanticscholar]"
 - (OPTIONAL) Export an API key for higher rate limits:
       export SEMANTIC_SCHOLAR_API_KEY="your-s2-key"   # S2_API_KEY also honored
 

@@ -300,7 +300,7 @@ class MistralProvider(LegacyMediaBridge, BaseProvider):
             from mistralai.client.models import AudioFormat
         except ImportError as exc:
             raise ProviderError(self.get_name(), "Realtime transcription needs the 'mistralai' SDK "
-                                "(pip install 'llmcore[mistral]').") from exc
+                                "(pip install 'namandu-llmcore[mistral]').") from exc
 
         used = model or "voxtral-mini-transcribe-realtime-3"
         client = Mistral(api_key=self.api_key, server_url=self.base_url.removesuffix("/v1"))
@@ -423,7 +423,7 @@ class MistralProvider(LegacyMediaBridge, BaseProvider):
         if req != "auto":
             logger.warning(
                 "Requested Mistral backend '%s' is unavailable; falling back. "
-                "Install it with: pip install llmcore[mistral]",
+                "Install it with: pip install namandu-llmcore[mistral]",
                 req,
             )
         for backend in ("httpx", "sdk"):

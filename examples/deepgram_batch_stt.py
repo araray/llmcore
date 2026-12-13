@@ -10,7 +10,7 @@ Shows how to:
 5. Read the normalized :class:`TranscriptionResult` (text, segments, metadata).
 
 Run:
-    pip install "llmcore[deepgram]"
+    pip install "namandu-llmcore[deepgram]"
     export DEEPGRAM_API_KEY="dg_..."
     python examples/deepgram_batch_stt.py [path/to/audio.wav]
 

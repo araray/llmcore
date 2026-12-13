@@ -111,7 +111,7 @@ class SqliteSessionStorage(BaseSessionStorage):
         """
         if not aiosqlite_available:
             raise ConfigError(
-                "aiosqlite library is not installed. Please install `llmcore[sqlite]`."
+                "aiosqlite library is not installed. Please install `namandu-llmcore[sqlite]`."
             )
 
         db_path_str = config.get("path")

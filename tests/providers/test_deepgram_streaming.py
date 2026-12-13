@@ -32,7 +32,7 @@ from .test_deepgram_provider import _install_fake_client
 # (the streaming paths construct real SDK message types via fakes).
 pytestmark = pytest.mark.skipif(
     not deepgram_available,
-    reason="deepgram-sdk not installed (optional extra: pip install llmcore[deepgram])",
+    reason="deepgram-sdk not installed (optional extra: pip install namandu-llmcore[deepgram])",
 )
 
 

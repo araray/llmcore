@@ -66,7 +66,7 @@ These make live network calls. Some consume provider credits.
 These require:
 
 ```bash
-pip install "llmcore[deepgram]"
+pip install "namandu-llmcore[deepgram]"
 export DEEPGRAM_API_KEY="dg_..."
 ```
 

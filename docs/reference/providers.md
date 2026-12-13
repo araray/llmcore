@@ -20,7 +20,7 @@ From `PROVIDER_MAP` in `src/llmcore/providers/manager.py`. The name is what goes
 | `ollama` | — | `OllamaProvider` | yes | — | `llmcore[ollama]` | `qwen3.5:4b` | [Local_servers_usage.md](../Local_servers_usage.md) |
 | `openai` | — | `OpenAIProvider` | yes | `OPENAI_API_KEY` | `llmcore[openai]` | `gpt-6-luna` | — |
 | `anthropic` | — | `AnthropicProvider` | yes | `ANTHROPIC_API_KEY` | `llmcore[anthropic]` | `claude-sonnet-5-5` | — |
-| `deepseek` | — | `DeepSeekProvider` | yes | `DEEPSEEK_API_KEY` | `llmcore[openai]` | `deepseek-flash` | — |
+| `deepseek` | — | `DeepSeekProvider` | yes | `DEEPSEEK_API_KEY` | `namandu-llmcore[openai]` | `deepseek-flash` | — |
 | `gemini` | `google` | `GeminiProvider` | yes | `GOOGLE_API_KEY`, `GEMINI_API_KEY` | `llmcore[gemini]` | `gemini-3.5-flash-lite` | — |
 | `openrouter` | — | `OpenRouterProvider` | yes | `OPENROUTER_API_KEY` | `llmcore[openrouter]` | `openai/gpt-5.4-mini` | — |
 | `poe` | — | `PoeProvider` | yes | `POE_API_KEY` | `llmcore[poe]` | `gpt-5.4-mini` | — |
@@ -29,7 +29,7 @@ From `PROVIDER_MAP` in `src/llmcore/providers/manager.py`. The name is what goes
 | `huggingface` | — | `HuggingFaceProvider` | yes | `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` | `llmcore[huggingface]` | `openai/gpt-oss-120b` | [HuggingFace_media_usage.md](../HuggingFace_media_usage.md) |
 | `kimi` | `moonshot` | `KimiProvider` | yes | `MOONSHOT_API_KEY`, `KIMI_API_KEY` | `llmcore[kimi]` | `kimi-k3.1-pro` | — |
 | `deepinfra` | — | `DeepInfraProvider` | yes | `DEEPINFRA_API_KEY`, `DEEPINFRA_TOKEN` | `llmcore[deepinfra]` | `deepseek-ai/DeepSeek-V4-Flash` | — |
-| `gpuai` | — | `GpuAiProvider` | yes | `GPUAI_API_KEY`, `GPU_AI_API_KEY` | `llmcore[openai]` | — | [GpuAI_provider_usage.md](../GpuAI_provider_usage.md) |
+| `gpuai` | — | `GpuAiProvider` | yes | `GPUAI_API_KEY`, `GPU_AI_API_KEY` | `namandu-llmcore[openai]` | — | [GpuAI_provider_usage.md](../GpuAI_provider_usage.md) |
 | `zai` | `bigmodel`, `glm`, `zhipu`, `zhipuai` | `ZaiProvider` | yes | `ZAI_API_KEY`, `GLM_API_KEY` | `llmcore[zai]` | `glm-5.3` | — |
 | `friendli` | `friendli_ai`, `friendliai` | `FriendliProvider` | yes | `FRIENDLI_TOKEN`, `FRIENDLIAI_API_KEY` | `llmcore[friendli]` | `zai-org/GLM-5.3` | [Friendli_provider_usage.md](../Friendli_provider_usage.md) |
 | `fal` | `fal_ai` | `FalProvider` | no | `FAL_KEY`, `FAL_API_KEY` | `llmcore[fal]` | — | [Fal_provider_usage.md](../Fal_provider_usage.md) |
@@ -39,9 +39,9 @@ From `PROVIDER_MAP` in `src/llmcore/providers/manager.py`. The name is what goes
 | `deepgram` | — | `DeepgramProvider` | no | `DEEPGRAM_API_KEY` | `llmcore[deepgram]` | — | [Deepgram_provider_usage.md](../Deepgram_provider_usage.md) |
 | `commandcode` | `command-code`, `command_code` | `CommandCodeProvider` | yes | `CMD_API_KEY`, `COMMAND_CODE_API_KEY`, `COMMANDCODE_API_KEY` | `llmcore[commandcode]` | `claude-sonnet-5-5` | [CommandCode_provider_usage.md](../CommandCode_provider_usage.md) |
 | `typesafe` | `jev` | `TypeSafeProvider` | judgments (needs `questions=`) | `TYPESAFE_API_KEY` | `llmcore[typesafe]` | `jev-latest` | [TypeSafe_provider_usage.md](../TypeSafe_provider_usage.md) |
-| `xai` | — | `OpenAIProvider` | yes | `XAI_API_KEY` | `llmcore[openai]` | `grok-4.7` | — |
-| `groq` | — | `OpenAIProvider` | yes | `GROQ_API_KEY` | `llmcore[openai]` | `openai/gpt-oss-120b` | — |
-| `together` | — | `OpenAIProvider` | yes | `TOGETHER_API_KEY` | `llmcore[openai]` | `openai/gpt-oss-120b` | — |
+| `xai` | — | `OpenAIProvider` | yes | `XAI_API_KEY` | `namandu-llmcore[openai]` | `grok-4.7` | — |
+| `groq` | — | `OpenAIProvider` | yes | `GROQ_API_KEY` | `namandu-llmcore[openai]` | `openai/gpt-oss-120b` | — |
+| `together` | — | `OpenAIProvider` | yes | `TOGETHER_API_KEY` | `namandu-llmcore[openai]` | `openai/gpt-oss-120b` | — |
 
 ### Media capabilities declared
 

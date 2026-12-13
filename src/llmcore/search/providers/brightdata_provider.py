@@ -300,7 +300,7 @@ class BrightDataSearchProvider(BaseSearchProvider):
         if not _HTTPX_AVAILABLE:
             raise ConfigError(
                 "The 'httpx' package is required for the Bright Data search "
-                "provider. Install with: pip install llmcore[brightdata]"
+                "provider. Install with: pip install namandu-llmcore[brightdata]"
             )
 
         # --- API token ---

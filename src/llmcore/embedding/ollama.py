@@ -83,7 +83,7 @@ class OllamaEmbedding(BaseEmbeddingModel):
         if not ollama_available:
             raise ImportError(
                 "Ollama library not found. "
-                "Please install `ollama` (e.g., `pip install llmcore[ollama]`)."
+                "Please install `ollama` (e.g., `pip install namandu-llmcore[ollama]`)."
             )
 
         self._host = config.get("host")

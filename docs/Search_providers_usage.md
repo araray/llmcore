@@ -30,7 +30,7 @@ await llm.close()
 ## 1. Setup
 
 ```bash
-pip install "llmcore[brightdata]"     # pulls httpx; the provider needs nothing else
+pip install "namandu-llmcore[brightdata]"     # pulls httpx; the provider needs nothing else
 export BRIGHTDATA_API_TOKEN="bd_..."  # a single token authenticates every endpoint
 ```
 
@@ -304,7 +304,7 @@ queries. Capabilities: `web_search`, `batch_search`, `scrape`.
 ### Setup
 
 ```bash
-pip install "llmcore[serper]"
+pip install "namandu-llmcore[serper]"
 export SERPER_API_KEY="your-serper-key"
 ```
 
@@ -418,7 +418,7 @@ Capabilities: `web_search`, `batch_search` (client-side fan-out).
 ### Setup
 
 ```bash
-pip install "llmcore[serpapi]"
+pip install "namandu-llmcore[serpapi]"
 export SERPAPI_API_KEY="your-serpapi-key"   # SERPAPI_KEY is also honored
 ```
 
@@ -661,7 +661,7 @@ only.
 ### Setup
 
 ```bash
-pip install "llmcore[searxng]"     # pulls httpx; the provider needs nothing else
+pip install "namandu-llmcore[searxng]"     # pulls httpx; the provider needs nothing else
 ```
 
 The instance must have JSON output enabled: `json` listed under
@@ -833,7 +833,7 @@ rejection, which also appends ` (HTTP <status>)` to the text.
 1. **Offline (no account):** run the unit tests — they intercept all HTTP with
    `respx` and assert exact endpoints/payloads:
    ```bash
-   pip install "llmcore[test,brightdata,serper,serpapi,semanticscholar,searxng]"
+   pip install "namandu-llmcore[test,brightdata,serper,serpapi,semanticscholar,searxng]"
    pytest tests/search/ -q
    ```
 2. **Credential/connectivity smoke test:**

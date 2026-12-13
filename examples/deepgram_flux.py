@@ -7,7 +7,7 @@ voice-agent turn-taking. This example synthesizes a short utterance as linear16
 PCM and streams it through the Flux socket.
 
 Run:
-    pip install "llmcore[deepgram]"
+    pip install "namandu-llmcore[deepgram]"
     export DEEPGRAM_API_KEY="dg_..."
     python examples/deepgram_flux.py
 """

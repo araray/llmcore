@@ -166,7 +166,7 @@ class SerperSearchProvider(BaseSearchProvider):
         if not _HTTPX_AVAILABLE:
             raise ConfigError(
                 "The 'httpx' package is required for the Serper search provider. "
-                "Install with: pip install llmcore[serper]"
+                "Install with: pip install namandu-llmcore[serper]"
             )
 
         # --- API key ---

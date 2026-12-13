@@ -14,7 +14,7 @@ Search is OPTIONAL in LLMCore: if you do not configure a search provider, the
 LLM features keep working and only the search methods raise a clear error.
 
 To run this example:
-- Install the search extra:  pip install "llmcore[brightdata]"
+- Install the search extra:  pip install "namandu-llmcore[brightdata]"
 - Export your Bright Data token:
       export BRIGHTDATA_API_TOKEN="bd_..."
 - Provide your zone names (created at https://brightdata.com/cp/zones) via

@@ -37,7 +37,7 @@ retrieval, a generative-media layer (image/audio/video), tool-using agents with
 sandboxed execution, and provisioning for remotely served open-weights models.
 
 It is a library, not a service. There is no daemon, no broker, and no required
-infrastructure — `pip install llmcore[openai]` and a config file are enough. Every
+infrastructure — `pip install namandu-llmcore[openai]` and a config file are enough. Every
 subsystem beyond chat is optional and off until configured.
 
 ## 📊 At a glance
@@ -454,15 +454,24 @@ the Colab runtime design spec.
 
 ### Basic Installation
 
-llmcore is installed from GitHub. Do not run `pip install llmcore` in a fresh
-environment: that name on PyPI belongs to a different project, and so do
-`confy` and `grimoire`, two libraries llmcore depends on. Install those two
-first, then llmcore:
+llmcore is published on PyPI as `namandu-llmcore`:
 
 ```bash
-pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
-pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
-pip install "llmcore @ git+https://github.com/araray/llmcore.git"
+pip install namandu-llmcore
+```
+
+The package you import is still `llmcore`. Do not run `pip install llmcore`:
+that name on PyPI belongs to a different project. The two libraries llmcore
+depends on are published as `namandu-confy` and `namandu-grimoire` for the
+same reason, and the command above installs them.
+
+An environment that has llmcore 0.53 or earlier holds three distributions
+under the old names. Remove them first, or two distributions will own the
+same files:
+
+```bash
+pip uninstall llmcore confy grimoire
+pip install namandu-llmcore
 ```
 
 ### Provider extras
@@ -471,69 +480,69 @@ Each provider is its own extra, so you install only what you use. All 37 extras
 are listed in `pyproject.toml`; the extra for each provider is in the
 [providers reference](docs/reference/providers.md).
 
-With llmcore installed as above, the commands below add an extra to it: pip
-sees the installed package and fetches only what the extra needs. To do it in
-one step, put the extras in the GitHub command:
-`pip install "llmcore[openai,anthropic] @ git+https://github.com/araray/llmcore.git"`.
+Several extras go in one command:
+`pip install "namandu-llmcore[openai,anthropic]"`. To install the development
+version, name the repository:
+`pip install "namandu-llmcore[openai] @ git+https://github.com/araray/llmcore.git"`.
 
 ```bash
 # Chat and reasoning
-pip install "llmcore[openai]"        # also covers groq, together, xai, deepseek, kimi
-pip install "llmcore[anthropic]"
-pip install "llmcore[gemini]"
-pip install "llmcore[mistral]"       # httpx + mistralai v3 fallback
-pip install "llmcore[zai]"           # GLM family
-pip install "llmcore[friendli]"
-pip install "llmcore[deepinfra]"
-pip install "llmcore[openrouter]"
-pip install "llmcore[commandcode]"   # Claude, GPT, open models behind one key
-pip install "llmcore[poe]"
-pip install "llmcore[huggingface]"
-pip install "llmcore[ollama]"        # local, no API key
-pip install "llmcore[vllm]"          # self-hosted
+pip install "namandu-llmcore[openai]"        # also covers groq, together, xai, deepseek, kimi
+pip install "namandu-llmcore[anthropic]"
+pip install "namandu-llmcore[gemini]"
+pip install "namandu-llmcore[mistral]"       # httpx + mistralai v3 fallback
+pip install "namandu-llmcore[zai]"           # GLM family
+pip install "namandu-llmcore[friendli]"
+pip install "namandu-llmcore[deepinfra]"
+pip install "namandu-llmcore[openrouter]"
+pip install "namandu-llmcore[commandcode]"   # Claude, GPT, open models behind one key
+pip install "namandu-llmcore[poe]"
+pip install "namandu-llmcore[huggingface]"
+pip install "namandu-llmcore[ollama]"        # local, no API key
+pip install "namandu-llmcore[vllm]"          # self-hosted
 
 # Media and voice
-pip install "llmcore[elevenlabs]"    # TTS, ASR, SFX, music, voice design
-pip install "llmcore[deepgram]"      # STT, TTS, Voice Agent
-pip install "llmcore[fal]"           # image, video, audio marketplace
-pip install "llmcore[replicate]"
-pip install "llmcore[higgsfield]"    # image + video
+pip install "namandu-llmcore[elevenlabs]"    # TTS, ASR, SFX, music, voice design
+pip install "namandu-llmcore[deepgram]"      # STT, TTS, Voice Agent
+pip install "namandu-llmcore[fal]"           # image, video, audio marketplace
+pip install "namandu-llmcore[replicate]"
+pip install "namandu-llmcore[higgsfield]"    # image + video
 
 # Typed judgment
-pip install "llmcore[typesafe]"
+pip install "namandu-llmcore[typesafe]"
 
 # Web search
-pip install "llmcore[brightdata]" "llmcore[serper]" "llmcore[serpapi]" "llmcore[semanticscholar]" "llmcore[searxng]"
+pip install "namandu-llmcore[brightdata]" "namandu-llmcore[serper]" "namandu-llmcore[serpapi]" "namandu-llmcore[semanticscholar]" "namandu-llmcore[searxng]"
 ```
 
 ### With Storage Backends
 
 ```bash
 # ChromaDB for vector storage
-pip install llmcore[chromadb]
+pip install namandu-llmcore[chromadb]
 
 # PostgreSQL with pgvector
-pip install llmcore[postgres]
+pip install namandu-llmcore[postgres]
 ```
 
 ### With Sandbox Support
 
 ```bash
 # Docker sandbox
-pip install llmcore[sandbox-docker]
+pip install namandu-llmcore[sandbox-docker]
 
 # VM/SSH sandbox
-pip install llmcore[sandbox-vm]
+pip install namandu-llmcore[sandbox-vm]
 
 # Both sandbox types
-pip install llmcore[sandbox]
+pip install namandu-llmcore[sandbox]
 ```
 
 ### Full Installation
 
 ```bash
 # Everything included
-pip install llmcore[all]
+pip install namandu-llmcore[all]
 ```
 
 ### From Source

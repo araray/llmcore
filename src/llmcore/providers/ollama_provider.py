@@ -168,7 +168,7 @@ class OllamaProvider(BaseProvider):
         super().__init__(config, log_raw_payloads)
         if not ollama_available:
             raise ImportError(
-                "Ollama library not installed. Please install `ollama` or `llmcore[ollama]`."
+                "Ollama library not installed. Please install `ollama` or `namandu-llmcore[ollama]`."
             )
         if not tiktoken_available:
             logger.warning("tiktoken library not available. Token counting will use approximation.")

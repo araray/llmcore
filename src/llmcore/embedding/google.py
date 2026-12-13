@@ -110,7 +110,7 @@ class GoogleAIEmbedding(BaseEmbeddingModel):
         if not _ensure_google_genai_imported():
             raise ImportError(
                 "Google Gen AI library (`google-genai`) not found. "
-                "Please install `google-genai` (e.g., `pip install llmcore[gemini]`)."
+                "Please install `google-genai` (e.g., `pip install namandu-llmcore[gemini]`)."
             )
 
         embedding_specific_config = config

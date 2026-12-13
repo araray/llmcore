@@ -355,7 +355,7 @@ class SemanticScholarSearchProvider(BaseSearchProvider):
             # Surface as ImportError so the manager logs an install hint and skips.
             raise ImportError(
                 "The 'httpx' package is required for the Semantic Scholar provider. "
-                "Install with: pip install llmcore[semanticscholar]"
+                "Install with: pip install namandu-llmcore[semanticscholar]"
             )
 
         # --- API key (OPTIONAL: S2 works without one) ---

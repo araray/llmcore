@@ -152,7 +152,7 @@ The suite spawns a real `llmcore-bridge` (with the deterministic FakeFacade) ove
 localhost TCP and drives both transports end to end.
 
 ```bash
-# point at a python that has llmcore[bridge] importable:
+# point at a python that has namandu-llmcore[bridge] importable:
 export LLMCORE_BRIDGE_PYTHON=/path/to/venv/bin/python
 npm test
 ```

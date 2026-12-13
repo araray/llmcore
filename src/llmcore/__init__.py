@@ -368,7 +368,8 @@ from .usage import ChatUsage
 # VERSION
 # =============================================================================
 try:
-    __version__ = version("llmcore")
+    # The distribution is named "namandu-llmcore"; the import name is "llmcore".
+    __version__ = version("namandu-llmcore")
 except PackageNotFoundError:
     from .get_version import _get_version_from_pyproject
 

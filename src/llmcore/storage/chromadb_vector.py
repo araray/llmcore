@@ -137,7 +137,7 @@ class ChromaVectorStorage(BaseVectorStorage):
         """Synchronous initialization logic for ChromaDB client."""
         if not chromadb_available or not _chromadb_module or not _ChromaClient_class:
             raise ImportError(
-                "Core ChromaDB client library components not installed or accessible. Please install/reinstall `chromadb` or `llmcore[chromadb]`."
+                "Core ChromaDB client library components not installed or accessible. Please install/reinstall `chromadb` or `namandu-llmcore[chromadb]`."
             )
 
         self._storage_path = config.get("path")

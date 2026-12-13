@@ -5,7 +5,7 @@ Uses ``analyze_text`` (read.v1) on plain text. Exactly one of ``text`` or
 ``url`` must be supplied.
 
 Run:
-    pip install "llmcore[deepgram]"
+    pip install "namandu-llmcore[deepgram]"
     export DEEPGRAM_API_KEY="dg_..."
     python examples/deepgram_text_intelligence.py
 """

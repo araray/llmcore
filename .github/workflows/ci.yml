@@ -53,14 +53,16 @@ jobs:
 
       - name: Install dependencies
         run: |
-          # confy is not published on PyPI (the PyPI 'confy' is an unrelated
-          # package capped at 0.3.8); install it from its public GitHub repo
-          # first. This revision preserves registered namespaces when a
-          # legacy profile also has an explicit Confy table.
-          pip install "confy @ git+https://github.com/araray/confy.git@fe2f29b56cea17dddedd726e2383b29332546d34"
-          # grimoire (the control plane) likewise: the PyPI 'grimoire' is an
-          # unrelated package (0.0.2), so it is installed from GitHub too.
-          pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
+          # confy and grimoire come from PyPI as namandu-confy and
+          # namandu-grimoire, as dependencies of this package. The PyPI
+          # projects called "confy" and "grimoire" are unrelated packages.
+          #
+          # confy is installed first from its repository, because this code
+          # needs a change that is on confy's main and not yet in a release
+          # (namandu-confy 0.4.4 lacks it): registered namespaces are
+          # preserved when a legacy profile also has an explicit Confy table.
+          # Remove this line once a namandu-confy release contains it.
+          pip install "namandu-confy @ git+https://github.com/araray/confy.git@0f4bd2f0f2a7df59a212a865ceadcafac0e6ec12"
           # dev pulls in test (pytest, pytest-asyncio, respx, ...) and sandbox
           # deps; [all] pulls every provider/search/storage extra plus the
           # bridge deps (grpcio/protobuf/starlette) that unit tests import at
@@ -89,7 +91,7 @@ jobs:
 
           import llmcore
 
-          meta = importlib.metadata.version("llmcore")
+          meta = importlib.metadata.version("namandu-llmcore")
           with open("pyproject.toml", "rb") as fh:
               pyproject = tomllib.load(fh)["project"]["version"]
 

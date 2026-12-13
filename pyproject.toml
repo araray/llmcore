@@ -3,8 +3,11 @@ requires = ["setuptools>=70", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "llmcore"
-version = "0.53.0"
+# Published on PyPI as "namandu-llmcore". The PyPI project called "llmcore" is
+# an unrelated package, so "pip install llmcore" installs something else. Only
+# the distribution name differs: the import name is still "llmcore".
+name = "namandu-llmcore"
+version = "0.54.0"
 description = "A unified, flexible, and extensible interface for interacting with various Large Language Models (LLMs)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -33,24 +36,18 @@ classifiers = [
 
 # Core dependencies for llmcore - LIBRARY MODE ONLY
 dependencies = [
-    # confy and grimoire are installed from GitHub, BEFORE llmcore:
-    #   pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
-    #   pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
-    # Both names exist on PyPI and belong to other projects (confy 0.3.8, a
-    # different configuration library; grimoire 0.0.2, sequence analysis
-    # tools). pip resolves the two lines below by name. Today no PyPI release
-    # satisfies them, so an install without the step above fails with "no
-    # matching distribution". If either PyPI project ever publishes a version
-    # that satisfies the bound, pip would install it instead. Keep the floors
-    # at released tags and install from GitHub first. They are written as
-    # names and not as "name @ git+https://..." because a direct reference
-    # makes pip replace an editable checkout of the sibling repository.
+    # confy and grimoire are required by their PyPI names, "namandu-confy" and
+    # "namandu-grimoire". The PyPI projects called "confy" and "grimoire"
+    # belong to other people (a different configuration library; sequence
+    # analysis tools), so a requirement on those names would be resolved from
+    # packages this project does not control. The import names are unchanged.
     # confy 0.4.3 is the first release that keeps load_dotenv_file=False for
-    # nested tables; LLMCore.create(load_dotenv_file=False) relies on it.
-    "confy>=0.4.3",
+    # nested tables; 0.4.4 is the first one published as namandu-confy.
+    "namandu-confy>=0.4.4",
     # The prompt/tool/skill control plane. Hard dependency (0.52.0+): ALL
     # agent prompts are grimoire spells (bundled pack in llmcore/grimoire_pack).
-    "grimoire>=0.4.0",
+    # 0.4.2 is the first release published as namandu-grimoire.
+    "namandu-grimoire>=0.4.2",
     # llmcore's own HTTP client. 32 modules use it (the direct transports,
     # search, media), and three provider modules that the provider manager
     # always loads (OpenRouter, Poe, vLLM) import it unconditionally, so
@@ -236,7 +233,7 @@ bridge = [
 # Bridge development/codegen tooling (stubs + contract guard). NOTE: `buf` is a
 # standalone binary (https://buf.build) installed separately, not via pip.
 bridge-dev = [
-    "llmcore[bridge]",
+    "namandu-llmcore[bridge]",
     "grpcio-tools>=1.86.0",
     "PyYAML>=6.0.2",
 ]
@@ -258,8 +255,8 @@ test = [
 
 # Development dependencies (includes testing and other tools)
 dev = [
-    "llmcore[test]",
-    "llmcore[sandbox]",  # Include sandbox deps for development
+    "namandu-llmcore[test]",
+    "namandu-llmcore[sandbox]",  # Include sandbox deps for development
     "ruff>=0.17.6",  # Linter
     "mypy>=2.4.1",  # Type checker
     "pre-commit>=4.7.0",  # For git hooks
@@ -270,35 +267,35 @@ dev = [
 
 # Full installation with all optional dependencies
 all = [
-    "llmcore[openai]",
-    "llmcore[anthropic]",
-    "llmcore[gemini]",
-    "llmcore[ollama]",
-    "llmcore[deepinfra]",
-    "llmcore[deepgram]",
-    "llmcore[zai]",
-    "llmcore[friendli]",
-    "llmcore[fal]",
-    "llmcore[elevenlabs]",
-    "llmcore[replicate]",
-    "llmcore[higgsfield]",
-    "llmcore[typesafe]",
-    "llmcore[commandcode]",
-    "llmcore[mistral]",
-    "llmcore[kimi]",
-    "llmcore[poe]",
-    "llmcore[openrouter]",
-    "llmcore[vllm]",
-    "llmcore[huggingface]",
-    "llmcore[brightdata]",
-    "llmcore[serper]",
-    "llmcore[serpapi]",
-    "llmcore[semanticscholar]",
-    "llmcore[sqlite]",
-    "llmcore[postgres]",
-    "llmcore[chromadb]",
-    "llmcore[sandbox]",
-    "llmcore[bridge]",
+    "namandu-llmcore[openai]",
+    "namandu-llmcore[anthropic]",
+    "namandu-llmcore[gemini]",
+    "namandu-llmcore[ollama]",
+    "namandu-llmcore[deepinfra]",
+    "namandu-llmcore[deepgram]",
+    "namandu-llmcore[zai]",
+    "namandu-llmcore[friendli]",
+    "namandu-llmcore[fal]",
+    "namandu-llmcore[elevenlabs]",
+    "namandu-llmcore[replicate]",
+    "namandu-llmcore[higgsfield]",
+    "namandu-llmcore[typesafe]",
+    "namandu-llmcore[commandcode]",
+    "namandu-llmcore[mistral]",
+    "namandu-llmcore[kimi]",
+    "namandu-llmcore[poe]",
+    "namandu-llmcore[openrouter]",
+    "namandu-llmcore[vllm]",
+    "namandu-llmcore[huggingface]",
+    "namandu-llmcore[brightdata]",
+    "namandu-llmcore[serper]",
+    "namandu-llmcore[serpapi]",
+    "namandu-llmcore[semanticscholar]",
+    "namandu-llmcore[sqlite]",
+    "namandu-llmcore[postgres]",
+    "namandu-llmcore[chromadb]",
+    "namandu-llmcore[sandbox]",
+    "namandu-llmcore[bridge]",
 ]
 
 [project.urls]

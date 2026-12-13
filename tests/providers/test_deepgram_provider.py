@@ -27,13 +27,13 @@ from llmcore.models_multimodal import SpeechResult, TranscriptionResult
 from llmcore.providers import deepgram_provider as dgmod
 from llmcore.providers.deepgram_provider import DeepgramProvider, deepgram_available
 
-# The Deepgram SDK is an optional extra (``pip install llmcore[deepgram]``).
+# The Deepgram SDK is an optional extra (``pip install namandu-llmcore[deepgram]``).
 # When it is not installed the SDK symbols the provider wraps are ``None``, so
 # these unit tests (which exercise real SDK types via fakes) cannot run; skip the
 # whole module rather than fail, mirroring the other optional-dependency suites.
 pytestmark = pytest.mark.skipif(
     not deepgram_available,
-    reason="deepgram-sdk not installed (optional extra: pip install llmcore[deepgram])",
+    reason="deepgram-sdk not installed (optional extra: pip install namandu-llmcore[deepgram])",
 )
 
 # ---------------------------------------------------------------------------

@@ -30,7 +30,7 @@ Every route's answer comes back in the same Chat Completions shape.
 ## 1. Install and configure
 
 ```bash
-pip install "llmcore[commandcode]"
+pip install "namandu-llmcore[commandcode]"
 export CMD_API_KEY="..."        # from https://commandcode.ai/studio (API keys)
 ```
 

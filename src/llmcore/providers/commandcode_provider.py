@@ -1614,7 +1614,7 @@ class CommandCodeProvider(BaseProvider):
         headers = self._headers(zdr)
         if route == ROUTE_CHAT:
             if _ChatLane is None:  # pragma: no cover
-                raise ConfigError("Command Code chat models need `pip install llmcore[commandcode]`.")
+                raise ConfigError("Command Code chat models need `pip install namandu-llmcore[commandcode]`.")
             chat_default = (
                 self.default_model if self.route_for(self.default_model) == ROUTE_CHAT else "gpt-5.4"
             )
@@ -1632,7 +1632,7 @@ class CommandCodeProvider(BaseProvider):
             )
         elif route == ROUTE_RESPONSES:
             if _ResponsesLane is None:  # pragma: no cover
-                raise ConfigError("Command Code GPT models need `pip install llmcore[commandcode]`.")
+                raise ConfigError("Command Code GPT models need `pip install namandu-llmcore[commandcode]`.")
             lane = _ResponsesLane(
                 {
                     **common,
@@ -1647,7 +1647,7 @@ class CommandCodeProvider(BaseProvider):
             )
         elif route == ROUTE_MESSAGES:
             if _MessagesLane is None:  # pragma: no cover
-                raise ConfigError("Command Code Claude models need `pip install llmcore[commandcode]`.")
+                raise ConfigError("Command Code Claude models need `pip install namandu-llmcore[commandcode]`.")
             msg_default = self.default_model if self.route_for(self.default_model) == ROUTE_MESSAGES else "claude-sonnet-5-5"
             lane = _MessagesLane(
                 {

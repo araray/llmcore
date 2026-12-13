@@ -82,9 +82,9 @@ are not re-exported from it.
 ### Install
 
 ```bash
-pip install llmcore               # fetching, extraction, claims, the command line
-pip install "llmcore[searxng]"    # adds httpx, needed for a SearXNG search provider
-pip install "llmcore[serper]"     # adds httpx, needed for the Serper search provider
+pip install namandu-llmcore               # fetching, extraction, claims, the command line
+pip install "namandu-llmcore[searxng]"    # adds httpx, needed for a SearXNG search provider
+pip install "namandu-llmcore[serper]"     # adds httpx, needed for the Serper search provider
 ```
 
 ### `ResearchClient` at a glance

@@ -587,7 +587,7 @@ max_retries = 2
   #   "openai" — openai SDK in OpenAI-compatibility mode
   #   "httpx"  — direct REST calls
   # Omit/"auto" to auto-detect in order sdk -> openai -> httpx.
-  # Install with: pip install llmcore[zai]
+  # Install with: pip install namandu-llmcore[zai]
   #
   # Docs: https://docs.z.ai/
   # Pricing: https://docs.z.ai/guides/overview/pricing
@@ -675,7 +675,7 @@ max_retries = 2
   # is last on purpose: its generated response models drop fields outside the
   # published schema, so `reasoning_content` is lost on that backend and there
   # is no extra_body escape hatch.
-  # Install with: pip install llmcore[friendli]
+  # Install with: pip install namandu-llmcore[friendli]
   #
   # Docs:    https://friendli.ai/docs/llms.txt
   # Pricing: https://friendli.ai/docs/guides/model-apis/pricing
@@ -793,7 +793,7 @@ max_retries = 2
   # every capability and reports ASYNC_JOB execution, so callers are never
   # surprised by a job handle.
   #
-  # Install with: pip install llmcore[fal]
+  # Install with: pip install namandu-llmcore[fal]
   # Docs: https://fal.ai/docs/llms.txt   Gallery: https://fal.ai/models
   [providers.fal]
   # type = "fal"  # auto-detected from section name (alias: fal_ai)
@@ -1601,7 +1601,7 @@ max_retries = 2
   # provider; use transcribe_audio()/generate_speech()/transcribe_stream()/
   # stream_speech()/open_voice_agent() instead.
   #
-  # Requires the optional dependency group:  pip install llmcore[deepgram]
+  # Requires the optional dependency group:  pip install namandu-llmcore[deepgram]
   # Docs: https://developers.deepgram.com/  (append `.md` to any page for Markdown)
   [providers.deepgram]
   # type = "deepgram"  # auto-detected from the section name
@@ -1765,7 +1765,7 @@ max_retries = 2
   # Use provider.system_one(state, questions) directly, or the chat bridge:
   #   llm.chat(msg, provider_name="typesafe", questions={...}) -> JSON string.
   # Streaming and tool calling are not supported (ProviderError 400).
-  # Requires: pip install llmcore[typesafe]   (httpx only, no vendor SDK)
+  # Requires: pip install namandu-llmcore[typesafe]   (httpx only, no vendor SDK)
   # Docs: https://docs.typesafe.ai  (API: https://docs.typesafe.ai/api)
   [providers.typesafe]
   # type = "typesafe"  # auto-detected from the section name (alias: jev)
@@ -2237,7 +2237,7 @@ affinity = "session"
     deep_min_tokens = 1500
 
     # Local zero-shot router. Costs no money and ~200-300ms of CPU per call
-    # (measured; see the spec). Needs the 'local' extra: pip install llmcore[local]
+    # (measured; see the spec). Needs the 'local' extra: pip install namandu-llmcore[local]
     [routing.classifier.local_encoder]
     model_id = "LiquidAI/LFM2.5-Encoder-350M-Prompt-Router"
     device = "cpu"

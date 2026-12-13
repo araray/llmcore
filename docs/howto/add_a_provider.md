@@ -88,7 +88,7 @@ python -c "from llmcore.providers.manager import PROVIDER_MAP; print(PROVIDER_MA
 ## 4. Package it
 
 In `pyproject.toml`, add an `acme` extra with what the provider imports, and add
-`"llmcore[acme]"` to the `all` extra. If the provider has a vendor SDK as a
+`"namandu-llmcore[acme]"` to the `all` extra. If the provider has a vendor SDK as a
 second transport, add it to `SDK_EXTRAS` in
 `tests/providers/test_transport_duality.py`; that test fails when the extra
 does not install the SDK.

@@ -39,7 +39,7 @@ import pytest
 # ``ConfigError`` outside the patch.
 #
 # We rely on ``openai`` being installed in the test environment (it's a
-# core ``llmcore[openai]`` dependency) and avoid the patching dance
+# core ``namandu-llmcore[openai]`` dependency) and avoid the patching dance
 # entirely. ``tiktoken`` is likewise a hard dependency of
 # ``OpenAIProvider`` in this repo. If either becomes optional again, a
 # cleaner approach is a conftest fixture that runs before collection.

@@ -2875,7 +2875,7 @@
     {
       "id": "provider_zai",
       "title": "Provider: Z.ai (GLM)",
-      "description": "Native provider for the Z.ai Open Platform (Zhipu AI): the GLM chat models, embedding-3, and the CogView, CogVideoX, GLM-TTS, GLM-ASR and GLM-OCR media models. Install with pip install llmcore[zai].",
+      "description": "Native provider for the Z.ai Open Platform (Zhipu AI): the GLM chat models, embedding-3, and the CogView, CogVideoX, GLM-TTS, GLM-ASR and GLM-OCR media models. Install with pip install namandu-llmcore[zai].",
       "icon": "✨",
       "order": 13,
       "fields": [
@@ -3142,7 +3142,7 @@
     {
       "id": "provider_commandcode",
       "title": "Provider: Command Code",
-      "description": "Command Code's Provider API (https://commandcode.ai/docs/provider): one key for 110+ models over three protocols. llmcore routes each model to the route that serves it, read from the live /models catalog: Claude to /messages (Anthropic shape), GPT to /responses, all other chat models to /chat/completions (OpenAI shape), and typesafe/jev to /systemone via provider.system_one(...). Short names resolve like the CLI's --model (kimi-k3 -> moonshotai/Kimi-K3). GOAT plans and higher include API usage; the Go plan and plan-less accounts pay from credits. Aliases: command_code, command-code. Install with: pip install llmcore[commandcode]",
+      "description": "Command Code's Provider API (https://commandcode.ai/docs/provider): one key for 110+ models over three protocols. llmcore routes each model to the route that serves it, read from the live /models catalog: Claude to /messages (Anthropic shape), GPT to /responses, all other chat models to /chat/completions (OpenAI shape), and typesafe/jev to /systemone via provider.system_one(...). Short names resolve like the CLI's --model (kimi-k3 -> moonshotai/Kimi-K3). GOAT plans and higher include API usage; the Go plan and plan-less accounts pay from credits. Aliases: command_code, command-code. Install with: pip install namandu-llmcore[commandcode]",
       "icon": "⌘",
       "order": 14,
       "fields": [
@@ -3292,7 +3292,7 @@
     {
       "id": "provider_typesafe",
       "title": "Provider: TypeSafe.ai (System One)",
-      "description": "TypeSafe.ai System One typed-judgment provider (Jev models). NOT a chat API: POST /v1/systemone evaluates a state (string / JSON object / array) against typed questions — noul (yes/no probability), choice (pick one option; per-option probabilities + confidence), score (rubric level; per-level probabilities + confidence) — and returns structured, calibrated answers. Use provider.system_one(...) or the chat bridge llm.chat(..., provider_name=\"typesafe\", questions={...}). Streaming and tool calling are not supported. Alias: jev. Install with: pip install llmcore[typesafe] (httpx only). Docs: https://docs.typesafe.ai",
+      "description": "TypeSafe.ai System One typed-judgment provider (Jev models). NOT a chat API: POST /v1/systemone evaluates a state (string / JSON object / array) against typed questions — noul (yes/no probability), choice (pick one option; per-option probabilities + confidence), score (rubric level; per-level probabilities + confidence) — and returns structured, calibrated answers. Use provider.system_one(...) or the chat bridge llm.chat(..., provider_name=\"typesafe\", questions={...}). Streaming and tool calling are not supported. Alias: jev. Install with: pip install namandu-llmcore[typesafe] (httpx only). Docs: https://docs.typesafe.ai",
       "icon": "🎯",
       "order": 14,
       "fields": [
@@ -3426,7 +3426,7 @@
     {
       "id": "provider_friendli",
       "title": "Provider: FriendliAI",
-      "description": "FriendliAI provider covering all three inference surfaces through one section: Friendli Model APIs (serverless, pay-per-token catalog), Friendli Dedicated Endpoints (your own GPU deployments; the model field is the endpoint ID), and Friendli Container (self-hosted Friendli Engine; base_url required). The chat endpoint is OpenAI-compatible plus Friendli extensions: reasoning_effort / reasoning_budget / parse_reasoning / include_reasoning, chat_template_kwargs (enable_thinking, clear_thinking), Friendli Engine sampling (top_k, min_p, min_tokens, repetition_penalty, eos_token, XTC), regex-constrained structured output, and an exact /tokenize endpoint. Transport is selectable via 'backend': the openai SDK in compatibility mode (default), direct httpx, or the official friendli SDK. Aliases: friendliai, friendli_ai. Install with: pip install llmcore[friendli]. Docs: https://friendli.ai/docs/llms.txt",
+      "description": "FriendliAI provider covering all three inference surfaces through one section: Friendli Model APIs (serverless, pay-per-token catalog), Friendli Dedicated Endpoints (your own GPU deployments; the model field is the endpoint ID), and Friendli Container (self-hosted Friendli Engine; base_url required). The chat endpoint is OpenAI-compatible plus Friendli extensions: reasoning_effort / reasoning_budget / parse_reasoning / include_reasoning, chat_template_kwargs (enable_thinking, clear_thinking), Friendli Engine sampling (top_k, min_p, min_tokens, repetition_penalty, eos_token, XTC), regex-constrained structured output, and an exact /tokenize endpoint. Transport is selectable via 'backend': the openai SDK in compatibility mode (default), direct httpx, or the official friendli SDK. Aliases: friendliai, friendli_ai. Install with: pip install namandu-llmcore[friendli]. Docs: https://friendli.ai/docs/llms.txt",
       "icon": "⚡",
       "order": 14,
       "fields": [
@@ -4177,7 +4177,7 @@
     {
       "id": "provider_fal",
       "title": "Provider: fal.ai",
-      "description": "fal.ai model marketplace for generative media, used through llm.media. Media only: chat_completion() raises. Every request is queued, so every capability returns a job handle. Model ids are endpoint paths. Install with pip install llmcore[fal]. The table name fal_ai is an alias.",
+      "description": "fal.ai model marketplace for generative media, used through llm.media. Media only: chat_completion() raises. Every request is queued, so every capability returns a job handle. Model ids are endpoint paths. Install with pip install namandu-llmcore[fal]. The table name fal_ai is an alias.",
       "icon": "🎬",
       "order": 14,
       "fields": [
@@ -4275,7 +4275,7 @@
     {
       "id": "provider_higgsfield",
       "title": "Provider: Higgsfield",
-      "description": "Higgsfield image and video generation (Soul, Kling, Hailuo), used through llm.media. The credential is a pair: the API expects Key <key-id>:<key-secret>. Install with pip install llmcore[higgsfield].",
+      "description": "Higgsfield image and video generation (Soul, Kling, Hailuo), used through llm.media. The credential is a pair: the API expects Key <key-id>:<key-secret>. Install with pip install namandu-llmcore[higgsfield].",
       "icon": "🎞️",
       "order": 14,
       "fields": [
@@ -4388,7 +4388,7 @@
     {
       "id": "provider_replicate",
       "title": "Provider: Replicate",
-      "description": "Replicate predictions for generative media, used through llm.media. One adapter serves the whole catalogue. Model references are owner/name or owner/name:version. Install with pip install llmcore[replicate].",
+      "description": "Replicate predictions for generative media, used through llm.media. One adapter serves the whole catalogue. Model references are owner/name or owner/name:version. Install with pip install namandu-llmcore[replicate].",
       "icon": "🔁",
       "order": 14,
       "fields": [
@@ -4490,7 +4490,7 @@
     {
       "id": "provider_elevenlabs",
       "title": "Provider: ElevenLabs",
-      "description": "ElevenLabs voice and audio through llm.media: speech synthesis (batch and streaming), transcription, sound effects, music and voice design. Install with pip install llmcore[elevenlabs]. The table name eleven_labs is an alias.",
+      "description": "ElevenLabs voice and audio through llm.media: speech synthesis (batch and streaming), transcription, sound effects, music and voice design. Install with pip install namandu-llmcore[elevenlabs]. The table name eleven_labs is an alias.",
       "icon": "🔊",
       "order": 14,
       "fields": [
@@ -9801,7 +9801,7 @@
     {
       "id": "search_provider_brightdata",
       "title": "Search Provider: Bright Data",
-      "description": "Bright Data: SERP search, Web Unlocker scraping, Discover and the Dataset Marketplace. One token authenticates every endpoint. Install with pip install llmcore[brightdata].",
+      "description": "Bright Data: SERP search, Web Unlocker scraping, Discover and the Dataset Marketplace. One token authenticates every endpoint. Install with pip install namandu-llmcore[brightdata].",
       "icon": "🔎",
       "order": 46,
       "fields": [
@@ -9935,7 +9935,7 @@
     {
       "id": "search_provider_serper",
       "title": "Search Provider: Serper.dev",
-      "description": "Serper.dev Google Search API: search verticals, batched queries and URL scraping. The key is sent as the X-API-KEY header. Install with pip install llmcore[serper].",
+      "description": "Serper.dev Google Search API: search verticals, batched queries and URL scraping. The key is sent as the X-API-KEY header. Install with pip install namandu-llmcore[serper].",
       "icon": "🔎",
       "order": 47,
       "fields": [
@@ -10083,7 +10083,7 @@
     {
       "id": "search_provider_serpapi",
       "title": "Search Provider: SerpApi",
-      "description": "SerpApi: one endpoint for many search engines, selected with engine. The key is sent as the api_key query parameter. Install with pip install llmcore[serpapi].",
+      "description": "SerpApi: one endpoint for many search engines, selected with engine. The key is sent as the api_key query parameter. Install with pip install namandu-llmcore[serpapi].",
       "icon": "🔎",
       "order": 48,
       "fields": [
@@ -10241,7 +10241,7 @@
     {
       "id": "search_provider_semanticscholar",
       "title": "Search Provider: Semantic Scholar",
-      "description": "Semantic Scholar academic search, recommendations and dataset links. The API key is optional: without one the provider uses the shared, rate-limited public pool. The default config declares this table, so the instance is loaded. Install with pip install llmcore[semanticscholar].",
+      "description": "Semantic Scholar academic search, recommendations and dataset links. The API key is optional: without one the provider uses the shared, rate-limited public pool. The default config declares this table, so the instance is loaded. Install with pip install namandu-llmcore[semanticscholar].",
       "icon": "🔎",
       "order": 49,
       "fields": [
@@ -11491,7 +11491,7 @@
           "title": "Model Id",
           "type": "string",
           "required": false,
-          "description": "Hugging Face model id of the local zero-shot router. Needs pip install llmcore[local].",
+          "description": "Hugging Face model id of the local zero-shot router. Needs pip install namandu-llmcore[local].",
           "default": "LiquidAI/LFM2.5-Encoder-350M-Prompt-Router"
         },
         {
@@ -11633,7 +11633,7 @@
           "title": "Detector",
           "type": "enum",
           "required": false,
-          "description": "regex (email, Luhn-valid card numbers, IBAN, SSN, phone, IP, common API-key prefixes) or vela_pii (alias vela; a local token classifier that also finds names and addresses, needs pip install llmcore[local]). Any other value raises ValueError.",
+          "description": "regex (email, Luhn-valid card numbers, IBAN, SSN, phone, IP, common API-key prefixes) or vela_pii (alias vela; a local token classifier that also finds names and addresses, needs pip install namandu-llmcore[local]). Any other value raises ValueError.",
           "default": "regex",
           "options": [
             {

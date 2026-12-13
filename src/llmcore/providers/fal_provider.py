@@ -162,7 +162,7 @@ class FalProvider(BaseProvider):
         if not (httpx_available or fal_sdk_available):
             raise ConfigError(
                 "The fal provider requires 'httpx' (direct REST, preferred) or the "
-                "'fal-client' SDK. Install with: pip install llmcore[fal]"
+                "'fal-client' SDK. Install with: pip install namandu-llmcore[fal]"
             )
 
         api_key = config.get("api_key")

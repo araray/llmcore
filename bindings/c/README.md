@@ -41,7 +41,7 @@ CMake:
 cd bindings/c
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-export LLMCORE_BRIDGE_PYTHON=/path/to/venv/bin/python   # python with llmcore[bridge]
+export LLMCORE_BRIDGE_PYTHON=/path/to/venv/bin/python   # python with namandu-llmcore[bridge]
 ctest --test-dir build --output-on-failure
 ./build/quickstart
 ```

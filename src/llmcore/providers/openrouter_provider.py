@@ -257,7 +257,7 @@ class OpenRouterProvider(OpenAIProvider):
         if OpenAIProvider is None or not openai_available:
             raise ImportError(
                 "OpenAI library not installed. OpenRouter provider requires "
-                "'openai' package. Install with 'pip install llmcore[openai]'."
+                "'openai' package. Install with 'pip install namandu-llmcore[openai]'."
             )
 
         super().__init__(openai_config, log_raw_payloads)

@@ -160,7 +160,7 @@ class ReplicateProvider(BaseProvider):
         if not (httpx_available or replicate_sdk_available):
             raise ConfigError(
                 "The Replicate provider requires 'httpx' (direct REST, preferred) or the "
-                "'replicate' SDK. Install with: pip install llmcore[replicate]"
+                "'replicate' SDK. Install with: pip install namandu-llmcore[replicate]"
             )
 
         api_key = config.get("api_key")

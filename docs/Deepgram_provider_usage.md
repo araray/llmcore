@@ -16,7 +16,7 @@ async‑first, WebSocket‑native [`deepgram-sdk`](https://github.com/deepgram/d
 ## 1. Installation
 
 ```bash
-pip install "llmcore[deepgram]"
+pip install "namandu-llmcore[deepgram]"
 # pulls deepgram-sdk>=7.22 and websockets>=17.4
 ```
 

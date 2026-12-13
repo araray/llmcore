@@ -371,7 +371,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             raise ImportError(
                 "OpenAI library not installed. vLLM provider requires the "
                 "'openai' package (reused as an OpenAI-compatible client). "
-                "Install with 'pip install llmcore[openai]' or 'pip install openai'."
+                "Install with 'pip install namandu-llmcore[openai]' or 'pip install openai'."
             )
 
         # --- 2. Resolve API key with documented fallbacks. ---
