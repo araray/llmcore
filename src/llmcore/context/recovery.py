@@ -292,6 +292,7 @@ class ContextRecoveryDispatch:
     prepared_media: tuple[tuple[int, Message], ...] = ()
     prepared_sources: tuple[str, ...] = ()
     reserved_response_tokens: int | None = None
+    mandatory_input_tokens: int | None = None
 
     def refuse_configuration(self, reason: str) -> NoReturn:
         if self.policy.retry_after is not None:
@@ -306,6 +307,10 @@ class ContextRecoveryDispatch:
         prior = self.policy.retry_after
         if isinstance(prior, ChatInputRejection) and prior.api != api:
             self.refuse_configuration("The context retry's native API changed")
+        if isinstance(prior, PreparationInputRejection) and (
+            type(self.mandatory_input_tokens) is not int or not 0 <= self.mandatory_input_tokens <= prior.input_limit
+        ):
+            self.refuse_configuration("Mandatory input still exceeds the original preparation allowance or lacks a measurement")
         messages = body.get("messages", ())
         sources = self.prepared_sources
         if api == RESPONSES_API:

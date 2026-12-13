@@ -2858,11 +2858,6 @@ class LLMCore:
                 raise
             initial_rejection = error
             context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
-        if preparation_retry is not None and (
-            context_details.mandatory_input_tokens is None
-            or context_details.mandatory_input_tokens > preparation_retry.input_limit
-        ):
-            raise ContextRetryRefused("Mandatory input still exceeds the original preparation allowance")
         context_payload = context_details.prepared_messages
 
         tool_result_capture = None

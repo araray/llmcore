@@ -2775,7 +2775,7 @@ async def test_saved_guarded_pool_preserves_preparation_refusal_evidence(native,
 @pytest.mark.parametrize("pooled", [False, True], ids=["direct", "pool"])
 async def test_preparation_retry_rechecks_original_mandatory_allowance(native, priced_guard, monkeypatch, pooled):
     from llmcore.context.budgeting import ContextWindowEvidence
-    from llmcore.context.recovery import GuardedPoolInputRecovery, PreparationInputRejected
+    from llmcore.context.recovery import ContextRecoveryDispatch, GuardedPoolInputRecovery, PreparationInputRejected
 
     llm, sent, _ = native
     window = 1024
@@ -2819,6 +2819,9 @@ async def test_preparation_retry_rechecks_original_mandatory_allowance(native, p
     # A larger advertised window cannot turn the original mandatory payload into a valid retry.
     window = 12_000
     policy = ContextRecovery(retry_after=proof, enforce_input_window=True)
+    unmeasured = ContextRecoveryDispatch(policy, proof.provider, proof.instance, proof.model, window, proof.reserved_tokens)
+    with pytest.raises(ContextRetryRefused, match="lacks a measurement"):
+        unmeasured.check({"messages": []})
     with pytest.raises(ContextRetryRefused, match="original preparation allowance"):
         await send(large_input, policy)
     with pytest.raises(ContextRequestRejected) as native_refusal:
