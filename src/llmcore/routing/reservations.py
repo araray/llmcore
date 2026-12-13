@@ -361,7 +361,7 @@ class GuardedAttempt:
         context_recovery: ContextRecoveryDispatch | None = None,
     ) -> Any:
         body = self._body(messages, params, output_key, stream=False)
-        context_evidence = context_recovery.check(body) if context_recovery is not None else None
+        context_evidence = context_recovery.check(body, guarded_output_tokens=body[output_key]) if context_recovery else None
         digest = self._capture_request(body)
         from openai import APIStatusError
         from openai.types.chat import ChatCompletion
@@ -412,7 +412,7 @@ class GuardedAttempt:
         from llmcore.routing.destination import native_chat_request_revision
 
         body = self._body(messages, params, output_key, stream=False, text_extensions=text_extensions)
-        context_evidence = context_recovery.check(body) if context_recovery is not None else None
+        context_evidence = context_recovery.check(body, guarded_output_tokens=body[output_key]) if context_recovery else None
         digest = self._capture_request(body)
         request = client.build_request("POST", "chat/completions", json=body)
         actual = native_chat_request_revision(str(request.url))
@@ -478,7 +478,7 @@ class GuardedAttempt:
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Open one SDK request on first pull and settle verified terminal usage."""
         body = self._stream_body(messages, params, output_key)
-        context_evidence = context_recovery.check(body) if context_recovery is not None else None
+        context_evidence = context_recovery.check(body, guarded_output_tokens=body[output_key]) if context_recovery else None
 
         @asynccontextmanager
         async def open_stream(send):
@@ -521,7 +521,7 @@ class GuardedAttempt:
         from llmcore.routing.destination import native_chat_request_revision
 
         body = self._stream_body(messages, params, output_key, text_extensions=text_extensions)
-        context_evidence = context_recovery.check(body) if context_recovery is not None else None
+        context_evidence = context_recovery.check(body, guarded_output_tokens=body[output_key]) if context_recovery else None
 
         @asynccontextmanager
         async def open_stream(request):

@@ -225,6 +225,7 @@ class ContextRecoveryDispatch:
     reserved_tokens: int
     prepared_media: tuple[tuple[int, Message], ...] = ()
     prepared_sources: tuple[str, ...] = ()
+    reserved_response_tokens: int | None = None
 
     def refuse_configuration(self, reason: str) -> NoReturn:
         if self.policy.retry_after is not None:
@@ -233,6 +234,7 @@ class ContextRecoveryDispatch:
 
     def check(
         self, body: dict, *, api: str = CHAT_COMPLETIONS_API, input_indices: tuple[int, ...] = (),
+        guarded_output_tokens: int | None = None,
     ) -> ChatInputRejection:
         """Check and measure the final native body before any spend admission."""
         prior = self.policy.retry_after
@@ -257,13 +259,18 @@ class ContextRecoveryDispatch:
                 sources = tuple(sources[index] for index in input_indices)
         if api == ANTHROPIC_MESSAGES_API and (self.policy.image_limits or self.prepared_media):
             self.refuse_configuration("Anthropic recovery cannot verify this native media projection")
+        reserved_tokens = self.reserved_tokens
+        if guarded_output_tokens is not None:
+            response_reserve = self.reserved_response_tokens
+            margin = max(0, reserved_tokens - response_reserve) if response_reserve is not None else 0
+            reserved_tokens = max(reserved_tokens, guarded_output_tokens + margin)
         measurement = (
             self.provider,
             self.instance,
             self.model,
             *measure_native_input(body, api=api),
             self.context_window,
-            self.reserved_tokens,
+            reserved_tokens,
         )
         evidence = ChatInputRejection(*measurement, api=api)
         route = f"{self.provider}:{self.model}#{self.instance}"
@@ -293,7 +300,7 @@ class ContextRecoveryDispatch:
         if self.policy.target:
             if route != self.policy.target:
                 raise ContextRetryRefused("The context retry route changed")
-            available = self.context_window - self.reserved_tokens
+            available = self.context_window - reserved_tokens
             if prior:
                 rejected_route = f"{prior.provider}:{prior.model}#{prior.instance}"
                 if (
@@ -328,9 +335,20 @@ class ContextRecoveryDispatch:
             ):
                 raise ContextRetryRefused("The prepared native context did not shrink")
         if self.policy.max_input_tokens is not None:
-            limit = min(self.policy.max_input_tokens, max(0, self.context_window - self.reserved_tokens))
+            limit = min(self.policy.max_input_tokens, max(0, self.context_window - reserved_tokens))
             if isinstance(prior, LocalInputLimitRejection) and prior.input_limit != limit:
-                raise ContextRetryRefused("The estimated native input limit changed")
+                # Older guarded receipts can have omitted part of the actual output
+                # allowance. Keep their route and cap and require the tighter bound.
+                previous_limit = min(
+                    self.policy.max_input_tokens, max(0, prior.context_window - prior.reserved_tokens),
+                )
+                if not (
+                    guarded_output_tokens is not None
+                    and self.context_window == prior.context_window
+                    and reserved_tokens > prior.reserved_tokens
+                    and limit < previous_limit == prior.input_limit
+                ):
+                    raise ContextRetryRefused("The estimated native input limit changed")
             if evidence.input_tokens > limit:
                 raise ContextRequestRejected(LocalInputLimitRejection(*measurement, input_limit=limit, api=api))
         return evidence

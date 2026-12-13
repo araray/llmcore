@@ -89,6 +89,7 @@ async def call_provider(
                 (observed_context.reserved_response_tokens or 0) + (observed_context.safety_margin_tokens or 0),
                 media,
                 tuple(message.id for message in kwargs["context"]) if context_recovery.image_limits else (),
+                reserved_response_tokens=observed_context.reserved_response_tokens or 0,
             )
         elif (context_recovery.retry_after or context_recovery.target or context_recovery.image_limits
               or context_recovery.max_input_tokens is not None):

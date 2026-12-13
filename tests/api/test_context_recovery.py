@@ -2821,3 +2821,56 @@ async def test_unqualified_responses_route_refuses_a_native_input_policy(native,
     assert not sent
     assert await llm.chat("Ordinary Responses request.", target=target) == "Saved Responses reply."
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "kimi"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_guarded_native_input_reserves_the_bounded_output(native, priced_guard, provider, stream):
+    from llmcore.context.recovery import ContextRecoveryDispatch, LocalInputLimitRejection
+    from llmcore.routing.reservations import GuardedAttempt
+
+    llm, sent, _ = native
+    adapter = llm.get_provider(provider)
+    model = f"{provider}-fixture"
+    priced_guard.output_limit = 256
+    quote = llm._quote_chat_request(adapter, model, priced_guard.output_limit)
+    attempt = GuardedAttempt(priced_guard, quote)
+    guard = ContextRecoveryDispatch(ContextRecovery(max_input_tokens=512), provider, provider, model, 512, 64,
+                                    reserved_response_tokens=40)
+    messages = [Message(role="user", content="abcdefgh" * 145)]
+
+    async def send(options):
+        reply = await adapter.chat_completion(messages, model=model, guarded_attempt=attempt, stream=stream,
+                                              context_recovery=guard, **options)
+        if stream:
+            async for _ in reply:
+                pass
+
+    with pytest.raises(ContextRequestRejected) as stop:
+        await send({})
+    proof = stop.value.receipt
+    assert isinstance(proof, LocalInputLimitRejection) and stop.value.request_not_sent
+    assert proof.reserved_tokens == 256 + 24
+    assert proof.input_limit == 232 < proof.input_tokens < 360
+    assert not sent and priced_guard.admit.await_count == 0
+
+    await send({"max_tokens": 128})
+    assert len(sent) == priced_guard.admit.await_count == 1
+    output_key = "max_completion_tokens" if provider == "kimi" else "max_tokens"
+    assert sent[0][output_key] == 128
+
+
+def test_legacy_local_retry_can_honor_a_stricter_guarded_output_reserve():
+    from llmcore.context.recovery import ContextRecoveryDispatch, LocalInputLimitRejection
+
+    prior = LocalInputLimitRejection("deepseek", "deepseek", "fixture", 470, 1880, 512, 64, 448)
+    body = {"messages": [{"role": "user", "content": "Summarize the retained evidence."}], "max_tokens": 256}
+    for cap in (512, 447):
+        dispatch = ContextRecoveryDispatch(ContextRecovery(retry_after=prior, max_input_tokens=cap),
+                                           "deepseek", "deepseek", "fixture", 512, 64, reserved_response_tokens=40)
+        if cap == 512:
+            proof = dispatch.check(body, guarded_output_tokens=body["max_tokens"])
+            assert proof.reserved_tokens == 280
+        else:
+            with pytest.raises(ContextRetryRefused, match="limit changed"):
+                dispatch.check(body, guarded_output_tokens=body["max_tokens"])
