@@ -224,6 +224,16 @@ class TestLoadSandboxConfig:
         assert config.mode == "hybrid"
         assert config.docker.image == "python:3.12"
 
+    def test_load_vm_known_hosts_path(self):
+        """``agents.sandbox.vm.known_hosts_path`` is read; an empty value means not set."""
+        given = load_sandbox_config(overrides={"vm": {"known_hosts_path": "~/.ssh/vm_known_hosts"}})
+        empty = load_sandbox_config(overrides={"vm": {"known_hosts_path": ""}})
+
+        assert given.vm.known_hosts_path == "~/.ssh/vm_known_hosts"
+        assert given.to_dict()["vm"]["known_hosts_path"] == "~/.ssh/vm_known_hosts"
+        assert empty.vm.known_hosts_path is None
+        assert load_sandbox_config().vm.known_hosts_path is None
+
     def test_load_from_toml_file(self):
         """Test loading from TOML file."""
         toml_content = """
@@ -326,6 +336,14 @@ class TestCreateRegistryConfig:
         assert registry_config.vm_host == "192.168.1.100"
         assert registry_config.vm_port == 2222
         assert registry_config.vm_username == "llmcore"
+
+    def test_convert_vm_known_hosts_path(self):
+        """The known_hosts file reaches the registry, which passes it to the provider."""
+        sandbox_config = SandboxSystemConfig(
+            vm=VMConfig(enabled=True, host="192.168.1.100", known_hosts_path="/etc/vm_known_hosts")
+        )
+
+        assert create_registry_config(sandbox_config).vm_known_hosts_path == "/etc/vm_known_hosts"
 
     def test_convert_tool_settings(self):
         """Test converting tool settings."""

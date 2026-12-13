@@ -3886,6 +3886,12 @@ affinity = "session"
         # Environment Variable: LLMCORE_AGENTS__SANDBOX__VM__PRIVATE_KEY_PATH
         private_key_path = ""
 
+        # known_hosts file that holds the VM's SSH host key, read in addition to ~/.ssh/known_hosts.
+        # The connection is refused when the VM's key is in neither file or differs from the
+        # recorded one. Leave empty to use ~/.ssh/known_hosts only.
+        # Environment Variable: LLMCORE_AGENTS__SANDBOX__VM__KNOWN_HOSTS_PATH
+        known_hosts_path = ""
+
         # Use SSH agent for authentication instead of key file.
         # Default Value: false
         use_ssh_agent = false

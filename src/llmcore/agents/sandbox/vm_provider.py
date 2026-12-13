@@ -7,6 +7,8 @@ It supports both restricted and full-access modes based on host configuration.
 
 Security Model:
     - Uses PKI authentication exclusively (no passwords)
+    - Connects only to a VM whose SSH host key is in ~/.ssh/known_hosts or
+      in the file given as known_hosts_path
     - Full access requires host to be in full_access_hosts list
     - Restricted mode blocks network and enforces tool whitelist
 
@@ -67,6 +69,7 @@ class VMSandboxProvider(SandboxProvider):
 
     Security Features:
         - PKI authentication only (no passwords)
+        - The VM's SSH host key must already be known (see ``known_hosts_path``)
         - Isolated workspace per sandbox
         - Automatic cleanup of workspace on termination
 
@@ -75,6 +78,7 @@ class VMSandboxProvider(SandboxProvider):
         _port: SSH port
         _username: SSH username
         _private_key_path: Path to private key file
+        _known_hosts_path: Extra known_hosts file with the VM's host key
         _full_access_hosts: List of hosts with full access
         _client: Paramiko SSH client
         _sftp: SFTP client for file operations
@@ -93,6 +97,7 @@ class VMSandboxProvider(SandboxProvider):
         full_access_hosts: list[str] | None = None,
         use_ssh_agent: bool = True,
         connection_timeout: int = 30,
+        known_hosts_path: str | None = None,
     ):
         """
         Initialize VM sandbox provider.
@@ -105,10 +110,15 @@ class VMSandboxProvider(SandboxProvider):
             full_access_hosts: List of hosts with full access
             use_ssh_agent: Whether to use SSH agent for key lookup
             connection_timeout: Connection timeout in seconds
+            known_hosts_path: A known_hosts file that holds the VM's SSH host
+                key, read in addition to ``~/.ssh/known_hosts``
 
         Note:
             At least one of private_key_path or use_ssh_agent must be enabled
             for authentication.
+
+            The connection is refused when the VM's host key is in neither
+            known_hosts file, or differs from the recorded one.
         """
         self._host = host
         self._port = port
@@ -117,6 +127,7 @@ class VMSandboxProvider(SandboxProvider):
         self._full_access_hosts = full_access_hosts or []
         self._use_ssh_agent = use_ssh_agent
         self._connection_timeout = connection_timeout
+        self._known_hosts_path = known_hosts_path
 
         # Runtime state
         self._client: Any | None = None  # paramiko.SSHClient
@@ -215,7 +226,12 @@ class VMSandboxProvider(SandboxProvider):
 
             # Create SSH client
             self._client = paramiko.SSHClient()
-            self._client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            self._load_known_hosts()
+            # A host whose key is not in a known_hosts file is refused. The
+            # sandbox sends the agent's code and files to this machine, so a
+            # key accepted on first sight would hand them to whoever answers
+            # on that address.
+            self._client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
             # Load private key
             pkey = self._load_private_key()
@@ -270,7 +286,7 @@ class VMSandboxProvider(SandboxProvider):
         except paramiko.SSHException as e:
             self._status = SandboxStatus.ERROR
             raise SandboxConnectionError(
-                f"SSH connection error: {e}",
+                f"SSH connection error: {e}{self._unknown_host_hint(e)}",
                 host=self._host,
                 port=self._port,
                 connection_type="ssh",
@@ -279,6 +295,37 @@ class VMSandboxProvider(SandboxProvider):
             self._status = SandboxStatus.ERROR
             await self._cleanup_partial()
             raise SandboxInitializationError(f"Failed to initialize VM sandbox: {e}")
+
+    def _load_known_hosts(self) -> None:
+        """Load the SSH host keys this connection accepts.
+
+        ``~/.ssh/known_hosts`` is read when it exists. ``known_hosts_path``
+        adds a second file and must be readable.
+
+        Raises:
+            SandboxInitializationError: If ``known_hosts_path`` cannot be read
+        """
+        self._client.load_system_host_keys()
+        if not self._known_hosts_path:
+            return
+        known_hosts = Path(self._known_hosts_path).expanduser()
+        try:
+            self._client.load_host_keys(str(known_hosts))
+        except OSError as e:
+            raise SandboxInitializationError(
+                f"Could not read known_hosts file {known_hosts}: {e}"
+            ) from e
+
+    def _unknown_host_hint(self, error: Exception) -> str:
+        """Say how to record the VM's host key when that is why SSH refused."""
+        if "known_hosts" not in str(error):
+            return ""
+        return (
+            ". Record the VM's host key first: connect once with ssh and check "
+            f"the fingerprint, or run 'ssh-keyscan -p {self._port} {self._host}' "
+            "and add the verified line to ~/.ssh/known_hosts or to the file "
+            "named by agents.sandbox.vm.known_hosts_path"
+        )
 
     async def _setup_workspace(self) -> None:
         """Create isolated workspace directory on the VM."""

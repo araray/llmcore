@@ -1814,6 +1814,7 @@ SSH-based VM sandbox for high-security agent execution.
 | `agents.sandbox.vm.port` | port |  | `22` | SSH port. *(when `agents.sandbox.vm.enabled == true`)* |
 | `agents.sandbox.vm.username` | string |  | `agent` | SSH username. *(when `agents.sandbox.vm.enabled == true`)* |
 | `agents.sandbox.vm.private_key_path` | path |  | — | Path to SSH private key file. WARNING: Use SSH agent or environment variable in  *(when `agents.sandbox.vm.enabled == true && agents.sandbox.vm.use_ssh_agent == false`)* |
+| `agents.sandbox.vm.known_hosts_path` | path |  | — | known_hosts file that holds the VM's SSH host key, read in addition to ~/.ssh/kn *(when `agents.sandbox.vm.enabled == true`)* |
 | `agents.sandbox.vm.use_ssh_agent` | boolean |  | `False` | Use SSH agent for authentication instead of key file. *(when `agents.sandbox.vm.enabled == true`)* |
 | `agents.sandbox.vm.full_access_hosts` | list |  | — | List of hosts that grant FULL access level. VMs in this list bypass tool restric *(when `agents.sandbox.vm.enabled == true`)* |
 | `agents.sandbox.vm.timeout_seconds` | integer |  | `600` | Default timeout for operations in seconds. *(when `agents.sandbox.vm.enabled == true`)* |
@@ -1822,6 +1823,10 @@ SSH-based VM sandbox for high-security agent execution.
 ### `agents.sandbox.vm.private_key_path`
 
 Path to SSH private key file. WARNING: Use SSH agent or environment variable in production.
+
+### `agents.sandbox.vm.known_hosts_path`
+
+known_hosts file that holds the VM's SSH host key, read in addition to ~/.ssh/known_hosts. The connection is refused when the VM's key is in neither file or differs from the recorded one. Leave empty to use ~/.ssh/known_hosts only.
 
 ### `agents.sandbox.vm.full_access_hosts`
 

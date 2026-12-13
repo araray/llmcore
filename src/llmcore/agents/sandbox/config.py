@@ -77,6 +77,7 @@ DEFAULT_CONFIG = {
         "port": 22,
         "username": "agent",
         "private_key_path": None,
+        "known_hosts_path": None,
         "full_access_hosts": [],
         "use_ssh_agent": True,
         "connection_timeout": 30,
@@ -148,6 +149,7 @@ class VMConfig:
     port: int = 22
     username: str = "agent"
     private_key_path: str | None = None
+    known_hosts_path: str | None = None
     full_access_hosts: list[str] = field(default_factory=list)
     use_ssh_agent: bool = True
     connection_timeout: int = 30
@@ -221,6 +223,7 @@ class SandboxSystemConfig:
                 "port": self.vm.port,
                 "username": self.vm.username,
                 "private_key_path": self.vm.private_key_path,
+                "known_hosts_path": self.vm.known_hosts_path,
                 "full_access_hosts": self.vm.full_access_hosts,
                 "use_ssh_agent": self.vm.use_ssh_agent,
                 "connection_timeout": self.vm.connection_timeout,
@@ -523,6 +526,8 @@ def load_sandbox_config(
         port=merged["vm"].get("port", 22),
         username=merged["vm"].get("username", "agent"),
         private_key_path=merged["vm"].get("private_key_path"),
+        # An empty string in TOML means "not set", as for the other paths.
+        known_hosts_path=merged["vm"].get("known_hosts_path") or None,
         full_access_hosts=merged["vm"].get("full_access_hosts", []),
         use_ssh_agent=merged["vm"].get("use_ssh_agent", True),
         connection_timeout=merged["vm"].get("connection_timeout", 30),
@@ -594,6 +599,7 @@ def create_registry_config(sandbox_config: SandboxSystemConfig) -> "SandboxRegis
         vm_port=sandbox_config.vm.port,
         vm_username=sandbox_config.vm.username,
         vm_private_key_path=sandbox_config.vm.private_key_path,
+        vm_known_hosts_path=sandbox_config.vm.known_hosts_path,
         vm_full_access_hosts=sandbox_config.vm.full_access_hosts,
         vm_use_ssh_agent=sandbox_config.vm.use_ssh_agent,
         vm_connection_timeout=sandbox_config.vm.connection_timeout,
@@ -670,6 +676,10 @@ username = "agent"
 
 # Path to private key file for PKI authentication
 # private_key_path = "~/.ssh/llmcore_agent_key"
+
+# known_hosts file that holds the VM's SSH host key, read in addition to
+# ~/.ssh/known_hosts. A VM whose key is in neither file is refused.
+# known_hosts_path = "~/.ssh/llmcore_vm_known_hosts"
 
 # Hosts that get full access (others are restricted)
 full_access_hosts = []
