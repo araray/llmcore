@@ -371,9 +371,11 @@ def provider_no_init(minimal_config):
 @pytest.mark.parametrize("outcome", [
     "reply", "denied", "destination", "redirect", "wrong_model", "extra",
     "thinking-default", "thinking-override", "thinking-string", "thinking-extra",
+    "context-limit", "context-fit", "context-rejected",
 ])
 async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
     import httpx
+    from llmcore.context.recovery import ContextRecovery, ContextRecoveryDispatch, ContextRequestRejected
 
     config = {"base_url": VLLM_BASE_URL, "transport": "httpx", "default_model": "reviewer"}
     if outcome.startswith("thinking-"):
@@ -390,6 +392,8 @@ async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
         guard.admit.assert_awaited_once()
         if outcome == "redirect":
             return httpx.Response(307, headers={"location": "http://unapproved.invalid/v1/chat/completions"})
+        if outcome == "context-rejected":
+            return httpx.Response(400, json={"error": {"code": "context_length_exceeded"}})
         return httpx.Response(200, json={"model": "other" if outcome == "wrong_model" else "reviewer",
                                          "choices": [{"message": {"role": "assistant", "content": "ok"}}],
                                          "usage": usage})
@@ -413,17 +417,27 @@ async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
                 params["chat_template_kwargs"] = {"enable_thinking": "false"}
             elif outcome == "thinking-extra":
                 params["chat_template_kwargs"] = {"enable_thinking": False, "clear_thinking": True}
+            if outcome.startswith("context-"):
+                policy = ContextRecovery(max_input_tokens=1 if outcome == "context-limit" else 2048)
+                params["context_recovery"] = ContextRecoveryDispatch(
+                    policy, "vllm", "vllm", "reviewer", 2048, quote.output_limit,
+                )
 
             async def request():
                 return await provider.chat_completion([Message(role=LLMCoreRole.USER, content="hi")],
                                                        guarded_attempt=attempt, max_tokens=100, **params)
 
             preflight = {"denied": SpendError, "destination": DestinationChanged, "extra": SpendError,
-                         "thinking-string": SpendError, "thinking-extra": SpendError}
-            errors = {**preflight, "redirect": ProviderError, "wrong_model": SpendUnconfirmed}
+                         "thinking-string": SpendError, "thinking-extra": SpendError,
+                         "context-limit": ContextRequestRejected}
+            errors = {**preflight, "redirect": ProviderError, "wrong_model": SpendUnconfirmed,
+                      "context-rejected": ContextRequestRejected}
             if outcome in errors:
-                with pytest.raises(errors[outcome]):
+                with pytest.raises(errors[outcome]) as refused:
                     await request()
+                if outcome.startswith("context-"):
+                    assert refused.value.request_not_sent is (outcome == "context-limit")
+                    assert refused.value.receipt.model == "reviewer"
             else:
                 assert (await request())["usage"] == usage
             if outcome in preflight:
@@ -440,7 +454,7 @@ async def test_guarded_buffered_vllm_admits_the_exact_request_once(outcome):
             assert body["response_format"] == {"type": "json_object"}
             if outcome.startswith("thinking-"):
                 assert body["chat_template_kwargs"] == {"enable_thinking": outcome == "thinking-override"}
-            model = None if outcome == "redirect" else "other" if outcome == "wrong_model" else "reviewer"
+            model = None if outcome in ("redirect", "context-rejected") else "other" if outcome == "wrong_model" else "reviewer"
             guard.finish.assert_awaited_once_with("test-attempt", usage=usage if outcome not in errors else None, model=model)
     finally:
         await provider.close()

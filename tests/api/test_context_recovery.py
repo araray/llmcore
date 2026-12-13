@@ -2667,3 +2667,57 @@ async def test_guarded_input_limit_refuses_before_transport_and_spend(native, pr
     priced_guard.admit.assert_not_awaited()
     await llm.chat_with_usage("Complete.", context_recovery=retry, **args)
     assert len(sent) == priced_guard.admit.await_count == 1
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "kimi"])
+async def test_guarded_buffered_adapter_checks_native_input_before_spend(native, priced_guard, provider):
+    from llmcore.context.recovery import ContextRecoveryDispatch, LocalInputLimitRejection
+    from llmcore.routing.reservations import GuardedAttempt
+
+    llm, sent, failures = native
+    model = f"{provider}-fixture"
+    adapter = llm.get_provider(provider)
+    destination = llm.preview_chat_destination(f"{provider}:{model}").revision
+    quote = llm._quote_chat_request(adapter, model, priced_guard.output_limit)
+    attempt = GuardedAttempt(priced_guard, quote, expected_destination_revision=destination)
+    policy = ContextRecovery(max_input_tokens=80)
+    context_guard = ContextRecoveryDispatch(policy, provider, provider, model, 8192, quote.output_limit)
+
+    with pytest.raises(ContextRequestRejected) as refusal:
+        await adapter.chat_completion(
+            [Message(role="user", content="Keep the full input. " * 40)], model=model,
+            guarded_attempt=attempt, context_recovery=context_guard,
+        )
+    proof = refusal.value.receipt
+    assert isinstance(proof, LocalInputLimitRejection) and proof.input_tokens > proof.input_limit == 80
+    assert refusal.value.request_not_sent and not sent
+    priced_guard.admit.assert_not_awaited()
+    priced_guard.finish.assert_not_awaited()
+
+    retry = replace(context_guard, policy=replace(policy, retry_after=proof))
+    await adapter.chat_completion([Message(role="user", content="Review this.")], model=model,
+                                  guarded_attempt=attempt, context_recovery=retry)
+    [payload] = sent
+    assert payload["stream"] is False
+    priced_guard.admit.assert_awaited_once()
+
+    failures.append((400, "context_length_exceeded"))
+    with pytest.raises(ContextRequestRejected) as rejected:
+        await adapter.chat_completion([Message(role="user", content="Review another.")], model=model,
+                                      guarded_attempt=attempt, context_recovery=context_guard)
+    assert not rejected.value.request_not_sent and rejected.value.status_code == 400
+    assert len(sent) == priced_guard.admit.await_count == 2
+    priced_guard.finish.assert_awaited_with(priced_guard.admit.await_args.args[0], usage=None, model=None)
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "kimi"])
+async def test_unqualified_responses_route_refuses_a_native_input_policy(native, monkeypatch, provider):
+    llm, sent, _ = native
+    target = f"{provider}:{provider}-fixture"
+    monkeypatch.setattr(llm.get_provider(provider), "responses_api", "always")
+    with pytest.raises(ConfigError, match="requires.*Chat Completions"):
+        await llm.chat("The configured ceiling must still hold.", target=target,
+                       context_recovery=ContextRecovery(max_input_tokens=1))
+    assert not sent
+    assert await llm.chat("Ordinary Responses request.", target=target) == "Saved Responses reply."
+    assert len(sent) == 1

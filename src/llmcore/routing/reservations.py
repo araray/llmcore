@@ -358,8 +358,10 @@ class GuardedAttempt:
     async def create(
         self, client: Any, messages: list[dict], params: dict, *, output_key: str,
         map_error: Callable[[Exception, str], ProviderError] | None = None,
+        context_recovery: ContextRecoveryDispatch | None = None,
     ) -> Any:
         body = self._body(messages, params, output_key, stream=False)
+        context_evidence = context_recovery.check(body) if context_recovery is not None else None
         digest = self._capture_request(body)
         from openai import APIStatusError
         from openai.types.chat import ChatCompletion
@@ -382,6 +384,8 @@ class GuardedAttempt:
             usage = reported_token_counts(raw) if model == self.quote.model else None
         except BaseException as exc:
             await self._finish(attempt, usage=None, model=None)
+            if context_evidence is not None and is_native_context_rejection(exc):
+                raise ContextRequestRejected(context_evidence) from None
             if self.quote.configured_instance and isinstance(exc, Exception):
                 mapped = map_error(exc, self.quote.model) if map_error and isinstance(exc, APIStatusError) else None
                 raise SpendUnconfirmed(
@@ -401,11 +405,14 @@ class GuardedAttempt:
     async def create_httpx(
         self, client: Any, messages: list[dict], params: dict, *, output_key: str,
         check_response: Callable[[Any, str], None], text_extensions: frozenset[str] = frozenset(),
+        context_recovery: ContextRecoveryDispatch | None = None,
+        classify_context_rejection: Callable[[Any, Any], ContextRequestRejected | None] | None = None,
     ) -> dict:
         """Admit and settle one exact buffered Chat Completions HTTP request."""
         from llmcore.routing.destination import native_chat_request_revision
 
         body = self._body(messages, params, output_key, stream=False, text_extensions=text_extensions)
+        context_evidence = context_recovery.check(body) if context_recovery is not None else None
         digest = self._capture_request(body)
         request = client.build_request("POST", "chat/completions", json=body)
         actual = native_chat_request_revision(str(request.url))
@@ -418,6 +425,9 @@ class GuardedAttempt:
         try:
             response = await client.send(request, follow_redirects=False)
             if not response.is_success:
+                if context_evidence is not None and classify_context_rejection is not None:
+                    if rejection := classify_context_rejection(response, context_evidence):
+                        raise rejection
                 check_response(response, self.quote.model)
             raw = response.json()
             if not isinstance(raw, dict):
