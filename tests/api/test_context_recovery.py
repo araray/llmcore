@@ -2614,29 +2614,32 @@ async def test_guarded_pool_rechecks_destination_for_fallback(native, priced_gua
         assert len(sent) == priced_guard.admit.await_count == 2
 
 
-@pytest.mark.parametrize("boundary", ["live", "restored", "recorder-error"])
+@pytest.mark.parametrize("boundary", ["live", "restored", "recorder-error", "after-send"])
 async def test_saved_guarded_pool_retains_local_refusal_before_fallback(native, priced_guard, monkeypatch, boundary):
     from llmcore.context.recovery import ContextRecoveryDispatch, GuardedPoolInputRecovery, LocalInputLimitRejection
 
-    llm, sent, _ = native
+    llm, sent, failures = native
     check = ContextRecoveryDispatch.check
-    proof = LocalInputLimitRejection("kimi", "kimi", "kimi-fixture", 2200, 8800, 8192, 1024, 2048)
+    limited = "deepseek" if boundary == "after-send" else "kimi"
+    proof = LocalInputLimitRejection(limited, limited, f"{limited}-fixture", 2200, 8800, 8192, 1024, 2048)
     retained = []
     measured = []
 
     def check_input(self, *args, **kwargs):
         measured.append(self.provider)
-        if self.provider == "kimi":
+        if self.provider == limited:
             raise ContextRequestRejected(proof)
         return check(self, *args, **kwargs)
 
     async def record(refusal):
-        assert not sent and priced_guard.admit.await_count == 0
+        assert len(sent) == priced_guard.admit.await_count == int(boundary == "after-send")
         if boundary == "recorder-error":
             raise OSError("receipt store unavailable")
         retained.append(refusal)
 
     monkeypatch.setattr(ContextRecoveryDispatch, "check", check_input)
+    if boundary == "after-send":
+        failures.append((429, "rate_limit"))
     offers = llm.preview_guarded_pool("proof", guarded_output_tokens=priced_guard.output_limit, stream=True)
     destinations = {target.spec(): llm.preview_chat_destination(target.spec()).revision for target, _ in offers}
     pin = await llm.get_session_input_pin("pool-native-input")
@@ -2653,6 +2656,14 @@ async def test_saved_guarded_pool_retains_local_refusal_before_fallback(native, 
                 pass
         assert measured == ["kimi"] and not sent and priced_guard.admit.await_count == 0
         return
+    if boundary == "after-send":
+        with pytest.raises(SpendUnconfirmed, match="earlier dispatch") as stopped:
+            async for _ in stream:
+                pass
+        assert retained == [proof] and isinstance(stopped.value.__cause__, ContextRequestRejected)
+        assert [request["model"] for request in sent] == ["kimi-fixture"]
+        assert priced_guard.admit.await_count == 1
+        return
     assert [part async for part in stream] == ["Saved stream."]
     saved = await llm.get_saved_chat_completion(pin, key)
     assert saved.usage.configured_instance == "deepseek"
@@ -2660,6 +2671,85 @@ async def test_saved_guarded_pool_retains_local_refusal_before_fallback(native, 
     assert priced_guard.admit.await_count == 1
     assert retained == ([proof] if boundary == "live" else [])
     assert "kimi" in measured if boundary == "live" else "kimi" not in measured
+
+
+@pytest.mark.parametrize("boundary", ["live", "restored", "disabled", "recorder-error", "after-send", "exhausted"])
+async def test_saved_guarded_pool_preserves_preparation_refusal_evidence(native, priced_guard, monkeypatch, boundary):
+    from dataclasses import replace
+
+    from llmcore.context.budgeting import ContextWindowEvidence
+    from llmcore.context.recovery import (
+        GuardedPoolInputRecovery,
+        PreparationInputRejected,
+        PreparationInputRejection,
+    )
+
+    llm, sent, failures = native
+    measured = []
+    retained = []
+    restrict = "deepseek-fixture" if boundary == "after-send" else "kimi-fixture"
+
+    async def context_window(_self, _provider, model, *, observe):
+        measured.append(model)
+        window = 128 if model == restrict else 8192
+        observe(ContextWindowEvidence(window, "provider_catalog", "advertised"))
+        return window
+
+    async def record(proof):
+        assert isinstance(proof, PreparationInputRejection)
+        assert proof.preparation_source == "chat_request"
+        assert proof.input_tokens > proof.input_limit == 0
+        assert "input_bytes" not in proof.record() and "api" not in proof.record()
+        assert len(sent) == priced_guard.admit.await_count == int(boundary == "after-send")
+        if boundary == "recorder-error":
+            raise OSError("receipt store unavailable")
+        retained.append(proof)
+
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", context_window)
+    if boundary == "after-send":
+        failures.append((429, "rate_limit"))
+    previous = ()
+    if boundary in ("restored", "exhausted"):
+        previous = (PreparationInputRejection("kimi", "kimi", "kimi-fixture", 341, 0, 128, 500, "chat_request"),)
+    if boundary == "exhausted":
+        pools = llm._routing_manager._pools
+        monkeypatch.setitem(pools, "proof", replace(pools["proof"], max_attempts=1))
+    destinations = {
+        target.spec(): llm.preview_chat_destination(target.spec()).revision
+        for target, _ in llm.preview_guarded_pool("proof", guarded_output_tokens=priced_guard.output_limit, stream=True)
+    }
+    pin = await llm.get_session_input_pin("pool-preparation-input")
+    key = "f" * 32
+    stream = await llm.chat(
+        "Keep the full assignment. " + "word " * 300, system_message="Retain the role instructions.",
+        pool="proof", stream=True, spend_guard=priced_guard, require_guarded_context=True,
+        session_id=pin.session_id, completion_key=key, session_input_pin=pin, expected_destinations=destinations,
+        context_recovery=ContextRecovery(max_input_tokens=4096),
+        guarded_pool_input_recovery=GuardedPoolInputRecovery(record, previous, include_preparation=boundary != "disabled"),
+    )
+    if boundary in ("live", "restored"):
+        assert [part async for part in stream] == ["Saved stream."]
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.usage.configured_instance == "deepseek"
+        assert [request["model"] for request in sent] == ["deepseek-fixture"]
+        assert priced_guard.admit.await_count == 1
+        assert len(retained) == int(boundary == "live")
+        assert ("kimi-fixture" in measured) is (boundary == "live")
+    else:
+        expected = {
+            "disabled": RequiredContextOverflow, "recorder-error": SpendError,
+            "after-send": SpendUnconfirmed, "exhausted": PreparationInputRejected,
+        }[boundary]
+        with pytest.raises(expected) as stop:
+            async for _ in stream:
+                pass
+        if boundary == "exhausted":
+            assert stop.value.receipt == previous[0] and not measured
+        if boundary == "after-send":
+            assert retained and retained[0].instance == "deepseek"
+            assert isinstance(stop.value.__cause__, PreparationInputRejected)
+            assert priced_guard.finish.await_args.kwargs == {"model": None, "usage": None}
+        assert len(sent) == priced_guard.admit.await_count == int(boundary == "after-send")
 
 
 async def test_saved_guarded_completion_preserves_its_destination_revision(native, priced_guard):

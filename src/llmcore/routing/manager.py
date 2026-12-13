@@ -32,7 +32,15 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
-from ..context.recovery import ContextRequestRejected, ContextRetryRefused, LocalInputLimitRejection, local_input_refusal
+from ..context.recovery import (
+    ContextRequestRejected,
+    ContextRetryRefused,
+    LocalInputLimitRejection,
+    PoolInputRejection,
+    PreparationInputRejected,
+    PreparationInputRejection,
+    local_input_refusal,
+)
 from ..exceptions import (
     ConfigError,
     ContextLengthError,
@@ -77,7 +85,7 @@ __all__ = ["RoutingManager", "RoutingResult"]
 Runner = Callable[[Any, Target, dict[str, Any]], Awaitable[Any]]
 
 
-def _prepared_input_refusal(error, provider, target: Target) -> bool:
+def _pool_input_refusal(error, provider, target: Target) -> bool:
     from ..providers.base import adapter_name
 
     return local_input_refusal(error, adapter_name(provider), target.instance or target.provider, target.model) is not None
@@ -702,7 +710,7 @@ class RoutingManager:
         guarded_rejected_members: tuple[tuple[str, str], ...] = (),
         guarded_served_member: tuple[str, str] | None = None,
         guarded_input_limit_failover: bool = False,
-        guarded_input_rejections: tuple[LocalInputLimitRejection, ...] = (),
+        guarded_input_rejections: tuple[PoolInputRejection, ...] = (),
     ) -> RoutingResult:
         """Route and call, failing over as the failure taxonomy dictates.
 
@@ -720,7 +728,7 @@ class RoutingManager:
             guarded_rejected_members: Previously dispatched members whose verified
                 pre-answer rate-limit rejections the guarded host recovered.
             guarded_served_member: Last verified member in this session, for pool affinity.
-            guarded_input_limit_failover: Let an unsent native input-limit refusal advance the pool.
+            guarded_input_limit_failover: Let a proved local input refusal advance the pool.
             guarded_input_rejections: The guarded host's verified local refusals for this phase.
 
         Returns:
@@ -748,7 +756,8 @@ class RoutingManager:
             raise SpendError("Native input fallback requires an unpinned guarded pool walk")
         input_failover = guarded_input_limit_failover and settings.reroute_on_context_overflow
         if guarded_input_rejections and (not input_failover or any(
-            not isinstance(receipt, LocalInputLimitRejection) for receipt in guarded_input_rejections
+            not isinstance(receipt, (LocalInputLimitRejection, PreparationInputRejection))
+            for receipt in guarded_input_rejections
         )):
             raise SpendError("Recorded native input refusals require guarded context fallback")
         local_members = tuple((receipt.instance, receipt.model) for receipt in guarded_input_rejections)
@@ -776,9 +785,13 @@ class RoutingManager:
             tried.update(target.key for target in self._pools[pool].targets if target.key != guarded_member_key)
             attempts_limit = 1
         reasons: dict[str, str] = {}
-        last_error: BaseException | None = (
-            ContextRequestRejected(guarded_input_rejections[-1]) if guarded_input_rejections else None
-        )
+        last_error: BaseException | None = None
+        if guarded_input_rejections:
+            last = guarded_input_rejections[-1]
+            if isinstance(last, PreparationInputRejection):
+                last_error = PreparationInputRejected(last)
+            else:
+                last_error = ContextRequestRejected(last)
         dispatched = bool(guarded_rejected_members)
         min_context_tokens: int | None = None
         constrained_pool: str | None = None
@@ -929,11 +942,13 @@ class RoutingManager:
             kind = outcome.failure or FailureKind.UNKNOWN
             reasons[chosen.spec()] = f"{kind}: {outcome.error or 'failed'}"
 
-            local = input_failover and _prepared_input_refusal(error, provider, chosen)
+            local = input_failover and _pool_input_refusal(error, provider, chosen)
             rate_limit = guarded_pool and pooled_fallback_error(error) is not None
             dispatched = dispatched or rate_limit
             if not settings.should_failover(kind) or (guarded_pool and not (rate_limit or local)):
                 assert error is not None
+                if dispatched and local:
+                    raise SpendUnconfirmed("The guarded pool stopped after an earlier dispatch.") from error
                 raise error
 
             if kind is FailureKind.CONTEXT_LENGTH and settings.reroute_on_context_overflow and not local:
@@ -962,9 +977,12 @@ class RoutingManager:
             attempts=len(attempts),
             candidates=[{"target": spec, "reason": reason} for spec, reason in reasons.items()],
         )
-        if last_error is not None and not reasons:
-            raise last_error
         if guarded_pool and last_error is not None:
+            if (dispatched and isinstance(last_error, (PreparationInputRejected, ContextRequestRejected))
+                    and last_error.request_not_sent):
+                raise SpendUnconfirmed("The guarded pool stopped after an earlier dispatch.") from last_error
+            raise last_error
+        if last_error is not None and not reasons:
             raise last_error
         raise NoTargetAvailableError(
             "Routing exhausted every candidate.",
@@ -1032,7 +1050,8 @@ class RoutingManager:
                 raise
             except Exception as exc:
                 if guarded_pool and (
-                    isinstance(exc, (RequiredContextOverflow, ContextRetryRefused))
+                    (isinstance(exc, RequiredContextOverflow) and not isinstance(exc, PreparationInputRejected))
+                    or isinstance(exc, ContextRetryRefused)
                     or (isinstance(exc, SpendError) and not isinstance(exc, SpendUnconfirmed))
                 ):
                     # Local budget and context policy are not provider health.
@@ -1051,7 +1070,7 @@ class RoutingManager:
                     retry_after_seconds=retry_after,
                     error=str(exc)[:300],
                 )
-                if not (guarded_pool and _prepared_input_refusal(exc, provider, target)):
+                if not (guarded_pool and _pool_input_refusal(exc, provider, target)):
                     await self._state.record(target.key, outcome)
                 events.emit_attempt(outcome, attempt=attempt, pool=plan.pool)
                 if kind.retry_same and same_attempt < retries:

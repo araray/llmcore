@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, NoReturn
 
 from llmcore.context.native_input import ANTHROPIC_MESSAGES_API, CHAT_COMPLETIONS_API, RESPONSES_API, measure_native_input
-from llmcore.exceptions import ConfigError, ContextLengthError
+from llmcore.exceptions import ConfigError, ContextLengthError, RequiredContextOverflow
 from llmcore.models import Message
 
 
@@ -127,6 +127,48 @@ class LocalInputLimitRejection(ChatInputRejection):
             raise ValueError("Invalid local input limit receipt")
 
 
+@dataclass(frozen=True, slots=True)
+class PreparationInputRejection:
+    """Mandatory messages exceeded a member's preparation budget before serialization."""
+
+    provider: str
+    instance: str
+    model: str
+    input_tokens: int
+    input_limit: int
+    context_window: int
+    reserved_tokens: int
+    preparation_source: str
+
+    def __post_init__(self) -> None:
+        if (
+            not all(isinstance(value, str) and value for value in (self.provider, self.instance, self.model))
+            or any(type(value) is not int for value in (
+                self.input_tokens, self.input_limit, self.context_window, self.reserved_tokens,
+            ))
+            or self.context_window <= 0 or self.reserved_tokens < 0
+            or self.input_limit != max(0, self.context_window - self.reserved_tokens)
+            or self.input_tokens <= self.input_limit
+            or self.preparation_source not in ("chat_request", "history_handoff", "request_guidance", "tool_feedback")
+        ):
+            raise ValueError("Invalid required input preparation receipt")
+
+    def record(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class PreparationInputRejected(RequiredContextOverflow):
+    """A durable preparation refusal eligible for a saved guarded pool walk."""
+
+    def __init__(self, receipt: PreparationInputRejection):
+        super().__init__(
+            receipt.model, receipt.context_window, receipt.input_tokens, receipt.input_limit,
+            receipt.reserved_tokens, source=receipt.preparation_source,
+        )
+        self.receipt = receipt
+        self.request_not_sent = True
+
+
 class ContextRequestRejected(ContextLengthError):
     """A definitive refusal at the native boundary or by the provider."""
 
@@ -146,9 +188,12 @@ class ContextRequestRejected(ContextLengthError):
         )
 
 
-def local_input_refusal(error, provider, instance, model) -> LocalInputLimitRejection | None:
-    if (isinstance(error, ContextRequestRejected) and error.request_not_sent is True
-            and isinstance(receipt := error.receipt, LocalInputLimitRejection)
+PoolInputRejection = LocalInputLimitRejection | PreparationInputRejection
+
+
+def local_input_refusal(error, provider, instance, model) -> PoolInputRejection | None:
+    if (isinstance(error, (ContextRequestRejected, PreparationInputRejected)) and error.request_not_sent is True
+            and isinstance(receipt := error.receipt, (LocalInputLimitRejection, PreparationInputRejection))
             and (receipt.provider, receipt.instance, receipt.model) == (provider, instance, model)):
         return receipt
     return None
@@ -158,12 +203,17 @@ def local_input_refusal(error, provider, instance, model) -> LocalInputLimitReje
 class GuardedPoolInputRecovery:
     """Retain local refusals before advancing a saved guarded chat's pool."""
 
-    record_refusal: Callable[[LocalInputLimitRejection], Awaitable[None]]
-    previous: tuple[LocalInputLimitRejection, ...] = ()
+    record_refusal: Callable[[PoolInputRejection], Awaitable[None]]
+    previous: tuple[PoolInputRejection, ...] = ()
+    include_preparation: bool = False
 
     def __post_init__(self) -> None:
+        allowed = (LocalInputLimitRejection,)
+        if self.include_preparation:
+            allowed += (PreparationInputRejection,)
         if (not callable(self.record_refusal) or not isinstance(self.previous, tuple)
-                or any(not isinstance(receipt, LocalInputLimitRejection) for receipt in self.previous)):
+                or type(self.include_preparation) is not bool
+                or any(not isinstance(receipt, allowed) for receipt in self.previous)):
             raise ValueError("Guarded pool recovery requires a recorder and typed local refusals")
 
 

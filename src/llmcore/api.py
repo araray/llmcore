@@ -51,6 +51,8 @@ from .context.recovery import (
     ContextRetryRefused,
     GuardedPoolInputRecovery,
     LocalInputLimitRejection,
+    PreparationInputRejected,
+    PreparationInputRejection,
     local_input_refusal,
     supports_recovery_dispatch,
     verify_recovery_input,
@@ -158,6 +160,7 @@ class _GuardedPoolMember:
     quote: "SpendQuote"
     spend_attempt_id: str
     observations: "ObservationRequest | None" = None
+    retain_preparation_refusal: bool = False
 
 
 @dataclass(frozen=True)
@@ -375,6 +378,7 @@ class LLMCore:
     supports_guarded_pool_context_recovery = True
     supports_guarded_chat_pools = True
     supports_guarded_pool_input_recovery = True
+    supports_guarded_pool_preparation_recovery = True
     supports_saved_stream_tool_results = True
     supports_saved_buffered_tool_results = True
     supports_single_attempt_chat_read_timeout = True
@@ -1883,7 +1887,8 @@ class LLMCore:
                 supply the complete map. Native dispatch rechecks the selected SDK destination.
             guarded_pool_input_recovery: For an initial capped saved guarded pool stream,
                 commit each unsent local refusal before selecting another member. Supply only
-                verified previous refusals for the same prepared input on recovery.
+                verified previous refusals for the same input on recovery. Opt into
+                preparation refusals separately from serialized native input limits.
             http_read_timeout: Per-request HTTP read timeout in seconds for a supported
                 direct unguarded route. The provider instance and model must be explicit.
                 The call dispatches once and leaves automatic retries to the caller.
@@ -2826,6 +2831,17 @@ class LLMCore:
                 if observations is not None:
                     observations.reject_required_context(adapter_name(active_provider), active_instance, actual_model,
                                                          streaming=stream, error=error)
+                if (pool_member is not None and pool_member.retain_preparation_refusal
+                        and error.model_name == actual_model and error.required_input > error.available_input
+                        and error.source != "inline_images"):
+                    target = pool_member.target
+                    proof = PreparationInputRejection(
+                        target.provider, target.instance, actual_model, error.required_input, error.available_input,
+                        error.limit, error.actual - error.required_input, error.source,
+                    )
+                    refusal = PreparationInputRejected(proof)
+                    refusal.context_window_evidence = error.context_window_evidence
+                    raise refusal from error
                 raise
             initial_rejection = error
             context_details = ContextPreparationDetails(max_tokens_for_model=error.limit)
@@ -3096,6 +3112,7 @@ class LLMCore:
         members = {
             (target.instance, target.model): _GuardedPoolMember(
                 pool, target, quote, pooled_spend_attempt(request_id, pool, target.instance, target.model), observations,
+                retain_preparation_refusal=bool(input_recovery and input_recovery.include_preparation),
             )
             for target, quote in self.preview_guarded_pool(
                 pool, guarded_output_tokens=min(limit, spend_guard.output_limit), stream=stream,
@@ -3113,8 +3130,9 @@ class LLMCore:
             for proof in input_recovery.previous:
                 selected = members.get((proof.instance, proof.model))
                 if (selected is None or selected.target.provider != proof.provider
-                        or proof.input_limit != min(context_recovery.max_input_tokens,
-                                                   max(0, proof.context_window - proof.reserved_tokens))):
+                        or (isinstance(proof, LocalInputLimitRejection) and proof.input_limit != min(
+                            context_recovery.max_input_tokens, max(0, proof.context_window - proof.reserved_tokens),
+                        ))):
                     raise ContextRetryRefused("A saved local input refusal differs from its pool or cap")
         retry_member = None
         if context_recovery is not None and (proof := context_recovery.retry_after):
@@ -3149,7 +3167,7 @@ class LLMCore:
                     # Keep the same iterator and slot once any text is exposed.
                     first = await anext(source, None)
                     return first, source
-                except ContextRequestRejected as exc:
+                except (ContextRequestRejected, PreparationInputRejected) as exc:
                     if input_recovery is not None and (proof := local_input_refusal(
                         exc, member.target.provider, instance, target.model,
                     )):
