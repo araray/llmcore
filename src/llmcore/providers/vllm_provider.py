@@ -785,7 +785,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
             message = error.get("message")
             if isinstance(message, str) and (match := _VLLM_INPUT_LIMIT.match(message)):
                 limit, actual = map(int, match.groups())
-        if type(actual) is int and type(limit) is int and actual > limit > 0:
+        if type(actual) is int and type(limit) is int and 0 < limit < actual < 2**63:
             return actual, limit
         return None
 
@@ -953,10 +953,12 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
     @staticmethod
     def _httpx_context_rejection(response, evidence: ChatInputRejection) -> ContextRequestRejected | None:
         error = VLLMProvider._httpx_error_body(response)
-        if error.get("code") == "context_length_exceeded":
-            return ContextRequestRejected(evidence)
         if counts := VLLMProvider._prompt_overflow_counts(error):
-            return ContextRequestRejected(replace(evidence, context_window=min(counts[1], evidence.context_window)))
+            actual, window = counts
+            evidence = replace(evidence, context_window=min(window, evidence.context_window),
+                               serving_input_tokens=actual, serving_context_window=window)
+        if counts or error.get("code") == "context_length_exceeded":
+            return ContextRequestRejected(evidence)
         return None
 
     def chat_destination_revision(self) -> str | None:

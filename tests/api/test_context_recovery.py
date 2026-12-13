@@ -1972,7 +1972,12 @@ _VLLM_INPUT_REJECTION = {
 
 
 @pytest.mark.parametrize("mode", ["buffered", "recorded", "guarded"])
-async def test_vllm_recovery_requires_a_smaller_exact_input_and_preserves_feedback(native, priced_guard, mode):
+@pytest.mark.parametrize("error", [
+    pytest.param(_VLLM_INPUT_REJECTION, id="vllm"),
+    pytest.param({"type": "exceed_context_size_error", "code": "context_length_exceeded",
+                  "n_prompt_tokens": 6145, "n_ctx": 6144}, id="coded-serving-counts"),
+])
+async def test_vllm_recovery_requires_a_smaller_exact_input_and_preserves_feedback(native, priced_guard, mode, error):
     from llmcore.context.native_input import measure_native_input
     from llmcore.providers.vllm_provider import VLLMProvider
 
@@ -2004,12 +2009,14 @@ async def test_vllm_recovery_requires_a_smaller_exact_input_and_preserves_feedba
                                **options, **kwargs)
         return "".join([part async for part in parts])
 
-    failures.append((400, _VLLM_INPUT_REJECTION))
+    failures.append((400, error))
     with pytest.raises(ContextRequestRejected) as rejected:
         await send("1" * 32, context_recovery=ContextRecovery())
     proof = rejected.value.receipt
     assert (proof.provider, proof.instance, proof.model, proof.context_window) == ("vllm", "vllm", "vllm-fixture", 6144)
     assert (proof.input_tokens, proof.input_bytes) == measure_native_input(sent[0])
+    assert (proof.serving_input_tokens, proof.serving_context_window) == (6145, 6144)
+    assert type(proof)(**proof.record()) == proof
     assert await llm.get_session_input_pin(pin.session_id) == pin
     assert await llm.get_saved_chat_completion(pin, "1" * 32) is None
     if mode == "guarded":

@@ -39,6 +39,8 @@ class ChatInputRejection:
     context_window: int
     reserved_tokens: int
     api: str = field(default=CHAT_COMPLETIONS_API, kw_only=True)
+    serving_input_tokens: int | None = field(default=None, kw_only=True)
+    serving_context_window: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if (
@@ -57,12 +59,22 @@ class ChatInputRejection:
             or (self.api == ANTHROPIC_MESSAGES_API and self.provider not in ("anthropic", "commandcode"))
         ):
             raise ValueError("Invalid native context rejection receipt")
+        actual, window = self.serving_input_tokens, self.serving_context_window
+        if (actual is not None or window is not None) and not (
+            type(self) is ChatInputRejection and self.provider == "vllm"
+            and type(actual) is int and type(window) is int
+            and 0 < self.context_window <= window < actual < 2**63
+        ):
+            raise ValueError("Invalid serving context counts")
 
     def record(self) -> dict[str, Any]:
         """Serialize with the established Chat Completions receipt shape."""
         values = asdict(self)
         if self.api == CHAT_COMPLETIONS_API:
             del values["api"]
+        if self.serving_input_tokens is None:
+            del values["serving_input_tokens"]
+            del values["serving_context_window"]
         return values
 
 
