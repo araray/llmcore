@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, NoReturn
 
@@ -144,6 +144,27 @@ class ContextRequestRejected(ContextLengthError):
         super().__init__(
             receipt.model, receipt.context_window, receipt.input_tokens, reason,
         )
+
+
+def local_input_refusal(error, provider, instance, model) -> LocalInputLimitRejection | None:
+    if (isinstance(error, ContextRequestRejected) and error.request_not_sent is True
+            and isinstance(receipt := error.receipt, LocalInputLimitRejection)
+            and (receipt.provider, receipt.instance, receipt.model) == (provider, instance, model)):
+        return receipt
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class GuardedPoolInputRecovery:
+    """Retain local refusals before advancing a saved guarded chat's pool."""
+
+    record_refusal: Callable[[LocalInputLimitRejection], Awaitable[None]]
+    previous: tuple[LocalInputLimitRejection, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (not callable(self.record_refusal) or not isinstance(self.previous, tuple)
+                or any(not isinstance(receipt, LocalInputLimitRejection) for receipt in self.previous)):
+            raise ValueError("Guarded pool recovery requires a recorder and typed local refusals")
 
 
 class ContextRetryRefused(ContextLengthError):

@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
-from ..context.recovery import ContextRequestRejected, ContextRetryRefused, LocalInputLimitRejection
+from ..context.recovery import ContextRequestRejected, ContextRetryRefused, LocalInputLimitRejection, local_input_refusal
 from ..exceptions import (
     ConfigError,
     ContextLengthError,
@@ -80,13 +80,7 @@ Runner = Callable[[Any, Target, dict[str, Any]], Awaitable[Any]]
 def _prepared_input_refusal(error, provider, target: Target) -> bool:
     from ..providers.base import adapter_name
 
-    return (
-        isinstance(error, ContextRequestRejected)
-        and error.request_not_sent is True
-        and isinstance(receipt := error.receipt, LocalInputLimitRejection)
-        and (receipt.provider, receipt.instance, receipt.model)
-        == (adapter_name(provider), target.instance or target.provider, target.model)
-    )
+    return local_input_refusal(error, adapter_name(provider), target.instance or target.provider, target.model) is not None
 
 
 @dataclass(slots=True)

@@ -49,7 +49,9 @@ from .context.recovery import (
     ContextRecovery,
     ContextRequestRejected,
     ContextRetryRefused,
+    GuardedPoolInputRecovery,
     LocalInputLimitRejection,
+    local_input_refusal,
     supports_recovery_dispatch,
     verify_recovery_input,
 )
@@ -372,6 +374,7 @@ class LLMCore:
     supports_guarded_context_recovery = True
     supports_guarded_pool_context_recovery = True
     supports_guarded_chat_pools = True
+    supports_guarded_pool_input_recovery = True
     supports_saved_stream_tool_results = True
     supports_saved_buffered_tool_results = True
     supports_single_attempt_chat_read_timeout = True
@@ -1601,6 +1604,7 @@ class LLMCore:
         context_reserves: ContextReserves | None = None,
         rendered_context_window: RenderedChatWindow | None = None,
         context_recovery: ContextRecovery | None = None,
+        guarded_pool_input_recovery: GuardedPoolInputRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
         observe_tool_results: tuple[str, ...] = (),
@@ -1877,6 +1881,9 @@ class LLMCore:
             expected_destinations: Optional map from canonical resolved target specs to the
                 approved revisions returned by preview_chat_destination. A guarded pool must
                 supply the complete map. Native dispatch rechecks the selected SDK destination.
+            guarded_pool_input_recovery: For an initial capped saved guarded pool stream,
+                commit each unsent local refusal before selecting another member. Supply only
+                verified previous refusals for the same prepared input on recovery.
             http_read_timeout: Per-request HTTP read timeout in seconds for a supported
                 direct unguarded route. The provider instance and model must be explicit.
                 The call dispatches once and leaves automatic retries to the caller.
@@ -1942,6 +1949,15 @@ class LLMCore:
         )
         expected_destinations = admission.expected_destinations
         image_ids = admission.image_ids
+        if guarded_pool_input_recovery is not None and not (
+            isinstance(guarded_pool_input_recovery, GuardedPoolInputRecovery)
+            and spend_guard is not None and pool is not None and stream and completion_key and session_input_pin
+            and expected_destinations and isinstance(context_recovery, ContextRecovery)
+            and context_recovery.max_input_tokens is not None and context_recovery.retry_after is None
+            and context_recovery.target is None and context_recovery.image_limits is None
+            and self._routing_manager.settings.reroute_on_context_overflow
+        ):
+            raise SpendError("Input fallback requires an initially capped guarded pool stream and a saved request")
         if spend_guard is not None and pool is not None:
             if not isinstance(pool, str) or not pool or any(value is not None for value in (
                 target, provider_name, model_name, lane, profile, complexity, effort, routing,
@@ -1958,6 +1974,7 @@ class LLMCore:
             return await self._chat_guarded_pool(
                 pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs,
                 expected_destinations=expected_destinations, context_recovery=context_recovery,
+                input_recovery=guarded_pool_input_recovery,
                 options={
                     "save_session": save_session, "tool_choice": tool_choice, "extra_messages": extra_messages,
                     "active_context_item_ids": active_context_item_ids,
@@ -3064,7 +3081,7 @@ class LLMCore:
 
     async def _chat_guarded_pool(
         self, pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs, *,
-        options, expected_destinations, context_recovery=None,
+        options, expected_destinations, context_recovery=None, input_recovery=None,
     ):
         key = options["completion_key"]
         if key is not None:
@@ -3092,6 +3109,13 @@ class LLMCore:
             }
             if expected_destinations != current:
                 raise DestinationChanged()
+        if input_recovery is not None:
+            for proof in input_recovery.previous:
+                selected = members.get((proof.instance, proof.model))
+                if (selected is None or selected.target.provider != proof.provider
+                        or proof.input_limit != min(context_recovery.max_input_tokens,
+                                                   max(0, proof.context_window - proof.reserved_tokens))):
+                    raise ContextRetryRefused("A saved local input refusal differs from its pool or cap")
         retry_member = None
         if context_recovery is not None and (proof := context_recovery.retry_after):
             retry_member = members.get((proof.instance, proof.model))
@@ -3109,26 +3133,38 @@ class LLMCore:
                     raise SpendError("The selected route is outside the guarded pool preview")
                 if retry_member is not None and member is not retry_member:
                     raise ContextRetryRefused("The guarded pool retry selected a different member")
-                reply = await self.chat(
-                    message, session_id=session_id, system_message=system_message, tools=tools,
-                    target=member.target.spec(), stream=stream, spend_guard=spend_guard,
-                    _guarded_pool_member=member,
-                    expected_destinations={member.target.spec(): expected_destinations[member.target.spec()]}
-                    if expected_destinations is not None else None,
-                    **({"context_recovery": context_recovery} if context_recovery is not None else {}),
-                    **options, **params,
-                )
-                if stack is None:
-                    return reply
-                source = await stack.enter_async_context(aclosing(reply))
-                # Keep the same iterator and slot once any text is exposed.
-                first = await anext(source, None)
-                return first, source
+                try:
+                    reply = await self.chat(
+                        message, session_id=session_id, system_message=system_message, tools=tools,
+                        target=member.target.spec(), stream=stream, spend_guard=spend_guard,
+                        _guarded_pool_member=member,
+                        expected_destinations={member.target.spec(): expected_destinations[member.target.spec()]}
+                        if expected_destinations is not None else None,
+                        **({"context_recovery": context_recovery} if context_recovery is not None else {}),
+                        **options, **params,
+                    )
+                    if stack is None:
+                        return reply
+                    source = await stack.enter_async_context(aclosing(reply))
+                    # Keep the same iterator and slot once any text is exposed.
+                    first = await anext(source, None)
+                    return first, source
+                except ContextRequestRejected as exc:
+                    if input_recovery is not None and (proof := local_input_refusal(
+                        exc, member.target.provider, instance, target.model,
+                    )):
+                        try:
+                            await input_recovery.record_refusal(proof)
+                        except Exception as error:
+                            raise SpendError("Could not retain the guarded pool input refusal before fallback") from error
+                    raise
 
             try:
                 return await self._routing_manager.execute(
                     request, run, pool=pool, call_params=provider_kwargs, guarded_pool=True,
                     guarded_member_key=retry_member.target.key if retry_member else None,
+                    guarded_input_limit_failover=input_recovery is not None,
+                    guarded_input_rejections=input_recovery.previous if input_recovery is not None else (),
                 )
             except NoTargetAvailableError as exc:
                 if retry_member is None:
