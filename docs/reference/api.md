@@ -132,6 +132,7 @@ async chat(
     context_reserves: ContextReserves | None = None,
     rendered_context_window: RenderedChatWindow | None = None,
     context_recovery: ContextRecovery | None = None,
+    guarded_pool_input_recovery: GuardedPoolInputRecovery | None = None,
     session_input_pin: SessionInputPin | None = None,
     completion_key: str | None = None,
     observe_tool_results: tuple[str, ...] = (),
@@ -995,6 +996,8 @@ async execute_prepared_guarded_pool(
     *,
     rejected_members: tuple[tuple[str, str], ...] = (),
     served_member: tuple[str, str] | None = None,
+    input_limit_failover: bool = False,
+    input_rejections: tuple[LocalInputLimitRejection, ...] = (),
 ) -> RoutingResult
 pools() -> dict[str, list[str]]
 lanes() -> dict[str, str]

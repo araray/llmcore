@@ -379,6 +379,7 @@ class LLMCore:
     supports_guarded_chat_pools = True
     supports_guarded_pool_input_recovery = True
     supports_guarded_pool_preparation_recovery = True
+    supports_guarded_pool_window_recovery = True
     supports_saved_stream_tool_results = True
     supports_saved_buffered_tool_results = True
     supports_single_attempt_chat_read_timeout = True
@@ -1885,8 +1886,8 @@ class LLMCore:
             expected_destinations: Optional map from canonical resolved target specs to the
                 approved revisions returned by preview_chat_destination. A guarded pool must
                 supply the complete map. Native dispatch rechecks the selected SDK destination.
-            guarded_pool_input_recovery: For an initial capped saved guarded pool stream,
-                commit each unsent local refusal before selecting another member. Supply only
+            guarded_pool_input_recovery: For an initial saved guarded pool stream with a native
+                input limit, commit each unsent local refusal before selecting another member. Supply only
                 verified previous refusals for the same input on recovery. Opt into
                 preparation refusals separately from serialized native input limits.
             http_read_timeout: Per-request HTTP read timeout in seconds for a supported
@@ -1958,11 +1959,11 @@ class LLMCore:
             isinstance(guarded_pool_input_recovery, GuardedPoolInputRecovery)
             and spend_guard is not None and pool is not None and stream and completion_key and session_input_pin
             and expected_destinations and isinstance(context_recovery, ContextRecovery)
-            and context_recovery.max_input_tokens is not None and context_recovery.retry_after is None
+            and context_recovery.checks_input_limit and context_recovery.retry_after is None
             and context_recovery.target is None and context_recovery.image_limits is None
             and self._routing_manager.settings.reroute_on_context_overflow
         ):
-            raise SpendError("Input fallback requires an initially capped guarded pool stream and a saved request")
+            raise SpendError("Input fallback requires a saved guarded pool stream with an initial native input limit")
         if spend_guard is not None and pool is not None:
             if not isinstance(pool, str) or not pool or any(value is not None for value in (
                 target, provider_name, model_name, lane, profile, complexity, effort, routing,
@@ -2897,7 +2898,7 @@ class LLMCore:
         context_details.reserved_response_tokens = budget.reserved_output_tokens
         context_details.safety_margin_tokens = budget.safety_margin_tokens
         context_details.available_context_tokens = budget.prompt_tokens_available
-        if bound_recovery or (context_recovery is not None and context_recovery.max_input_tokens is not None):
+        if bound_recovery or (context_recovery is not None and context_recovery.checks_input_limit):
             required = [m for m in chat_session.messages if m.role == Role.SYSTEM]
             required.extend(m for m in extra_messages or () if m.role in (Role.USER, Role.TOOL))
             query_text = prepend_request_guidance(message, request_guidance)
@@ -3129,11 +3130,10 @@ class LLMCore:
         if input_recovery is not None:
             for proof in input_recovery.previous:
                 selected = members.get((proof.instance, proof.model))
+                limit = context_recovery.input_limit(proof.context_window, proof.reserved_tokens)
                 if (selected is None or selected.target.provider != proof.provider
-                        or (isinstance(proof, LocalInputLimitRejection) and proof.input_limit != min(
-                            context_recovery.max_input_tokens, max(0, proof.context_window - proof.reserved_tokens),
-                        ))):
-                    raise ContextRetryRefused("A saved local input refusal differs from its pool or cap")
+                        or (isinstance(proof, LocalInputLimitRejection) and proof.input_limit != limit)):
+                    raise ContextRetryRefused("A saved local input refusal differs from its pool or input limit")
         retry_member = None
         if context_recovery is not None and (proof := context_recovery.retry_after):
             retry_member = members.get((proof.instance, proof.model))

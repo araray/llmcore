@@ -2614,14 +2614,26 @@ async def test_guarded_pool_rechecks_destination_for_fallback(native, priced_gua
         assert len(sent) == priced_guard.admit.await_count == 2
 
 
-@pytest.mark.parametrize("boundary", ["live", "restored", "recorder-error", "after-send"])
-async def test_saved_guarded_pool_retains_local_refusal_before_fallback(native, priced_guard, monkeypatch, boundary):
+@pytest.mark.parametrize("boundary", ["live", "restored", "wrong-allowance", "recorder-error", "after-send"])
+@pytest.mark.parametrize("limit_mode", ["fixed", "model-window"])
+async def test_saved_guarded_pool_retains_local_refusal_before_fallback(
+    native, priced_guard, monkeypatch, boundary, limit_mode,
+):
     from llmcore.context.recovery import ContextRecoveryDispatch, GuardedPoolInputRecovery, LocalInputLimitRejection
 
     llm, sent, failures = native
     check = ContextRecoveryDispatch.check
     limited = "deepseek" if boundary == "after-send" else "kimi"
-    proof = LocalInputLimitRejection(limited, limited, f"{limited}-fixture", 2200, 8800, 8192, 1024, 2048)
+    recovery = (
+        ContextRecovery(enforce_input_window=True)
+        if limit_mode == "model-window"
+        else ContextRecovery(max_input_tokens=2048)
+    )
+    limit = 7168 if limit_mode == "model-window" else 2048
+    proof = LocalInputLimitRejection(
+        limited, limited, f"{limited}-fixture", limit + 1, 8800, 8192, 1024,
+        limit - 1 if boundary == "wrong-allowance" else limit,
+    )
     retained = []
     measured = []
 
@@ -2644,12 +2656,20 @@ async def test_saved_guarded_pool_retains_local_refusal_before_fallback(native, 
     destinations = {target.spec(): llm.preview_chat_destination(target.spec()).revision for target, _ in offers}
     pin = await llm.get_session_input_pin("pool-native-input")
     key = "e" * 32
-    stream = await llm.chat(
-        "Review the original input.", pool="proof", stream=True, spend_guard=priced_guard,
+    options = dict(
+        pool="proof", stream=True, spend_guard=priced_guard,
         session_id=pin.session_id, session_input_pin=pin, completion_key=key, expected_destinations=destinations,
-        context_recovery=ContextRecovery(max_input_tokens=2048),
-        guarded_pool_input_recovery=GuardedPoolInputRecovery(record, (proof,) if boundary == "restored" else ()),
+        context_recovery=recovery,
+        guarded_pool_input_recovery=GuardedPoolInputRecovery(
+            record, (proof,) if boundary in ("restored", "wrong-allowance") else (),
+        ),
     )
+    if boundary == "wrong-allowance":
+        with pytest.raises(ContextRetryRefused, match="differs from its pool or input limit"):
+            await llm.chat("Review the original input.", **options)
+        assert not measured and not sent and priced_guard.admit.await_count == 0
+        return
+    stream = await llm.chat("Review the original input.", **options)
     if boundary == "recorder-error":
         with pytest.raises(SpendError, match="retain the guarded pool input refusal"):
             async for _ in stream:

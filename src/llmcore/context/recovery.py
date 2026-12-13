@@ -182,7 +182,7 @@ class ContextRequestRejected(ContextLengthError):
         if image_limit:
             reason = "The native chat input exceeded its configured image limits."
         elif input_limit:
-            reason = "The estimated native chat input exceeded its configured token limit."
+            reason = "The estimated native chat input exceeded its token allowance."
         super().__init__(
             receipt.model, receipt.context_window, receipt.input_tokens, reason,
         )
@@ -239,6 +239,7 @@ class ContextRecovery:
     target: str | None = None
     image_limits: ImageRequestLimits | None = None
     max_input_tokens: int | None = None
+    enforce_input_window: bool = False
 
     def __post_init__(self) -> None:
         if self.retry_after is not None and not isinstance(self.retry_after, ChatInputRejection):
@@ -253,14 +254,27 @@ class ContextRecovery:
             type(self.max_input_tokens) is not int or self.max_input_tokens <= 0
         ):
             raise ValueError("A native input limit must be a positive estimated token count")
+        if type(self.enforce_input_window) is not bool:
+            raise ValueError("Native input window enforcement must be boolean")
         if isinstance(self.retry_after, LocalInputLimitRejection) and (
-            self.max_input_tokens is None or self.target is not None
+            not self.checks_input_limit or self.target is not None
         ):
-            raise ValueError("A local input retry needs a configured limit on the same route")
+            raise ValueError("A local input retry needs an input limit on the same route")
         if isinstance(self.retry_after, ImageLimitRejection) and (
             self.target is not None or self.image_limits != self.retry_after.limits
         ):
             raise ValueError("An image retry must use the rejected route and its original image limits")
+
+    @property
+    def checks_input_limit(self) -> bool:
+        return self.enforce_input_window or self.max_input_tokens is not None
+
+    def input_limit(self, context_window: int, reserved_tokens: int) -> int:
+        """Resolve the estimated input allowance for one native request."""
+        available = max(0, context_window - reserved_tokens)
+        if self.max_input_tokens is not None:
+            return min(self.max_input_tokens, available)
+        return available
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,14 +398,12 @@ class ContextRecoveryDispatch:
                 or evidence.input_bytes >= prior.input_bytes
             ):
                 raise ContextRetryRefused("The prepared native context did not shrink")
-        if self.policy.max_input_tokens is not None:
-            limit = min(self.policy.max_input_tokens, max(0, self.context_window - reserved_tokens))
+        if self.policy.checks_input_limit:
+            limit = self.policy.input_limit(self.context_window, reserved_tokens)
             if isinstance(prior, LocalInputLimitRejection) and prior.input_limit != limit:
                 # Older guarded receipts can have omitted part of the actual output
                 # allowance. Keep their route and cap and require the tighter bound.
-                previous_limit = min(
-                    self.policy.max_input_tokens, max(0, prior.context_window - prior.reserved_tokens),
-                )
+                previous_limit = self.policy.input_limit(prior.context_window, prior.reserved_tokens)
                 if not (
                     guarded_output_tokens is not None
                     and self.context_window == prior.context_window
