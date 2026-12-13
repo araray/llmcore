@@ -1972,20 +1972,21 @@ _VLLM_INPUT_REJECTION = {
 
 
 @pytest.mark.parametrize("mode", ["buffered", "recorded", "guarded"])
-@pytest.mark.parametrize("error", [
-    pytest.param(_VLLM_INPUT_REJECTION, id="vllm"),
-    pytest.param({"type": "exceed_context_size_error", "code": "context_length_exceeded",
-                  "n_prompt_tokens": 6145, "n_ctx": 6144}, id="coded-serving-counts"),
+@pytest.mark.parametrize(("instance", "error"), [
+    pytest.param("vllm", _VLLM_INPUT_REJECTION, id="vllm"),
+    pytest.param("qwen-lan", {"type": "exceed_context_size_error", "code": "context_length_exceeded",
+                             "n_prompt_tokens": 6145, "n_ctx": 6144}, id="named-coded-serving-counts"),
 ])
-async def test_vllm_recovery_requires_a_smaller_exact_input_and_preserves_feedback(native, priced_guard, mode, error):
+async def test_vllm_recovery_requires_a_smaller_exact_input_and_preserves_feedback(native, priced_guard, mode, instance, error):
     from llmcore.context.native_input import measure_native_input
     from llmcore.providers.vllm_provider import VLLMProvider
 
     llm, sent, failures = native
-    provider = llm._provider_manager._providers["vllm"] = VLLMProvider({
+    provider = llm._provider_manager._providers[instance] = VLLMProvider({
         "base_url": "https://offline.invalid/v1", "transport": "httpx", "default_model": "vllm-fixture",
+        "_instance_name": instance,
     })
-    route = "vllm:vllm-fixture#vllm"
+    route = f"{instance}:vllm-fixture#{instance}"
     old = [Message(role="user", content="Earlier task."), Message(role="assistant", content="Old detail. " * 400)]
     call = Message(role="assistant", content="")
     call.tool_calls = [{"id": "inspection", "type": "function",
@@ -2013,7 +2014,7 @@ async def test_vllm_recovery_requires_a_smaller_exact_input_and_preserves_feedba
     with pytest.raises(ContextRequestRejected) as rejected:
         await send("1" * 32, context_recovery=ContextRecovery())
     proof = rejected.value.receipt
-    assert (proof.provider, proof.instance, proof.model, proof.context_window) == ("vllm", "vllm", "vllm-fixture", 6144)
+    assert (proof.provider, proof.instance, proof.model, proof.context_window) == (instance, instance, "vllm-fixture", 6144)
     assert (proof.input_tokens, proof.input_bytes) == measure_native_input(sent[0])
     assert (proof.serving_input_tokens, proof.serving_context_window) == (6145, 6144)
     assert type(proof)(**proof.record()) == proof

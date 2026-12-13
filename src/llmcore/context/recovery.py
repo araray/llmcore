@@ -61,7 +61,7 @@ class ChatInputRejection:
             raise ValueError("Invalid native context rejection receipt")
         actual, window = self.serving_input_tokens, self.serving_context_window
         if (actual is not None or window is not None) and not (
-            type(self) is ChatInputRejection and self.provider == "vllm"
+            type(self) is ChatInputRejection and self.api == CHAT_COMPLETIONS_API
             and type(actual) is int and type(window) is int
             and 0 < self.context_window <= window < actual < 2**63
         ):
