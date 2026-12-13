@@ -110,7 +110,7 @@ class PostgresSessionStorage(BaseSessionStorage):
         """
         if not psycopg_available:
             raise ConfigError(
-                "psycopg library not installed. Please install `psycopg[binary]` or `llmcore[postgres]`."
+                "psycopg library not installed. Please install `psycopg[binary]` or `namandu-llmcore[postgres]`."
             )
 
         # Set table names (these will be within tenant schemas)

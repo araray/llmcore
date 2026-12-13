@@ -162,7 +162,7 @@ Three rules decide whether such a variable takes effect:
 ### Configure
 
 ```bash
-pip install "llmcore[ollama]"     # installs ollama-python >= 0.6.3
+pip install "namandu-llmcore[ollama]"     # installs ollama-python >= 0.6.3
 ollama pull qwen3.5:4b            # llmcore's default model for this provider
 ```
 
@@ -552,7 +552,7 @@ first iteration of the stream, from `llm.chat(stream=True)` as well:
 ### Configure
 
 ```bash
-pip install "llmcore[vllm]"       # installs the openai SDK and httpx
+pip install "namandu-llmcore[vllm]"       # installs the openai SDK and httpx
 ```
 
 `[providers.vllm]` (`base_url` is required and has no default):
@@ -1028,7 +1028,7 @@ server's counts.
 | | Ollama | vLLM | llama.cpp |
 |---|---|---|---|
 | Provider `type` / class | `ollama` / `OllamaProvider` | `vllm` / `VLLMProvider` | `vllm` / `VLLMProvider` with `chat_tokenizer = "llama_cpp"` |
-| Install extra | `llmcore[ollama]` | `llmcore[vllm]` | `llmcore[vllm]` |
+| Install extra | `namandu-llmcore[ollama]` | `namandu-llmcore[vllm]` | `namandu-llmcore[vllm]` |
 | Required config | none | `base_url` | `base_url`, `type = "vllm"` |
 | Address when unset | `OLLAMA_HOST`, else localhost port 11434 | no default | no default |
 | API key | `api_key`, `api_key_env_var`, `OLLAMA_API_KEY` | `api_key`, `api_key_env_var`; `"EMPTY"` otherwise | as vLLM |

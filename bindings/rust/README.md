@@ -35,7 +35,7 @@ contract, never on Python. `llmcore-embedded` is the deliberate exception (D8).
 ```bash
 cd bindings/rust
 cargo build
-# e2e tests spawn a real bridge; point at a python with llmcore[bridge]:
+# e2e tests spawn a real bridge; point at a python with namandu-llmcore[bridge]:
 export LLMCORE_BRIDGE_PYTHON=/path/to/venv/bin/python
 cargo test
 cargo run -p llmcore-client --example quickstart

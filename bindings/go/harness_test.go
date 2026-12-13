@@ -34,7 +34,7 @@ type bridge struct {
 // startBridge launches the bridge over localhost (gRPC + HTTP) with the
 // deterministic fake backend and waits until it answers Health. The Python
 // interpreter is $LLMCORE_BRIDGE_PYTHON (default "python3") and must have
-// llmcore[bridge] importable. (Unix-only: uses SIGTERM for graceful stop.)
+// namandu-llmcore[bridge] importable. (Unix-only: uses SIGTERM for graceful stop.)
 func startBridge(t *testing.T) *bridge { return startBridgeEnv(t) }
 
 // startBridgeAudio is startBridge with the Tier-2 fake audio surface enabled

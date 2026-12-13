@@ -276,7 +276,7 @@ class ZaiProvider(ZaiVideoJobs, LegacyMediaBridge, BaseProvider):
             raise ConfigError(
                 "The Z.ai provider requires one of: the 'zai' SDK (preferred), "
                 "the 'openai' SDK (compatibility mode), or 'httpx' (direct API). "
-                "Install with: pip install llmcore[zai]"
+                "Install with: pip install namandu-llmcore[zai]"
             )
 
         # --- API key ---
@@ -405,7 +405,7 @@ class ZaiProvider(ZaiVideoJobs, LegacyMediaBridge, BaseProvider):
                 return req
             logger.warning(
                 "Requested Z.ai backend '%s' is unavailable; falling back. "
-                "Install with: pip install llmcore[zai]",
+                "Install with: pip install namandu-llmcore[zai]",
                 req,
             )
 

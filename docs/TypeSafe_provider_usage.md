@@ -19,7 +19,7 @@ parallel — batching many questions into one call is the intended (and cheapest
 ## 1. Install & configure
 
 ```bash
-pip install "llmcore[typesafe]"          # httpx (default transport) + typesafe-sdk>=0.7.6 (backend = "sdk")
+pip install "namandu-llmcore[typesafe]"          # httpx (default transport) + typesafe-sdk>=0.7.6 (backend = "sdk")
 export TYPESAFE_API_KEY="..."            # https://console.typesafe.ai/settings/keys
 ```
 
@@ -324,7 +324,7 @@ are documented per version at [model jaggedness](https://docs.typesafe.ai/model-
 | Auth | `Authorization: Bearer $TYPESAFE_API_KEY` |
 | Env vars | `TYPESAFE_API_KEY`, `TYPESAFE_BASE_URL`, `TYPESAFE_DEFAULT_MODEL` (same names as the official SDK) |
 | Provider keys | `typesafe` (alias `jev`) in `PROVIDER_MAP` |
-| Extra | `llmcore[typesafe]` (httpx) |
+| Extra | `namandu-llmcore[typesafe]` (httpx) |
 | Public types | `llmcore.providers.typesafe_provider`: `TypeSafeProvider`, `Noul`, `Choice`, `Score`, `normalize_questions`, `NoulAnswer`, `ChoiceAnswer`, `ScoreAnswer`, `Answer`, `SystemOneResult`, `SystemOneUsage`, `TypeSafeModelInfo` |
 | Example | `examples/typesafe_example.py` |
 | Tests | `tests/providers/test_typesafe_provider.py` (offline), `tests/integration/test_typesafe_live.py` (needs the key) |

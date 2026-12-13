@@ -32,7 +32,7 @@ from .test_deepgram_streaming import _bind_connect, _Holder
 # (the agent paths build/validate real ``AgentV1Settings`` and message types).
 pytestmark = pytest.mark.skipif(
     not deepgram_available,
-    reason="deepgram-sdk not installed (optional extra: pip install llmcore[deepgram])",
+    reason="deepgram-sdk not installed (optional extra: pip install namandu-llmcore[deepgram])",
 )
 
 # Minimal but complete agent config so AgentV1Settings.model_validate succeeds

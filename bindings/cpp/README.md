@@ -30,7 +30,7 @@ The plain build works with no flags:
 ```bash
 cd bindings/cpp
 cmake -B build && cmake --build build -j
-# e2e spawns a real bridge; point at a python with llmcore[bridge]:
+# e2e spawns a real bridge; point at a python with namandu-llmcore[bridge]:
 export LLMCORE_BRIDGE_PYTHON=/path/to/venv/bin/python
 ctest --test-dir build --output-on-failure
 ./build/quickstart

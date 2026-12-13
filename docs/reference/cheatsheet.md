@@ -8,7 +8,7 @@ checked against the code's signatures only. Explanations are in the
 ## Setup
 
 ```bash
-pip install "llmcore[openai,anthropic]"     # one extra per provider
+pip install "namandu-llmcore[openai,anthropic]"     # one extra per provider
 export OPENAI_API_KEY="sk-..."              # the vendor's own variable
 ```
 

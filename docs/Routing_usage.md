@@ -268,7 +268,7 @@ device = "cpu"
 revision = "<commit-sha>"       # strongly recommended, see below
 ```
 
-Needs `pip install "llmcore[local]"`. Zero-shot: your lane descriptions are the
+Needs `pip install "namandu-llmcore[local]"`. Zero-shot: your lane descriptions are the
 labels, so adding a lane needs no training.
 
 Two honest caveats:
@@ -409,7 +409,7 @@ case strict too.
 ## Proxy mode for agent harnesses
 
 ```bash
-pip install "llmcore[bridge]"
+pip install "namandu-llmcore[bridge]"
 llmcore-bridge proxy
 ```
 

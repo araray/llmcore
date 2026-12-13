@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## v0.54.0
+
+### Changed — published on PyPI as `namandu-llmcore` (2026-12-12)
+
+llmcore is on PyPI for the first time. Only the name you install changes:
+`import llmcore`, the API and the configuration are the same.
+
+- **Install with `pip install namandu-llmcore`.** The PyPI project named
+  `llmcore` belongs to someone else, so this library is published as
+  `namandu-llmcore`. Extras keep their names:
+  `pip install "namandu-llmcore[openai]"`.
+- **confy and grimoire are installed with it**, as `namandu-confy>=0.4.4` and
+  `namandu-grimoire>=0.4.2`. Until now they had to be installed from GitHub
+  first, because requiring them by their old names asked PyPI for two
+  unrelated projects.
+- **Upgrading an existing environment:** run
+  `pip uninstall llmcore confy grimoire` before installing. pip treats the old
+  and the new name as two projects that hold the same files: installing one
+  over the other leaves both listed, and uninstalling the old one afterwards
+  deletes the files of the new one.
+- **A project that requires llmcore** writes `namandu-llmcore>=0.54.0` where
+  it had `llmcore>=...`, and `namandu-llmcore[extra]` where it had
+  `llmcore[extra]`.
+- **`importlib.metadata.version("llmcore")` no longer finds the package.**
+  Read `llmcore.__version__`, or ask for `"namandu-llmcore"`.
+- Install hints in error messages name the new distribution, for example
+  `pip install "namandu-llmcore[anthropic]"`.
+- `tests/test_distribution_name.py` fails if a requirement names `llmcore`,
+  `confy` or `grimoire` without the prefix.
+
 ### Changed — dependency floors raised to current releases (2026-12-09)
 
 Upgrading llmcore now upgrades these packages too. Nothing in llmcore's API

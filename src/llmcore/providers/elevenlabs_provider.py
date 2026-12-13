@@ -159,7 +159,7 @@ class ElevenLabsProvider(BaseProvider):
         if not (httpx_available or elevenlabs_sdk_available):
             raise ConfigError(
                 "The ElevenLabs provider requires 'httpx' (direct REST, preferred) or "
-                "the 'elevenlabs' SDK. Install with: pip install llmcore[elevenlabs]"
+                "the 'elevenlabs' SDK. Install with: pip install namandu-llmcore[elevenlabs]"
             )
 
         api_key = config.get("api_key")
@@ -1010,7 +1010,7 @@ class ElevenLabsProvider(BaseProvider):
             raise ProviderError(
                 self.get_name(),
                 "Realtime transcription needs the 'websockets' package "
-                "(pip install llmcore[elevenlabs]).",
+                "(pip install namandu-llmcore[elevenlabs]).",
             ) from exc
 
         rate = int(sample_rate_hz or 16000)

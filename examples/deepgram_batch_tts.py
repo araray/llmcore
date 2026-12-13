@@ -8,7 +8,7 @@ Shows how to:
 3. Write the resulting audio to a file.
 
 Run:
-    pip install "llmcore[deepgram]"
+    pip install "namandu-llmcore[deepgram]"
     export DEEPGRAM_API_KEY="dg_..."
     python examples/deepgram_batch_tts.py
 """

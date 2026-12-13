@@ -14,7 +14,7 @@ calls.  Pick one explicitly with ``backend = "sdk" | "openai" | "httpx"`` in the
 provider config.
 
 To run this example:
-- Install with the Z.ai extra: ``pip install llmcore[zai]`` (pulls in
+- Install with the Z.ai extra: ``pip install namandu-llmcore[zai]`` (pulls in
   ``zai-sdk``, ``openai``, and ``httpx``).
 - Set the Z.ai API key:
     export ZAI_API_KEY='your-key-here'

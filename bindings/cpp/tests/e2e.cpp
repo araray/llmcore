@@ -1,6 +1,6 @@
 // End-to-end tests for the C++ client against a spawned bridge (FakeFacade).
 //
-// Set LLMCORE_BRIDGE_PYTHON to a python with llmcore[bridge] importable
+// Set LLMCORE_BRIDGE_PYTHON to a python with namandu-llmcore[bridge] importable
 // (default python3). Unix-only (fork/exec/kill).
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>

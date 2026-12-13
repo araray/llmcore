@@ -35,7 +35,7 @@ def _load_sentence_transformer_class() -> Any:
         raise ImportError(
             "Sentence Transformers library not found. "
             "Please install `sentence-transformers` "
-            "(e.g., `pip install llmcore[sentence_transformers]`)."
+            "(e.g., `pip install namandu-llmcore[sentence_transformers]`)."
         ) from exc
 
     SentenceTransformer = _SentenceTransformer
@@ -69,7 +69,7 @@ class SentenceTransformerEmbedding(BaseEmbeddingModel):
         if not sentence_transformers_available:
             raise ImportError(
                 "Sentence Transformers library not found. "
-                "Please install `sentence-transformers` (e.g., `pip install llmcore[sentence_transformers]`)."
+                "Please install `sentence-transformers` (e.g., `pip install namandu-llmcore[sentence_transformers]`)."
             )
 
         # Store config values, model loading happens in initialize

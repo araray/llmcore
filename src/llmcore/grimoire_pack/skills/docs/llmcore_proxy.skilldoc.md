@@ -43,7 +43,7 @@ The proxy earns its place when:
 
 ## start
 
-Requires the bridge extra: `pip install "llmcore[bridge]"`.
+Requires the bridge extra: `pip install "namandu-llmcore[bridge]"`.
 
 ```bash
 llmcore-bridge proxy                      # 127.0.0.1:8900, no auth needed

@@ -1,6 +1,6 @@
 //! End-to-end tests against a spawned `llmcore-bridge` (FakeFacade).
 //!
-//! Set `LLMCORE_BRIDGE_PYTHON` to a python with `llmcore[bridge]` importable
+//! Set `LLMCORE_BRIDGE_PYTHON` to a python with `namandu-llmcore[bridge]` importable
 //! (default `python3`). Unix-only harness (kills via the OS).
 
 use std::net::TcpListener;

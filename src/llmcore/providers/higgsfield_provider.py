@@ -187,7 +187,7 @@ class HiggsfieldProvider(BaseProvider):
         if not (httpx_available or higgsfield_sdk_available):
             raise ConfigError(
                 "The Higgsfield provider requires 'httpx' (direct REST, preferred) or "
-                "the 'higgsfield-client' SDK. Install with: pip install llmcore[higgsfield]"
+                "the 'higgsfield-client' SDK. Install with: pip install namandu-llmcore[higgsfield]"
             )
 
         api_key = config.get("api_key")

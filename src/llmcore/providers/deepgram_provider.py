@@ -33,7 +33,7 @@ Design notes
 * **Native SDK** (not OpenAI-compatible): follows the *Gemini* provider template
   — lazy SDK import with an availability flag, ``__init__`` client construction,
   ``ImportError`` when the SDK is absent (so :class:`ProviderManager` surfaces a
-  friendly *"install llmcore[deepgram]"*), and ``ConfigError`` for bad config.
+  friendly *"install namandu-llmcore[deepgram]"*), and ``ConfigError`` for bad config.
 * **Provider-direct access**: media methods are called on the provider instance
   (``mgr.get_provider("deepgram").transcribe_audio(...)``), consistent with the
   other media providers (the :class:`LLMCore` facade has no media methods today).
@@ -466,7 +466,7 @@ class DeepgramProvider(BaseProvider):
         if not deepgram_available:
             raise ImportError(
                 "Deepgram library (`deepgram-sdk`) not installed. "
-                "Install with 'pip install llmcore[deepgram]'."
+                "Install with 'pip install namandu-llmcore[deepgram]'."
             )
 
         # --- Credential resolution (access_token > api_key/env) ---

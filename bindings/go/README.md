@@ -142,7 +142,7 @@ if errors.As(err, &be) {
 ## Test
 
 ```bash
-export LLMCORE_BRIDGE_PYTHON=/path/to/venv/bin/python   # python with llmcore[bridge]
+export LLMCORE_BRIDGE_PYTHON=/path/to/venv/bin/python   # python with namandu-llmcore[bridge]
 make test
 ```
 

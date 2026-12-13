@@ -4,7 +4,7 @@ CI installs every extra, so a module that the package imports unconditionally
 but declares only in an extra goes unnoticed there. ``httpx`` was one: three
 provider modules that the provider manager always loads (OpenRouter, Poe,
 vLLM) import it unconditionally, and after the vendor SDKs moved to ``httpx2``
-nothing in a plain install brought it in. ``pip install "llmcore[openai]"``
+nothing in a plain install brought it in. ``pip install "namandu-llmcore[openai]"``
 produced a package whose import failed.
 
 The test starts a fresh interpreter in which every module that belongs only to
@@ -35,7 +35,7 @@ def _name(distribution: str) -> str:
 
 
 def _core_closure() -> set[str]:
-    """Every installed distribution a plain ``pip install llmcore`` brings in."""
+    """Every installed distribution a plain ``pip install namandu-llmcore`` brings in."""
     seen: set[str] = set()
     queue = [Requirement(spec) for spec in PROJECT["dependencies"]]
     while queue:

@@ -446,7 +446,7 @@ the call is retried once.
 
 ## 🎯 Provider: TypeSafe.ai (System One)
 
-TypeSafe.ai System One typed-judgment provider (Jev models). **Not a chat API**: `POST /v1/systemone` evaluates a state (string / JSON object / array) against typed questions — `noul` (yes/no probability), `choice` (pick one option; per-option probabilities + confidence), `score` (rubric level; per-level probabilities + confidence), `box` (where something is in an image; Jev 1.14+) — and returns structured, calibrated answers. PNG/JPEG images go in `system_one(..., assets=...)`. Use `provider.system_one(...)` or the chat bridge `llm.chat(..., provider_name="typesafe", questions={...})`. Streaming and tool calling are not supported. Alias: `jev`. Install with `pip install llmcore[typesafe]` (httpx, plus `typesafe-sdk` for `backend = "sdk"`). See [TypeSafe provider usage](TypeSafe_provider_usage.md).
+TypeSafe.ai System One typed-judgment provider (Jev models). **Not a chat API**: `POST /v1/systemone` evaluates a state (string / JSON object / array) against typed questions — `noul` (yes/no probability), `choice` (pick one option; per-option probabilities + confidence), `score` (rubric level; per-level probabilities + confidence), `box` (where something is in an image; Jev 1.14+) — and returns structured, calibrated answers. PNG/JPEG images go in `system_one(..., assets=...)`. Use `provider.system_one(...)` or the chat bridge `llm.chat(..., provider_name="typesafe", questions={...})`. Streaming and tool calling are not supported. Alias: `jev`. Install with `pip install namandu-llmcore[typesafe]` (httpx, plus `typesafe-sdk` for `backend = "sdk"`). See [TypeSafe provider usage](TypeSafe_provider_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -488,7 +488,7 @@ Retries honour `Retry-After` (seconds or HTTP-date) and `retry-after-ms`; `0` di
 
 ## ⚡ Provider: FriendliAI
 
-FriendliAI provider covering all three inference surfaces through one section: **Friendli Model APIs** (serverless, pay-per-token catalog), **Friendli Dedicated Endpoints** (your own GPU deployments; the `model` field is the endpoint ID), and **Friendli Container** (self-hosted Friendli Engine; `base_url` required). The chat endpoint is OpenAI-compatible plus Friendli extensions: `reasoning_effort` / `reasoning_budget` / `parse_reasoning` / `include_reasoning`, `chat_template_kwargs` (`enable_thinking`, `clear_thinking`), Friendli Engine sampling (`top_k`, `min_p`, `min_tokens`, `repetition_penalty`, `eos_token`, XTC), regex-constrained structured output, and an exact `/tokenize` endpoint. Transport is selectable via `backend`. Aliases: `friendliai`, `friendli_ai`. Install with `pip install llmcore[friendli]`. See [FriendliAI provider usage](Friendli_provider_usage.md).
+FriendliAI provider covering all three inference surfaces through one section: **Friendli Model APIs** (serverless, pay-per-token catalog), **Friendli Dedicated Endpoints** (your own GPU deployments; the `model` field is the endpoint ID), and **Friendli Container** (self-hosted Friendli Engine; `base_url` required). The chat endpoint is OpenAI-compatible plus Friendli extensions: `reasoning_effort` / `reasoning_budget` / `parse_reasoning` / `include_reasoning`, `chat_template_kwargs` (`enable_thinking`, `clear_thinking`), Friendli Engine sampling (`top_k`, `min_p`, `min_tokens`, `repetition_penalty`, `eos_token`, XTC), regex-constrained structured output, and an exact `/tokenize` endpoint. Transport is selectable via `backend`. Aliases: `friendliai`, `friendli_ai`. Install with `pip install namandu-llmcore[friendli]`. See [FriendliAI provider usage](Friendli_provider_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -603,7 +603,7 @@ Native DeepSeek provider: Chat Completions with thinking mode, reasoning content
 
 ## ✨ Provider: Z.ai (GLM)
 
-Native provider for the Z.ai Open Platform (Zhipu AI): the GLM chat models, `embedding-3`, and the CogView, CogVideoX, GLM-TTS, GLM-ASR and GLM-OCR media models. Install with `pip install llmcore[zai]`.
+Native provider for the Z.ai Open Platform (Zhipu AI): the GLM chat models, `embedding-3`, and the CogView, CogVideoX, GLM-TTS, GLM-ASR and GLM-OCR media models. Install with `pip install namandu-llmcore[zai]`.
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -696,7 +696,7 @@ gpu.ai serverless inference (chat and embeddings) behind an OpenAI-compatible AP
 
 ## 🎬 Provider: fal.ai
 
-fal.ai model marketplace for generative media, used through `llm.media`. Media only: `chat_completion()` raises. Every request is queued, so every capability returns a job handle. Model ids are endpoint paths. Install with `pip install llmcore[fal]`. The table name `fal_ai` is an alias. Guide: [Fal_provider_usage.md](Fal_provider_usage.md).
+fal.ai model marketplace for generative media, used through `llm.media`. Media only: `chat_completion()` raises. Every request is queued, so every capability returns a job handle. Model ids are endpoint paths. Install with `pip install namandu-llmcore[fal]`. The table name `fal_ai` is an alias. Guide: [Fal_provider_usage.md](Fal_provider_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -721,7 +721,7 @@ fal.ai model marketplace for generative media, used through `llm.media`. Media o
 
 ## 🎞️ Provider: Higgsfield
 
-Higgsfield image and video generation (Soul, Kling, Hailuo), used through `llm.media`. The credential is a pair: the API expects `Key <key-id>:<key-secret>`. Install with `pip install llmcore[higgsfield]`.
+Higgsfield image and video generation (Soul, Kling, Hailuo), used through `llm.media`. The credential is a pair: the API expects `Key <key-id>:<key-secret>`. Install with `pip install namandu-llmcore[higgsfield]`.
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -741,7 +741,7 @@ Higgsfield image and video generation (Soul, Kling, Hailuo), used through `llm.m
 
 ## 🔁 Provider: Replicate
 
-Replicate predictions for generative media, used through `llm.media`. One adapter serves the whole catalogue. Model references are `owner/name` or `owner/name:version`. Install with `pip install llmcore[replicate]`. Guide: [Replicate_provider_usage.md](Replicate_provider_usage.md).
+Replicate predictions for generative media, used through `llm.media`. One adapter serves the whole catalogue. Model references are `owner/name` or `owner/name:version`. Install with `pip install namandu-llmcore[replicate]`. Guide: [Replicate_provider_usage.md](Replicate_provider_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -765,7 +765,7 @@ Replicate predictions for generative media, used through `llm.media`. One adapte
 
 ## 🔊 Provider: ElevenLabs
 
-ElevenLabs voice and audio through `llm.media`: speech synthesis (batch and streaming), transcription, sound effects, music and voice design. Install with `pip install llmcore[elevenlabs]`. The table name `eleven_labs` is an alias. Guide: [ElevenLabs_provider_usage.md](ElevenLabs_provider_usage.md).
+ElevenLabs voice and audio through `llm.media`: speech synthesis (batch and streaming), transcription, sound effects, music and voice design. Install with `pip install namandu-llmcore[elevenlabs]`. The table name `eleven_labs` is an alias. Guide: [ElevenLabs_provider_usage.md](ElevenLabs_provider_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -790,7 +790,7 @@ ElevenLabs voice and audio through `llm.media`: speech synthesis (batch and stre
 
 ## 🎙️ Provider: Deepgram
 
-Deepgram speech provider: transcription (batch and streaming), Flux conversational transcription, speech synthesis (batch and streaming) and the Voice Agent. Not a chat provider: `chat_completion()` is unsupported. Install with `pip install llmcore[deepgram]`. This table holds connection settings and default models; the `stt`, `flux`, `tts` and `agent` sub-tables are described in the sections that follow. Guide: [Deepgram_provider_usage.md](Deepgram_provider_usage.md).
+Deepgram speech provider: transcription (batch and streaming), Flux conversational transcription, speech synthesis (batch and streaming) and the Voice Agent. Not a chat provider: `chat_completion()` is unsupported. Install with `pip install namandu-llmcore[deepgram]`. This table holds connection settings and default models; the `stt`, `flux`, `tts` and `agent` sub-tables are described in the sections that follow. Guide: [Deepgram_provider_usage.md](Deepgram_provider_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -1085,7 +1085,7 @@ Classifiers decide which lane a request belongs in. They name a lane, never a mo
 | `routing.classifier.heuristic.code_lane` | string |  | *(unset)* | Lane the heuristic names for prompts that contain code. Unset disables that rule. |
 | `routing.classifier.heuristic.trivial_max_tokens` | integer |  | `60` | Prompts up to this many tokens can be classified as trivial. |
 | `routing.classifier.heuristic.deep_min_tokens` | integer |  | `1500` | Prompts of at least this many tokens are classified as deep. |
-| `routing.classifier.local_encoder.model_id` | string |  | `LiquidAI/LFM2.5-Encoder-350M-Prompt-Router` | Hugging Face model id of the local zero-shot router. Needs `pip install llmcore[local]`. |
+| `routing.classifier.local_encoder.model_id` | string |  | `LiquidAI/LFM2.5-Encoder-350M-Prompt-Router` | Hugging Face model id of the local zero-shot router. Needs `pip install namandu-llmcore[local]`. |
 | `routing.classifier.local_encoder.device` | string |  | `cpu` | Device the model runs on, for example `cpu` or `cuda`. |
 | `routing.classifier.local_encoder.min_confidence` | float |  | `0.25` | Confidence floor of this classifier. When the key is absent the classifier uses 0.35. |
 | `routing.classifier.local_encoder.revision` | string |  | *(unset)* | Commit SHA of the model repository to pin. Recommended: the model loads with `trust_remote_code`, which runs Python from the repository. |
@@ -1130,7 +1130,7 @@ Transforms run on a request before it is sent. Available: `pii` and `strip_magic
 |-----|------|----------|---------|-------------|
 | `routing.transforms.chain` | list[string] |  | `[]` | Transform names, applied in order; each sees the previous one's output. |
 | `routing.transforms.fail_closed` | boolean |  | `true` | A transform that raises blocks the request. `false` logs the failure and continues with the next transform. |
-| `routing.transforms.pii.detector` | enum |  | `regex` | `regex` (email, Luhn-valid card numbers, IBAN, SSN, phone, IP, common API-key prefixes) or `vela_pii` (alias `vela`; a local token classifier that also finds names and addresses, needs `pip install llmcore[local]`). Any other value raises `ValueError`. |
+| `routing.transforms.pii.detector` | enum |  | `regex` | `regex` (email, Luhn-valid card numbers, IBAN, SSN, phone, IP, common API-key prefixes) or `vela_pii` (alias `vela`; a local token classifier that also finds names and addresses, needs `pip install namandu-llmcore[local]`). Any other value raises `ValueError`. |
 | `routing.transforms.pii.on_detect` | enum |  | `constrain` | What a detection does: `constrain` (route the request to `pool`), `redact` (rewrite the prompt), `block` (refuse to send) or `allow` (record findings only). Any other value raises `ValueError`. |
 | `routing.transforms.pii.pool` | string |  | `""` | Pool used by `on_detect = "constrain"`. It must contain only targets you trust with the data. When it is empty, a detection blocks the request. `constrain_to_pool` is an alias. |
 | `routing.transforms.pii.redact` | boolean |  | `false` | Also redact the prompt when constraining. |
@@ -1164,7 +1164,7 @@ Web and data search instances under `[search_providers.<name>]`, used by `llm.we
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `search_providers.local_search.type` | string |  | *(unset)* | Example of a named instance (commented out in the default config): `type = "searxng"` selects the SearXNG provider. SearXNG needs no credentials. Install with `pip install llmcore[searxng]`. |
+| `search_providers.local_search.type` | string |  | *(unset)* | Example of a named instance (commented out in the default config): `type = "searxng"` selects the SearXNG provider. SearXNG needs no credentials. Install with `pip install namandu-llmcore[searxng]`. |
 | `search_providers.local_search.endpoint` | url | yes | *(unset)* | SearXNG search URL, for example `http://127.0.0.1:8080/search`. Required. Must be HTTP or HTTPS without credentials, query or fragment. |
 | `search_providers.local_search.timeout` | float |  | `20` | Request timeout in seconds. Must be a positive number. |
 | `search_providers.local_search.max_response_bytes` | integer |  | `1048576` | Largest response body accepted, in bytes. Must be a positive integer. |
@@ -1172,7 +1172,7 @@ Web and data search instances under `[search_providers.<name>]`, used by `llm.we
 
 ## 🔎 Search Provider: Bright Data
 
-Bright Data: SERP search, Web Unlocker scraping, Discover and the Dataset Marketplace. One token authenticates every endpoint. Install with `pip install llmcore[brightdata]`. Guide: [Search_providers_usage.md](Search_providers_usage.md).
+Bright Data: SERP search, Web Unlocker scraping, Discover and the Dataset Marketplace. One token authenticates every endpoint. Install with `pip install namandu-llmcore[brightdata]`. Guide: [Search_providers_usage.md](Search_providers_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -1191,7 +1191,7 @@ Bright Data: SERP search, Web Unlocker scraping, Discover and the Dataset Market
 
 ## 🔎 Search Provider: Serper.dev
 
-Serper.dev Google Search API: search verticals, batched queries and URL scraping. The key is sent as the `X-API-KEY` header. Install with `pip install llmcore[serper]`. Guide: [Search_providers_usage.md](Search_providers_usage.md).
+Serper.dev Google Search API: search verticals, batched queries and URL scraping. The key is sent as the `X-API-KEY` header. Install with `pip install namandu-llmcore[serper]`. Guide: [Search_providers_usage.md](Search_providers_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -1211,7 +1211,7 @@ To use a Serper instance for [research](#-research), it must keep the default `b
 
 ## 🔎 Search Provider: SerpApi
 
-SerpApi: one endpoint for many search engines, selected with `engine`. The key is sent as the `api_key` query parameter. Install with `pip install llmcore[serpapi]`. Guide: [Search_providers_usage.md](Search_providers_usage.md).
+SerpApi: one endpoint for many search engines, selected with `engine`. The key is sent as the `api_key` query parameter. Install with `pip install namandu-llmcore[serpapi]`. Guide: [Search_providers_usage.md](Search_providers_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
@@ -1233,7 +1233,7 @@ SerpApi: one endpoint for many search engines, selected with `engine`. The key i
 
 ## 🔎 Search Provider: Semantic Scholar
 
-Semantic Scholar academic search, recommendations and dataset links. The API key is optional: without one the provider uses the shared, rate-limited public pool. The default config declares this table, so the instance is loaded. Install with `pip install llmcore[semanticscholar]`. Guide: [Search_providers_usage.md](Search_providers_usage.md).
+Semantic Scholar academic search, recommendations and dataset links. The API key is optional: without one the provider uses the shared, rate-limited public pool. The default config declares this table, so the instance is loaded. Install with `pip install namandu-llmcore[semanticscholar]`. Guide: [Search_providers_usage.md](Search_providers_usage.md).
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|

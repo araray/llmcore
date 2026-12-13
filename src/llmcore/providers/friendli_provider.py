@@ -313,7 +313,7 @@ class FriendliProvider(BaseProvider):
             raise ConfigError(
                 "The Friendli provider requires one of: the 'openai' SDK "
                 "(compatibility mode, preferred), 'httpx' (direct REST), or the "
-                "official 'friendli' SDK. Install with: pip install llmcore[friendli]"
+                "official 'friendli' SDK. Install with: pip install namandu-llmcore[friendli]"
             )
 
         # --- Endpoint type ---
@@ -506,7 +506,7 @@ class FriendliProvider(BaseProvider):
                 return req
             logger.warning(
                 "Requested Friendli backend '%s' is unavailable; falling back. "
-                "Install with: pip install llmcore[friendli]",
+                "Install with: pip install namandu-llmcore[friendli]",
                 req,
             )
 
@@ -2113,7 +2113,7 @@ class FriendliProvider(BaseProvider):
             raise ProviderError(
                 self.get_name(),
                 "The 'httpx' package is required for the Friendli REST endpoints. "
-                "Install with: pip install llmcore[friendli]",
+                "Install with: pip install namandu-llmcore[friendli]",
             )
         if self._http is None:
             self._http = httpx.AsyncClient(

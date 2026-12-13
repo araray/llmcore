@@ -4,7 +4,7 @@
  * return a handle with `stop()`.
  *
  * The Python interpreter is resolved from $LLMCORE_BRIDGE_PYTHON (default
- * "python3"); it must have `llmcore[bridge]` importable. CI for this package
+ * "python3"); it must have `namandu-llmcore[bridge]` importable. CI for this package
  * sets it to the project venv.
  */
 import { type ChildProcess, spawn } from "node:child_process";

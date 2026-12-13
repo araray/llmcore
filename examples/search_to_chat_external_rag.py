@@ -9,7 +9,7 @@ handles provider abstraction, prompt execution, and usage accounting.
 
 Run:
     pip install -e .
-    pip install "llmcore[semanticscholar]"
+    pip install "namandu-llmcore[semanticscholar]"
     python examples/search_to_chat_external_rag.py
 
 Notes:

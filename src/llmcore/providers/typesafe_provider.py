@@ -89,7 +89,7 @@ from ..models import Message, ModelDetails, Tool
 from .base import BaseProvider, ContextPayload, flatten_tool_messages_for_text_protocol
 from .retry_scope import sdk_retries_suspended
 
-try:  # httpx is the only transport dependency (``pip install llmcore[typesafe]``).
+try:  # httpx is the only transport dependency (``pip install namandu-llmcore[typesafe]``).
     import httpx
 
     httpx_available = True
@@ -176,7 +176,7 @@ JSONContent = str | dict[str, Any] | list[Any]
 def _llmcore_version() -> str:
     """Return the installed llmcore version for the ``User-Agent`` header."""
     try:
-        return _pkg_version("llmcore")
+        return _pkg_version("namandu-llmcore")
     except PackageNotFoundError:  # pragma: no cover - source-tree runs
         return "unknown"
 
@@ -638,7 +638,7 @@ class TypeSafeProvider(BaseProvider):
         if not httpx_available:
             raise ImportError(
                 "The 'httpx' package is required for the TypeSafe.ai provider. "
-                "Install with 'pip install llmcore[typesafe]'."
+                "Install with 'pip install namandu-llmcore[typesafe]'."
             )
 
         # --- Credentials: config > named env var > TYPESAFE_API_KEY ---
@@ -736,7 +736,7 @@ class TypeSafeProvider(BaseProvider):
         if req != "auto":
             logger.warning(
                 "Requested TypeSafe backend '%s' is unavailable; falling back. "
-                "Install it with: pip install llmcore[typesafe]",
+                "Install it with: pip install namandu-llmcore[typesafe]",
                 req,
             )
         for backend in ("httpx", "sdk"):
