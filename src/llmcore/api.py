@@ -49,6 +49,7 @@ from .context.recovery import (
     ContextRecovery,
     ContextRequestRejected,
     ContextRetryRefused,
+    LocalInputLimitRejection,
     supports_recovery_dispatch,
     verify_recovery_input,
 )
@@ -8562,6 +8563,8 @@ class RoutingFacade:
     def __init__(self, core: LLMCore) -> None:
         self._core = core
 
+    supports_prepared_input_failover = True
+
     async def execute_prepared_guarded_pool(
         self,
         pool: str,
@@ -8570,13 +8573,18 @@ class RoutingFacade:
         *,
         rejected_members: tuple[tuple[str, str], ...] = (),
         served_member: tuple[str, str] | None = None,
+        input_limit_failover: bool = False,
+        input_rejections: tuple[LocalInputLimitRejection, ...] = (),
     ) -> RoutingResult:
         """Route a host-prepared phase without reconstructing its messages.
 
         The runner uses guarded dispatch and waits for the full verified reply.
         Supply rejected members only after verifying durable evidence of a
-        pre-answer SDK rate-limit rejection for this exact request. Recover
-        affinity by supplying the last member confirmed for the same session.
+        pre-answer SDK rate-limit rejection for this exact request. When
+        ``input_limit_failover`` is enabled, ``input_rejections`` restores the
+        host's verified native input-limit receipts from the same phase.
+        Both kinds of rejection count against the original pool attempt limit.
+        Recover affinity with the last member confirmed for the same session.
         """
         manager = self._core._routing_manager
 
@@ -8586,7 +8594,8 @@ class RoutingFacade:
 
         return await manager.execute(
             request, dispatch, pool=pool, guarded_pool=True, guarded_rejected_members=rejected_members,
-            guarded_served_member=served_member,
+            guarded_served_member=served_member, guarded_input_limit_failover=input_limit_failover,
+            guarded_input_rejections=input_rejections,
         )
 
     # -- introspection ---------------------------------------------------

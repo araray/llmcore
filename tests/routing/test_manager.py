@@ -92,6 +92,42 @@ async def test_prepared_guarded_pool_retains_the_original_attempt_ceiling(provid
         assert answer.value == "saved" and targets == ["beta:mid", "gamma:small"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["fresh", "recovered", "exhausted", "disabled", "remote", "wrong-route"])
+async def test_prepared_guarded_pool_only_routes_verified_local_input_refusals(provider_manager, make_config, scenario):
+    from llmcore.context.recovery import ChatInputRejection, ContextRequestRejected, LocalInputLimitRejection
+
+    ceiling = 1 if scenario == "exhausted" else 2
+    config = make_config(BASIC.replace('strategy = "priority"', f'strategy = "priority"\nmax_attempts = {ceiling}', 1))
+    mgr = manager(provider_manager, config)
+    members = []
+    receipt = LocalInputLimitRejection("alpha", "alpha", "wrong" if scenario == "wrong-route" else "big",
+                                       160, 640, 128, 0, 128)
+
+    async def run(provider, target, params):
+        members.append(target.spec())
+        if target.provider == "alpha":
+            if scenario == "remote":
+                raise ContextRequestRejected(ChatInputRejection("alpha", "alpha", "big", 160, 640, 128, 0))
+            raise ContextRequestRejected(receipt)
+        return "saved"
+
+    request = RoutingRequest(messages=({"role": "user", "content": "Use the prepared input."},))
+    recovered = (receipt,) if scenario in {"recovered", "exhausted"} else ()
+    options = dict(pool="main", guarded_pool=True, guarded_input_limit_failover=scenario != "disabled",
+                   guarded_input_rejections=recovered)
+    if scenario in {"fresh", "recovered"}:
+        result = await mgr.execute(request, run, **options)
+        assert result.value == "saved"
+        assert members == (["alpha:big", "beta:mid"] if scenario == "fresh" else ["beta:mid"])
+        failed = mgr.state.snapshot_sync().get("alpha:big")
+        assert failed is None or failed.total_failures == 0
+    else:
+        with pytest.raises(ContextRequestRejected):
+            await mgr.execute(request, run, **options)
+        assert members == ([] if scenario == "exhausted" else ["alpha:big"])
+
+
 # ---------------------------------------------------------------------------
 # Config loading
 # ---------------------------------------------------------------------------
