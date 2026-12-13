@@ -7,6 +7,183 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## v0.55.0
+
+This release is for applications that run llmcore under a budget and must
+account for each request: a spending guard on `chat()`, caller-owned
+scheduling, observation of each attempt, saved completions and control of the
+prompt. What changes for an existing program is listed first.
+
+### Changed — behaviour to check when upgrading
+
+- **llmcore requires `namandu-confy>=0.4.5`** (was 0.4.4). It needs confy's
+  fix that keeps a registered namespace's own TOML keys.
+- **`OPENAI_BASE_URL` is honoured only for OpenAI's own address.** When it
+  names another origin and the section has no `base_url`, the OpenAI provider
+  and the OpenAI embedding model raise `ConfigError`: set `base_url` in the
+  section. `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID` and `OPENAI_CUSTOM_HEADERS`
+  are no longer sent to an OpenAI-compatible endpoint at another address.
+- **`VLLMProvider.count_rendered_chat_tokens()` asks the server only on
+  request.** With the default `rendered_chat_tokenizer = "auto"` it returns
+  `None` unless the call passes `near_limit=True`; `true` always measures and
+  `false` never does. It raises `ProviderError` after
+  `rendered_chat_tokenizer_timeout_ms` (5000). It returns
+  `llmcore.context.RenderedChatTokenCount`; `RenderedChatTokens` is removed.
+- **vLLM, three more defaults.** Streams request the usage chunk (turn it off
+  with `stream_include_usage = false`). A Whisper transcription asks for plain
+  `json` (`whisper_timestamps_by_default = true` restores word and segment
+  timings). An image or audio part raises a non-retryable `ProviderError` when
+  `/v1/models` lists the model's input modalities and that one is missing.
+- **Darwin: the circuit breaker keeps its own `max_iterations`.** It was
+  lowered to the run's limit, so a run that used all its iterations ended as
+  `CIRCUIT_BREAKER`; it now ends as `SYNTHESIS_FALLBACK` when the synthesis
+  pass runs. An error in the last iteration ends as `TerminationReason.ERROR`.
+- **`[context_management] safety_margin_tokens` takes effect.** The value
+  never reached the prompt builder. A non-zero value now shrinks the prompt.
+- **Without ChromaDB installed, the default `storage.vector.type` is `""`**:
+  no vector store. A backend you configure yourself still reports its error.
+- **Model-card methods of a client** (`get_model_card`, `list_model_cards`,
+  pricing, cost estimates) read its own `model_cards.user_cards_path`.
+- **The VM sandbox refuses an SSH host whose key is not known.** It used to
+  accept any host key on first sight. Record the VM's key in
+  `~/.ssh/known_hosts`, or in the file named by the new setting
+  `agents.sandbox.vm.known_hosts_path`, before using `VMSandboxProvider`.
+  An unknown or changed key raises `SandboxConnectionError`.
+
+### Added — spending guard, scheduling and observation for chat
+
+- **`chat(spend_guard=...)` and `chat_with_usage(spend_guard=...)`** admit
+  each paid request against a ledger you own
+  (`llmcore.routing.reservations.SpendGuard`). llmcore calls `admit()` before
+  it sends, with a `SpendQuote` (token ceilings and the highest per-token
+  prices of the model card), and `finish()` with the vendor's token counts. A
+  reply whose usage cannot be confirmed raises `SpendUnconfirmed`.
+- **Where it works.** On an exact route whose model card has USD per-token
+  prices, with Kimi, DeepSeek and vLLM (`transport = "httpx"`), buffered or
+  streamed. Anything else raises `SpendError` before a request is sent.
+- **OpenRouter** is guarded through a quote for one endpoint: set
+  `guarded_endpoint` in the section and pass the result of
+  `provider.prepare_managed_text_quote(model, output_limit)` as
+  `openrouter_quote=`. The charge is read from OpenRouter's generation record.
+- **Pools.** `pool=` with a guard reserves each member at its own price and
+  moves on only after a confirmed HTTP 429 that came before any answer.
+  `llm.preview_guarded_pool()` returns each member's quote locally.
+- **`require_guarded_context=True`** raises `RequiredContextOverflow`, before
+  anything is reserved, when the system message and query do not fit whole.
+- **`request_schedule=`** takes an object with a `slot(provider, model)` async
+  context manager, held around every attempt, failover attempts included. A
+  failing schedule raises `RequestScheduleError` and ends the call.
+- **`attempt_observer=`** receives an `AttemptObservation` at each step of
+  each attempt: provider, instance, model, token counts, status and outcome,
+  never prompts or bodies. `attempt_context=AttemptContextPolicy(...)` adds
+  fingerprints of the prepared messages and, where supported, HTTP timings.
+- **`ChatUsage` gains** `reported_model`, `configured_instance`,
+  `finish_reason`, `provider_usage` and `assistant_message_id`, and fields for
+  pools, spend attempts and tool results. `ProviderError` gains
+  `rate_limit_scope` (`"route"` or `"account"`), set for OpenRouter throttles.
+
+### Added — control over what goes into the prompt
+
+- **`response_token_reserve=`** and **`context_reserves=ContextReserves(...)`**
+  set the output reserve and safety margin for one call.
+- **`request_guidance=`** prepends text to this call's query and does not save
+  it. **`history_handoff=`** (`llmcore.context.HistoryHandoff`) replaces a run
+  of saved messages with a summary for this call. Storage is not rewritten,
+  and the call raises `ContextError` if those messages changed.
+- **`required_tool_result_ids=`** names tool results that must reach the model
+  whole. If they cannot fit, the call raises `RequiredContextOverflow` with
+  `required_input` and `available_input`.
+- **`context_recovery=ContextRecovery()`** turns a vendor's "context too long"
+  answer into `ContextRequestRejected` with a receipt. Pass the receipt back
+  in `retry_after=` to retry smaller on the same route, or name a configured
+  route with a larger window in `target=`. It works with OpenAI, Anthropic,
+  OpenRouter, Kimi, DeepSeek, vLLM and Command Code.
+- **`llm.measure_rendered_chat_window(...)`** asks a vLLM or llama.cpp server
+  for the token count of the rendered prompt, to pass as
+  `rendered_context_window=`. `preview_context_for_chat(local_only=True)`
+  estimates a prompt without contacting a provider.
+
+### Added — tool calls, saved completions and sessions
+
+- **`retain_tool_requests=True`** saves the model's tool calls on the
+  assistant message; pass one result per call in `extra_messages` next time.
+  `validate_tool_proposal=` can reject the whole group of calls.
+- **`session_input_pin=` and `completion_key=`** make a call safe to repeat.
+  `chat()` raises `SessionInputChanged` before any request if the session no
+  longer matches the pin from `llm.get_session_input_pin(session_id)`.
+  `llm.get_saved_chat_completion(pin, key)` returns the saved reply or `None`.
+- **Recorded streams.** With a pin and a key, a stream is saved only once its
+  final frame is verified; if not, `StreamCompletionUnconfirmed` is raised.
+- **`fork_session()`** takes `system_message=` (replace the inherited system
+  messages; `""` removes them), `feedback_messages=` (the results of a pending
+  tool request) and, like `import_session()`, `destination_id=`.
+
+### Added — startup, configuration and credentials
+
+- **`LLMCore.load_config(...)`** returns the effective configuration without
+  opening providers or storage. `create(validate_config=fn)` calls
+  `fn(config)` before anything starts; raise `ConfigError` there to stop.
+- **`create(provider_api_key_resolver=fn)`** asks
+  `fn(instance, provider_type, settings)` for the key of a section that has
+  none, and keeps the key out of the configuration. `api_key_env_var = ""`
+  turns off the lookup of conventional variables for a section.
+- **`ProviderDependencyError`** (a `ConfigError` and an `ImportError`) names
+  the missing package and the extra to install, for OpenAI, DeepSeek and Kimi.
+- **Model cards load per provider**, and accept a 12-hour cache-write price
+  (`cache_write_12h`; `estimate_cost(cache_write_12h_tokens=...)`).
+- `close()` also closes embedding models and keeps closing the other managers
+  after one fails. A cancelled `create()` releases what it had opened.
+
+### Added — providers, research, sandbox and agents
+
+- **vLLM and llama.cpp.** `chat_template_kwargs` in the section sets template
+  defaults; a request's own values win. The model list is reused for 15 s
+  (`context_catalog_ttl_ms`). `chat(http_read_timeout=...)` sets one call's
+  read timeout in seconds on an explicit provider and model, and sends once.
+- **Research.** `ResearchClient.validate_report()` stores the draft you
+  reviewed and `publish_report(approval=ReportApproval(...))` records who
+  approved which digest. `revalidate_source()` checks an archived source again
+  without altering citations. `create_job(request_id=)` returns the same job
+  when repeated. `python -m llmcore.research` has a command for each.
+- **Managed Docker jobs.** `DockerManagedExecution`, in
+  `llmcore.agents.sandbox.managed_docker`, runs each job in its own container
+  without network. A later process finds the job by its `operation_key` and
+  can read its output, cancel it and fetch its artifacts.
+- **Darwin.** `run_until_complete()` and `run_streaming()` take
+  `decision_resume=`, `act_resume=` or `observe_resume=` to continue an
+  iteration from a saved tool decision, a validated action or a tool result.
+  `[agents.convergence] synthesis_on_progress_stall` allows a final answer
+  after a stall. `ToolManager.restrict_tool_catalog()` limits a task's tools.
+
+### Fixed
+
+- **Tool exchanges stay whole.** When history is trimmed, an assistant message
+  with tool calls and the results after it are kept or dropped together.
+  Forked, cloned and copied messages keep their tool calls.
+- **Saving a SQLite session deleted its episodes.** Rows are now updated in
+  place. JSON sessions and presets are written to a temporary file and renamed.
+- **Chroma.** A metadata filter with several keys is sent as an `$and`.
+  Searching or inspecting a missing collection no longer creates it.
+- **Pools honour `Retry-After` on errors classified by status code**: the
+  router read an attribute that `ProviderError` does not set. A cancelled pool
+  call is no longer counted as a failed target.
+- **Darwin** counted each tool call twice in `total_tool_calls`, and checked
+  the default provider's model when another provider was named without one.
+- **`completion_tokens` counted by llmcore** include the names and arguments
+  of tool calls.
+
+### Security
+
+- **VM sandbox: SSH host keys are verified.** `VMSandboxProvider` loads
+  `~/.ssh/known_hosts` and the optional `known_hosts_path`, and refuses any
+  other host before it authenticates. The sandbox sends the agent's code and
+  files to that machine, so an unverified host could receive them.
+- **`llmcore-bridge proxy` no longer writes its token to the log.** The
+  startup lines showed `OPENAI_API_KEY=<token>` at INFO when
+  `routing.proxy.api_key` or `--api-key` was set. They now show a note in its
+  place. `ProxyConfig.harness_env()` is unchanged;
+  `ProxyConfig.harness_env_for_log()` is the form without the token.
+
 ## v0.54.0
 
 ### Changed — published on PyPI as `namandu-llmcore` (2026-12-12)

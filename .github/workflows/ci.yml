@@ -56,13 +56,6 @@ jobs:
           # confy and grimoire come from PyPI as namandu-confy and
           # namandu-grimoire, as dependencies of this package. The PyPI
           # projects called "confy" and "grimoire" are unrelated packages.
-          #
-          # confy is installed first from its repository, because this code
-          # needs a change that is on confy's main and not yet in a release
-          # (namandu-confy 0.4.4 lacks it): registered namespaces are
-          # preserved when a legacy profile also has an explicit Confy table.
-          # Remove this line once a namandu-confy release contains it.
-          pip install "namandu-confy @ git+https://github.com/araray/confy.git@0f4bd2f0f2a7df59a212a865ceadcafac0e6ec12"
           # dev pulls in test (pytest, pytest-asyncio, respx, ...) and sandbox
           # deps; [all] pulls every provider/search/storage extra plus the
           # bridge deps (grpcio/protobuf/starlette) that unit tests import at
