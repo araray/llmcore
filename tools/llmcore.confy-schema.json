@@ -6651,6 +6651,14 @@
           "condition": "agents.sandbox.vm.enabled == true && agents.sandbox.vm.use_ssh_agent == false"
         },
         {
+          "key": "agents.sandbox.vm.known_hosts_path",
+          "title": "Known Hosts Path",
+          "type": "path",
+          "required": false,
+          "description": "known_hosts file that holds the VM's SSH host key, read in addition to ~/.ssh/known_hosts. The connection is refused when the VM's key is in neither file or differs from the recorded one. Leave empty to use ~/.ssh/known_hosts only.",
+          "condition": "agents.sandbox.vm.enabled == true"
+        },
+        {
           "key": "agents.sandbox.vm.use_ssh_agent",
           "title": "Use Ssh Agent",
           "type": "boolean",

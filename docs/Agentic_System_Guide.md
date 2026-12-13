@@ -242,6 +242,11 @@ use_ssh_agent = true
 # OR
 private_key_path = "~/.ssh/llmcore_agent_key"
 
+# The VM's SSH host key must already be known. It is looked up in
+# ~/.ssh/known_hosts and, when set, in this file. A VM whose key is in
+# neither file, or whose key has changed, is refused.
+known_hosts_path = "~/.ssh/llmcore_vm_known_hosts"
+
 # Working directory on VM
 working_directory = "/tmp/llmcore_sandbox"
 
@@ -2698,6 +2703,7 @@ host = ""
 port = 22
 username = "agent"
 private_key_path = ""
+known_hosts_path = ""
 use_ssh_agent = false
 timeout_seconds = 600
 working_directory = "/tmp/llmcore_sandbox"

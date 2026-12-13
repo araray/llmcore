@@ -72,6 +72,7 @@ class SandboxRegistryConfig:
         vm_port: SSH port
         vm_username: SSH username
         vm_private_key_path: Path to private key
+        vm_known_hosts_path: Extra known_hosts file with the VM's host key
         vm_full_access_hosts: List of hosts with full access
         vm_use_ssh_agent: Whether to use SSH agent
 
@@ -108,6 +109,7 @@ class SandboxRegistryConfig:
     vm_port: int = 22
     vm_username: str = "agent"
     vm_private_key_path: str | None = None
+    vm_known_hosts_path: str | None = None
     vm_full_access_hosts: list[str] = field(default_factory=list)
     vm_use_ssh_agent: bool = True
     vm_connection_timeout: int = 30
@@ -338,6 +340,7 @@ class SandboxRegistry:
             full_access_hosts=self._config.vm_full_access_hosts,
             use_ssh_agent=self._config.vm_use_ssh_agent,
             connection_timeout=self._config.vm_connection_timeout,
+            known_hosts_path=self._config.vm_known_hosts_path,
         )
 
         await provider.initialize(config)

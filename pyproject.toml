@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 # an unrelated package, so "pip install llmcore" installs something else. Only
 # the distribution name differs: the import name is still "llmcore".
 name = "namandu-llmcore"
-version = "0.54.0"
+version = "0.55.0"
 description = "A unified, flexible, and extensible interface for interacting with various Large Language Models (LLMs)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -43,7 +43,9 @@ dependencies = [
     # packages this project does not control. The import names are unchanged.
     # confy 0.4.3 is the first release that keeps load_dotenv_file=False for
     # nested tables; 0.4.4 is the first one published as namandu-confy.
-    "namandu-confy>=0.4.4",
+    # 0.4.5 keeps a registered namespace's own TOML keys when a legacy
+    # profile also has an explicit Confy table.
+    "namandu-confy>=0.4.5",
     # The prompt/tool/skill control plane. Hard dependency (0.52.0+): ALL
     # agent prompts are grimoire spells (bundled pack in llmcore/grimoire_pack).
     # 0.4.2 is the first release published as namandu-grimoire.

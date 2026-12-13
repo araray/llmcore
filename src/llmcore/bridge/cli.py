@@ -313,10 +313,10 @@ async def _proxy_async(args: argparse.Namespace) -> int:
             config.port,
             "bearer token" if config.api_key else "none, loopback only",
         )
-        for key, value in config.harness_env().items():
-            # Printed so the operator can paste it straight into the harness.
-            # The token is the one they configured, so echoing it here tells
-            # them nothing they did not already set.
+        for key, value in config.harness_env_for_log().items():
+            # Printed so the operator can paste it into the harness. The
+            # token is not printed: this goes to a log, and the operator who
+            # configured the token already has it.
             logger.info("  %s=%s", key, value)
 
         server = uvicorn.Server(

@@ -65,6 +65,13 @@ __all__ = ["ProxyConfig", "create_proxy_app"]
 #: entry is dropped, which loses a budget rather than leaking memory.
 MAX_TRACKED_TURNS = 512
 
+#: The key a harness is given when the proxy has no token of its own. Most
+#: harnesses insist on some key being present; this one opens nothing.
+LOOPBACK_PLACEHOLDER_KEY = "llmcore-local"
+
+#: Shown where the proxy's token would be, in output that goes to a log.
+TOKEN_NOT_LOGGED = "<the token set as routing.proxy.api_key or --api-key>"
+
 
 class ProxyConfig:
     """Resolved proxy settings.
@@ -139,9 +146,23 @@ class ProxyConfig:
         the proxy's own token (or a placeholder on loopback) because most
         harnesses insist on *some* key being present.
         """
+        return self._harness_env(self.api_key or LOOPBACK_PLACEHOLDER_KEY)
+
+    def harness_env_for_log(self) -> dict[str, str]:
+        """:meth:`harness_env` in a form that may be written to a log.
+
+        The same three variables, except that a configured token is replaced
+        by a note saying where it was set. A log is copied to files and
+        collectors the token should not reach, and the operator who set it
+        already has it. The loopback placeholder is not a secret and is shown
+        as it is.
+        """
+        return self._harness_env(TOKEN_NOT_LOGGED if self.api_key else LOOPBACK_PLACEHOLDER_KEY)
+
+    def _harness_env(self, key: str) -> dict[str, str]:
         return {
             "OPENAI_BASE_URL": f"http://{self.host}:{self.port}/v1",
-            "OPENAI_API_KEY": self.api_key or "llmcore-local",
+            "OPENAI_API_KEY": key,
             "OPENAI_MODEL": self.default_model,
         }
 
