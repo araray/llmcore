@@ -18,7 +18,7 @@ SDK, whose generated response models drop ``reasoning_content``.  Pick one
 explicitly with ``backend = "openai" | "httpx" | "sdk"``.
 
 To run this example:
-- Install with the Friendli extra: ``pip install llmcore[friendli]``
+- Install with the Friendli extra: ``pip install namandu-llmcore[friendli]``
 - Set a Friendli Personal API key (https://friendli.ai/suite/~/setting/keys):
     export FRIENDLI_TOKEN='flp_...'         # FRIENDLIAI_API_KEY also works
 - Optionally scope requests and billing reads to a team:

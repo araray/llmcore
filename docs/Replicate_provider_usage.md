@@ -22,7 +22,7 @@ per model. It works for models llmcore has never heard of.
 ## 1. Install and configure
 
 ```bash
-pip install "llmcore[replicate]"
+pip install "namandu-llmcore[replicate]"
 ```
 
 ```toml

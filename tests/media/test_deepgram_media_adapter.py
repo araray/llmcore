@@ -33,13 +33,13 @@ from llmcore.media.protocols import (
 from llmcore.models_multimodal import SpeechResult, TranscriptionResult, TranscriptionSegment
 from llmcore.providers.deepgram_provider import deepgram_available
 
-# The Deepgram SDK is an optional extra (``pip install llmcore[deepgram]``).
+# The Deepgram SDK is an optional extra (``pip install namandu-llmcore[deepgram]``).
 # Constructing the provider touches real SDK symbols, so skip the module rather
 # than fail when it is absent — mirroring tests/providers/test_deepgram_*.py.
 # CI installs ``.[dev,all]``, so these do run there.
 pytestmark = pytest.mark.skipif(
     not deepgram_available,
-    reason="deepgram-sdk not installed (optional extra: pip install llmcore[deepgram])",
+    reason="deepgram-sdk not installed (optional extra: pip install namandu-llmcore[deepgram])",
 )
 
 

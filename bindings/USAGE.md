@@ -3,8 +3,8 @@
 ## Install
 
 ```bash
-pip install "llmcore[bridge]"        # server + runtime deps
-pip install "llmcore[bridge-dev]"    # + codegen/guard tooling (buf installed separately)
+pip install "namandu-llmcore[bridge]"        # server + runtime deps
+pip install "namandu-llmcore[bridge-dev]"    # + codegen/guard tooling (buf installed separately)
 ```
 
 ## Run the server

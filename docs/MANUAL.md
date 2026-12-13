@@ -52,26 +52,27 @@ awaited; the rest are plain calls.
 
 ## 2. Install
 
-llmcore needs Python 3.11 or later and is installed from GitHub. The names
-`llmcore`, `confy` and `grimoire` on PyPI belong to other projects, so
-`pip install llmcore` in a fresh environment installs something else. Install
-the two libraries llmcore depends on, then llmcore with the extras you use.
-Each provider is a separate extra:
+llmcore needs Python 3.11 or later. It is published on PyPI as
+`namandu-llmcore`; the package you import is `llmcore`. The name `llmcore` on
+PyPI belongs to another project, so `pip install llmcore` installs something
+else. Install it with the extras you use. Each provider is a separate extra:
 
 ```bash
-pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
-pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
-
-pip install "llmcore[openai] @ git+https://github.com/araray/llmcore.git"             # one provider
-pip install "llmcore[openai,anthropic] @ git+https://github.com/araray/llmcore.git"   # several
-pip install "llmcore[all] @ git+https://github.com/araray/llmcore.git"                # everything
+pip install "namandu-llmcore[openai]"             # one provider
+pip install "namandu-llmcore[openai,anthropic]"   # several
+pip install "namandu-llmcore[all]"                # everything
 ```
 
 The extra for each provider is in the **Extra** column of the
 [providers reference](reference/providers.md). Once llmcore is installed,
-`pip install "llmcore[anthropic]"` adds an extra to it without fetching
-anything else. From a checkout, run the first two commands and then
+`pip install "namandu-llmcore[anthropic]"` adds an extra to it. The two
+libraries llmcore depends on, confy and grimoire, are installed with it as
+`namandu-confy` and `namandu-grimoire`. From a checkout, run
 `pip install -e ".[dev,all]"`.
+
+An environment that has llmcore 0.53 or earlier holds the three libraries
+under their old distribution names. Run `pip uninstall llmcore confy grimoire`
+before installing.
 
 ---
 

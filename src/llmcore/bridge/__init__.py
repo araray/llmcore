@@ -8,7 +8,7 @@ logic lives here — that remains in ``llmcore`` proper.
 
 Install with the optional extra::
 
-    pip install "llmcore[bridge]"
+    pip install "namandu-llmcore[bridge]"
 
 Run::
 

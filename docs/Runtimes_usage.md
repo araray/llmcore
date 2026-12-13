@@ -60,7 +60,7 @@ actually billed in.
 ## Install
 
 ```bash
-pip install "llmcore[runtimes]"      # or: pip install google-colab-cli
+pip install "namandu-llmcore[runtimes]"      # or: pip install google-colab-cli
 colab --help                         # the official Colab CLI must authenticate once
 ```
 

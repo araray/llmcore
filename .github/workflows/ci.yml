@@ -84,7 +84,7 @@ jobs:
 
           import llmcore
 
-          meta = importlib.metadata.version("llmcore")
+          meta = importlib.metadata.version("namandu-llmcore")
           with open("pyproject.toml", "rb") as fh:
               pyproject = tomllib.load(fh)["project"]["version"]
 

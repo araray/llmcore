@@ -27,7 +27,7 @@ bindings/
 ```
 
 The Python half of the bridge (the server) ships **inside** the `llmcore`
-package at `src/llmcore/bridge/`, behind the `llmcore[bridge]` optional extra and
+package at `src/llmcore/bridge/`, behind the `namandu-llmcore[bridge]` optional extra and
 the `llmcore-bridge` console entry point.
 
 ## Why a sidecar (not an in-process embedding)
@@ -109,11 +109,11 @@ once a public path exists.
 
 ```bash
 # Server (the bridge) + its runtime deps:
-pip install "llmcore[bridge]"
+pip install "namandu-llmcore[bridge]"
 
 # Dev/codegen tooling (stubs + contract guard). NOTE: `buf` is installed
 # separately (https://buf.build), it is not a pip package.
-pip install "llmcore[bridge-dev]"
+pip install "namandu-llmcore[bridge-dev]"
 ```
 
 Generate / regenerate the Python stubs after editing the contract:

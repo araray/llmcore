@@ -450,7 +450,7 @@ class SerpApiSearchProvider(BaseSearchProvider):
         if not _HTTPX_AVAILABLE:
             raise ConfigError(
                 "The 'httpx' package is required for the SerpApi search provider. "
-                "Install with: pip install llmcore[serpapi]"
+                "Install with: pip install namandu-llmcore[serpapi]"
             )
 
         # --- API key (query parameter) ---

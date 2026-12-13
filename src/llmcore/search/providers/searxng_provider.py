@@ -68,7 +68,7 @@ class SearxngSearchProvider(BaseSearchProvider):
     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False) -> None:
         super().__init__(config, log_raw_payloads)
         if httpx is None:
-            raise ConfigError("Install llmcore[searxng] to enable the SearXNG search provider.")
+            raise ConfigError("Install namandu-llmcore[searxng] to enable the SearXNG search provider.")
         url = _http_url(config.get("endpoint"))
         if url is None or url.query or url.fragment:
             raise ConfigError(

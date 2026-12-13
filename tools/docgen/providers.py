@@ -280,7 +280,7 @@ def _chat_providers() -> str:
             or "OpenAIProvider" in bases
             or cls_name == "OpenAIProvider"
         ):
-            extra = "`llmcore[openai]`"
+            extra = "`namandu-llmcore[openai]`"
         else:
             extra = DASH
         also = sorted(k for k, v in aliases.items() if v == key)

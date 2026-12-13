@@ -455,7 +455,7 @@ class GeminiProvider(BaseProvider):
         if not _ensure_google_genai_imported():
             raise ImportError(
                 "Google Gen AI library (`google-genai`) not installed. "
-                "Install with 'pip install llmcore[gemini]'."
+                "Install with 'pip install namandu-llmcore[gemini]'."
             )
 
         self._api_key_env_var = config.get("api_key_env_var")

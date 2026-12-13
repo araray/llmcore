@@ -49,10 +49,9 @@ Four facts that prevent most wrong code:
 ## Setup and commands
 
 ```bash
-# confy and grimoire come from GitHub; the PyPI packages with those names
-# are other projects. Skip these two lines if they are already installed.
-pip install "confy @ git+https://github.com/araray/confy.git@v0.4.3"
-pip install "grimoire @ git+https://github.com/araray/grimoire.git@v0.4.0"
+# Installs confy and grimoire too, from PyPI, as namandu-confy and
+# namandu-grimoire. The PyPI packages named "llmcore", "confy" and "grimoire"
+# are other projects: never install or require those names.
 pip install -e ".[dev,all]"
 
 # The tests CI runs (no network, no keys, no services)

@@ -18,7 +18,7 @@ Search is OPTIONAL in LLMCore: if you do not configure a search provider, the
 LLM features keep working and only the search methods raise a clear error.
 
 To run this example:
-- Install the search extra:  pip install "llmcore[serpapi]"
+- Install the search extra:  pip install "namandu-llmcore[serpapi]"
 - Export your SerpApi key:
       export SERPAPI_API_KEY="your-serpapi-key"   # SERPAPI_KEY is also honored
 

@@ -90,26 +90,26 @@ Unlike simple chat applications, agents operate in a loop, making decisions and 
 
 ```bash
 # Install llmcore with your preferred LLM provider
-pip install llmcore[openai]      # For OpenAI
-pip install llmcore[anthropic]   # For Anthropic Claude
-pip install llmcore[ollama]      # For local Ollama
-pip install llmcore[all]         # All providers
+pip install namandu-llmcore[openai]      # For OpenAI
+pip install namandu-llmcore[anthropic]   # For Anthropic Claude
+pip install namandu-llmcore[ollama]      # For local Ollama
+pip install namandu-llmcore[all]         # All providers
 ```
 
 ### 3.2 Sandbox Dependencies
 
 ```bash
 # Docker sandbox support (recommended)
-pip install llmcore[sandbox-docker]
+pip install namandu-llmcore[sandbox-docker]
 
 # VM/SSH sandbox support
-pip install llmcore[sandbox-vm]
+pip install namandu-llmcore[sandbox-vm]
 
 # Both Docker and VM support
-pip install llmcore[sandbox]
+pip install namandu-llmcore[sandbox]
 
 # Full installation with all features
-pip install llmcore[all,sandbox]
+pip install namandu-llmcore[all,sandbox]
 ```
 
 ### 3.3 System Requirements
@@ -141,13 +141,13 @@ async def verify():
         from llmcore.agents.sandbox import DockerSandboxProvider
         print("Docker sandbox: Available")
     except ImportError:
-        print("Docker sandbox: Not installed (pip install llmcore[sandbox-docker])")
+        print("Docker sandbox: Not installed (pip install namandu-llmcore[sandbox-docker])")
 
     try:
         from llmcore.agents.sandbox import VMSandboxProvider
         print("VM sandbox: Available")
     except ImportError:
-        print("VM sandbox: Not installed (pip install llmcore[sandbox-vm])")
+        print("VM sandbox: Not installed (pip install namandu-llmcore[sandbox-vm])")
 
     await llm.close()
 

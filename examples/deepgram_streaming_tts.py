@@ -9,7 +9,7 @@
 This example demonstrates both and writes each to a file.
 
 Run:
-    pip install "llmcore[deepgram]"
+    pip install "namandu-llmcore[deepgram]"
     export DEEPGRAM_API_KEY="dg_..."
     python examples/deepgram_streaming_tts.py
 """

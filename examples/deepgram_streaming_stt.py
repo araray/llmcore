@@ -12,7 +12,7 @@ Shows how to:
 3. (Alternative) Manage the socket manually with ``open_transcription_socket``.
 
 Run:
-    pip install "llmcore[deepgram]"
+    pip install "namandu-llmcore[deepgram]"
     export DEEPGRAM_API_KEY="dg_..."
     python examples/deepgram_streaming_stt.py
 """

@@ -24,7 +24,7 @@ It is the broadest single media adapter llmcore has, covering nine capabilities:
 ## 1. Install and configure
 
 ```bash
-pip install "llmcore[fal]"
+pip install "namandu-llmcore[fal]"
 ```
 
 That pulls `httpx` (the default transport) and `fal-client` (the optional SDK

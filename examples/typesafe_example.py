@@ -15,7 +15,7 @@ questions and get structured, calibrated answers back. This script shows:
 6. Listing the models/aliases your account can use.
 
 To run this example:
-- Install with the TypeSafe extra: ``pip install llmcore[typesafe]`` (httpx only).
+- Install with the TypeSafe extra: ``pip install namandu-llmcore[typesafe]`` (httpx only).
 - Set the API key (or ``set -a; source /path/to/your/.env; set +a``):
     export TYPESAFE_API_KEY='your-key-here'
 

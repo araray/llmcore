@@ -5,11 +5,10 @@ provider wiring via ``PROVIDER_MAP`` — with an offline :class:`FakeProvider`,
 then exercises :class:`BridgeCore` against it. It is the end-to-end proof that
 the bridge's thin-adapter calls line up with the real facade.
 
-It is **skipped** wherever the sovereign ``confy>=0.4.3`` dependency is absent
-(``LLMCore.create()`` needs confy at runtime). To run it in the llmcore dev
-environment::
+It is **skipped** wherever confy is absent (``LLMCore.create()`` needs it at
+runtime). To run it in the llmcore dev environment::
 
-    pip install -e ".[bridge]"        # confy>=0.4.3 resolvable there
+    pip install -e ".[bridge]"        # installs confy as namandu-confy
     pytest tests/bridge/test_integration_real_llmcore.py -q
 
 The conformance suites (``test_conformance_*.py``) + the contract guard are the
@@ -22,7 +21,7 @@ from __future__ import annotations
 import pytest
 
 try:
-    import confy  # noqa: F401  (sovereign; only present in the llmcore dev env)
+    import confy  # noqa: F401
 
     _CONFY = True
 except Exception:
@@ -30,7 +29,7 @@ except Exception:
 
 pytestmark = pytest.mark.skipif(
     not _CONFY,
-    reason="requires confy>=0.4.3 (sovereign, tarball-only); run in the llmcore dev env",
+    reason="requires confy (installed as namandu-confy); run in the llmcore dev env",
 )
 
 

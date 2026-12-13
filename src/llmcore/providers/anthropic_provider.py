@@ -200,7 +200,7 @@ class AnthropicProvider(BaseProvider):
         if not anthropic_available:
             raise ImportError(
                 "Anthropic library not installed. "
-                "Please install `anthropic` or `llmcore[anthropic]`."
+                "Please install `anthropic` or `namandu-llmcore[anthropic]`."
             )
 
         self._api_key_env_var = config.get("api_key_env_var")

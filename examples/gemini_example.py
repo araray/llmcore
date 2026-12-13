@@ -9,7 +9,7 @@ This script shows how to:
 4. Handle potential errors.
 
 Prerequisites:
-- Install LLMCore with Gemini support: `pip install "llmcore[gemini]"`.
+- Install LLMCore with Gemini support: `pip install "namandu-llmcore[gemini]"`.
 - Configure your Google AI API key:
     - Set the environment variable `LLMCORE_PROVIDERS__GEMINI__API_KEY="YOUR_API_KEY"`.
     - Or add it to your `~/.config/llmcore/config.toml` under `[providers.gemini]`.

@@ -20,7 +20,7 @@ regex-constrained output, an exact tokenizer endpoint, and the Suite billing API
 ## 1. Install & configure
 
 ```bash
-pip install "llmcore[friendli]"        # openai + httpx (+ the optional vendor SDK)
+pip install "namandu-llmcore[friendli]"        # openai + httpx (+ the optional vendor SDK)
 export FRIENDLI_TOKEN="flp_..."        # https://friendli.ai/suite/~/setting/keys
 export FRIENDLI_TEAM_ID="..."          # optional; scopes requests + billing reads
 ```
