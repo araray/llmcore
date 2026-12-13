@@ -272,6 +272,7 @@ class KimiProvider(BaseProvider):
     supports_usage_trailer_replay = True
     supports_guarded_chat_stream = True
     supports_guarded_context_recovery = True
+    supports_native_stream_context_recovery = True
 
     default_model: str
     _client: AsyncOpenAI | None
@@ -932,7 +933,7 @@ class KimiProvider(BaseProvider):
                             context_recovery=context_recovery,
                         )
                     elif context_recovery:
-                        resp = await context_recovery.send(self._client, messages_payload, api_kwargs)
+                        resp = await context_recovery.send(self._client, messages_payload, api_kwargs, stream=stream)
                     else:
                         client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
                         resp = await client.chat.completions.create(

@@ -73,8 +73,9 @@ async def call_provider(
 ) -> Any:
     """Hold the slot through the complete provider reply, including mapped errors."""
     method = provider.chat_completion
+    stream = bool(kwargs.get("stream"))
     if context_recovery is not None:
-        native = instance and supports_recovery_dispatch(provider, model)
+        native = instance and supports_recovery_dispatch(provider, model, stream=stream)
         if native:
             media = tuple(
                 (index, message)
@@ -98,7 +99,6 @@ async def call_provider(
         return await method(model=model, **kwargs)
     if schedule is not None and "disable_sdk_retries" in inspect.signature(method).parameters:
         kwargs["disable_sdk_retries"] = True
-    stream = bool(kwargs.get("stream"))
     observation = observations.begin(adapter_name(provider), instance, model, streaming=stream) if observations else None
     if stream and schedule is not None and not deferred_stream_open and kwargs.get("guarded_attempt") is None:
         raise RequestScheduleError("Streaming schedules require a lazy guarded provider attempt")

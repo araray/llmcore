@@ -605,6 +605,12 @@ untouched. A recognized rejection after dispatch retains its admitted
 accounting outcome. DeepSeek and Kimi reject a context recovery policy
 when configured for Responses. Ordinary Responses calls remain available.
 
+Scheduled, saved DeepSeek and Kimi Chat Completions streams also accept
+`ContextRecovery`. The adapter checks the serialized stream request
+before HTTP. A local cap refusal leaves the pinned conversation unchanged.
+A successful stream uses the usual saved completion receipt. Use
+`can_record_context_stream` with the selected target to check availability.
+
 ---
 
 ## Inspecting what routing did

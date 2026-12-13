@@ -2670,6 +2670,58 @@ async def test_guarded_input_limit_refuses_before_transport_and_spend(native, pr
 
 
 @pytest.mark.parametrize("provider", ["deepseek", "kimi"])
+async def test_scheduled_sdk_stream_enforces_and_preserves_native_context(native, provider):
+    from llmcore.context.recovery import LocalInputLimitRejection
+
+    llm, sent, failures = native
+    model = f"{provider}-fixture"
+    target = llm.preview_chat_target(f"{provider}:{model}").spec()
+    destination = llm.preview_chat_destination(target).revision
+    pin = await llm.get_session_input_pin("scheduled-context")
+    completion = "7" * 32
+    active = []
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, instance, model_name):
+            assert (instance, model_name) == (provider, model)
+            active.append(True)
+            try:
+                yield
+            finally:
+                active.pop()
+
+    async def consume(message, policy):
+        parts = await llm.chat(
+            message, target=target, stream=True, session_id=pin.session_id,
+            session_input_pin=pin, completion_key=completion, request_schedule=Schedule(),
+            expected_destinations={target: destination}, context_recovery=policy,
+        )
+        return "".join([part async for part in parts])
+
+    assert llm.can_record_context_stream(target=target)
+    policy = ContextRecovery(max_input_tokens=80)
+    with pytest.raises(ContextRequestRejected) as local:
+        await consume("Keep the full input. " * 40, policy)
+    assert isinstance(local.value.receipt, LocalInputLimitRejection)
+    assert local.value.request_not_sent and local.value.receipt.input_limit == 80
+    assert not sent and not active and await llm.get_session_input_pin(pin.session_id) == pin
+    assert await llm.get_saved_chat_completion(pin, completion) is None
+
+    failures.append((400, "context_length_exceeded"))
+    with pytest.raises(ContextRequestRejected) as remote:
+        await consume("Review this source.", policy)
+    assert remote.value.status_code == 400 and not remote.value.request_not_sent
+    assert not active and await llm.get_saved_chat_completion(pin, completion) is None
+
+    answer = await consume("Review.", policy)
+    assert answer == "Saved stream." and not active
+    assert [body["stream"] for body in sent] == [True, True]
+    saved = await llm.get_saved_chat_completion(pin, completion)
+    assert saved.assistant.content == answer and saved.stream_finish_reason == "stop"
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "kimi"])
 async def test_guarded_buffered_adapter_checks_native_input_before_spend(native, priced_guard, provider):
     from llmcore.context.recovery import ContextRecoveryDispatch, LocalInputLimitRejection
     from llmcore.routing.reservations import GuardedAttempt

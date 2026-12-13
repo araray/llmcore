@@ -203,6 +203,7 @@ class DeepSeekProvider(BaseProvider):
     supports_usage_trailer_replay = True
     supports_guarded_chat_stream = True
     supports_guarded_context_recovery = True
+    supports_native_stream_context_recovery = True
 
     default_model: str
     _client: AsyncOpenAI | None
@@ -785,7 +786,7 @@ class DeepSeekProvider(BaseProvider):
             else:
                 with http_scope(http_capture):
                     if context_recovery:
-                        resp = await context_recovery.send(client, messages_payload, api_kwargs)
+                        resp = await context_recovery.send(client, messages_payload, api_kwargs, stream=stream)
                     else:
                         if disable_sdk_retries:
                             client = client.with_options(max_retries=0)
