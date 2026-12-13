@@ -415,10 +415,9 @@ class DeepSeekProvider(BaseProvider):
 
         # Try model card registry
         try:
-            registry = get_model_card_registry()
-            card = registry.get(self.get_name(), model_name)
-            if card is not None:
-                return card.get_context_length()
+            card = self._chat_model_card(model_name)
+            if card is not None and (window := card.get_context_length()) is not None:
+                return window
         except Exception:
             pass
 
