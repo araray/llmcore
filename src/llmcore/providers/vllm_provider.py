@@ -362,7 +362,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         self._chat_template_defaults = dict(template_defaults) if template_defaults else None
 
         if httpx is None:
-            raise ImportError("Install llmcore[vllm] to use the vllm HTTP transport.")
+            raise ImportError("Install namandu-llmcore[vllm] to use the vllm HTTP transport.")
         supports_thinking_token_budget = config.get("supports_thinking_token_budget", True)
         if type(supports_thinking_token_budget) is not bool:
             raise ConfigError("vLLM supports_thinking_token_budget must be a boolean.")

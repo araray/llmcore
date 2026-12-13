@@ -215,7 +215,7 @@ class PoeProvider(OpenAIProvider):
             )
 
         if httpx is None:
-            raise ImportError("Install llmcore[poe] to use the poe HTTP transport.")
+            raise ImportError("Install namandu-llmcore[poe] to use the poe HTTP transport.")
 
         self._poe_api_key = api_key
         self._backend = config.get("backend", "openai")

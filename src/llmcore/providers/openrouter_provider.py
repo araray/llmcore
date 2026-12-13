@@ -233,7 +233,7 @@ class OpenRouterProvider(OpenAIProvider):
             )
 
         if httpx is None:
-            raise ImportError("Install llmcore[openrouter] to use the openrouter HTTP transport.")
+            raise ImportError("Install namandu-llmcore[openrouter] to use the openrouter HTTP transport.")
 
         # Store OpenRouter-specific config before calling super
         self._app_url = config.get("app_url")
