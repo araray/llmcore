@@ -684,10 +684,8 @@ class DeepSeekProvider(BaseProvider):
         if self.responses_api == "always":
             if guarded_attempt is not None:
                 raise SpendError("Guarded transport requires the chat completions API")
-            if context_recovery and (
-                context_recovery.policy.retry_after or context_recovery.policy.target or context_recovery.policy.image_limits
-            ):
-                raise ContextRetryRefused("The context retry requires the native chat completions API")
+            if context_recovery is not None:
+                context_recovery.refuse_configuration("DeepSeek context recovery requires native Chat Completions")
             return await self._responses_completion(
                 context, model_name, stream=stream, tools=tools, tool_choice=tool_choice,
                 builtin_tools=builtin_tools, thinking=thinking_obj, effort=effort, params=kwargs,
@@ -782,6 +780,7 @@ class DeepSeekProvider(BaseProvider):
                 with http_scope(http_capture):
                     resp = await guarded_attempt.create(
                         client, messages_payload, api_kwargs, output_key="max_tokens", map_error=self._map_error,
+                        context_recovery=context_recovery,
                     )
             else:
                 with http_scope(http_capture):

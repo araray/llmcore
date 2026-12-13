@@ -847,10 +847,8 @@ class KimiProvider(BaseProvider):
         if self.responses_api == "always":
             if guarded_attempt is not None:
                 raise SpendError("Guarded transport requires the chat completions API")
-            if context_recovery and (
-                context_recovery.policy.retry_after or context_recovery.policy.target or context_recovery.policy.image_limits
-            ):
-                raise ContextRetryRefused("The context retry requires the native chat completions API")
+            if context_recovery is not None:
+                context_recovery.refuse_configuration("Kimi context recovery requires native Chat Completions")
             return await self._responses_completion(
                 context, model_name, stream=stream, tools=tools, tool_choice=tool_choice, params=kwargs,
                 disable_sdk_retries=disable_sdk_retries,
@@ -931,6 +929,7 @@ class KimiProvider(BaseProvider):
                         resp = await guarded_attempt.create(
                             self._client, messages_payload, api_kwargs,
                             output_key="max_completion_tokens", map_error=self._map_error,
+                            context_recovery=context_recovery,
                         )
                     elif context_recovery:
                         resp = await context_recovery.send(self._client, messages_payload, api_kwargs)

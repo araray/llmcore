@@ -596,6 +596,15 @@ and the quoted generation limit. A fit failure raises `RequiredContextOverflow`
 before a generation request or spending hold for that candidate. For a pool,
 `request_not_sent` is false if an earlier member already dispatched.
 
+Hosts that send prepared requests directly through guarded adapters can
+pass a `ContextRecoveryDispatch` for buffered DeepSeek, Kimi, and direct
+HTTPX vLLM Chat Completions. The adapter checks the final native body
+before opening a spending hold. A local input ceiling failure provides
+`ContextRequestRejected.request_not_sent` and leaves the spending guard
+untouched. A recognized rejection after dispatch retains its admitted
+accounting outcome. DeepSeek and Kimi reject a context recovery policy
+when configured for Responses. Ordinary Responses calls remain available.
+
 ---
 
 ## Inspecting what routing did

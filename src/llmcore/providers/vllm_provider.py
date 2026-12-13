@@ -991,6 +991,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         return await attempt.create_httpx(
             self._get_http(), messages, params, output_key=output_key,
             check_response=self._raise_http_error, text_extensions=text_extensions,
+            context_recovery=context_recovery, classify_context_rejection=self._httpx_context_rejection,
         )
 
     async def chat_completion(
@@ -1035,7 +1036,7 @@ class VLLMProvider(OpenAIProvider):  # type: ignore[misc,valid-type]
         """
         await self._check_input_modalities(context, model or self.default_model)
         if context_recovery is not None:
-            if not self.supports_httpx_context_recovery or (guarded_attempt is not None and not stream):
+            if not self.supports_httpx_context_recovery:
                 context_recovery.refuse_configuration("vLLM context recovery requires a compatible direct HTTPX request")
             if guarded_attempt is None:
                 kwargs["context_recovery"] = context_recovery
