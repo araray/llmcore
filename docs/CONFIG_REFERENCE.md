@@ -44,7 +44,7 @@ The `[llmcore]` table: which provider, search provider and embedding model are u
 
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
-| `llmcore.default_provider` | string |  | `ollama` | Name of the `[providers.<name>]` instance used when a call names no provider. The instance must load: start-up raises `ConfigError` if it is missing or fails to initialise. |
+| `llmcore.default_provider` | string |  | `ollama` | Name of the `[providers.<name>]` instance used when a call names no provider. Start-up normally raises `ConfigError` if the instance is missing or fails to initialise. Hosts that supply explicit routes can pass `require_default_provider=False` to `LLMCore.create()`. |
 | `llmcore.default_search_provider` | string |  | `brightdata` | Name of the `[search_providers.<name>]` instance used by `web_search()`, `scrape_url()`, `discover()` and `dataset_search()` when none is named. An instance that is missing or failed to load only logs a warning. When this is empty and exactly one search provider loaded, that one becomes the default. |
 | `llmcore.default_embedding_model` | string |  | `all-MiniLM-L6-v2` | Embedding model for RAG. A bare name is a local Sentence Transformers model (downloaded on first use); `provider:model` selects a service and its `[embedding.<provider>]` table, for example `openai:text-embedding-3-small`. |
 | `llmcore.log_level` | enum |  | `INFO` | Level set on the `llmcore` logger: `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. |

@@ -227,6 +227,7 @@ class ProviderManager:
         *,
         api_key_resolver: ProviderAPIKeyResolver | None = None,
         model_card_lookup: ModelCardLookup | None = None,
+        require_default_provider: bool = True,
         _defer_configured_load: bool = False,
     ):
         """
@@ -243,6 +244,7 @@ class ProviderManager:
             api_key_resolver: Optional missing-key resolver accepting the configured instance,
                               provider type, and effective provider settings.
             model_card_lookup: Optional exact-namespace lookup in this client's card library.
+            require_default_provider: Require the configured default to load at startup.
 
         Raises:
             ConfigError: If the default provider is not configured or supported.
@@ -259,6 +261,7 @@ class ProviderManager:
         self._initialized = False
         self._warm_up_complete = False
         self._closing = False
+        self._require_default_provider = require_default_provider
         self._default_provider_name = self._config.get("llmcore.default_provider", "ollama").lower()
         logger.debug(
             f"ProviderManager initialized. Default provider set to '{self._default_provider_name}'."
@@ -279,6 +282,7 @@ class ProviderManager:
         *,
         api_key_resolver: ProviderAPIKeyResolver,
         model_card_lookup: ModelCardLookup | None = None,
+        require_default_provider: bool = True,
     ) -> "ProviderManager":
         """Construct configured providers with blocking credential reads off the event loop."""
         from .._cleanup import finish_cleanup
@@ -286,6 +290,7 @@ class ProviderManager:
         manager = cls(
             config, log_raw_payloads, event_logger,
             api_key_resolver=api_key_resolver, model_card_lookup=model_card_lookup,
+            require_default_provider=require_default_provider,
             _defer_configured_load=True,
         )
         try:
@@ -303,7 +308,7 @@ class ProviderManager:
     def _validate_default_provider(self) -> None:
         if not self._providers:
             logger.warning("No provider instances were successfully loaded.")
-        if self._default_provider_name not in self._providers:
+        if self._require_default_provider and self._default_provider_name not in self._providers:
             if dependency := self._missing_dependencies.get(self._default_provider_name):
                 raise ProviderDependencyError(*dependency, instance=self._default_provider_name)
             raise ConfigError(

@@ -20,7 +20,44 @@ import asyncio
 import pytest
 
 from llmcore import LLMCore
-from llmcore.exceptions import ConfigError
+from llmcore.exceptions import ConfigError, InitializationError
+
+
+@pytest.mark.parametrize("use_key_resolver", [False, True], ids=["sync-providers", "async-providers"])
+async def test_explicit_pool_can_start_without_the_default_provider(tmp_path, monkeypatch, use_key_resolver):
+    pytest.importorskip("openai")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LLMCORE_TEST_POOL_KEY", "offline-fixture")
+    profile = tmp_path / "llmcore.toml"
+    profile.write_text(
+        '[llmcore]\ndefault_provider="unavailable-default"\n'
+        '[storage.session]\ntype="json"\npath="sessions"\n'
+        '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+        '[providers.review-deepseek]\ntype="deepseek"\nbase_url="https://fixture.invalid/v1"\n'
+        'api_key_env_var="LLMCORE_TEST_POOL_KEY"\n'
+        '[routing.pools.review]\ntargets=["review-deepseek:deepseek-chat"]\n',
+        encoding="utf-8",
+    )
+
+    def resolve_key(_instance, _provider, _settings):
+        return None
+
+    options = {
+        "config_file_path": str(profile), "env_prefix": None, "load_dotenv_file": False,
+        "config_overrides": {"storage.session.path": str(tmp_path / "sessions")},
+        "provider_api_key_resolver": resolve_key if use_key_resolver else None,
+    }
+    with pytest.raises(InitializationError, match="unavailable-default") as exc:
+        await LLMCore.create(**options)
+    assert exc.value.stage == "providers"
+
+    async with await LLMCore.create(require_default_provider=False, **options) as client:
+        assert client.config.get("llmcore.default_provider") == "unavailable-default"
+        with pytest.raises(ConfigError, match="unavailable-default"):
+            client.get_provider()
+        [(member, quote)] = client.preview_guarded_pool("review", guarded_output_tokens=100, stream=True)
+        assert (member.instance, member.model) == ("review-deepseek", "deepseek-chat")
+        assert quote.output_limit == 100
 
 
 @pytest.mark.parametrize("repeat", [False, True], ids=["once", "during-cleanup"])

@@ -104,6 +104,11 @@ affinity = "session"
 await llm.chat("hi", pool="main")
 ```
 
+A host that always selects a configured pool or explicit target can start with
+`await LLMCore.create(require_default_provider=False)`. The configured default
+stays in the profile. Looking up an unavailable default still raises, and each
+explicit pool member must pass the usual checks.
+
 ### Failures are not treated alike
 
 Conflating them is how naive failover burns money or loops.

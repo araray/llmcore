@@ -377,6 +377,7 @@ class LLMCore:
     supports_guarded_context_recovery = True
     supports_guarded_pool_context_recovery = True
     supports_guarded_chat_pools = True
+    supports_optional_default_provider = True
     supports_guarded_pool_input_recovery = True
     supports_preparation_input_retry = True
     supports_guarded_pool_preparation_recovery = True
@@ -432,6 +433,7 @@ class LLMCore:
         # model's real limit later is asked again.
         self._observability = None
         self._provider_api_key_resolver: ProviderAPIKeyResolver | None = None
+        self._require_default_provider = True
         self._load_dotenv_file = True
         self._media_manager: Any | None = None
         self._runtime_manager: Any | None = None
@@ -561,6 +563,7 @@ class LLMCore:
         provider_api_key_resolver: ProviderAPIKeyResolver | None = None,
         load_dotenv_file: bool = True,
         validate_config: Callable[[ConfyConfig], None] | None = None,
+        require_default_provider: bool = True,
     ) -> "LLMCore":
         """
         Asynchronously creates and initializes an LLMCore instance.
@@ -594,6 +597,9 @@ class LLMCore:
                 get_dotenv_file_path() reports the file that was loaded.
             validate_config: Optional host check of the effective startup configuration.
                 Raise ConfigError to stop before storage, providers or warm-up start.
+            require_default_provider: When false, let explicitly routed operations use
+                their own providers even if the configured default could not load.
+                An unrouted request still requires its configured default.
 
         Returns:
             Fully initialized LLMCore instance
@@ -606,8 +612,11 @@ class LLMCore:
         """
         if defer_grimoire_rune_requirement is not None and grimoire_instance is None:
             raise ConfigError("Deferring a required rune needs an injected Grimoire instance")
+        if type(require_default_provider) is not bool:
+            raise ConfigError("require_default_provider must be a boolean")
         instance = cls()
         instance._provider_api_key_resolver = provider_api_key_resolver
+        instance._require_default_provider = require_default_provider
         instance._load_dotenv_file = load_dotenv_file
         try:
             await instance._initialize_from_config(
@@ -941,6 +950,8 @@ class LLMCore:
             stage = "providers"
             logger.debug("Initializing ProviderManager...")
             provider_options = {"event_logger": event_logger, "model_card_lookup": self.get_model_card}
+            if not self._require_default_provider:
+                provider_options["require_default_provider"] = False
             if self._provider_api_key_resolver is None:
                 self._provider_manager = ProviderManager(self.config, self._log_raw_payloads_enabled, **provider_options)
             else:
