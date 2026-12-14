@@ -577,14 +577,21 @@ class GuardedAttempt:
             )
 
         async def counted():
-            quote = await self._count_responses_quote(client, body)
+            tokens = await self._count_responses_input(client, body)
+            if context_recovery is not None:
+                context_recovery.check_counted_input(context_evidence, tokens)
+            if tokens is not None and tokens > self.quote.input_limit:
+                raise SpendError("The counted Responses input exceeds the model card's input limit")
+            quote = replace(self.quote, input_limit=tokens) if tokens is not None else self.quote
             async with aclosing(verified(replace(self, quote=quote))) as source:
                 async for chunk in source:
                     yield chunk
 
+        if not count_input and context_recovery is not None:
+            context_recovery.check_counted_input(context_evidence, None)
         return counted() if count_input else verified(self)
 
-    async def _count_responses_quote(self, client, body) -> SpendQuote:
+    async def _count_responses_input(self, client, body) -> int | None:
         from openai import APIError
 
         def input_json():
@@ -597,17 +604,13 @@ class GuardedAttempt:
             counted = await send("/responses/input_tokens", cast_to=dict, body=json.loads(encoded),
                                  options={"follow_redirects": False})
         except (APIError, json.JSONDecodeError):
-            return self.quote
+            return None
         if hashlib.sha256(input_json().encode()).digest() != hashlib.sha256(encoded.encode()).digest():
             raise SpendError("The guarded Responses input changed during token counting")
         if not isinstance(counted, dict) or counted.get("object") != "response.input_tokens":
-            return self.quote
+            return None
         tokens = counted.get("input_tokens")
-        if type(tokens) is not int or tokens <= 0:
-            return self.quote
-        if tokens > self.quote.input_limit:
-            raise SpendError("The counted Responses input exceeds the model card's input limit")
-        return replace(self.quote, input_limit=tokens)
+        return tokens if type(tokens) is int and 0 < tokens < 2**63 else None
 
     def stream_httpx(
         self,

@@ -620,6 +620,14 @@ requests use the full window. When billed input exceeds a counted ceiling,
 llmcore submits the actual usage for settlement and withholds the saved
 completion. [OpenAI token counting](https://help.openai.com/en/articles/4936856-understanding-and-counting-tokens)
 
+With `ContextRecovery(enforce_input_window=True)` or an explicit
+`max_input_tokens`, the provider count also checks the configured native
+context allowance after reserving space for output. A counted overflow
+raises `ContextRequestRejected` before generation and before spending
+admission. Its `LocalInputLimitRejection` records the estimated input,
+`counted_input_tokens`, and `input_limit`. A retry using that proof must
+obtain a fresh count on the same route and fit the same allowance.
+
 For a pinned guarded Responses tool stream, `accept_truncated_tool_stream`
 allows the caller to recover a verified output-limit terminal. The guard
 settles its usage, and the saved assistant contains no callable fragments

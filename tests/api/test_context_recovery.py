@@ -1101,6 +1101,49 @@ async def test_guarded_responses_saves_the_original_charge_at_high_effort(native
     assert len(sent) == 1
 
 
+async def test_guarded_responses_recovers_from_a_counted_input_refusal(native, priced_guard, monkeypatch):
+    from llmcore.context.recovery import LocalInputLimitRejection
+
+    llm, sent, _ = native
+    provider = llm.get_provider("openai")
+    monkeypatch.setattr(provider, "_responses_policy", "always")
+    monkeypatch.setitem(provider.config, "guarded_responses_input_count", True)
+    pin = await llm.get_session_input_pin("counted-context-recovery")
+    target = llm.preview_chat_target(OPENAI_TARGET).spec()
+    args = {"target": target, "stream": True, "spend_guard": priced_guard, "session_id": pin.session_id,
+            "session_input_pin": pin, "completion_key": "a6" * 16,
+            "expected_destinations": {target: llm.preview_chat_destination(target).revision}}
+
+    sent.input_counts.append({"object": "response.input_tokens", "input_tokens": 140})
+    with pytest.raises(ContextRequestRejected) as refused:
+        await llm.chat_with_usage("Review this reasonably short history and summarize the finding.",
+                                  context_recovery=ContextRecovery(max_input_tokens=100), **args)
+    assert refused.value.request_not_sent is True and refused.value.status_code is None
+    proof = refused.value.receipt
+    assert proof.api == "responses" and proof.input_tokens <= proof.input_limit == 100
+    assert proof.counted_input_tokens == 140
+    assert LocalInputLimitRejection(**proof.record()) == proof
+    assert len(sent) == 1
+    priced_guard.admit.assert_not_awaited()
+    priced_guard.finish.assert_not_awaited()
+
+    retry = ContextRecovery(retry_after=proof, max_input_tokens=100)
+    monkeypatch.setitem(provider.config, "guarded_responses_input_count", False)
+    with pytest.raises(ContextRetryRefused, match="requires a provider input count"):
+        await llm.chat_with_usage("Summarize.", context_recovery=retry, **args)
+    assert len(sent) == 1
+    monkeypatch.setitem(provider.config, "guarded_responses_input_count", True)
+    sent.input_counts.extend([{}, {"object": "response.input_tokens", "input_tokens": 20}])
+    with pytest.raises(ContextRetryRefused, match="requires a provider input count"):
+        await llm.chat_with_usage("Summarize.", context_recovery=retry, **args)
+    assert len(sent) == 2
+    priced_guard.admit.assert_not_awaited()
+    await llm.chat_with_usage("Summarize.", context_recovery=retry, **args)
+    assert len(sent) == 4 and priced_guard.admit.await_count == 1
+    assert priced_guard.admit.await_args.args[1].input_limit == 20
+    assert await llm.get_saved_chat_completion(pin, args["completion_key"])
+
+
 @pytest.mark.parametrize("case", ["counted", "denied", "protected", "invalid", "over-window", "overrun", "redirect"])
 async def test_guarded_responses_counts_the_prepared_input_before_reserving(native, priced_guard, monkeypatch, case):
     llm, sent, failures = native

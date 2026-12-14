@@ -125,18 +125,29 @@ class ImageLimitRejection(ChatInputRejection):
 
 @dataclass(frozen=True, slots=True)
 class LocalInputLimitRejection(ChatInputRejection):
-    """The serialized input exceeded its estimated budget before transport."""
+    """The serialized input exceeded its allowance before generation."""
 
     input_limit: int
+    counted_input_tokens: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         ChatInputRejection.__post_init__(self)
+        counted = self.counted_input_tokens
         if (
             type(self.input_limit) is not int
             or not 0 <= self.input_limit <= max(0, self.context_window - self.reserved_tokens)
-            or self.input_tokens <= self.input_limit
+            or (counted is None and self.input_tokens <= self.input_limit)
+            or (counted is not None and (
+                self.api != RESPONSES_API or type(counted) is not int or not self.input_limit < counted < 2**63
+            ))
         ):
             raise ValueError("Invalid local input limit receipt")
+
+    def record(self) -> dict[str, Any]:
+        values = ChatInputRejection.record(self)
+        if self.counted_input_tokens is None:
+            del values["counted_input_tokens"]
+        return values
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,15 +199,17 @@ class ContextRequestRejected(ContextLengthError):
         self.receipt = receipt
         image_limit = isinstance(receipt, ImageLimitRejection)
         input_limit = isinstance(receipt, LocalInputLimitRejection)
+        counted = receipt.counted_input_tokens if input_limit else None
         self.request_not_sent = image_limit or input_limit
         self.status_code = None if self.request_not_sent else 400
         reason = "The provider refused the chat input on context length."
         if image_limit:
             reason = "The native chat input exceeded its configured image limits."
         elif input_limit:
-            reason = "The estimated native chat input exceeded its token allowance."
+            reason = ("The provider counted more input tokens than the native chat allowance."
+                      if counted is not None else "The estimated native chat input exceeded its token allowance.")
         super().__init__(
-            receipt.model, receipt.context_window, receipt.input_tokens, reason,
+            receipt.model, receipt.context_window, counted if counted is not None else receipt.input_tokens, reason,
         )
 
 
@@ -433,6 +446,21 @@ class ContextRecoveryDispatch:
             if evidence.input_tokens > limit:
                 raise ContextRequestRejected(LocalInputLimitRejection(*measurement, input_limit=limit, api=api))
         return evidence
+
+    def check_counted_input(self, evidence: ChatInputRejection, tokens: int | None) -> None:
+        """Apply the same local allowance to a count of the prepared native input."""
+        if not self.policy.checks_input_limit:
+            return
+        prior = self.policy.retry_after
+        if tokens is None:
+            if isinstance(prior, LocalInputLimitRejection) and prior.counted_input_tokens is not None:
+                raise ContextRetryRefused("The Responses retry requires a provider input count")
+            return
+        limit = self.policy.input_limit(evidence.context_window, evidence.reserved_tokens)
+        if tokens > limit:
+            raise ContextRequestRejected(LocalInputLimitRejection(
+                **evidence.record(), input_limit=limit, counted_input_tokens=tokens,
+            ))
 
     def _verify_responses_media(self, items, input_indices):
         from llmcore.providers.openai_responses import retains_user_media
