@@ -366,6 +366,7 @@ class LLMCore:
     """
 
     supports_saved_text_streams = True
+    supports_disabled_tool_catalog = True
     supports_scheduled_guarded_streams = True
     supports_managed_openrouter_streams = True
     supports_saved_managed_openrouter_streams = True
@@ -1875,9 +1876,9 @@ class LLMCore:
             accept_truncated_tool_stream: In a supported pinned native tool stream, save text and
                 discard tool fragments after a verified output-limit ending and clean drain.
             accept_tools_disabled_stream_rejection: Seal an unsolicited function proposal
-                from a recorded, direct, unguarded native stream sent without a tool
-                catalog as an unadvertised-tool rejection instead of leaving the
-                completion unconfirmed. Nothing callable is persisted or published.
+                from a recorded, direct, unguarded native stream when tool use is
+                disabled, including a declared catalog with `tool_choice="none"`.
+                Nothing callable is persisted or published.
             observe_tool_results: Fingerprint requested tool-result message IDs actually sent
                 in a pinned guarded stream. Read the evidence from the saved completion.
             context_recovery: Opt in to a native context rejection receipt.
@@ -2018,8 +2019,11 @@ class LLMCore:
                     original = replace(original, params=requested.params)
                 target = original.spec()
                 model_name = prior.model
+        # Declarations still count toward context and are sent for prefix
+        # caching, but "none" leaves no tools available to the response.
+        proposal_tools = None if tool_choice == "none" else tools
         stream_admission = self._admit_chat_recording(
-            stream, tools, target, provider_name, model_name,
+            stream, proposal_tools, target, provider_name, model_name,
             routing_overrides=routing_overrides, effort=effort, provider_kwargs=provider_kwargs,
             request_schedule=request_schedule, spend_guard=spend_guard, completion_key=completion_key,
             session_input_pin=session_input_pin, save_session=save_session, native_search=native_search,
@@ -2320,10 +2324,10 @@ class LLMCore:
                 **({"tool_result_capture": tool_result_capture} if tool_result_capture is not None else {}),
                 **({
                     "completion": stream_completion,
-                    "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(tools),
+                    "retain_stream_replay": retain_tool_requests, "allow_stream_tools": bool(proposal_tools),
                     "validate_tool_proposal": validate_tool_proposal,
-                    "proposal_tools": tools,
-                    "named_tool_stop": named_tool_stop(tool_choice, tools) if callable(named_tool_stop) else None,
+                    "proposal_tools": proposal_tools,
+                    "named_tool_stop": named_tool_stop(tool_choice, proposal_tools) if callable(named_tool_stop) else None,
                     "accept_truncated_tool_stream": accept_truncated_tool_stream,
                     "accept_tools_disabled_stream_rejection": accept_tools_disabled_stream_rejection,
                 } if stream_completion else {}),
@@ -2331,7 +2335,7 @@ class LLMCore:
         return await self._finish_buffered_chat(
             response_data, active_provider, actual_model, chat_session, context_details,
             active_instance=active_instance, destination_revision=destination_revision,
-            retain_tool_requests=retain_tool_requests, validate_tool_proposal=validate_tool_proposal, tools=tools,
+            retain_tool_requests=retain_tool_requests, validate_tool_proposal=validate_tool_proposal, tools=proposal_tools,
             save_session=save_session, completion_key=completion_key, session_input_pin=session_input_pin,
             spend_guard=spend_guard, guarded_attempt=guarded_attempt, openrouter_quote=openrouter_quote,
             pool_member=_guarded_pool_member,
@@ -2452,12 +2456,12 @@ class LLMCore:
             raise ValueError("Truncated tool recovery requires a pinned native tool stream")
         if type(accept_tools_disabled_stream_rejection) is not bool or (
             accept_tools_disabled_stream_rejection and not (
-                stream and not tools and tool_choice is None and completion_key
+                stream and (tool_choice == "none" or (not tools and tool_choice is None)) and completion_key
                 and session_input_pin is not None and spend_guard is None
             )
         ):
             raise ValueError(
-                "Tools-disabled stream rejection requires an unguarded, pinned recorded native stream without a tool catalog"
+                "Tools-disabled stream rejection requires an unguarded, pinned recorded native stream with tool use disabled"
             )
         return _ChatInputAdmission(
             image_ids, expected_destinations, scheduled_destination, timeout_target, provider_for_timeout,

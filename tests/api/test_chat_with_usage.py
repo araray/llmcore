@@ -1074,10 +1074,12 @@ async def test_saved_capped_tool_stream_keeps_text_but_discards_the_proposal(fak
 
 
 @pytest.mark.asyncio
-async def test_tools_disabled_stream_seals_the_unsolicited_proposal_as_rejected(fake_llm, monkeypatch):
+@pytest.mark.parametrize("preserve_catalog", [False, True], ids=["empty", "cache-stable"])
+async def test_tools_disabled_stream_seals_the_unsolicited_proposal_as_rejected(fake_llm, monkeypatch, preserve_catalog):
     from uuid import uuid4
 
     from llmcore.context.tool_feedback import TOOL_PROPOSAL_ISSUE, TOOL_PROPOSAL_REJECTION
+    from llmcore.models import Tool
     from llmcore.sessions.usage_observation import PROVIDER_USAGE_METADATA
 
     llm, fake = fake_llm
@@ -1086,6 +1088,12 @@ async def test_tools_disabled_stream_seals_the_unsolicited_proposal_as_rejected(
     secret_fragment = '{"path":"private-fixture'
 
     async def reply(**kwargs):
+        if preserve_catalog:
+            assert kwargs["tool_choice"] == "none"
+            assert [tool.name for tool in kwargs["tools"]] == ["read_file"]
+        else:
+            assert not kwargs.get("tools")
+
         async def frames():
             yield {"content": "Summarizing", "choices": [{"delta": {"content": "Summarizing"}}]}
             pieces = ['{"path": "notes', '/draft', '.md", ', '"mode": "r', 'ead"}']
@@ -1107,6 +1115,8 @@ async def test_tools_disabled_stream_seals_the_unsolicited_proposal_as_rejected(
         "summarize", session_id="nocatalog", stream=True, provider_name="fake",
         completion_key=key, session_input_pin=pin,
         accept_tools_disabled_stream_rejection=True,
+        **({"tools": [Tool(name="read_file", description="Read from the workspace.", parameters={"type": "object"})],
+            "tool_choice": "none"} if preserve_catalog else {}),
     )
     assert [part async for part in stream] == ["Summarizing"]
     saved = await llm.get_saved_chat_completion(pin, key)

@@ -531,7 +531,11 @@ The rules behind this:
   It is defined on the chat providers that support tools.
 - `extra_messages` are appended to the session before the new user message.
   `message` must not be empty, because the request always ends with it.
-- `tool_choice` accepts `"auto"`, `"required"` or a tool's name.
+- `tool_choice` accepts `"auto"`, `"required"`, `"none"` or a tool's name.
+  With OpenAI Responses, `"none"` keeps supplied declarations in the request
+  while disabling calls. Context preparation still counts those declarations.
+  A recorded stream can use `accept_tools_disabled_stream_rejection=True`
+  to seal an unsolicited proposal as a rejection without retaining the call.
 
 Repeat steps 1 to 3 while the model keeps asking for tools. For an agent that
 runs this loop for you, with planning, sandboxing and approval, see the

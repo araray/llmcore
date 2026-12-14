@@ -557,6 +557,13 @@ class OpenAIProvider(BaseProvider):
     def supports_guarded_stream_for_model(self, model: str) -> bool:
         return type(self) is OpenAIProvider and self.chat_destination_for_model(model) is not None
 
+    def supports_responses_tool_cache(self, model: str) -> bool:
+        """Whether direct text calls use the OpenAI Responses tool-choice contract."""
+        return (
+            type(self) is OpenAIProvider and (self._native_openai or self._responses_policy == "always")
+            and self._use_responses(model, {}, [], None)
+        )
+
     @property
     def supports_guarded_context_recovery(self) -> bool:
         return (type(self) is OpenAIProvider and self._transport == "sdk" and self._native_openai
