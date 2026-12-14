@@ -294,12 +294,31 @@ def _responses_fixture_reply(response, payload):
         {"type": "response.output_text.delta", "item_id": "msg_fixture", "output_index": 0,
          "content_index": 0, "delta": text},
     ]
-    if payload["input"][-1]["content"] == "late rejection":
+    prompt = payload["input"][-1].get("content")
+    if prompt == "guarded cutoff":
+        arguments = '{"file":'
+        function = {"id": "fc_fixture", "type": "function_call", "name": "read", "call_id": "call_fixture",
+                    "arguments": arguments, "status": "incomplete"}
+        result.update(status="incomplete", output=[function], incomplete_details={"reason": "max_output_tokens"})
+        events[-1:] = [
+            {"type": "response.output_item.added", "output_index": 0, "item": {**function, "arguments": ""}},
+            {"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_fixture",
+             "delta": arguments},
+        ]
+    if prompt == "guarded missing count":
+        result["usage"].pop("output_tokens")
+    elif prompt == "guarded conflicting count":
+        result["usage"]["total_tokens"] += 1
+    elif prompt == "guarded changed identity":
+        result["id"] = "resp_other"
+    elif prompt == "guarded overrun":
+        result["usage"].update(output_tokens=41, total_tokens=61)
+    if prompt == "late rejection":
         events.append({"type": "response.failed", "response": {
             **result, "status": "failed", "error": {"code": "context_length_exceeded", "message": "late failure"},
         }})
     else:
-        events.append({"type": "response.completed", "response": result})
+        events.append({"type": f"response.{result['status']}", "response": result})
     frames = "".join(
         f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': index})}\n\n"
         for index, event in enumerate(events)
@@ -372,6 +391,12 @@ async def test_responses_recovery_pins_the_api_and_preserves_native_exchange(nat
         assert saved.assistant.content == "Saved Responses reply." and saved.stream_finish_reason == "stop"
         assert saved.usage.provider_usage == observed
 
+    tariff = ModelCard(
+        provider="openai", model_id="gpt-6.2-sol", model_type="chat",
+        pricing={"per_million_tokens": {"input": 2.0, "output": 10.0, "cached_input": 0.1,
+                                        "cache_write": 2.5, "cache_write_12h": 5.0}},
+    )
+    monkeypatch.setattr(llm, "_bound_model_cards", lambda: SimpleNamespace(get=lambda *_: tariff))
     estimate = llm.estimate_cost("openai", "gpt-6.2-sol", 14, 4, cached_tokens=10,
                                  cache_write_tokens=6, cache_write_12h_tokens=2)
     assert estimate.total_cost == pytest.approx(0.000069)
@@ -1040,6 +1065,117 @@ def priced_guard(native, monkeypatch):
     guard = AsyncMock()
     guard.output_limit = 40
     return guard
+
+
+async def test_guarded_responses_saves_the_original_charge_at_high_effort(native, priced_guard, monkeypatch):
+    llm, sent, _ = native
+    provider = llm.get_provider("openai")
+    monkeypatch.setattr(provider, "_responses_policy", "always")
+    monkeypatch.setitem(llm._provider_manager._providers, "openai-reasoning", provider)
+    route = "openai:gpt-6.2-sol#openai-reasoning"
+    selected = llm.preview_chat_target(route, guarded_output_tokens=40, guarded_stream=True)
+    assert selected.instance == "openai-reasoning"
+    expected = llm.preview_chat_destination(route).revision
+    await llm._session_manager.save_session(ChatSession(id="guarded-responses", messages=[]))
+    pin = await llm.get_session_input_pin("guarded-responses")
+    key = "a1" * 16
+    stream = await llm.chat(
+        "Summarize the requested evidence.", target=route + "?effort=high", stream=True,
+        session_id=pin.session_id, session_input_pin=pin, completion_key=key,
+        expected_destinations={selected.spec(): expected}, spend_guard=priced_guard,
+    )
+    assert "".join([part async for part in stream]) == "Saved Responses reply."
+    [wire] = sent
+    assert wire["model"] == "gpt-6.2-sol" and wire["reasoning"]["effort"] == "high"
+    assert wire["max_output_tokens"] == 40 and wire["store"] is False
+    priced_guard.admit.assert_awaited_once()
+    assert priced_guard.admit.await_args.args[0] == key
+    priced_guard.finish.assert_awaited_once_with(
+        key, model="gpt-6.2-sol", usage={"prompt_tokens": 20, "completion_tokens": 4},
+    )
+    saved = await llm.get_saved_chat_completion(pin, key)
+    assert saved.spend_attempt_id == key and saved.usage.configured_instance == "openai-reasoning"
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("fault", ["missing count", "conflicting count", "changed identity", "cutoff", "overrun"])
+async def test_guarded_responses_requires_an_identified_terminal_usage_receipt(native, priced_guard, monkeypatch, fault):
+    llm, sent, _ = native
+    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
+    pin = await llm.get_session_input_pin("guarded-responses-terminal")
+    key = "a2" * 16
+    stream = await llm.chat(
+        f"guarded {fault}", target=OPENAI_TARGET, stream=True, session_id=pin.session_id,
+        session_input_pin=pin, completion_key=key, spend_guard=priced_guard,
+        tools=[Tool(name="read", description="Read fixture data", parameters={"type": "object"})],
+        retain_tool_requests=True, accept_truncated_tool_stream=True,
+    )
+    if fault == "cutoff":
+        from llmcore.sessions.completion import TRUNCATED_NATIVE_TOOL_STREAM
+
+        assert [chunk async for chunk in stream] == []
+        priced_guard.finish.assert_awaited_once_with(
+            key, usage={"prompt_tokens": 20, "completion_tokens": 4}, model="openai-fixture",
+        )
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.stream_finish_reason == "length" and saved.assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] is True
+        assert not saved.assistant.tool_calls
+    else:
+        with pytest.raises(SpendUnconfirmed):
+            [chunk async for chunk in stream]
+        if fault == "overrun":
+            priced_guard.finish.assert_awaited_once_with(
+                key, usage={"prompt_tokens": 20, "completion_tokens": 41}, model="openai-fixture",
+            )
+        else:
+            priced_guard.finish.assert_awaited_once_with(key, usage=None, model=None)
+        assert await llm.get_saved_chat_completion(pin, key) is None
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("fault", ["effort", "destination", "tier", "buffered", "denied"])
+async def test_guarded_responses_refuses_unsupported_admission_before_send(native, priced_guard, monkeypatch, fault):
+    llm, sent, _ = native
+    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
+    route = "openai:gpt-6.2-sol#openai"
+    if fault == "effort":
+        route += "?effort=minimal"
+    pin = await llm.get_session_input_pin("guarded-responses-admission")
+    key = "a3" * 16
+    if fault == "denied":
+        priced_guard.admit.side_effect = SpendError("fixture budget refused")
+    if fault == "buffered":
+        with pytest.raises(SpendError, match="lacks guarded transport"):
+            await llm.chat("Inspect the request.", target=route, spend_guard=priced_guard)
+    else:
+        with pytest.raises(SpendError):
+            stream = await llm.chat(
+                "Inspect the request.", target=route, stream=True, session_id=pin.session_id,
+                session_input_pin=pin, completion_key=key, spend_guard=priced_guard,
+                **({"expected_destinations": {route: "0" * 64}} if fault == "destination" else {}),
+                **({"service_tier": "priority"} if fault == "tier" else {}),
+            )
+            await anext(stream)
+    assert not sent
+    assert priced_guard.admit.await_count == int(fault == "denied")
+    priced_guard.finish.assert_not_awaited()
+
+
+async def test_guarded_responses_does_not_retry_or_follow_a_redirect(native, priced_guard, monkeypatch):
+    llm, sent, failures = native
+    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
+    pin = await llm.get_session_input_pin("guarded-responses-redirect")
+    key = "a4" * 16
+    failures.append((307, "/v1/chat/completions"))
+    stream = await llm.chat(
+        "Inspect the request.", target=OPENAI_TARGET, stream=True, session_id=pin.session_id,
+        session_input_pin=pin, completion_key=key, spend_guard=priced_guard,
+    )
+    with pytest.raises(SpendUnconfirmed):
+        await anext(stream)
+    assert len(sent) == 1
+    priced_guard.finish.assert_awaited_once_with(key, usage=None, model=None)
+    assert await llm.get_saved_chat_completion(pin, key) is None
 
 
 @pytest.mark.parametrize("stream", [False, True])

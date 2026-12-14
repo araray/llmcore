@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import isfinite
 from types import MappingProxyType
 
@@ -100,6 +100,7 @@ from ..routing.destination import native_chat_revision
 from ..routing.http_observation import (
     HttpCapture, chat_http_hooks, has_scheduled_chat_request, http_scope, native_chat_http_client,
 )
+from ..routing.reservations import GuardedAttempt, SpendError
 from ..tokens import cached_model_encoding
 from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
@@ -550,6 +551,16 @@ class OpenAIProvider(BaseProvider):
         ):
             return native_chat_revision(self._client, api=RESPONSES_API)
         return None
+
+    supports_guarded_buffered_chat = False
+
+    def supports_guarded_stream_for_model(self, model: str) -> bool:
+        return type(self) is OpenAIProvider and self.chat_destination_for_model(model) is not None
+
+    @property
+    def supports_guarded_context_recovery(self) -> bool:
+        return (type(self) is OpenAIProvider and self._transport == "sdk" and self._native_openai
+                and self._responses_policy in ("auto", "always"))
 
     @property
     def supports_stream_completion_receipts(self) -> bool:
@@ -1252,6 +1263,7 @@ class OpenAIProvider(BaseProvider):
         disable_sdk_retries: bool = False,
         http_read_timeout: int | None = None,
         context_recovery: ContextRecoveryDispatch | None = None,
+        guarded_attempt: GuardedAttempt | None = None,
         _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
@@ -1299,6 +1311,11 @@ class OpenAIProvider(BaseProvider):
             # Checked before routing, so neither route sends anything for a
             # parameter this provider does not know.
             raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
+        if guarded_attempt is not None:
+            return await self._guarded_responses(
+                context, model_name, stream, tools, tool_choice, native_search, prefer, kwargs, guarded_attempt,
+                context_recovery=context_recovery, read_override=http_read_timeout or _http_dispatch,
+            )
         verify_stream_terminal = verify_stream_terminal or (stream and _http_dispatch is not None)
         stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
         if disable_sdk_retries:
@@ -1655,6 +1672,33 @@ class OpenAIProvider(BaseProvider):
         err.partial_content = exc.partial  # type: ignore[attr-defined]
         return err
 
+    async def _guarded_responses(self, context, model, stream, tools, tool_choice, native_search, prefer, kwargs,
+                                 attempt, *, context_recovery, read_override):
+        if (not self.supports_guarded_stream_for_model(model) or not stream or native_search or read_override
+                or not self._use_responses(model, kwargs, context, prefer) or kwargs.get("extra_body")):
+            raise SpendError("Shared spending requires the configured native OpenAI Responses stream")
+        reasoning = kwargs.get("reasoning")
+        requested = [kwargs.get("effort"), kwargs.get("reasoning_effort")]
+        if isinstance(reasoning, Mapping):
+            requested.append(reasoning.get("effort"))
+        efforts = [value for value in requested if value is not None]
+        allowed = self.get_supported_parameters(model)["effort"]["enum"]
+        if efforts and any(value != efforts[0] or value not in allowed for value in efforts):
+            raise SpendError("The model does not support the requested guarded reasoning effort")
+        if not attempt.expected_destination_revision:
+            attempt = replace(attempt, expected_destination_revision=self.chat_destination_for_model(model))
+        return await self._responses_completion(
+            context, model, stream, tools, tool_choice, native_search,
+            verify_stream_terminal=True, accept_truncated_tools=True, guarded_attempt=attempt,
+            _context_recovery=context_recovery, **kwargs,
+        )
+
+    def _guarded_responses_sdk_error(self, exc, model):
+        return self._sdk_rate_limit_error(exc, model) or ProviderError(
+            self.get_name(), "The guarded Responses request was rejected", model_name=model,
+            status_code=exc.status_code, original_exception=exc,
+        )
+
     async def _responses_completion(
         self,
         context: ContextPayload,
@@ -1667,6 +1711,7 @@ class OpenAIProvider(BaseProvider):
         verify_stream_terminal: bool = False,
         disable_sdk_retries: bool = False,
         accept_truncated_tools: bool = False,
+        guarded_attempt: GuardedAttempt | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One call to ``POST /responses``, normalized to the Chat shape."""
@@ -1703,7 +1748,14 @@ class OpenAIProvider(BaseProvider):
             )
         normalizer = rsp.ResponsesStreamNormalizer(
             verify_terminal=verify_stream_terminal, accept_truncated_tools=accept_truncated_tools,
+            require_reported_usage=guarded_attempt is not None,
         ) if stream else None
+        if guarded_attempt is not None:
+            return guarded_attempt.stream_responses(
+                self._client, body, chunks=lambda events: self._responses_stream_sdk(events, model_name, normalizer),
+                extract_text=self.extract_delta_content, map_error=self._guarded_responses_sdk_error,
+                context_recovery=native_recovery,
+            )
         if self._transport == "httpx":
             if normalizer is not None:
                 return self._responses_stream_httpx(body, model_name, normalizer)

@@ -1861,7 +1861,7 @@ class LLMCore:
             completion_key: Save a verified completion with this attempt on buffered chats
                 or on a supported native stream with a confirmed terminal frame.
                 A guarded pool records the serving member's separate reservation ID.
-            accept_truncated_tool_stream: In a pinned unguarded tool stream, save text and
+            accept_truncated_tool_stream: In a supported pinned native tool stream, save text and
                 discard tool fragments after a verified output-limit ending and clean drain.
             accept_tools_disabled_stream_rejection: Seal an unsolicited function proposal
                 from a recorded, direct, unguarded native stream sent without a tool
@@ -2082,6 +2082,7 @@ class LLMCore:
             scheduled_destination=admission.scheduled_destination, expected_destinations=expected_destinations,
             effort_provider=stream_admission.effort_provider, keyed_tool_stream=stream_admission.keyed_tool_stream,
             accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
+            accept_truncated_tool_stream=accept_truncated_tool_stream,
             routing_overrides=(pool, lane, profile, complexity, routing),
             context_recovery=context_recovery, recorded_context_stream=recorded_context_stream,
             bound_recovery=bound_recovery, openrouter_quote=openrouter_quote,
@@ -2131,7 +2132,7 @@ class LLMCore:
             active_provider, actual_model, provider_kwargs, spend_guard,
             target=target, active_instance=active_instance, destination_revision=destination_revision,
             completion_key=completion_key, validate_tool_proposal=validate_tool_proposal,
-            openrouter_quote=openrouter_quote, pool_member=_guarded_pool_member,
+            openrouter_quote=openrouter_quote, pool_member=_guarded_pool_member, stream=stream,
         )
 
         # Load or create session
@@ -2435,9 +2436,9 @@ class LLMCore:
                 raise SpendError("Destination binding requires a guarded target or pool, or a saved scheduled target")
             expected_destinations = dict(expected_destinations)
         if type(accept_truncated_tool_stream) is not bool or (accept_truncated_tool_stream and not (
-            stream and tools and completion_key and session_input_pin is not None and spend_guard is None
+            stream and tools and completion_key and session_input_pin is not None and (spend_guard is None or target)
         )):
-            raise ValueError("Truncated tool recovery requires an unguarded, pinned native tool stream")
+            raise ValueError("Truncated tool recovery requires a pinned native tool stream")
         if type(accept_tools_disabled_stream_rejection) is not bool or (
             accept_tools_disabled_stream_rejection and not (
                 stream and not tools and tool_choice is None and completion_key
@@ -2598,6 +2599,7 @@ class LLMCore:
         effort_provider: BaseProvider | None,
         keyed_tool_stream: bool,
         accept_tools_disabled_stream_rejection: bool,
+        accept_truncated_tool_stream: bool,
         routing_overrides: tuple[Any, ...],
         context_recovery: ContextRecovery | None,
         recorded_context_stream: bool,
@@ -2629,7 +2631,11 @@ class LLMCore:
             raise ValueError("A recorded tools-disabled stream rejection requires a direct native stream")
         if guarded_stream:
             if openrouter_quote is None:
-                self._require_guarded_stream_provider(active_provider)
+                self._require_guarded_stream_provider(active_provider, actual_model)
+            if accept_truncated_tool_stream:
+                supports = getattr(active_provider, "supports_guarded_stream_for_model", None)
+                if not (target and callable(supports) and supports(actual_model) is True):
+                    raise SpendError("Guarded tool cutoff recovery requires a pinned OpenAI Responses stream")
             if completion_key is not None and not stream_receipt:
                 raise SpendError("The selected adapter cannot save a guarded stream")
             if (context_recovery is not None
@@ -2685,11 +2691,14 @@ class LLMCore:
         validate_tool_proposal: ToolProposalValidator | None,
         openrouter_quote: OpenRouterTextQuote | None,
         pool_member: _GuardedPoolMember | None,
+        stream: bool,
     ) -> GuardedAttempt | None:
         """Bind spending to the selected model, tariff and expected destination."""
         guarded_attempt = None
         if spend_guard is not None:
-            limit = provider_kwargs.get("max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit))
+            limit = provider_kwargs.get("max_output_tokens", provider_kwargs.get(
+                "max_completion_tokens", provider_kwargs.get("max_tokens", spend_guard.output_limit),
+            ))
             if type(limit) is not int or type(spend_guard.output_limit) is not int:
                 raise SpendError("Invalid shared output-token limit")
             if openrouter_quote is not None:
@@ -2699,7 +2708,9 @@ class LLMCore:
                     raise SpendError("The managed OpenRouter request differs from its pinned quote")
                 quote = openrouter_quote
             else:
-                quote = self._quote_chat_request(active_provider, actual_model, min(limit, spend_guard.output_limit))
+                quote = self._quote_chat_request(
+                    active_provider, actual_model, min(limit, spend_guard.output_limit), stream=stream,
+                )
             spend_attempt = completion_key
             if pool_member:
                 expected = pool_member
@@ -3096,12 +3107,12 @@ class LLMCore:
                 raise SpendError("Guarded pool members require distinct configured instance and model pairs")
             seen.add((instance, member.model))
             if stream:
-                self._require_guarded_stream_provider(provider)
+                self._require_guarded_stream_provider(provider, member.model)
             if context_recovery and (
                 not stream or getattr(provider, "supports_guarded_context_recovery", False) is not True
             ):
                 raise SpendError("Every pool member must support guarded stream context recovery")
-            quote = self._quote_chat_request(provider, member.model, guarded_output_tokens)
+            quote = self._quote_chat_request(provider, member.model, guarded_output_tokens, stream=stream)
             members.append((
                 Target(provider=adapter_name(provider), instance=instance, model=member.model),
                 replace(quote, configured_instance=instance),
@@ -3231,9 +3242,9 @@ class LLMCore:
         if guarded_stream:
             if guarded_output_tokens is None:
                 raise SpendError("Guarded stream preview requires an output cap")
-            self._require_guarded_stream_provider(provider)
+            self._require_guarded_stream_provider(provider, requested.model)
         if guarded_output_tokens is not None:
-            self._quote_chat_request(provider, requested.model, guarded_output_tokens)
+            self._quote_chat_request(provider, requested.model, guarded_output_tokens, stream=guarded_stream)
         return Target(provider=adapter_name(provider), model=requested.model,
                       instance=self._provider_manager.configured_name(provider, instance))
 
@@ -3259,12 +3270,12 @@ class LLMCore:
             raise ConfigError("The configured route does not support native context recovery")
         return selected
 
-    def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int) -> SpendQuote:
+    def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int, *, stream: bool = False) -> SpendQuote:
         name = provider.get_name()
         if getattr(provider, "requires_explicit_managed_quote", False) is True:
             raise SpendError(f"Provider {name} lacks guarded transport without an explicit managed OpenRouter quote")
         if ("guarded_attempt" not in inspect.signature(provider.chat_completion).parameters
-                or getattr(provider, "supports_guarded_buffered_chat", True) is not True):
+                or (not stream and getattr(provider, "supports_guarded_buffered_chat", True) is not True)):
             raise SpendError(f"Provider {name} lacks guarded transport")
         card = self.get_chat_tariff_card(provider, model)
         return SpendQuote.from_card(card.provider if card else name, model, card, limit)
@@ -3305,12 +3316,13 @@ class LLMCore:
         )
 
     @classmethod
-    def _require_guarded_stream_provider(cls, provider: BaseProvider) -> None:
-        if (
-            getattr(provider, "supports_guarded_chat_stream", False) is not True
-            or not cls._can_seal_native_stream(provider)
-        ):
-            raise SpendError("Guarded streams require a native Chat Completions adapter")
+    def _require_guarded_stream_provider(cls, provider: BaseProvider, model: str) -> None:
+        by_model = getattr(provider, "supports_guarded_stream_for_model", None)
+        supported = getattr(provider, "supports_guarded_chat_stream", False) is True or (
+            callable(by_model) and by_model(model) is True
+        )
+        if not supported or not cls._can_seal_native_stream(provider, model):
+            raise SpendError("Guarded streams require a native Chat Completions or Responses adapter")
 
     @staticmethod
     def _uses_default_routing(settings: RoutingSettings) -> bool:

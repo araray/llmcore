@@ -596,6 +596,23 @@ and the quoted generation limit. A fit failure raises `RequiredContextOverflow`
 before a generation request or spending hold for that candidate. For a pool,
 `request_not_sent` is false if an earlier member already dispatched.
 
+For native OpenAI Responses, preview the exact configured SDK route with
+`preview_chat_target(..., guarded_output_tokens=cap, guarded_stream=True)`.
+Use the matching `preview_chat_destination` revision and one saved streaming
+completion with a persistent input pin. The target may carry a model-supported
+effort, such as `openai:gpt-6.2-sol#openai?effort=high`. The adapter sends one
+stateless text request with local functions. Its `max_output_tokens` bounds
+the combined visible and reasoning output. The completion key reserves the
+request before transport and links the provider's terminal usage to its
+saved reply. The ordinary usage envelope includes cached and reasoning token
+counts when the provider reports them. The spend guard uses the card's
+conservative input and output tariff to settle the totals.
+
+For a pinned guarded Responses tool stream, `accept_truncated_tool_stream`
+allows the caller to recover a verified output-limit terminal. The guard
+settles its usage, and the saved assistant contains no callable fragments
+from the truncated reply. An ambiguous terminal preserves the admitted hold.
+
 Hosts that send prepared requests directly through guarded adapters can
 pass a `ContextRecoveryDispatch` for buffered DeepSeek, Kimi, and direct
 HTTPX vLLM Chat Completions. The adapter checks the final native body

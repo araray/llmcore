@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from typing import TYPE_CHECKING, Any, Protocol
 
+from llmcore.context.native_input import CHAT_COMPLETIONS_API, RESPONSES_API
 from llmcore.context.recovery import ContextRequestRejected, is_native_context_rejection
 from llmcore.exceptions import ProviderError
 from llmcore.model_cards.schema import ModelCard
@@ -170,6 +171,25 @@ class VerifiedTextReply:
     cached_prompt_tokens: int | None = None
 
 
+def _guarded_responses_input(item: dict) -> bool:
+    if not isinstance(item, dict):
+        return False
+    kind = item.get("type", "message")
+    if kind == "message":
+        content = item.get("content")
+        return item.get("role") in ("user", "assistant", "system", "developer") and (
+            isinstance(content, str) or isinstance(content, list) and all(
+                isinstance(part, dict) and part.get("type") in ("input_text", "output_text")
+                and isinstance(part.get("text"), str) for part in content
+            )
+        )
+    if kind == "reasoning":
+        return isinstance(item.get("encrypted_content"), str) and bool(item["encrypted_content"])
+    if kind == "function_call":
+        return all(isinstance(item.get(key), str) for key in ("call_id", "name", "arguments"))
+    return kind == "function_call_output" and all(isinstance(item.get(key), str) for key in ("call_id", "output"))
+
+
 def reported_token_counts(response: dict[str, Any]) -> dict[str, int] | None:
     """Return complete provider counts that agree with any supplied total."""
     counts = response.get("usage")
@@ -201,12 +221,12 @@ class GuardedAttempt:
         if self.verified_chat_capture is not None and getattr(self.quote, "charge_basis", None) is not None:
             raise SpendError("Verified chat capture requires a card-priced native transport")
 
-    def _sdk_sender(self, client: Any):
+    def _sdk_sender(self, client: Any, *, api: str = CHAT_COMPLETIONS_API):
         sdk = client.with_options(max_retries=0)
         if expected := self.expected_destination_revision:
             from llmcore.routing.destination import native_chat_revision
 
-            if native_chat_revision(sdk) != expected:
+            if native_chat_revision(sdk, api=api) != expected:
                 raise DestinationChanged()
             if self.observation is not None:
                 self.observation.destination_revision = expected
@@ -502,6 +522,46 @@ class GuardedAttempt:
             map_error=map_error, context_evidence=context_evidence, allow_usage_trailer=allow_usage_trailer, sdk=True,
         )
 
+    def stream_responses(self, client, body, *, chunks, extract_text, map_error, context_recovery=None):
+        """Admit the prepared, destination-bound Responses SDK request once."""
+        allowed = {"model", "input", "instructions", "stream", "tools", "tool_choice", "reasoning", "text",
+                   "include", "store", "max_output_tokens", "temperature", "top_p", "parallel_tool_calls", "truncation"}
+        if (self.completion_key is None or not self.expected_destination_revision or self.verified_chat_capture is not None
+                or getattr(self.quote, "charge_basis", None) is not None):
+            raise SpendError("Guarded Responses requires a pinned completion and card-priced text")
+        if (set(body) - allowed or body.get("model") != self.quote.model or body.get("stream") is not True
+                or body.get("store") is not False or body.get("truncation") not in (None, "disabled")
+                or body.get("include", []) not in ([], ["reasoning.encrypted_content"])
+                or not isinstance(body.get("instructions", ""), str)
+                or not all(_guarded_responses_input(item) for item in body["input"])
+                or any(tool.get("type") != "function" for tool in body.get("tools", ()))):
+            raise SpendError("Guarded Responses requires stateless text and local function tools")
+        limit = body.get("max_output_tokens", self.quote.output_limit)
+        if type(limit) is not int or limit <= 0:
+            raise SpendError("Invalid guarded Responses output limit")
+        body = {**body, "max_output_tokens": min(limit, self.quote.output_limit)}
+        context_evidence = context_recovery.check(
+            body, api=RESPONSES_API, guarded_output_tokens=body["max_output_tokens"],
+        ) if context_recovery else None
+
+        @asynccontextmanager
+        async def open_stream(send):
+            from openai import AsyncStream
+            from openai.types.responses import Response, ResponseStreamEvent
+
+            with http_scope(self.observation.http_capture if self.observation is not None else None):
+                response = await send(
+                    "/responses", cast_to=Response, body=body, options={"follow_redirects": False},
+                    stream=True, stream_cls=AsyncStream[ResponseStreamEvent],
+                )
+            async with aclosing(chunks(response)) as source:
+                yield source
+
+        return self._verified_stream(
+            body, lambda: open_stream(self._sdk_sender(client, api=RESPONSES_API)), extract_text=extract_text,
+            map_error=map_error, context_evidence=context_evidence, sdk=True, api=RESPONSES_API,
+        )
+
     def stream_httpx(
         self,
         client: Any,
@@ -551,11 +611,14 @@ class GuardedAttempt:
 
     def _verified_stream(
         self, body, prepare, *, extract_text, map_error=None, context_evidence=None, allow_usage_trailer=False,
-        named_tool_stop=None, sdk=False,
+        named_tool_stop=None, sdk=False, api=CHAT_COMPLETIONS_API,
     ) -> AsyncGenerator[dict[str, Any], None]:
         if self.tool_result_capture is not None:
-            self.tool_result_capture.observe(body["messages"])
-        size_limit = self._text_reply_limit(body)
+            if api == RESPONSES_API:
+                self.tool_result_capture.observe_openai_responses(body)
+            else:
+                self.tool_result_capture.observe(body["messages"])
+        size_limit = self._text_reply_limit(body) if api == CHAT_COMPLETIONS_API else 0
         digest = self._capture_request(body)
         capture_limit = self.verified_chat_capture.max_bytes if self.verified_chat_capture else 0
 
@@ -600,7 +663,10 @@ class GuardedAttempt:
                             if usage is None or not evidence.finish_reason:
                                 raise SpendUnconfirmed("Stream did not supply a valid terminal usage receipt")
                         yield chunk
-                reason, calls = evidence.require_terminal(allow_rejection=self.allow_tool_proposal_rejection)
+                reason, calls = evidence.require_terminal(
+                    allow_rejection=self.allow_tool_proposal_rejection,
+                    accept_truncated_tools=api == RESPONSES_API,
+                )
                 if usage is None:
                     raise SpendUnconfirmed("Stream ended without a provider usage receipt")
             except BaseException as exc:
@@ -636,6 +702,10 @@ class GuardedAttempt:
                 raw = {"id": evidence.response_id, "usage": reported_usage,
                        "choices": [{"message": message, "finish_reason": reason}]}
             await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage, model=self.quote.model)
+            if api == RESPONSES_API and (
+                usage["prompt_tokens"] > self.quote.input_limit or usage["completion_tokens"] > body["max_output_tokens"]
+            ):
+                raise SpendUnconfirmed("The guarded Responses request exceeded its admitted token limits")
             self._confirm_pool_usage(usage)
 
         return consume()

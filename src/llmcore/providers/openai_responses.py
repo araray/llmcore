@@ -485,13 +485,15 @@ class ResponsesStreamNormalizer:
         ResponsesFailed: On ``response.failed`` or an ``error`` event.
     """
 
-    def __init__(self, *, verify_terminal: bool = False, accept_truncated_tools: bool = False) -> None:
+    def __init__(self, *, verify_terminal: bool = False, accept_truncated_tools: bool = False,
+                 require_reported_usage: bool = False) -> None:
         self.response_id: str | None = None
         self.model: str | None = None
         self._tool_index: dict[int, int] = {}
         self._text: list[str] = []
         self.verify_terminal = verify_terminal
         self._accept_truncated_tools = accept_truncated_tools
+        self._require_reported_usage = require_reported_usage
         self._finished = False
         self._calls: list[tuple[str, str, str, list[str]]] = []
 
@@ -509,6 +511,8 @@ class ResponsesStreamNormalizer:
         status = "completed" if kind == "response.completed" else "incomplete"
         if response.get("status") != status or not isinstance(response.get("output"), list):
             raise self._unconfirmed("Responses stream had an invalid terminal snapshot")
+        if self._require_reported_usage and not _valid_terminal_usage(response.get("usage")):
+            raise self._unconfirmed("Responses stream did not supply consistent terminal token counts")
         calls = [
             (item.get("id"), item.get("call_id"), item.get("name"), item.get("arguments"))
             for item in response["output"] if isinstance(item, Mapping) and item.get("type") == "function_call"
@@ -642,6 +646,22 @@ class ResponsesStreamNormalizer:
                 partial="".join(self._text) or None,
             )
         return []
+
+
+def _valid_terminal_usage(usage: object) -> bool:
+    if not isinstance(usage, Mapping):
+        return False
+    inp, out, total = (usage.get(key) for key in ("input_tokens", "output_tokens", "total_tokens"))
+    if any(type(value) is not int or value < 0 for value in (inp, out, total)) or inp + out != total:
+        return False
+    for key, field, limit in (("input_tokens_details", "cached_tokens", inp),
+                              ("output_tokens_details", "reasoning_tokens", out)):
+        if (details := usage.get(key)) is not None:
+            if not isinstance(details, Mapping):
+                return False
+            if field in details and (type(details[field]) is not int or not 0 <= details[field] <= limit):
+                return False
+    return True
 
 
 # ---------------------------------------------------------------------------
