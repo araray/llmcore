@@ -1159,6 +1159,14 @@
           ]
         },
         {
+          "key": "providers.openai.guarded_responses_input_count",
+          "title": "Count guarded Responses input",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "description": "Use OpenAI's input count before reserving a guarded native SDK Responses request. A failed count retains the full model-window quote."
+        },
+        {
           "key": "providers.openai.param_policy",
           "title": "Param Policy",
           "type": "enum",

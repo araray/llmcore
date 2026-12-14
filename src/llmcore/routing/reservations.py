@@ -8,7 +8,7 @@ import json
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, Decimal
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -169,6 +169,11 @@ class VerifiedTextReply:
     reasoning_limit: int | None = None
     reasoning_tokens: int | None = None
     cached_prompt_tokens: int | None = None
+
+
+_RESPONSES_COUNT_FIELDS = frozenset({
+    "model", "input", "instructions", "tools", "tool_choice", "reasoning", "text", "parallel_tool_calls", "truncation",
+})
 
 
 def _guarded_responses_input(item: dict) -> bool:
@@ -522,7 +527,7 @@ class GuardedAttempt:
             map_error=map_error, context_evidence=context_evidence, allow_usage_trailer=allow_usage_trailer, sdk=True,
         )
 
-    def stream_responses(self, client, body, *, chunks, extract_text, map_error, context_recovery=None):
+    def stream_responses(self, client, body, *, chunks, extract_text, map_error, context_recovery=None, count_input=False):
         """Admit the prepared, destination-bound Responses SDK request once."""
         allowed = {"model", "input", "instructions", "stream", "tools", "tool_choice", "reasoning", "text",
                    "include", "store", "max_output_tokens", "temperature", "top_p", "parallel_tool_calls", "truncation"}
@@ -540,6 +545,14 @@ class GuardedAttempt:
         if type(limit) is not int or limit <= 0:
             raise SpendError("Invalid guarded Responses output limit")
         body = {**body, "max_output_tokens": min(limit, self.quote.output_limit)}
+        count_input = count_input and getattr(self.guard, "requires_admission_before_input", False) is not True
+        if count_input:
+            # Take a private JSON snapshot before the first await. The same ordered
+            # instructions, input items and tool schemas go to both endpoints.
+            try:
+                body = json.loads(json.dumps(body, allow_nan=False))
+            except (TypeError, ValueError) as exc:
+                raise SpendError("The guarded Responses input is not valid JSON") from exc
         context_evidence = context_recovery.check(
             body, api=RESPONSES_API, guarded_output_tokens=body["max_output_tokens"],
         ) if context_recovery else None
@@ -557,10 +570,44 @@ class GuardedAttempt:
             async with aclosing(chunks(response)) as source:
                 yield source
 
-        return self._verified_stream(
-            body, lambda: open_stream(self._sdk_sender(client, api=RESPONSES_API)), extract_text=extract_text,
-            map_error=map_error, context_evidence=context_evidence, sdk=True, api=RESPONSES_API,
-        )
+        def verified(attempt):
+            return attempt._verified_stream(
+                body, lambda: open_stream(attempt._sdk_sender(client, api=RESPONSES_API)), extract_text=extract_text,
+                map_error=map_error, context_evidence=context_evidence, sdk=True, api=RESPONSES_API,
+            )
+
+        async def counted():
+            quote = await self._count_responses_quote(client, body)
+            async with aclosing(verified(replace(self, quote=quote))) as source:
+                async for chunk in source:
+                    yield chunk
+
+        return counted() if count_input else verified(self)
+
+    async def _count_responses_quote(self, client, body) -> SpendQuote:
+        from openai import APIError
+
+        def input_json():
+            return json.dumps({key: value for key, value in body.items() if key in _RESPONSES_COUNT_FIELDS},
+                              separators=(",", ":"), allow_nan=False)
+
+        send = self._sdk_sender(client, api=RESPONSES_API)
+        encoded = input_json()
+        try:
+            counted = await send("/responses/input_tokens", cast_to=dict, body=json.loads(encoded),
+                                 options={"follow_redirects": False})
+        except (APIError, json.JSONDecodeError):
+            return self.quote
+        if hashlib.sha256(input_json().encode()).digest() != hashlib.sha256(encoded.encode()).digest():
+            raise SpendError("The guarded Responses input changed during token counting")
+        if not isinstance(counted, dict) or counted.get("object") != "response.input_tokens":
+            return self.quote
+        tokens = counted.get("input_tokens")
+        if type(tokens) is not int or tokens <= 0:
+            return self.quote
+        if tokens > self.quote.input_limit:
+            raise SpendError("The counted Responses input exceeds the model card's input limit")
+        return replace(self.quote, input_limit=tokens)
 
     def stream_httpx(
         self,

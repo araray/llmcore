@@ -107,12 +107,13 @@ async def native(tmp_path, monkeypatch, request):
         closed = []
 
     requests = Requests()
+    requests.input_counts = []
     failures = []
     responses = {httpx.Request: httpx.Response}
     transports = {httpx.Request: (httpx.AsyncByteStream, httpx.RemoteProtocolError)}
 
     async def transport(_client, request):
-        assert request.url.path in ("/v1/chat/completions", "/v1/responses")
+        assert request.url.path in ("/v1/chat/completions", "/v1/responses", "/v1/responses/input_tokens")
         payload = json.loads(await request.aread())
         requests.append(payload)
         response = responses[type(request)]
@@ -125,6 +126,8 @@ async def native(tmp_path, monkeypatch, request):
                 status, json={"error": {"message": "maximum context length", **error}},
                 headers={"Retry-After": "17"} if status == 429 else None,
             )
+        if request.url.path == "/v1/responses/input_tokens":
+            return response(200, json=requests.input_counts.pop(0))
         if request.url.path == "/v1/responses":
             return _responses_fixture_reply(response, payload)
         if payload.get("stream"):
@@ -1096,6 +1099,62 @@ async def test_guarded_responses_saves_the_original_charge_at_high_effort(native
     saved = await llm.get_saved_chat_completion(pin, key)
     assert saved.spend_attempt_id == key and saved.usage.configured_instance == "openai-reasoning"
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("case", ["counted", "denied", "protected", "invalid", "over-window", "overrun", "redirect"])
+async def test_guarded_responses_counts_the_prepared_input_before_reserving(native, priced_guard, monkeypatch, case):
+    llm, sent, failures = native
+    provider = llm.get_provider("openai")
+    monkeypatch.setattr(provider, "_responses_policy", "always")
+    monkeypatch.setitem(provider.config, "guarded_responses_input_count", True)
+    priced_guard.requires_admission_before_input = case == "protected"
+    tokens = {"invalid": True, "over-window": 8193, "overrun": 19}.get(case, 20)
+    sent.input_counts.append({"object": "response.input_tokens", "input_tokens": tokens})
+    if case == "redirect":
+        failures.append((307, "/v1/chat/completions"))
+    if case == "denied":
+        priced_guard.admit.side_effect = SpendError("fixture budget refused")
+    pin = await llm.get_session_input_pin("counted-responses")
+    key = "a5" * 16
+    stream = await llm.chat(
+        "Evaluate this fixture.", stream=True, target="openai:gpt-6.2-sol#openai?effort=high",
+        session_id=pin.session_id, session_input_pin=pin, completion_key=key, spend_guard=priced_guard,
+        system_message="Preserve the tool schema.", tool_choice="auto",
+        tools=[Tool(name="read", description="Read fixture data", parameters={"type": "object"})],
+        retain_tool_requests=True,
+    )
+    assert not sent
+    errors = {"denied": "admission failed", "over-window": "input limit", "overrun": "admitted token limits"}
+    if case in errors:
+        with pytest.raises(SpendError, match=errors[case]):
+            [chunk async for chunk in stream]
+        assert await llm.get_saved_chat_completion(pin, key) is None
+    else:
+        assert "".join([chunk async for chunk in stream]) == "Saved Responses reply."
+        assert (await llm.get_saved_chat_completion(pin, key)).spend_attempt_id == key
+    if case == "over-window":
+        priced_guard.admit.assert_not_awaited()
+    else:
+        priced_guard.admit.assert_awaited_once()
+        attempt, quote = priced_guard.admit.await_args.args
+        assert attempt == key and quote.output_limit == 40
+        expected_input = 8192 if case in {"protected", "invalid", "redirect"} else tokens
+        assert quote.input_limit == expected_input
+    if case in {"denied", "over-window"}:
+        assert len(sent) == 1
+        priced_guard.finish.assert_not_awaited()
+    else:
+        priced_guard.finish.assert_awaited_once_with(
+            key, usage={"prompt_tokens": 20, "completion_tokens": 4}, model="gpt-6.2-sol",
+        )
+        if case == "protected":
+            assert len(sent) == 1 and sent[0]["stream"] is True
+        else:
+            count, generation = sent
+            assert {"model", "input", "instructions", "tools", "tool_choice", "reasoning"} <= set(count)
+            assert not {"stream", "store", "max_output_tokens", "include"} & set(count)
+            assert count == {name: generation[name] for name in count}
+            assert count["reasoning"]["effort"] == "high" and generation["store"] is False
 
 
 @pytest.mark.parametrize("fault", ["missing count", "conflicting count", "changed identity", "cutoff", "overrun"])

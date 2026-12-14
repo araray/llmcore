@@ -405,6 +405,10 @@ max_retries = 2
   # OpenAI-compatible endpoints (a non-OpenAI base_url) default to "never".
   # responses_api = "auto"
 
+  # Before reserving a guarded native SDK Responses request, count its prepared
+  # input on OpenAI. If counting is unavailable, use the full input window.
+  # guarded_responses_input_count = false
+
   # --- Per-model parameter rules ---
   # Each OpenAI model accepts a different parameter set (gpt-6-luna rejects
   # temperature unless effort is "none"; gpt-5 takes effort "minimal" but not

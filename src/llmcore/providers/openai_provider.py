@@ -1754,7 +1754,7 @@ class OpenAIProvider(BaseProvider):
             return guarded_attempt.stream_responses(
                 self._client, body, chunks=lambda events: self._responses_stream_sdk(events, model_name, normalizer),
                 extract_text=self.extract_delta_content, map_error=self._guarded_responses_sdk_error,
-                context_recovery=native_recovery,
+                context_recovery=native_recovery, count_input=self.config.get("guarded_responses_input_count") is True,
             )
         if self._transport == "httpx":
             if normalizer is not None:

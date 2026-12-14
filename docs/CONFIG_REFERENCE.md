@@ -273,6 +273,7 @@ OpenAI models, and any OpenAI-compatible API reached through `base_url`. The sam
 | `providers.openai.transport` | enum |  | `sdk` | How requests are sent: `sdk` (the `openai` package) or `httpx` (direct REST). An unknown value, or `httpx` without the `httpx` package, falls back to `sdk` with a warning. |
 | `providers.openai.default_headers` | table |  | *(unset)* | Extra HTTP headers sent on every request, on both transports. |
 | `providers.openai.responses_api` | enum |  | *(unset)* | Which API serves a chat call: `auto`, `always` or `never`. Unset means `auto` when `base_url` is unset or points at `api.openai.com`, and `never` for any other base URL. |
+| `providers.openai.guarded_responses_input_count` | bool |  | `false` | Count the prepared input through the official OpenAI SDK Responses destination before quoting a guarded stream. The full model-window quote applies when a usable count is unavailable. |
 | `providers.openai.param_policy` | enum |  | *(unset)* | `adapt`: a parameter the model rejects is renamed, dropped or moved to the nearest supported value, the call is retried once and the rule is remembered for that model. `strict`: the call fails. Unset means `adapt` for `api.openai.com` and `strict` for any other base URL. |
 
 The SDK applies `OPENAI_CUSTOM_HEADERS`, `OPENAI_ORG_ID` and

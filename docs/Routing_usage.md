@@ -608,6 +608,18 @@ saved reply. The ordinary usage envelope includes cached and reasoning token
 counts when the provider reports them. The spend guard uses the card's
 conservative input and output tariff to settle the totals.
 
+Set `guarded_responses_input_count = true` on the OpenAI instance to size
+the input reservation from the prepared request. The count goes to the same
+OpenAI destination before generation. It includes the instructions, input
+items, tools and reasoning options. The output ceiling and pricing revision
+stay in force. OpenAI documents this count as free. A failed or invalid
+count uses the full window, and a count above the card limit refuses the
+request locally. A host can require admission before any input transport by
+exposing `requires_admission_before_input = True` on its spend guard. Those
+requests use the full window. When billed input exceeds a counted ceiling,
+llmcore submits the actual usage for settlement and withholds the saved
+completion. [OpenAI token counting](https://help.openai.com/en/articles/4936856-understanding-and-counting-tokens)
+
 For a pinned guarded Responses tool stream, `accept_truncated_tool_stream`
 allows the caller to recover a verified output-limit terminal. The guard
 settles its usage, and the saved assistant contains no callable fragments
