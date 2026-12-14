@@ -38,6 +38,10 @@ class DestinationChanged(SpendError):
         super().__init__("The guarded chat destination is unavailable or changed")
 
 
+class SpendAdmissionUnavailable(SpendError):
+    """The spending store could not confirm admission before provider dispatch."""
+
+
 class SpendUnconfirmed(SpendError):
     """A dispatched attempt cannot supply a confirmed receipt or exact-route answer."""
 
@@ -287,6 +291,9 @@ class GuardedAttempt:
         attempt = self.completion_key or uuid.uuid4().hex
         try:
             await self.guard.admit(attempt, self.quote)
+        except SpendAdmissionUnavailable:
+            # No confirmed admission or spending refusal to attach to the attempt.
+            raise
         except Exception as exc:
             if self.observation is not None:
                 self.observation.reserve(attempt, denied=True)

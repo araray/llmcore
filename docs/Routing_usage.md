@@ -628,6 +628,13 @@ admission. Its `LocalInputLimitRejection` records the estimated input,
 `counted_input_tokens`, and `input_limit`. A retry using that proof must
 obtain a fresh count on the same route and fit the same allowance.
 
+If a host cannot confirm admission because its spending store is temporarily
+unavailable, its `SpendGuard.admit` can raise `SpendAdmissionUnavailable`.
+The guarded adapter preserves that exception and reports no spending
+decision or generation dispatch. Hosts that need to resume should consult
+their durable ledger. The exception alone does not prove that a reservation
+is absent.
+
 For a pinned guarded Responses tool stream, `accept_truncated_tool_stream`
 allows the caller to recover a verified output-limit terminal. The guard
 settles its usage, and the saved assistant contains no callable fragments

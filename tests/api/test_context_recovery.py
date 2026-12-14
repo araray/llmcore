@@ -1101,6 +1101,27 @@ async def test_guarded_responses_saves_the_original_charge_at_high_effort(native
     assert len(sent) == 1
 
 
+async def test_spending_store_unavailable_preserves_the_error_without_a_denial_or_send(native, priced_guard):
+    from llmcore.routing.reservations import SpendAdmissionUnavailable
+
+    llm, sent, _ = native
+    pin = await llm.get_session_input_pin("admission-unavailable")
+    key = "a7" * 16
+    events = []
+    unavailable = SpendAdmissionUnavailable("Spending store temporarily busy")
+    priced_guard.admit.side_effect = unavailable
+    with pytest.raises(SpendAdmissionUnavailable) as failure:
+        await llm.chat_with_usage(
+            "Review the candidate.", target="deepseek:deepseek-fixture#deepseek", stream=True, spend_guard=priced_guard,
+            session_id=pin.session_id, session_input_pin=pin, completion_key=key, attempt_observer=events.append,
+        )
+    assert failure.value is unavailable
+    assert not sent and await llm.get_saved_chat_completion(pin, key) is None
+    priced_guard.finish.assert_not_awaited()
+    assert events[-1].outcome == "failed"
+    assert all(event.phase not in {"budget_denied", "sdk_entered"} and event.reservation_id is None for event in events)
+
+
 async def test_guarded_responses_recovers_from_a_counted_input_refusal(native, priced_guard, monkeypatch):
     from llmcore.context.recovery import LocalInputLimitRejection
 
