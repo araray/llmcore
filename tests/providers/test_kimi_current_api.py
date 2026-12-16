@@ -86,11 +86,26 @@ class TestFamilies:
         payload = p._build_message_payload(Message(role=Role.SYSTEM, content="", metadata={"tools": [WEATHER]}))
         assert payload == {"role": "system", "tools": [{"type": "function", "function": WEATHER.model_dump()}]}
 
-    def test_kimi_code_base_url_reads_its_own_key(self, monkeypatch):
+    @pytest.mark.parametrize(("base_url", "key"), [
+        ("https://api.kimi.com/coding/v1", "code-key"),
+        ("https://API.KIMI.COM:443/coding/v1", "code-key"),
+        ("https://api.kimi.com:8443/coding/v1", "moonshot-key"),
+        ("https://gateway.example/upstreams/api.kimi.com/v1", "moonshot-key"),
+        ("https://worker.api.kimi.com/v1", "moonshot-key"),
+        ("http://api.kimi.com/coding/v1", "moonshot-key"),
+    ])
+    def test_kimi_code_base_url_reads_its_own_key(self, monkeypatch, base_url, key):
+        monkeypatch.setenv("MOONSHOT_API_KEY", "moonshot-key")
+        monkeypatch.setenv("KIMI_API_KEY", "code-key")
+        provider = KimiProvider({"base_url": base_url})
+        assert provider._api_key == key
+
+    def test_unconfigured_kimi_route_does_not_discover_a_kimi_code_key(self, monkeypatch):
+        from llmcore.providers.manager import ProviderManager
+
         monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
         monkeypatch.setenv("KIMI_API_KEY", "code-key")
-        p = KimiProvider({"base_url": "https://api.kimi.com/coding/v1"})
-        assert p._api_key == "code-key"
+        assert ProviderManager._discover_credential("kimi", None) == (None, ["MOONSHOT_API_KEY"])
 
 
 class TestReplayAndUsage:

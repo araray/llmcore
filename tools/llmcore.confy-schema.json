@@ -2362,7 +2362,7 @@
           "title": "Api Key Env Var",
           "type": "string",
           "required": false,
-          "description": "Environment variable that holds the API key. The default is KIMI_API_KEY instead when base_url points at api.kimi.com (Kimi Code).",
+          "description": "Environment variable that holds the API key. The default is KIMI_API_KEY for the HTTPS api.kimi.com origin on port 443. Unconfigured routes use Moonshot's endpoint and key.",
           "default": "MOONSHOT_API_KEY"
         },
         {

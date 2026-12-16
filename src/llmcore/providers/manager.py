@@ -1287,7 +1287,7 @@ class ProviderManager:
             "anthropic": ("ANTHROPIC_API_KEY",),
             "gemini": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
             "deepseek": ("DEEPSEEK_API_KEY",),
-            "kimi": ("MOONSHOT_API_KEY", "KIMI_API_KEY"),
+            "kimi": ("MOONSHOT_API_KEY",),
             "mistral": ("MISTRAL_API_KEY",),
             "zai": ("ZAI_API_KEY", "GLM_API_KEY"),
             "friendli": ("FRIENDLI_TOKEN", "FRIENDLIAI_API_KEY"),
@@ -1306,7 +1306,9 @@ class ProviderManager:
             "vllm": ("VLLM_API_KEY",),
         }
         candidates.extend(extra.get(provider_type, ()))
-        candidates.append(f"{provider_type.upper()}_API_KEY")
+        # An unconfigured Kimi route uses the Moonshot endpoint.
+        if provider_type != "kimi":
+            candidates.append(f"{provider_type.upper()}_API_KEY")
 
         seen: list[str] = []
         for name in candidates:

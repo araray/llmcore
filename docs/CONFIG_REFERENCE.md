@@ -640,7 +640,7 @@ Native provider for the Kimi Open Platform (Moonshot AI). The table name `moonsh
 | Key | Type | Required | Default | Description |
 |-----|------|----------|---------|-------------|
 | `providers.kimi.api_key` | secret |  | *(unset)* | API key. Resolution order: this key, `api_key_env_var`, then `MOONSHOT_API_KEY` (`KIMI_API_KEY` for a Kimi Code base URL). |
-| `providers.kimi.api_key_env_var` | string |  | `MOONSHOT_API_KEY` | Environment variable that holds the API key. The default is `KIMI_API_KEY` instead when `base_url` points at `api.kimi.com` (Kimi Code). |
+| `providers.kimi.api_key_env_var` | string |  | `MOONSHOT_API_KEY` | Environment variable that holds the API key. The default is `KIMI_API_KEY` for the HTTPS `api.kimi.com` origin on port 443. Unconfigured routes use Moonshot's endpoint and key. |
 | `providers.kimi.default_model` | string |  | `kimi-k3.1-pro` | Model used when a call names none. |
 | `providers.kimi.timeout` | integer |  | `300` | Request timeout in seconds. |
 | `providers.kimi.responses_api` | enum |  | `never` | `never` (Chat Completions) or `always` (Moonshot's `/v1/responses`). Any other value raises `ConfigError`. |

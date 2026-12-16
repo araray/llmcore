@@ -1539,7 +1539,7 @@ max_retries = 2
   # (api.moonshot.cn) are NOT interchangeable — mixing them yields a 401.
   # Kimi Code (coding plan) keys only work with
   #   base_url = "https://api.kimi.com/coding/v1"  (model "kimi-for-coding");
-  # with that base URL the key defaults to KIMI_API_KEY.
+  # KIMI_API_KEY is the automatic default for the HTTPS api.kimi.com origin on port 443.
   # api_key_env_var = "MOONSHOT_API_KEY"
 
   # Default model for this provider instance.

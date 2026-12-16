@@ -86,6 +86,7 @@ import os
 import re
 from collections.abc import AsyncGenerator
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 try:
     import httpx
@@ -301,7 +302,13 @@ class KimiProvider(BaseProvider):
 
         # --- API key ---
         base_url_cfg = str(config.get("base_url") or _BASE_URL_DEFAULT)
-        default_env = "KIMI_API_KEY" if _KIMI_CODE_HOST in base_url_cfg else "MOONSHOT_API_KEY"
+        default_env = "MOONSHOT_API_KEY"
+        try:
+            endpoint = urlsplit(base_url_cfg)
+            if endpoint.scheme == "https" and endpoint.hostname == _KIMI_CODE_HOST and endpoint.port in (None, 443):
+                default_env = "KIMI_API_KEY"
+        except ValueError:
+            raise ConfigError("Invalid Kimi base URL.") from None
         api_key = config.get("api_key") or os.environ.get(
             config.get("api_key_env_var", default_env)
         )
