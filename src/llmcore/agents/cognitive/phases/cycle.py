@@ -23,6 +23,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
+from ....models import ToolResult
 from ..models import (
     ActInput,
     ActOutput,
@@ -2001,8 +2002,6 @@ class CognitiveCycle:
         return json.dumps({"recent_iterations": summaries}, ensure_ascii=False)
 
     def _project_history_iteration(self, iteration):
-        from ....models import ToolResult
-
         action = iteration.think_output.proposed_action if iteration.think_output else None
         if action is None or iteration.act_output is None:
             return iteration
