@@ -51,7 +51,7 @@ from .compression import (
     SummaryObjective,
 )
 from .guidance import MAX_REQUEST_GUIDANCE_BYTES
-from .history_handoff import HistoryHandoff, history_handoff_digest
+from .history_handoff import HistoryHandoff, ToolResultProjection, history_handoff_digest
 from .messages import sanitize_tool_message_pairs
 
 # Prioritization (Phase 3)
@@ -109,6 +109,7 @@ __all__ = [
     "SynthesizedContext",
     "TiktokenCounter",
     "TokenCounter",
+    "ToolResultProjection",
     "build_context_budget",
     "estimate_tool_schema_tokens",
     "history_handoff_digest",

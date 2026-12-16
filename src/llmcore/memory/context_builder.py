@@ -17,7 +17,7 @@ from typing import Any
 
 from ..context.budgeting import ContextBudget, build_context_budget
 from ..context.guidance import prepend_request_guidance
-from ..context.history_handoff import ResolvedHistoryHandoff
+from ..context.history_handoff import ResolvedHistoryHandoff, ToolResultProjection, project_tool_result_history
 from ..context.messages import (
     ToolPairRepair,
     is_native_tool_message,
@@ -130,6 +130,7 @@ async def build_context_payload(
     required_inline_image_ids: tuple[str, ...] = (),
     history_handoff: ResolvedHistoryHandoff | None = None,
     active_history_handoff: ResolvedHistoryHandoff | None = None,
+    tool_result_projections: tuple[ToolResultProjection, ...] = (),
     request_guidance: str | None = None,
     response_token_reserve: int | None = None,
     measured_input_count: Callable[[list[Message]], int] | None = None,
@@ -153,6 +154,7 @@ async def build_context_payload(
         final_user_query_content: The final, potentially RAG-formatted, user query.
         history_handoff: A verified interval replacement in the prepared history.
         active_history_handoff: A later verified interval following the saved task.
+        tool_result_projections: Verified replacement text for optional saved native results.
         request_guidance: Literal guidance for the prepared query only.
         response_token_reserve: Output space to reserve for this request.
 
@@ -180,8 +182,17 @@ async def build_context_payload(
             ("active_history_handoff", "compacted_active_history", active_history_handoff),
         ) if handoff is not None
     )
-    task = session.messages[active_history_handoff.start - 1] if active_history_handoff else None
-    history, required_history, note_sources = _project_history(session, required, intervals, task)
+    messages = session.messages
+    if tool_result_projections:
+        required_ids = {message.id for message in required}
+        replaced_by_handoff = {
+            message.id for _, _, handoff in intervals for message in messages[handoff.start:handoff.end]
+        }
+        messages = project_tool_result_history(messages, tool_result_projections,
+                                               protected_ids=required_ids | replaced_by_handoff)
+        required = tuple(message for message in messages if message.id in required_ids)
+    task = messages[active_history_handoff.start - 1] if active_history_handoff else None
+    history, required_history, note_sources = _project_history(messages, required, intervals, task)
     protected = frozenset(map(id, required_history))
     preserve_query = bool(protected or request_guidance or response_token_reserve is not None)
     if preserve_query:
@@ -209,7 +220,7 @@ async def build_context_payload(
     truncation_actions: dict[str, Any] = {"details": [], "budget": budget.to_dict()}
     truncation_applied = False
     if measured_input_count is not None:
-        if (response_token_reserve is None or protected or intervals or active_context_item_ids
+        if (response_token_reserve is None or protected or intervals or tool_result_projections or active_context_item_ids
                 or explicitly_staged_items or message_inclusion_map or request_guidance
                 or rendered_retrieval or tool_schema_tokens
                 or len(history) not in (1, 2) or history[-1].role != LLMCoreRole.USER
@@ -232,6 +243,8 @@ async def build_context_payload(
     observations = _PreparationObservations(
         note_sources, enabled=observe_preparation, rendered_retrieval=rendered_retrieval,
     )
+    if observe_preparation and tool_result_projections:
+        observations.changes["history_tool_result", "tool_exchange"] = len(tool_result_projections)
 
     # 1. Gather and Prepare All Potential Components
     for action, _, handoff in intervals:
@@ -563,15 +576,14 @@ def _retain_mandatory_payload(
 
 
 def _project_history(
-    session: ChatSession,
+    messages: list[Message],
     required: tuple[Message, ...],
     intervals: tuple[_HistoryInterval, ...],
     task: Message | None,
 ) -> tuple[list[Message], tuple[Message, ...], dict[int, PreparationSource]]:
     if not intervals:
-        return session.messages, required, {}
+        return messages, required, {}
 
-    messages = session.messages
     current = next((message for message in reversed(messages) if message.role == LLMCoreRole.USER), None)
     mandatory_ids = {message.id for message in required}
     if task is not None:

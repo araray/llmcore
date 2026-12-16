@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from llmcore import LLMCore
-from llmcore.context import HistoryHandoff, history_handoff_digest
+from llmcore.context import HistoryHandoff, ToolResultProjection, history_handoff_digest
 from llmcore.exceptions import ContextError, RequiredContextOverflow
 from llmcore.models import Message, Role
 from llmcore.providers.base import BaseProvider
@@ -150,6 +150,61 @@ async def test_history_handoff_cannot_claim_newly_supplied_extras_as_saved_sourc
         await llm.chat_with_usage("current", session_id=session_id, extra_messages=[extra], history_handoff=handoff)
     assert not fake.received_contexts
     assert await llm.get_session(session_id) == stored
+
+
+async def test_tool_result_projection_is_call_local_and_preserves_native_pairs(fake_llm):
+    llm, fake = fake_llm
+    session_id = "project-native-feedback"
+    await llm.chat("old question", session_id=session_id)
+    await llm.chat("observe", session_id=session_id, extra_messages=_extra_feedback_messages())
+    original = (await llm.get_session(session_id)).messages
+    [saved] = [message for message in original if message.role == Role.TOOL]
+    request = original[original.index(saved) - 1]
+    projection = ToolResultProjection(saved.id, history_handoff_digest((saved,)), '{"source_changed":true}')
+
+    # Repeated provider call IDs in distinct exchanges must remain independent.
+    current_request, sibling = _extra_feedback_messages()
+    options = {"session_id": session_id, "tool_result_projections": (projection,)}
+    preview = await llm.preview_context_for_chat("verify", local_only=True, **options)
+    [preview_result] = [item for item in preview["prepared_messages"] if item["role"] == Role.TOOL]
+    assert preview_result["id"] == saved.id and preview_result["content"] == projection.text
+    assert ("history_tool_result", "tool_exchange", 1) in preview["preparation_evidence"]["changes"]
+    await llm.chat_with_usage(
+        "verify", extra_messages=[current_request, sibling], required_tool_result_ids=(sibling.id,), **options,
+    )
+    [old_pair, current_pair] = [
+        (fake.received_contexts[-1][idx - 1], message)
+        for idx, message in enumerate(fake.received_contexts[-1]) if message.role == Role.TOOL
+    ]
+    assert old_pair[0].id == request.id and old_pair[0].tool_calls == request.tool_calls
+    assert old_pair[1].id == saved.id and old_pair[1].content == projection.text
+    assert current_pair[1].id == sibling.id and current_pair[1].content == sibling.content
+    stored = (await llm.get_session(session_id)).messages
+    assert next(message for message in stored if message.id == saved.id) == saved
+    assert all(message.content != projection.text for message in stored)
+
+
+async def test_tool_result_projection_refuses_drift_and_unsettled_sources(fake_llm):
+    llm, fake = fake_llm
+    session_id = "verify-projection"
+    await llm.chat("old question", session_id=session_id)
+    request, result = _extra_feedback_messages()
+    original = await llm.get_session(session_id)
+    projection = ToolResultProjection(result.id, history_handoff_digest((result,)), "replacement")
+    fake.received_contexts.clear()
+    with pytest.raises(ContextError, match="newly supplied"):
+        await llm.chat("continue", session_id=session_id, extra_messages=[request, result],
+                       tool_result_projections=(projection,))
+    assert not fake.received_contexts
+    assert await llm.get_session(session_id) == original
+    await llm.chat("record", session_id=session_id, extra_messages=[request, result])
+    fake.received_contexts.clear()
+    original = await llm.get_session(session_id)
+    # The inputs used before importing the result lack the assigned session ID.
+    with pytest.raises(ContextError, match="source digest changed"):
+        await llm.chat("continue", session_id=session_id, tool_result_projections=(projection,))
+    assert not fake.received_contexts
+    assert await llm.get_session(session_id) == original
 
 
 async def test_request_guidance_reaches_only_the_prepared_user_query(fake_llm):

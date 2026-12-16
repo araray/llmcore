@@ -364,7 +364,7 @@ PreparationSource = Literal[
 ]
 PreparationAction = Literal[
     "history_policy", "history_budget", "late_budget", "item_clipped", "orphan_result", "request_repaired",
-    "history_handoff", "active_history_handoff",
+    "history_handoff", "active_history_handoff", "history_tool_result",
 ]
 
 

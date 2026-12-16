@@ -26,6 +26,15 @@ class HistoryHandoff:
     version: int = 1
 
 
+@dataclass(frozen=True, slots=True)
+class ToolResultProjection:
+    """Replace the text of one verified saved native result for this request."""
+
+    message_id: str
+    source_digest: str
+    text: str = field(repr=False)
+
+
 def history_handoff_digest(messages: Sequence[Message]) -> str:
     """Hash the ordered v1 JSON projection, excluding cached token counts."""
     digest = hashlib.sha256(b"[")
@@ -123,12 +132,57 @@ def resolve_history_handoffs(
     return prior, current
 
 
-def _verify_covered_exchanges(messages: list[Message]) -> None:
+def project_tool_result_history(
+    messages: list[Message], projections: tuple[ToolResultProjection, ...], *, protected_ids: set[str],
+) -> list[Message]:
+    """Verify occurrence and native pairing, then copy the history for request preparation."""
+    if not isinstance(projections, tuple) or any(
+        not isinstance(item, ToolResultProjection) or not isinstance(item.message_id, str) or not item.message_id
+        or not isinstance(item.text, str)
+        for item in projections
+    ):
+        raise ContextError("Tool result projections need a tuple of identified text replacements")
+    pending = {item.message_id: item for item in projections}
+    if len(pending) != len(projections):
+        raise ContextError("Tool result projections repeat a saved occurrence")
+    if pending.keys() & protected_ids:
+        raise ContextError("Tool result projections overlap mandatory feedback or a history handoff")
+    if not pending:
+        return messages
+
+    counts = Counter(message.id for message in messages)
+    if any(counts[key] != 1 for key in pending):
+        raise ContextError("Tool result projection sources are absent or ambiguous")
+    prepared = [message.model_copy(deep=True) for message in messages]
+    for start, end in tool_exchange_spans(messages):
+        if end - start < 2:
+            continue
+        positions = [index for index in range(start + 1, end) if messages[index].id in pending]
+        if not positions:
+            continue
+        _verify_covered_exchanges(messages[start:end], purpose="Tool result projection")
+        for index in positions:
+            result = messages[index]
+            replacement = pending.pop(result.id)
+            try:
+                if replacement.source_digest != history_handoff_digest((result,)):
+                    raise ContextError("Tool result projection source digest changed")
+                replacement.text.encode("utf-8")
+            except (TypeError, ValueError):
+                raise ContextError("Tool result projection text or source is not valid UTF-8") from None
+            prepared[index].content = replacement.text
+            prepared[index].tokens = None
+        if not pending:
+            return prepared
+    raise ContextError("Tool result projections require complete saved native exchanges")
+
+
+def _verify_covered_exchanges(messages: list[Message], *, purpose: str = "History handoff") -> None:
     def reject_repair(*_):
-        raise ContextError("History handoff includes an incomplete native tool exchange")
+        raise ContextError(f"{purpose} includes an incomplete native tool exchange")
 
     sanitize_tool_message_pairs(messages, on_repair=reject_repair)
     for message in messages:
         calls = message.tool_calls if message.tool_calls is not None else message.metadata.get("tool_calls")
         if calls and response_tool_calls({"message": {"tool_calls": calls}}) is None:
-            raise ContextError("History handoff includes an invalid native tool request")
+            raise ContextError(f"{purpose} includes an invalid native tool request")
