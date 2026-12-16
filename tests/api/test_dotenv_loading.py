@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from llmcore import LLMCore
+from llmcore.exceptions import ConfigError, InitializationError
 
 MARKER = "LLMCORE_TEST_DOTENV_MARKER"
 VENDOR = "XAI_API_KEY"
@@ -41,6 +42,7 @@ def project(monkeypatch, tmp_path) -> Path:
         monkeypatch.delenv(name)
     for name in OTHER_VENDOR_VARIABLES:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
 
     def refuse(_self: socket.socket, address: Any, *_args: Any) -> None:
         raise AssertionError(f"a test tried to open a connection to {address!r}")
@@ -56,11 +58,42 @@ def project(monkeypatch, tmp_path) -> Path:
 
 def _overrides(root: Path) -> dict[str, Any]:
     return {
+        "llmcore": {"default_provider": "fixture", "provider_warm_up_enabled": False},
+        "providers": {"fixture": {"type": "openai", "api_key": "fixture-key",
+                                  "base_url": "http://127.0.0.1:1/v1", "default_model": "gpt-4.1-mini"}},
+        "embedding": {"enabled": False},
         "storage": {
             "vector": {"type": ""},
             "session": {"type": "json", "path": str(root / "sessions")},
         }
     }
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_selected_profile_is_required_before_io(project, missing):
+    from confy.loader import Config
+
+    if not getattr(Config, "supports_required_file_paths", False):
+        pytest.skip("The installed Confy cannot require a layered file")
+    from confy.exceptions import RequiredConfigFileError
+
+    lower = project / ".config" / "llmcore" / "config.toml"
+    lower.parent.mkdir(parents=True)
+    lower.write_text('[llmcore]\ndefault_provider="lower"\n')
+    selected = project / "selected.toml"
+    marker = "fixture-private-invalid-profile-setting"
+    if not missing:
+        selected.write_text(f'"{marker}"=1\n"{marker}"=2\n')
+    options = {"config_file_path": str(selected), "load_dotenv_file": False}
+    with pytest.raises(RequiredConfigFileError) as read_failure:
+        LLMCore.load_config(**options)
+    assert read_failure.value.missing is missing
+    with pytest.raises(InitializationError) as startup_failure:
+        await LLMCore.create(**options, config_overrides=_overrides(project))
+    assert startup_failure.value.stage == "configuration"
+    assert marker not in str(startup_failure.value) and not (project / "sessions").exists()
+    selected.write_text('[llmcore]\ndefault_provider="selected"\n')
+    assert LLMCore.load_config(**options).get("llmcore.default_provider") == "selected"
 
 
 @pytest.mark.asyncio
@@ -106,6 +139,25 @@ async def test_reloading_keeps_the_choice(project):
         await llm.reload_config()
         assert MARKER not in os.environ
         assert llm.get_dotenv_file_path() is None
+
+
+async def test_reload_missing_selected_profile_keeps_the_active_provider(project):
+    from confy.loader import Config
+
+    if not getattr(Config, "supports_required_file_paths", False):
+        pytest.skip("The installed Confy cannot require a layered file")
+    selected = project / "selected.toml"
+    selected.write_text('[llmcore]\nlog_level="INFO"\n')
+    async with await LLMCore.create(
+        config_file_path=str(selected), config_overrides=_overrides(project), load_dotenv_file=False,
+    ) as llm:
+        original = llm.config
+        provider = llm.get_provider("fixture")
+        selected.unlink()
+        with pytest.raises(ConfigError, match="Failed to reload the selected configuration"):
+            await llm.reload_config()
+        assert llm.config is original and llm.get_provider("fixture") is provider
+        assert llm.get_config_file_path() == str(selected)
 
 
 @pytest.mark.asyncio

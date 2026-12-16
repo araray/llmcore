@@ -21,6 +21,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, aclosing, nullcontext
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -434,6 +435,7 @@ class LLMCore:
         self._transient_last_raw_response_cache: dict[str, dict[str, Any]] = {}
         # Phase 7: Initialize config tracking state
         self._config_file_path = None
+        self._reload_config_options: dict[str, Any] = {"config_overrides": None, "env_prefix": "LLMCORE"}
         self._runtime_config_dirty = False
         self._original_config_dict = {}
         # Whether a .env file is looked for when configuration is loaded, and
@@ -634,15 +636,17 @@ class LLMCore:
         instance._provider_api_key_resolver = provider_api_key_resolver
         instance._require_default_provider = require_default_provider
         instance._load_dotenv_file = load_dotenv_file
+        instance._reload_config_options = {
+            "config_overrides": deepcopy(config_overrides),
+            "env_prefix": env_prefix,
+            "observability": observability,
+            "grimoire_instance": grimoire_instance,
+            "defer_grimoire_rune_requirement": defer_grimoire_rune_requirement,
+            "validate_config": validate_config,
+        }
         try:
             await instance._initialize_from_config(
-                config_overrides,
-                config_file_path,
-                env_prefix,
-                observability=observability,
-                grimoire_instance=grimoire_instance,
-                defer_grimoire_rune_requirement=defer_grimoire_rune_requirement,
-                validate_config=validate_config,
+                config_file_path=config_file_path, **instance._reload_config_options,
             )
         except asyncio.CancelledError as cancellation:
             # The caller does not own a client yet. Finish releasing its
@@ -852,6 +856,8 @@ class LLMCore:
     @classmethod
     def _config_sources(cls, config_file_path: str | None) -> dict[str, Any]:
         """Supply the same file layers and defaults to inspection and startup."""
+        from confy.loader import Config as ActualConfyConfig
+
         from .storage.chromadb_vector import chromadb_available
 
         defaults = cls._load_package_defaults()
@@ -881,6 +887,8 @@ class LLMCore:
         return {
             "defaults": defaults,
             "file_paths": file_paths or None,
+            **({"required_file_paths": (config_file_path,)} if config_file_path
+               and getattr(ActualConfyConfig, "supports_required_file_paths", False) is True else {}),
             "app_defaults": app_defaults,
             "app_prefixes": app_prefixes or None,
         }
@@ -1090,7 +1098,8 @@ class LLMCore:
 
         except Exception as e:
             logger.error("LLMCore initialization failed during %s (%s)", stage, type(e).__name__)
-            await self._close_managers()
+            if stage != "configuration":
+                await self._close_managers()
             raise InitializationError(stage, e) from e
 
     async def _close_managers(self) -> Exception | None:
@@ -1191,20 +1200,19 @@ class LLMCore:
         # Step 2: Attempt to reload configuration
         old_config = self.config
         try:
-            # Re-initialize from configuration (uses the same sources as create())
+            # Re-read the original profile with the original host settings.
             await self._initialize_from_config(
-                config_overrides=None, config_file_path=None, env_prefix="LLMCORE"
+                config_file_path=self._config_file_path, **self._reload_config_options,
             )
             logger.info("Configuration reloaded successfully")
 
         except Exception as e:
             # Critical: Restore previous configuration on failure
-            logger.error(
-                f"Configuration reload failed: {e}. Restoring previous configuration.",
-                exc_info=True,
-            )
+            logger.error("Configuration reload failed (%s). Restoring previous configuration.", type(e).__name__)
             self.config = old_config
-            raise ConfigError(f"Failed to reload configuration: {e}")
+            if isinstance(e, InitializationError) and e.stage == "configuration":
+                raise ConfigError("Failed to reload the selected configuration.", fields=e.fields) from None
+            raise ConfigError(f"Failed to reload configuration: {e}") from e
 
         # Step 3: Restore transient state
         self._transient_sessions_cache = saved_sessions
