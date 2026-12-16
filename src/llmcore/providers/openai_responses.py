@@ -399,18 +399,38 @@ def _finish_reason(response: Mapping[str, Any], has_calls: bool) -> str:
     return "tool_calls" if has_calls else "stop"
 
 
+def _normalize_function_calls(
+    items: list[Mapping[str, Any]], status: str | None, partial: str | None,
+) -> list[dict[str, Any]]:
+    if items and status not in (None, "completed", "incomplete"):
+        raise ResponsesFailed({"message": "Responses tool group came from an unfinished response"}, partial=partial)
+    calls = []
+    for item in items:
+        arguments = item.get("arguments")
+        if status != "incomplete" and (
+            item.get("status") not in (None, "completed") or not isinstance(arguments, str) or not arguments.strip()
+        ):
+            raise ResponsesFailed({"message": "Responses tool group contained an unfinished function"}, partial=partial)
+        calls.append({
+            "id": item.get("call_id") or item.get("id"),
+            "type": "function",
+            "function": {"name": item.get("name"), "arguments": arguments if isinstance(arguments, str) else ""},
+        })
+    return calls
+
+
 def normalize_response(response: Mapping[str, Any]) -> dict[str, Any]:
     """A Responses response as a Chat Completions dict.
 
     Raises:
-        ResponsesFailed: If the response's ``status`` is ``failed``.
+        ResponsesFailed: If the response failed or its functions did not finish.
     """
     texts: list[str] = []
     refusals: list[str] = []
     annotations: list[Any] = []
     reasoning_texts: list[str] = []
     reasoning_items: list[dict[str, Any]] = []
-    tool_calls: list[dict[str, Any]] = []
+    function_items: list[Mapping[str, Any]] = []
     other_items: list[dict[str, Any]] = []
 
     for item in response.get("output") or []:
@@ -430,20 +450,17 @@ def normalize_response(response: Mapping[str, Any]) -> dict[str, Any]:
             if text:
                 reasoning_texts.append(text)
         elif kind == "function_call":
-            tool_calls.append(
-                {
-                    "id": item.get("call_id") or item.get("id"),
-                    "type": "function",
-                    "function": {"name": item.get("name"), "arguments": item.get("arguments") or "{}"},
-                }
-            )
+            function_items.append(item)
         else:
             other_items.append(dict(item))
 
-    if response.get("status") == "failed":
-        raise ResponsesFailed(response.get("error"), partial="".join(texts) or None)
+    status = response.get("status")
+    text = "".join(texts) or None
+    if status == "failed":
+        raise ResponsesFailed(response.get("error"), partial=text)
+    tool_calls = _normalize_function_calls(function_items, status, text)
 
-    message: dict[str, Any] = {"role": "assistant", "content": "".join(texts) or None}
+    message: dict[str, Any] = {"role": "assistant", "content": text}
     if not tool_calls and message["content"] is None:
         message["content"] = ""
     if tool_calls:
@@ -469,7 +486,7 @@ def normalize_response(response: Mapping[str, Any]) -> dict[str, Any]:
         ],
         "usage": normalize_usage(response.get("usage")),
         "response_id": response.get("id"),
-        "status": response.get("status"),
+        "status": status,
     }
 
 

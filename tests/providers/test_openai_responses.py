@@ -152,6 +152,39 @@ class TestResponse:
         assert choice["message"]["content"] is None
         assert choice["message"]["tool_calls"][0]["id"] == "call_1"
 
+    @pytest.mark.parametrize(("status", "item_fields"), [
+        ("completed", {"status": "incomplete", "arguments": "{}"}),
+        ("completed", {"status": "in_progress", "arguments": "{}"}),
+        ("queued", {"status": "completed", "arguments": "{}"}),
+        ("in_progress", {"status": "completed", "arguments": "{}"}),
+        ("cancelled", {"status": "completed", "arguments": "{}"}),
+        ("completed", {"status": "completed"}),
+        ("completed", {"arguments": ""}),
+        ("completed", {"arguments": " \t"}),
+        ("completed", {"arguments": {}}),
+    ])
+    def test_buffered_response_rejects_unfinished_function_groups(self, status, item_fields):
+        response = {"status": status, "output": [
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+            {"type": "function_call", "call_id": "call_2", "name": "get_weather", **item_fields},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+        ]}
+        with pytest.raises(rsp.ResponsesFailed) as info:
+            rsp.normalize_response(response)
+        assert info.value.partial == "Checking."
+
+    def test_buffered_cutoff_keeps_partial_arguments_as_incomplete_evidence(self):
+        arguments = '{"city":'
+        out = rsp.normalize_response({
+            "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": [
+                {"type": "function_call", "call_id": "call_1", "name": "get_weather",
+                 "status": "incomplete", "arguments": arguments},
+            ],
+        })
+        [choice] = out["choices"]
+        [call] = choice["message"]["tool_calls"]
+        assert choice["finish_reason"] == "length" and call["function"]["arguments"] == arguments
+
     def test_incomplete_is_length(self):
         out = rsp.normalize_response({"status": "incomplete",
                                       "incomplete_details": {"reason": "max_output_tokens"},
