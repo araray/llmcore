@@ -296,6 +296,28 @@ def test_cognitive_cycle_history_is_valid_bounded_json(bundled_prompt_registry) 
     assert len(observation["content"]) <= 50
 
 
+def test_run_history_projection_applies_to_live_and_restored_history(bundled_prompt_registry) -> None:
+    state = EnhancedAgentState(goal="History")
+    state.add_iteration(_iteration("original observation"))
+    snapshot = state.to_resume_snapshot()
+    restored = EnhancedAgentState.from_resume_snapshot(snapshot)
+    cycle = CognitiveCycle(
+        provider_manager=MagicMock(), memory_manager=MagicMock(), storage_manager=MagicMock(),
+        tool_manager=MagicMock(), prompt_registry=bundled_prompt_registry, max_history_observation_chars=120,
+    )
+
+    def project(summary, bound):
+        assert bound == 120
+        return {**summary, "observation": {**summary["observation"], "content": "projected observation"}}
+
+    projected = cycle.with_history_summary_projection(project)
+    for source in (state, restored):
+        history = json.loads(projected._build_history(source))
+        assert history["recent_iterations"][0]["observation"]["content"] == "projected observation"
+        assert "original observation" in cycle._build_history(source)
+        assert source.to_resume_snapshot()["iterations"] == snapshot["iterations"]
+
+
 def test_agent_result_to_dict_includes_state_snapshot() -> None:
     state = EnhancedAgentState(goal="Result", session_id="session-3")
     state.add_iteration(_iteration("observed"))

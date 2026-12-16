@@ -20,6 +20,7 @@ import inspect
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -495,6 +496,17 @@ class CognitiveCycle:
         self.compact_observation_actions = compact_observation_actions
         self._reflection_skip_reason = reflection_skip_reason
         self._history_result_content = history_result_content
+        self._history_summary_projection: Callable[[dict[str, Any], int], dict[str, Any]] | None = None
+
+    def with_history_summary_projection(
+        self, project: Callable[[dict[str, Any], int], dict[str, Any]],
+    ) -> "CognitiveCycle":
+        """Copy the cycle with a per-run projection of live and restored prompt history."""
+        if not callable(project):
+            raise TypeError("The history summary projector must be callable")
+        cycle = copy(self)
+        cycle._history_summary_projection = project
+        return cycle
 
     async def _prepare_iteration(
         self, agent_state, iteration, *, sandbox, provider_name, model_name, remaining_iterations, convergence,
@@ -1984,6 +1996,8 @@ class CognitiveCycle:
         )
         if not summaries:
             return "No previous actions"
+        if self._history_summary_projection is not None:
+            summaries = [self._history_summary_projection(summary, effective_observation_chars) for summary in summaries]
         if not self.include_timing_in_history or self.compact_model_history:
             for summary in summaries:
                 summary.pop("duration_ms", None)
