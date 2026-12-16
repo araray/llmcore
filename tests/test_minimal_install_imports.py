@@ -135,3 +135,50 @@ def test_the_check_catches_a_missing_module():
 
     assert "IMPORTED" not in result.stdout
     assert "pydantic" in result.stderr
+
+
+def test_lite_prompt_registry_keeps_darwin_exports_deferred():
+    import llmcore
+
+    script = textwrap.dedent(
+        """
+        import sys
+
+        sys.path.insert(0, sys.argv[1])
+        import llmcore
+        from grimoire import Grimoire
+        from llmcore.config.grimoire_config import GrimoireConfig
+        from llmcore.grimoire_runtime import build_prompt_registry, bundled_pack_path
+
+        registry = build_prompt_registry(Grimoire(bundled_pack_path()), GrimoireConfig())
+        assert registry.get_template("thinking_prompt").grimoire_id == "llmcore/cognitive/think"
+        assert registry.render_messages(
+            "planning_prompt", {"goal": "G", "context": "C", "constraints": "K", "existing_plan_section": ""}
+        )
+        assert "EnhancedAgentManager" in dir(llmcore)
+        assert "EnhancedAgentManager" in dir(llmcore.agents)
+        from llmcore import PromptRegistry
+        from llmcore.agents.prompts.registry import PromptRegistry as Registry
+        assert PromptRegistry is Registry
+        assert "llmcore.agents.manager" not in sys.modules
+        assert "llmcore.agents.cognitive" not in sys.modules
+
+        from llmcore import EnhancedAgentManager, HITLManager
+        from llmcore.agents.manager import EnhancedAgentManager as Manager
+        from llmcore.agents.hitl import HITLManager as HITL
+        assert EnhancedAgentManager is llmcore.agents.EnhancedAgentManager is Manager
+        assert HITLManager is HITL
+        assert not hasattr(llmcore.agents, "__missing_lazy_export__")
+        assert not hasattr(llmcore, "__missing_lazy_export__")
+
+        for package in (llmcore, llmcore.agents):
+            exported = {}
+            exec(f"from {package.__name__} import *", exported)
+            assert all(exported[name] is getattr(package, name) for name in package.__all__)
+        """
+    )
+    origin = pathlib.Path(llmcore.__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(origin)], capture_output=True, text=True, timeout=180,
+    )
+    assert result.returncode == 0, result.stderr

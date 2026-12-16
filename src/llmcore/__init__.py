@@ -38,86 +38,89 @@ For advanced or less-common types, import from sub-packages::
 Version: 0.53.0
 """
 
+from importlib import import_module as _import_module
 from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING, Any
 
-# =============================================================================
-# AGENTS (Darwin Layer 2)
-# =============================================================================
-from .agents import (
-    # Sandbox: core classes
-    SANDBOX_TOOL_IMPLEMENTATIONS,
-    SANDBOX_TOOL_SCHEMAS,
-    # Resilience
-    AgentCircuitBreaker,
-    # Core managers
-    AgentManager,
-    AgentMode,
-    # Persona system
-    AgentPersona,
-    # Single agent
-    AgentResult,
-    # Routing
-    CapabilityChecker,
-    # Cognitive cycle
-    CognitiveCycle,
-    # Memory integration
-    CognitiveMemoryIntegrator,
-    CognitivePhase,
-    DockerSandboxProvider,
-    EnhancedAgentManager,
-    EnhancedAgentState,
-    EphemeralResourceManager,
-    ExecutionResult,
-    FileInfo,
-    OutputTracker,
-    PersonaManager,
-    # Prompts
-    PromptComposer,
-    PromptRegistry,
-    PromptTemplate,
-    # Context
-    RAGContextFilter,
-    SandboxAccessDenied,
-    SandboxAccessLevel,
-    SandboxAgentMixin,
-    SandboxCleanupError,
-    SandboxConfig,
-    SandboxConnectionError,
-    SandboxContext,
-    SandboxError,
-    SandboxExecutionError,
-    SandboxInitializationError,
-    SandboxIntegration,
-    SandboxMode,
-    SandboxProvider,
-    SandboxRegistry,
-    SandboxRegistryConfig,
-    SandboxResourceError,
-    SandboxStatus,
-    SandboxTimeoutError,
-    SingleAgentMode,
-    # Tools
-    ToolManager,
-    VMSandboxProvider,
-    clear_active_sandbox,
-    create_registry_config,
-    get_active_sandbox,
-    get_sandbox_tool_definitions,
-    load_sandbox_config,
-    register_sandbox_tools,
-    set_active_sandbox,
-)
+if TYPE_CHECKING:
+    # =============================================================================
+    # AGENTS (Darwin Layer 2)
+    # =============================================================================
+    from .agents import (
+        # Sandbox: core classes
+        SANDBOX_TOOL_IMPLEMENTATIONS,
+        SANDBOX_TOOL_SCHEMAS,
+        # Resilience
+        AgentCircuitBreaker,
+        # Core managers
+        AgentManager,
+        AgentMode,
+        # Persona system
+        AgentPersona,
+        # Single agent
+        AgentResult,
+        # Routing
+        CapabilityChecker,
+        # Cognitive cycle
+        CognitiveCycle,
+        # Memory integration
+        CognitiveMemoryIntegrator,
+        CognitivePhase,
+        DockerSandboxProvider,
+        EnhancedAgentManager,
+        EnhancedAgentState,
+        EphemeralResourceManager,
+        ExecutionResult,
+        FileInfo,
+        OutputTracker,
+        PersonaManager,
+        # Prompts
+        PromptComposer,
+        PromptRegistry,
+        PromptTemplate,
+        # Context
+        RAGContextFilter,
+        SandboxAccessDenied,
+        SandboxAccessLevel,
+        SandboxAgentMixin,
+        SandboxCleanupError,
+        SandboxConfig,
+        SandboxConnectionError,
+        SandboxContext,
+        SandboxError,
+        SandboxExecutionError,
+        SandboxInitializationError,
+        SandboxIntegration,
+        SandboxMode,
+        SandboxProvider,
+        SandboxRegistry,
+        SandboxRegistryConfig,
+        SandboxResourceError,
+        SandboxStatus,
+        SandboxTimeoutError,
+        SingleAgentMode,
+        # Tools
+        ToolManager,
+        VMSandboxProvider,
+        clear_active_sandbox,
+        create_registry_config,
+        get_active_sandbox,
+        get_sandbox_tool_definitions,
+        load_sandbox_config,
+        register_sandbox_tools,
+        set_active_sandbox,
+    )
 
-# =============================================================================
-# HITL (via agents — tightly coupled to agent execution)
-# =============================================================================
-from .agents.hitl import (
-    HITLConfig,
-    HITLManager,
-    RiskAssessor,
-    RiskLevel,
-    audit_dangerous_patterns,
-)
+    # =============================================================================
+    # HITL (via agents — tightly coupled to agent execution)
+    # =============================================================================
+    from .agents.hitl import (
+        HITLConfig,
+        HITLManager,
+        RiskAssessor,
+        RiskLevel,
+        audit_dangerous_patterns,
+    )
 
 # =============================================================================
 # CORE API
@@ -609,3 +612,23 @@ __all__ = [  # noqa: RUF022 - grouped by domain.
     # -- Version --
     "__version__",
 ]
+
+
+# The remaining public names are agent exports. Keep the base API import
+# independent of Darwin until a caller asks for one of these names.
+_AGENT_EXPORTS = frozenset(__all__).difference(globals())
+_HITL_EXPORTS = frozenset(("HITLConfig", "HITLManager", "RiskAssessor", "RiskLevel", "audit_dangerous_patterns"))
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _AGENT_EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    module_name = ".agents.hitl" if name in _HITL_EXPORTS else ".agents"
+    value = getattr(_import_module(module_name, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _AGENT_EXPORTS)
