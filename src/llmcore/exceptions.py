@@ -64,7 +64,11 @@ class RequestScheduleError(LLMCoreError):
 
 
 class ConfigError(LLMCoreError):
-    """Raised for errors related to configuration loading or validation."""
+    """Configuration loading or validation failure with optional schema paths.
+
+    ``fields`` contains canonical configuration key paths suitable for display.
+    It carries no setting values or user-provided identifiers.
+    """
 
     def __init__(self, message: str = "Configuration error.", *, fields: tuple[str, ...] = ()):
         super().__init__(message)

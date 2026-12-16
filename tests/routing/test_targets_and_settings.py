@@ -210,6 +210,14 @@ class TestSettingsLayering:
         # Unlisted kinds keep their defaults.
         assert s.cooldown_for(FailureKind.TIMEOUT) == pytest.approx(15.0)
 
+    @pytest.mark.parametrize("value", ["fixture-private-invalid-cooldown", "nan", float("inf"), [1]])
+    def test_invalid_cooldown_reports_only_the_schema_field(self, value):
+        config = {"routing.cooldowns": {"rate_limit": value}}
+        with pytest.raises(ConfigError) as caught:
+            RoutingSettings.from_config(config.get)
+        assert caught.value.fields == ("routing.cooldowns.rate_limit",)
+        assert str(caught.value) == "routing.cooldowns.rate_limit must be a finite number of seconds."
+
 
 class TestRefusalPolicyIsAChoice:
     """Whether to fail over on a refusal is config, not law."""

@@ -32,8 +32,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from math import isfinite
 from typing import Any
 
+from ..exceptions import ConfigError
 from .models import DEFAULT_COOLDOWNS, FailureKind, SelectionStrategy
 
 __all__ = ["ClassifierBias", "RefusalPolicy", "RoutingSettings", "UnknownVerdictPolicy"]
@@ -180,7 +182,18 @@ class RoutingSettings:
                 kind = FailureKind(str(name))
             except ValueError:
                 continue
-            cooldowns[kind] = None if seconds is None else float(seconds)
+            if seconds is None:
+                cooldowns[kind] = None
+                continue
+            field_name = f"routing.cooldowns.{kind.value}"
+            message = f"{field_name} must be a finite number of seconds."
+            try:
+                duration = float(seconds)
+            except (TypeError, ValueError, OverflowError):
+                raise ConfigError(message, fields=(field_name,)) from None
+            if not isfinite(duration):
+                raise ConfigError(message, fields=(field_name,))
+            cooldowns[kind] = duration
 
         return cls(
             enabled=_as_bool(read("routing.enabled", defaults.enabled)),
