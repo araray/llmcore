@@ -95,7 +95,7 @@ def _describe_hosted(registry, prompts) -> dict:
 class _PinnedPrompts:
     def __init__(
         self, registry, identities, *, native_tools=False, replayable=False, compact_context=False,
-        retry_history_iterations=0, retry_history_excerpt_chars=None,
+        retry_history_iterations=0, retry_history_excerpt_chars=None, project_history_context=None,
     ):
         self._registry = registry
         self._identities = identities
@@ -104,9 +104,16 @@ class _PinnedPrompts:
         self._compact_context = compact_context
         self._retry_history_iterations = retry_history_iterations
         self._retry_history_excerpt_chars = retry_history_excerpt_chars
+        self._project_history_context = project_history_context
         self._reduced_history = None
 
     def render_messages(self, template_id, variables):
+        if self._project_history_context is not None:
+            variables = {
+                key: self._project_history_context(key, value)
+                if key in {"goal", "context", "initial_context"} and isinstance(value, str) else value
+                for key, value in variables.items()
+            }
         rendered = self._render_messages(template_id, variables)
         self._reduced_history = None
         limit = self._retry_history_iterations
@@ -294,7 +301,8 @@ async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
     history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False, on_tool_limit=None,
-    retry_history_iterations=0, retry_history_excerpt_chars=None,
+    retry_history_iterations=0, retry_history_excerpt_chars=None, history_result_content=None,
+    project_history_context=None,
 ):
     def tool_limit_reached():
         return finalize_on_tool_limit and tools.remaining == 0
@@ -316,7 +324,7 @@ async def _run_hosted_cycle(
     prompts = _PinnedPrompts(
         registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
         compact_context=compact_context, retry_history_iterations=retry_history_iterations,
-        retry_history_excerpt_chars=retry_history_excerpt_chars,
+        retry_history_excerpt_chars=retry_history_excerpt_chars, project_history_context=project_history_context,
     )
     if retry_history_iterations:
         adapter.take_reduced_history = prompts.take_reduced_history
@@ -326,6 +334,7 @@ async def _run_hosted_cycle(
         agents_config=config, include_timing_in_history=not replayable, compact_model_history=compact_context,
         compact_observation_actions=compact_observation_actions, **(history_options or {}),
         reflection_skip_reason=reflection_skip_reason if finalize_on_tool_limit else None,
+        history_result_content=history_result_content,
     )
     state = EnhancedAgentState(goal=question, context=context, session_id=uuid4().hex)
     try:

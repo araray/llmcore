@@ -30,6 +30,7 @@ from ..models import (
     ConfidenceLevel,
     CycleIteration,
     EnhancedAgentState,
+    NativeBatchResult,
     NativeDecisionCheckpoint,
     ObserveInput,
     ObserveOutput,
@@ -441,6 +442,7 @@ class CognitiveCycle:
         finalize_history_observation_chars: int | None = None,
         compact_observation_actions: bool = False,
         reflection_skip_reason: Callable[[], str | None] | None = None,
+        history_result_content: Callable[[str, "ToolResult"], str | None] | None = None,
     ):
         """
         Initialize the cognitive cycle orchestrator.
@@ -491,6 +493,7 @@ class CognitiveCycle:
         self.compact_model_history = compact_model_history
         self.compact_observation_actions = compact_observation_actions
         self._reflection_skip_reason = reflection_skip_reason
+        self._history_result_content = history_result_content
 
     async def _prepare_iteration(
         self, agent_state, iteration, *, sandbox, provider_name, model_name, remaining_iterations, convergence,
@@ -1967,7 +1970,13 @@ class CognitiveCycle:
             if max_observation_chars is None
             else max(1, int(max_observation_chars))
         )
-        summaries = agent_state.recent_history_summaries(
+        history_state = agent_state
+        if self._history_result_content is not None:
+            history_state = agent_state.model_copy(update={
+                "iterations": [self._project_history_iteration(item)
+                               for item in agent_state.iterations[-effective_iterations:]],
+            })
+        summaries = history_state.recent_history_summaries(
             max_iterations=effective_iterations,
             max_observation_chars=effective_observation_chars,
             max_tool_result_chars=effective_observation_chars,
@@ -1981,7 +1990,7 @@ class CognitiveCycle:
                     result.pop("execution_time_ms", None)
 
         if self.compact_model_history:
-            iterations = {item.iteration_number: item for item in agent_state.iterations[-effective_iterations:]}
+            iterations = {item.iteration_number: item for item in history_state.iterations[-effective_iterations:]}
             for summary in summaries:
                 _compact_history_summary(
                     summary, iterations.get(summary["iteration_number"]), effective_observation_chars,
@@ -1990,6 +1999,37 @@ class CognitiveCycle:
             return json.dumps({"recent_iterations": summaries}, ensure_ascii=False, separators=(",", ":"))
 
         return json.dumps({"recent_iterations": summaries}, ensure_ascii=False)
+
+    def _project_history_iteration(self, iteration):
+        from ....models import ToolResult
+
+        action = iteration.think_output.proposed_action if iteration.think_output else None
+        if action is None or iteration.act_output is None:
+            return iteration
+        result = iteration.act_output.tool_result
+        if isinstance(result, NativeBatchResult):
+            projected = []
+            for call in result.calls:
+                content = self._history_result_content(call.name, ToolResult(
+                    tool_call_id=call.effect_id, content=call.content, is_error=call.status != "succeeded",
+                ))
+                projected.append(call.model_copy(update={"content": content}) if content is not None else call)
+            updated = result.model_copy(update={"calls": tuple(projected)})
+        else:
+            content = self._history_result_content(action.name, result.model_copy(deep=True))
+            updated = result.model_copy(update={"content": content}) if content is not None else result
+        if updated == result:
+            return iteration
+        observation = iteration.observe_output
+        if observation is not None:
+            observation = observation.model_copy(update={
+                "observation": _analyze_result(action, updated, iteration.think_output.expected_outcome),
+                "insights": [],
+            })
+        return iteration.model_copy(update={
+            "act_output": iteration.act_output.model_copy(update={"tool_result": updated}),
+            "observe_output": observation,
+        })
 
 
 def _compact_history_summary(summary, iteration, bound: int, *, preserve_action_text: bool = False) -> None:

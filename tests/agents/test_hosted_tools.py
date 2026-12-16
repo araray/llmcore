@@ -464,6 +464,57 @@ async def test_native_history_limits_are_projected_and_pin_replay(retry_excerpt)
     assert result.status == "replay_changed"
 
 
+@pytest.mark.asyncio
+async def test_hosted_history_result_projection_replays_without_rewriting_effects():
+    old = "the original tool output"
+    retained = "the projected historical output"
+    phases, effects = [], []
+
+    async def model(request):
+        if request.ordinal == 1:
+            return HostedToolModelReply("", tool_calls=(PROPOSAL,))
+        topic = json.loads(request.messages[-1].content)
+        [row] = json.loads(topic["history"])["recent_iterations"]
+        assert row["tool_result"]["content"] == retained
+        assert old not in request.messages[-1].content
+        assert "Current context is limited to assigned.json." in topic["context"]
+        return HostedToolModelReply("Final Answer: I checked the current receipt.")
+
+    async def effect(request):
+        result = ToolResult(tool_call_id=request.call.id, content=old)
+        effects.append(result)
+        return result
+
+    async def save(phase):
+        phases.append(phase)
+
+    async def reconcile(request):
+        assert request.call.id == effects[0].tool_call_id
+        return effects[0]
+
+    def project(ordinal, name, result):
+        assert ordinal == 2 and name == READER.name
+        assert result == effects[0] and result.content == old
+        return retained
+
+    def project_context(ordinal, field, text):
+        if ordinal > 1 and field == "context":
+            return text.replace("Only assigned.json is admitted.", "Current context is limited to assigned.json.")
+        return None
+
+    descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, project_history_results=True,
+                                              project_history_context=True, reflection_mode="on_failure")
+    options = {"descriptor": descriptor, "reflection_mode": "on_failure", "planning_mode": "on_failure",
+               "project_history_result": project, "project_history_context": project_context}
+    completed = await run(model, effect, replay=HostedReplay(save), **options)
+    assert completed.status == "returned" and len(phases) == 2
+    replay = HostedReplay(save, tuple(phases), reconcile)
+    assert (await run(model, effect, replay=replay, **options)).response == completed.response
+    assert len(effects) == 1 and effects[0].content == old
+    changed = await run(model, effect, replay=replay, **{**options, "project_history_result": lambda *_: "different"})
+    assert changed.status == "replay_changed"
+
+
 @pytest.mark.parametrize("limits", [{"iterations": 0}, {"excerpt_chars": True}, {"unknown": 2}, [1]])
 def test_native_history_limits_reject_invalid_options(limits):
     with pytest.raises(ValueError, match="history limits"):

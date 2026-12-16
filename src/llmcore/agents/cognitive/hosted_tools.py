@@ -117,7 +117,7 @@ def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
     compact_context=False, max_calls_per_reply=1, history_limits=None, max_proposal_repairs=0,
     compact_observation_actions=False, finalize_on_tool_limit=False, allow_host_handoff=False,
-    retry_history_iterations=0, reflect_initial_context=False,
+    retry_history_iterations=0, reflect_initial_context=False, project_history_results=False, project_history_context=False,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
     if type(reflect_initial_context) is not bool:
@@ -126,6 +126,10 @@ def describe_hosted_darwin_tools(
         raise ValueError("The hosted completion policy requires a boolean")
     if type(compact_context) is not bool:
         raise ValueError("The hosted context policy requires a boolean")
+    if type(project_history_results) is not bool or (project_history_results and not replayable):
+        raise ValueError("Hosted result projection requires recorded replay and a boolean policy")
+    if type(project_history_context) is not bool or (project_history_context and not replayable):
+        raise ValueError("Hosted context projection requires recorded replay and a boolean policy")
     if type(compact_observation_actions) is not bool or (compact_observation_actions and not compact_context):
         raise ValueError("Compacting observation actions requires compact hosted context")
     if type(max_calls_per_reply) is not int or max_calls_per_reply < 1:
@@ -166,6 +170,8 @@ def describe_hosted_darwin_tools(
         **({"require_final_answer": True} if require_final_answer else {}),
         **({"compact_context": True} if compact_context else {}),
         **({"compact_observation_actions": True} if compact_observation_actions else {}),
+        **({"project_history_results": True} if project_history_results else {}),
+        **({"project_history_context": True} if project_history_context else {}),
         **({"history_limits": dict(history_limits)} if history_limits else {}),
         **({"max_proposal_repairs": max_proposal_repairs} if max_proposal_repairs else {}),
         **({"finalize_on_tool_limit": True} if finalize_on_tool_limit else {}),
@@ -516,6 +522,8 @@ async def run_hosted_darwin_tools(
     request_handoff: Callable[[HostedToolLimit], Awaitable[bool]] | None = None,
     retry_history_iterations: int = 0,
     reflect_initial_context: bool = False,
+    project_history_result: Callable[[int, str, ToolResult], str | None] | None = None,
+    project_history_context: Callable[[int, str, str], str | None] | None = None,
 ) -> HostedToolRunResult:
     """Run a fresh cycle that can propose native calls through one host callback.
 
@@ -525,6 +533,10 @@ async def run_hosted_darwin_tools(
     The optional selector receives the model request ordinal, its tool
     budget and the offered names in catalog order. It may keep a subset.
     Replay requires the same selection for each saved request.
+    The pinned history projector may replace result text for later prompts.
+    It receives the next model ordinal and the original tool result.
+    The optional context projector receives that ordinal, the prompt field,
+    and its original value before the prompt template is rendered.
     An admitted handoff callback can return control at a settled tool limit
     before synthesis. A previously recorded synthesis still replays.
     """
@@ -535,11 +547,17 @@ async def run_hosted_darwin_tools(
         compact_observation_actions=compact_observation_actions,
         finalize_on_tool_limit=finalize_on_tool_limit, allow_host_handoff=allow_host_handoff,
         retry_history_iterations=retry_history_iterations, reflect_initial_context=reflect_initial_context,
+        project_history_results=project_history_result is not None,
+        project_history_context=project_history_context is not None,
     ):
         return HostedToolRunResult("engine_changed")
     _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model)
     if select_tool_names is not None and not callable(select_tool_names):
         raise ValueError("The hosted tool selector must be callable")
+    if project_history_result is not None and not callable(project_history_result):
+        raise ValueError("The hosted history projector must be callable")
+    if project_history_context is not None and not callable(project_history_context):
+        raise ValueError("The hosted context projector must be callable")
     if (request_handoff is not None) != allow_host_handoff or (
         request_handoff is not None and not callable(request_handoff)
     ):
@@ -573,6 +591,22 @@ async def run_hosted_darwin_tools(
     )
     handoff = None
 
+    def project_text(callback, kind, original):
+        try:
+            content = callback(adapter.requests + 1, kind, original)
+        except Exception:
+            raise _StopAdvice("host_dispatch_failed") from None
+        if content is not None and not isinstance(content, str):
+            raise _StopAdvice("host_dispatch_failed")
+        return content
+
+    def history_result_content(name, result):
+        return project_text(project_history_result, name, result)
+
+    def history_context_content(field, text):
+        projection = project_text(project_history_context, field, text)
+        return text if projection is None else projection
+
     async def on_tool_limit():
         nonlocal handoff
         if adapter.replayed != len(replay.receipts):
@@ -601,6 +635,8 @@ async def run_hosted_darwin_tools(
         retry_history_excerpt_chars=(history_limits or {}).get(_RETRY_HISTORY_EXCERPT),
         finalize_on_tool_limit=finalize_on_tool_limit,
         on_tool_limit=on_tool_limit if allow_host_handoff else None,
+        history_result_content=history_result_content if project_history_result is not None else None,
+        project_history_context=history_context_content if project_history_context is not None else None,
     )
     if replay is not None and status == "returned" and adapter.replayed != len(replay.receipts):
         status, response = "replay_changed", ""
