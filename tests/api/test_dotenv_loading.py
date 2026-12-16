@@ -160,6 +160,42 @@ async def test_reload_missing_selected_profile_keeps_the_active_provider(project
         assert llm.get_config_file_path() == str(selected)
 
 
+@pytest.mark.parametrize("selection", ["relative", "environment", "dotenv"])
+async def test_reload_keeps_a_relative_profile_bound_to_its_original_directory(project, monkeypatch, selection):
+    original_dir = project / "original"
+    changed_dir = project / "changed"
+    original_dir.mkdir()
+    changed_dir.mkdir()
+    profile_name = "selected.toml"
+    original_url = "http://127.0.0.1:8313/v1"
+    other_url = "http://127.0.0.1:8314/v1"
+    for directory, url in ((original_dir, original_url), (changed_dir, other_url)):
+        (directory / profile_name).write_text(f'[providers.fixture]\nbase_url="{url}"\n')
+    options = _overrides(project)
+    del options["providers"]["fixture"]["base_url"]
+    monkeypatch.chdir(original_dir)
+    path = profile_name
+    variable = "LLMCORE_TEST_SELECTED_PROFILE"
+    if selection != "relative":
+        monkeypatch.setenv(variable, profile_name)
+        path = "${LLMCORE_TEST_SELECTED_PROFILE}"
+        if selection == "dotenv":
+            monkeypatch.delenv(variable)
+            (original_dir / ".env").write_text(f"{variable}={profile_name}\n")
+    async with await LLMCore.create(
+        config_file_path=path, config_overrides=options, env_prefix="LLMCORE_TEST_PROFILE",
+        load_dotenv_file=selection == "dotenv",
+    ) as llm:
+        assert llm.config.get("providers.fixture.base_url") == original_url
+        monkeypatch.chdir(changed_dir)
+        if selection != "relative":
+            monkeypatch.setenv(variable, str(changed_dir / profile_name))
+        await llm.reload_config()
+        assert llm.config.get("providers.fixture.base_url") == original_url
+        assert llm.get_config_file_path() == str(original_dir / profile_name)
+        assert str(llm.get_provider("fixture")._client.base_url).rstrip("/") == original_url
+
+
 @pytest.mark.asyncio
 async def test_settings_in_the_environment_still_apply_without_the_file(project, monkeypatch):
     """Turning the file off must not turn off ``LLMCORE_*`` variables."""

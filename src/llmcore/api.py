@@ -942,6 +942,11 @@ class LLMCore:
                 overrides_dict=config_overrides,
                 load_dotenv_file=self._load_dotenv_file,
             )
+            selected_path = None
+            if config_file_path:
+                # Confy can populate path variables from dotenv while loading the file.
+                expanded_path = os.path.expanduser(os.path.expandvars(config_file_path))
+                selected_path = str(pathlib.Path(expanded_path).absolute())
             if validate_config is not None:
                 validate_config(self.config)
             self._ignored_environment_variables = self._find_ignored_environment_variables(
@@ -951,7 +956,7 @@ class LLMCore:
                 logger.warning("%s", ignored.describe())
 
             # Phase 7: Track configuration state for diff/sync operations
-            self._config_file_path = config_file_path
+            self._config_file_path = selected_path
             self._original_config_dict = self.config.as_dict().copy()
             self._runtime_config_dirty = False
 
@@ -8477,7 +8482,7 @@ class LLMCore:
                 tomli_w.dump(config_dict, f)
 
             # Update state
-            self._config_file_path = str(output_path)
+            self._config_file_path = str(output_path.absolute())
             self._original_config_dict = config_dict.copy()
             self._runtime_config_dirty = False
 
@@ -8633,7 +8638,8 @@ class LLMCore:
         Get the path to the currently loaded configuration file.
 
         Returns:
-            The config file path, or None if using defaults only.
+            The absolute path to the explicitly selected or last saved file,
+            or None if no such file was selected.
 
         Example:
             ```python

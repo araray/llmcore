@@ -347,6 +347,17 @@ class TestDiffConfig:
 class TestSyncConfigToFile:
     """Tests for sync_config_to_file() API."""
 
+    def test_sync_keeps_absolute_file_binding_for_a_relative_destination(self, tmp_path, monkeypatch, mock_config):
+        from llmcore.api import LLMCore
+
+        monkeypatch.chdir(tmp_path)
+        instance = MagicMock()
+        instance.config.as_dict.return_value = mock_config
+
+        assert LLMCore.sync_config_to_file(instance, "saved.toml") == "saved.toml"
+        assert (tmp_path / "saved.toml").is_file()
+        assert instance._config_file_path == str(tmp_path / "saved.toml")
+
     def test_sync_creates_directory(self, mock_config: Dict[str, Any]) -> None:
         """Test that sync creates parent directory if needed."""
         from llmcore.api import LLMCore
