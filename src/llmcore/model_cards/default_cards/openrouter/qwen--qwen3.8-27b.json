@@ -6,7 +6,7 @@
   "architecture": null,
   "context": {
     "max_input_tokens": 1024000,
-    "max_output_tokens": 900000
+    "max_output_tokens": 131072
   },
   "capabilities": {
     "streaming": true,
@@ -33,9 +33,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.04,
-      "output": 1.35,
-      "cached_input": 0.018
+      "input": 0.035,
+      "output": 1.5,
+      "cached_input": 0.0175
     }
   },
   "lifecycle": {
@@ -54,13 +54,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/qwen/qwen3.8-27b",
     "match": "exact key match",
-    "fetched_at": "2026-12-13T23:17:03+00:00",
+    "fetched_at": "2026-12-14T23:17:03+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/qwen/qwen3.8-27b",
-      "fetched_at": "2026-12-14T03:18:27+00:00"
+      "fetched_at": "2026-12-14T23:18:46+00:00"
     }
   }
 }
