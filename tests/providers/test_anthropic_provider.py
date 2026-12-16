@@ -23,7 +23,6 @@ Covers:
 from __future__ import annotations
 
 import json
-import uuid
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -689,6 +688,14 @@ class TestResponseNormalization:
         assert result["prompt_tokens"] == 50
         assert result["cache_read_input_tokens"] == 1000
         assert result["total_tokens"] == 150
+
+    def test_normalize_usage_keeps_only_supplied_counters(self):
+        assert AnthropicProvider._normalize_usage({"output_tokens": 0}) == {
+            "output_tokens": 0, "completion_tokens": 0,
+        }
+        assert AnthropicProvider._normalize_usage({"cache_read_input_tokens": 7}) == {
+            "cache_read_input_tokens": 7,
+        }
 
 
 # ====================================================================

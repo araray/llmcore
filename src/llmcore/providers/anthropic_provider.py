@@ -1422,11 +1422,15 @@ class AnthropicProvider(BaseProvider):
         We add ``prompt_tokens``/``completion_tokens``/``total_tokens`` aliases.
         """
         normalized = dict(usage_dict)
-        input_t = usage_dict.get("input_tokens", 0)
-        output_t = usage_dict.get("output_tokens", 0)
-        normalized["prompt_tokens"] = input_t
-        normalized["completion_tokens"] = output_t
-        normalized["total_tokens"] = input_t + output_t
+        input_t, output_t = usage_dict.get("input_tokens"), usage_dict.get("output_tokens")
+        valid_input = type(input_t) is int and input_t >= 0
+        valid_output = type(output_t) is int and output_t >= 0
+        if valid_input:
+            normalized["prompt_tokens"] = input_t
+        if valid_output:
+            normalized["completion_tokens"] = output_t
+        if valid_input and valid_output:
+            normalized["total_tokens"] = input_t + output_t
         return normalized
 
     # ------------------------------------------------------------------

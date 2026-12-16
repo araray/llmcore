@@ -368,16 +368,26 @@ def normalize_usage(usage: Mapping[str, Any] | None) -> dict[str, Any]:
     if not usage:
         return {}
     out = dict(usage)
-    inp = int(usage.get("input_tokens") or 0)
-    outp = int(usage.get("output_tokens") or 0)
+    inp, outp = usage.get("input_tokens"), usage.get("output_tokens")
+    valid_input = type(inp) is int and inp >= 0
+    valid_output = type(outp) is int and outp >= 0
+    if valid_input:
+        out["prompt_tokens"] = inp
+    if valid_output:
+        out["completion_tokens"] = outp
+    if valid_input and valid_output and "total_tokens" not in out:
+        out["total_tokens"] = inp + outp
     in_details = usage.get("input_tokens_details") or {}
     out_details = usage.get("output_tokens_details") or {}
-    out["prompt_tokens"] = inp
-    out["completion_tokens"] = outp
-    out["total_tokens"] = int(usage.get("total_tokens") or inp + outp)
-    cached = int(in_details.get("cached_tokens") or 0)
-    out["prompt_tokens_details"] = {"cached_tokens": cached, **_cache_write_details(in_details, inp - cached)}
-    reasoning = out_details.get("reasoning_tokens")
+    if isinstance(in_details, Mapping):
+        cached = in_details.get("cached_tokens")
+        valid_cached = type(cached) is int and cached >= 0
+        details = _cache_write_details(in_details, inp - (cached if valid_cached else 0) if valid_input else -1)
+        if valid_cached:
+            details["cached_tokens"] = cached
+        if details:
+            out["prompt_tokens_details"] = details
+    reasoning = out_details.get("reasoning_tokens") if isinstance(out_details, Mapping) else None
     if type(reasoning) is int and reasoning >= 0:
         out["completion_tokens_details"] = {"reasoning_tokens": reasoning}
     return out

@@ -152,6 +152,14 @@ class TestResponse:
         assert choice["message"]["content"] is None
         assert choice["message"]["tool_calls"][0]["id"] == "call_1"
 
+    def test_usage_aliases_preserve_absent_and_zero_counts(self):
+        partial = rsp.normalize_usage({"input_tokens": 18})
+        assert partial == {"input_tokens": 18, "prompt_tokens": 18}
+        zero = rsp.normalize_usage({"input_tokens": 0, "output_tokens": 0, "input_tokens_details": {"cached_tokens": 0}})
+        assert zero["prompt_tokens_details"] == {"cached_tokens": 0}
+        assert (zero["prompt_tokens"], zero["completion_tokens"], zero["total_tokens"]) == (0, 0, 0)
+        assert rsp.normalize_usage({"input_tokens": 10, "output_tokens": 4, "total_tokens": 0})["total_tokens"] == 0
+
     @pytest.mark.parametrize(("status", "item_fields"), [
         ("completed", {"status": "incomplete", "arguments": "{}"}),
         ("completed", {"status": "in_progress", "arguments": "{}"}),

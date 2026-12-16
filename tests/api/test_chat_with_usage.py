@@ -1260,6 +1260,29 @@ def test_observation_preserves_known_cache_write_semantics_and_rejects_invalid_c
     assert observed_provider_usage({"usage": {**usage, "prompt_tokens": True}}, "openai") is None
 
 
+@pytest.mark.parametrize(("adapter", "usage", "expected"), [
+    ("openai", {"prompt_tokens": 0}, {"prompt_tokens": 0}),
+    ("openai", {"completion_tokens": 9, "total_tokens": 20}, {"completion_tokens": 9, "total_tokens": 20}),
+    ("openai", {"completion_tokens": 9, "total_tokens": 2}, None),
+    ("openai", {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 12}, None),
+    ("openai", {"total_tokens": 0}, {"total_tokens": 0}),
+    ("openrouter", {"cost": 0.0, "currency": "USD"}, {"reported_cost_usd": 0.0}),
+    ("anthropic", {"input_tokens": 2, "cache_read_input_tokens": 9}, {"prompt_tokens": 11, "cached_tokens": 9}),
+    ("anthropic", {"input_tokens": 2, "output_tokens": 0, "cache_read_input_tokens": "invalid"},
+     {"completion_tokens": 0}),
+])
+def test_attempt_observation_preserves_partial_usage_without_issuing_complete_proof(adapter, usage, expected):
+    from llmcore.sessions.usage_observation import observed_attempt_usage, observed_provider_usage
+
+    observed = observed_attempt_usage({"usage": usage}, adapter)
+    assert observed == ({"version": 1, **expected} if expected is not None else None)
+    strict = observed_provider_usage({"usage": usage}, adapter)
+    if strict is not None:
+        # The pre-existing Messages reader accepts an otherwise complete pair
+        # and omits unsupported optional counters.
+        assert strict == {"version": 1, "prompt_tokens": 2, "completion_tokens": 0}
+
+
 def test_openrouter_usage_keeps_only_the_serving_provider_on_the_usage_reply():
     from llmcore.sessions.usage_observation import StreamUsageObservation, observed_provider_usage
 

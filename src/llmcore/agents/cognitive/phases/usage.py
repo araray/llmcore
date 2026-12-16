@@ -84,6 +84,30 @@ def _cache_tokens(usage: dict[str, Any]) -> tuple[int, int, bool]:
     return cached, written, False
 
 
+def estimate_phase_usage_cost(
+    provider: str | None, model: str | None, *, prompt_tokens: int, completion_tokens: int,
+    cached_tokens: int = 0, cache_write_tokens: int = 0,
+    cache_write_in_prompt: bool | None = None, cache_write_12h_tokens: int | None = None,
+) -> float | None:
+    """Price normalized phase counts using the model card, when available."""
+    if not provider or not model or (cache_write_tokens and cache_write_in_prompt is None):
+        return None
+    pricing = _pricing_for(provider, model)
+    if pricing is None:
+        return None
+    try:
+        return pricing.get_cost(
+            input_tokens=prompt_tokens - (cache_write_tokens if cache_write_in_prompt else 0),
+            output_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
+            cache_write_12h_tokens=cache_write_12h_tokens or 0,
+        )
+    except Exception:
+        logger.debug("Cost computation failed for %s/%s", provider, model, exc_info=True)
+        return None
+
+
 def extract_usage(
     response: Any,
     provider_name: str | None,
@@ -147,24 +171,6 @@ def extract_usage(
     provider_str = str(provider_name) if provider_name else None
     model_str = str(model) if model else None
 
-    cost: float | None = None
-    if provider_str and model_str and (not cache_write_tokens or writes_in_prompt is not None):
-        pricing = _pricing_for(provider_str, model_str)
-        if pricing is not None:
-            try:
-                cost = pricing.get_cost(
-                    input_tokens=prompt_tokens - (cache_write_tokens if writes_in_prompt else 0),
-                    output_tokens=completion_tokens,
-                    cached_tokens=cached_tokens,
-                    cache_write_tokens=cache_write_tokens,
-                    cache_write_12h_tokens=writes_12h or 0,
-                )
-            except Exception:
-                logger.debug(
-                    "Cost computation failed for %s/%s", provider_str, model_str,
-                    exc_info=True,
-                )
-
     return PhaseUsage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
@@ -173,10 +179,14 @@ def extract_usage(
         cache_write_tokens=cache_write_tokens,
         cache_write_in_prompt=writes_in_prompt,
         cache_write_12h_tokens=writes_12h,
-        cost=cost,
+        cost=estimate_phase_usage_cost(
+            provider_str, model_str, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens, cache_write_tokens=cache_write_tokens,
+            cache_write_in_prompt=writes_in_prompt, cache_write_12h_tokens=writes_12h,
+        ),
         provider=provider_str,
         model=model_str,
     )
 
 
-__all__ = ["PhaseUsage", "extract_usage"]
+__all__ = ["PhaseUsage", "estimate_phase_usage_cost", "extract_usage"]
