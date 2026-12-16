@@ -670,11 +670,12 @@ class ActivityExecutor:
                 target=request.target,
             )
 
-        except TimeoutError:
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            elapsed_limit = exc.timeout if isinstance(exc, subprocess.TimeoutExpired) else timeout
             return ActivityResult(
                 activity=request.activity,
                 status=ActivityStatus.TIMEOUT,
-                error=f"Execution timed out after {timeout}s",
+                error=f"Execution timed out after {elapsed_limit}s",
                 duration_ms=int((time.time() - start_time) * 1000),
                 request_id=request.request_id,
             )
@@ -816,8 +817,6 @@ class ActivityExecutor:
                 output += f"\n[exit code: {result.returncode}]"
 
             return output
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(f"Python execution timed out after {timeout}s")
         finally:
             os.unlink(temp_path)
 
@@ -827,26 +826,23 @@ class ActivityExecutor:
         timeout = request.parameters.get("timeout", 30)
         working_dir = request.parameters.get("working_dir", context.working_dir)
 
-        try:
-            result = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=working_dir,
-                env={**os.environ, **context.environment},
-            )
+        result = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=working_dir,
+            env={**os.environ, **context.environment},
+        )
 
-            output = result.stdout
-            if result.stderr:
-                output += f"\n[stderr]: {result.stderr}"
-            if result.returncode != 0:
-                output += f"\n[exit code: {result.returncode}]"
+        output = result.stdout
+        if result.stderr:
+            output += f"\n[stderr]: {result.stderr}"
+        if result.returncode != 0:
+            output += f"\n[exit code: {result.returncode}]"
 
-            return output
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(f"Bash execution timed out after {timeout}s")
+        return output
 
     def _handle_json_query(self, request: ActivityRequest, context: ExecutionContext) -> str:
         """Handle json_query activity."""

@@ -555,7 +555,8 @@ class TestActivityExecutor:
         assert "Alice" in result.output
 
     @pytest.mark.asyncio
-    async def test_execute_with_timeout(self, executor):
+    @pytest.mark.parametrize(("activity_timeout", "process_timeout"), [(1, 1), (5, 1)])
+    async def test_execute_with_timeout(self, executor, activity_timeout, process_timeout):
         """Test that execution respects timeout."""
         from llmcore.agents.activities.executor import HITLApprover
         from llmcore.agents.activities.schema import ActivityRequest, ActivityStatus, RiskLevel
@@ -567,14 +568,16 @@ class TestActivityExecutor:
             activity="python_exec",
             parameters={
                 "code": "import time; time.sleep(10); print('done')",
-                "timeout": 1,
+                "timeout": process_timeout,
             },
-            timeout_seconds=1,
+            timeout_seconds=activity_timeout,
         )
 
         result = await executor.execute(request)
 
         assert result.status == ActivityStatus.TIMEOUT
+        if process_timeout < activity_timeout:
+            assert result.error == "Execution timed out after 1s"
 
     @pytest.mark.asyncio
     async def test_hitl_rejection(self, executor):
