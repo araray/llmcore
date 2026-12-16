@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from ..models import Message, Tool
@@ -472,6 +473,26 @@ def normalize_response(response: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+@dataclass
+class _StreamedFunction:
+    item_id: str
+    call_id: str
+    name: str
+    arguments: list[str]
+    finalized: bool = False
+    status: str | None = None
+
+    def confirms(self, item: Mapping[str, Any], *, complete: bool = False) -> bool:
+        status = item.get("status")
+        return (
+            (item.get("id"), item.get("call_id"), item.get("name"), item.get("arguments"))
+            == (self.item_id, self.call_id, self.name, "".join(self.arguments))
+            and status in (None, "completed", "incomplete")
+            and (status is None or self.status is None or status == self.status)
+            and (not complete or "incomplete" not in (status, self.status))
+        )
+
+
 class ResponsesStreamNormalizer:
     """Turns Responses stream events into Chat Completions chunks.
 
@@ -495,7 +516,8 @@ class ResponsesStreamNormalizer:
         self._accept_truncated_tools = accept_truncated_tools
         self._require_reported_usage = require_reported_usage
         self._finished = False
-        self._calls: list[tuple[str, str, str, list[str]]] = []
+        self._calls: list[_StreamedFunction] = []
+        self._function_item_ids: set[str] = set()
 
     def _unconfirmed(self, message: str) -> ResponsesFailed:
         return ResponsesFailed({"message": message}, partial="".join(self._text) or None)
@@ -506,6 +528,26 @@ class ResponsesStreamNormalizer:
             if not isinstance(value, str) or not value or (previous is not None and value != previous):
                 raise self._unconfirmed("Responses stream identity changed or was missing")
 
+    def _verify_function_finalization(self, kind: str, event: Mapping[str, Any]) -> None:
+        output_index = event.get("output_index")
+        index = self._tool_index.get(output_index) if type(output_index) is int else None
+        item = event.get("item")
+        function_item = isinstance(item, Mapping) and item.get("type") == "function_call"
+        if kind == "response.output_item.done" and index is None and not function_item:
+            return
+        if index is None:
+            raise self._unconfirmed("Responses stream had an unmatched function finalization")
+        call = self._calls[index]
+        if kind == "response.function_call_arguments.done":
+            if (event.get("item_id") != call.item_id or event.get("arguments") != "".join(call.arguments)):
+                raise self._unconfirmed("Responses stream finalized different function arguments")
+        else:
+            if not function_item or not call.confirms(item):
+                raise self._unconfirmed("Responses stream finalized a different function item")
+            if (status := item.get("status")) is not None:
+                call.status = status
+        call.finalized = True
+
     def _verify_output(self, kind: str, response: Mapping[str, Any], message: Mapping[str, Any]) -> None:
         self._verify_identity(response)
         status = "completed" if kind == "response.completed" else "incomplete"
@@ -514,8 +556,7 @@ class ResponsesStreamNormalizer:
         if self._require_reported_usage and not _valid_terminal_usage(response.get("usage")):
             raise self._unconfirmed("Responses stream did not supply consistent terminal token counts")
         calls = [
-            (item.get("id"), item.get("call_id"), item.get("name"), item.get("arguments"))
-            for item in response["output"] if isinstance(item, Mapping) and item.get("type") == "function_call"
+            item for item in response["output"] if isinstance(item, Mapping) and item.get("type") == "function_call"
         ]
         details = response.get("incomplete_details")
         confirmed_tool_cutoff = (
@@ -524,7 +565,8 @@ class ResponsesStreamNormalizer:
         )
         if (
             (message.get("content") or "") != "".join(self._text)
-            or calls != [(item, call, name, "".join(args)) for item, call, name, args in self._calls]
+            or len(calls) != len(self._calls)
+            or any(not call.confirms(item, complete=status == "completed") for call, item in zip(self._calls, calls))
             or message.get("refusal")
             or (status == "incomplete" and calls and not confirmed_tool_cutoff)
         ):
@@ -547,6 +589,9 @@ class ResponsesStreamNormalizer:
         kind = event.get("type")
         if self.verify_terminal and self._finished:
             raise self._unconfirmed("Responses stream contained an event after its terminal snapshot")
+        if self.verify_terminal and kind in ("response.function_call_arguments.done", "response.output_item.done"):
+            self._verify_function_finalization(kind, event)
+            return []
         if kind in ("response.created", "response.in_progress"):
             resp = event.get("response") or {}
             if self.verify_terminal:
@@ -576,12 +621,13 @@ class ResponsesStreamNormalizer:
                 item_id = item.get("id")
                 if (
                     type(output_index) is not int or output_index < 0 or output_index in self._tool_index
-                    or not isinstance(item_id, str) or not item_id
+                    or not isinstance(item_id, str) or not item_id or item_id in self._function_item_ids
                     or not isinstance(item.get("call_id"), str) or not call_id
                     or not isinstance(name, str) or not name or not isinstance(arguments, str)
                 ):
                     raise self._unconfirmed("Responses stream had an invalid function call")
-                self._calls.append((item_id, call_id, name, [arguments]))
+                self._calls.append(_StreamedFunction(item_id, call_id, name, [arguments]))
+                self._function_item_ids.add(item_id)
             self._tool_index[int(output_index)] = index
             return [
                 self._chunk(
@@ -605,9 +651,12 @@ class ResponsesStreamNormalizer:
             index = self._tool_index.get(int(output_index))
             arguments = event.get("delta", "")
             if self.verify_terminal:
-                if index is None or event.get("item_id") != self._calls[index][0] or not isinstance(arguments, str):
+                if index is None or event.get("item_id") != self._calls[index].item_id or not isinstance(arguments, str):
                     raise self._unconfirmed("Responses stream had an unmatched function argument delta")
-                self._calls[index][3].append(arguments)
+                call = self._calls[index]
+                if call.finalized:
+                    raise self._unconfirmed("Responses stream sent function arguments after finalization")
+                call.arguments.append(arguments)
             else:
                 arguments = arguments or ""
             if index is None:

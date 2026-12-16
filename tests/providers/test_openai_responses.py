@@ -209,6 +209,64 @@ class TestStream:
             rsp.ResponsesStreamNormalizer().feed({"type": "error", "message": "x", "code": "y"})
 
     @pytest.mark.parametrize("case", [
+        "matching", "omitted-status", "changed-done-arguments", "unmatched-done-identity",
+        "changed-done-item", "delta-after-done", "incomplete-done-item", "incomplete-terminal-item",
+        "duplicate-item-id",
+    ])
+    def test_verified_tool_stream_checks_function_finalization(self, case):
+        normalizer = rsp.ResponsesStreamNormalizer(verify_terminal=True)
+        identity = {"id": "resp_1", "model": "gpt-6-luna"}
+        function = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_weather"}
+        arguments = '{"city":"Lisbon"}'
+        normalizer.feed({"type": "response.created", "response": identity})
+        normalizer.feed({"type": "response.output_item.added", "output_index": 0,
+                         "item": {**function, "arguments": "", "status": "in_progress"}})
+        normalizer.feed({"type": "response.function_call_arguments.delta", "output_index": 0,
+                         "item_id": "fc_1", "delta": arguments})
+        done = {"type": "response.function_call_arguments.done", "output_index": 0,
+                "item_id": "fc_1", "arguments": arguments}
+        item_done = {"type": "response.output_item.done", "output_index": 0,
+                     "item": {**function, "arguments": arguments, "status": "completed"}}
+        terminal_item = {**item_done["item"]}
+        terminal = {"type": "response.completed", "response": {
+            **identity, "status": "completed", "output": [terminal_item],
+        }}
+        event_after_arguments = None
+        if case == "omitted-status":
+            item_done["item"].pop("status")
+            terminal_item.pop("status")
+        elif case == "changed-done-arguments":
+            done["arguments"] = '{"city":"Porto"}'
+        elif case == "unmatched-done-identity":
+            done["item_id"] = "fc_2"
+        elif case == "changed-done-item":
+            item_done["item"]["call_id"] = "call_2"
+        elif case == "delta-after-done":
+            event_after_arguments = {"type": "response.function_call_arguments.delta", "output_index": 0,
+                                     "item_id": "fc_1", "delta": " "}
+            item_done["item"]["arguments"] = terminal_item["arguments"] = arguments + " "
+        elif case == "incomplete-done-item":
+            item_done["item"]["status"] = "incomplete"
+            terminal_item.pop("status")
+        elif case == "incomplete-terminal-item":
+            terminal_item["status"] = "incomplete"
+        elif case == "duplicate-item-id":
+            event_after_arguments = {"type": "response.output_item.added", "output_index": 1,
+                                     "item": {**function, "call_id": "call_2", "arguments": arguments}}
+            terminal["response"]["output"].append({**terminal_item, "call_id": "call_2"})
+        if case in ("matching", "omitted-status"):
+            assert normalizer.feed(done) == normalizer.feed(item_done) == []
+            [chunk] = normalizer.feed(terminal)
+            assert chunk["choices"][0]["finish_reason"] == "tool_calls"
+        else:
+            with pytest.raises(rsp.ResponsesFailed):
+                normalizer.feed(done)
+                if event_after_arguments is not None:
+                    normalizer.feed(event_after_arguments)
+                normalizer.feed(item_done)
+                normalizer.feed(terminal)
+
+    @pytest.mark.parametrize("case", [
         "matching", "opt-out", "content-filter", "missing-reason", "other-id", "changed-arguments",
     ])
     def test_verified_tool_cutoff_requires_opt_in_and_a_matching_output_limit(self, case):
