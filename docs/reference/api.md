@@ -128,6 +128,7 @@ async chat(
     require_inline_images: bool = False,
     history_handoff: HistoryHandoff | None = None,
     active_history_handoff: HistoryHandoff | None = None,
+    tool_result_projections: tuple[ToolResultProjection, ...] = (),
     request_guidance: str | None = None,
     response_token_reserve: int | None = None,
     context_reserves: ContextReserves | None = None,
@@ -181,6 +182,7 @@ async chat_with_usage(
     require_inline_images: bool = False,
     history_handoff: HistoryHandoff | None = None,
     active_history_handoff: HistoryHandoff | None = None,
+    tool_result_projections: tuple[ToolResultProjection, ...] = (),
     request_guidance: str | None = None,
     response_token_reserve: int | None = None,
     context_reserves: ContextReserves | None = None,
@@ -213,6 +215,7 @@ async preview_context_for_chat(
     extra_messages: list[Message] | None = None,
     history_handoff: HistoryHandoff | None = None,
     active_history_handoff: HistoryHandoff | None = None,
+    tool_result_projections: tuple[ToolResultProjection, ...] = (),
     request_guidance: str | None = None,
     response_token_reserve: int | None = None,
     include_window_evidence: bool = False,
@@ -725,6 +728,8 @@ describe_hosted_tool_engine(
     allow_host_handoff: bool = False,
     retry_history_iterations: int = 0,
     reflect_initial_context: bool = False,
+    project_history_results: bool = False,
+    project_history_context: bool = False,
 ) -> dict
 async run_hosted_tool_engine(engine: str, **admission: Any) -> Any
 ```
@@ -1601,7 +1606,7 @@ All in `src/llmcore/exceptions.py`; every one derives from `LLMCoreError`. Catch
 
 - `LLMCoreError`: Base class for all LLMCore specific errors.
   - `RequestScheduleError`: Admission or release failed in the caller's request schedule.
-  - `ConfigError`: Raised for errors related to configuration loading or validation.
+  - `ConfigError`: Configuration loading or validation failure with optional schema paths.
     - `InitializationError`: A component failed to start. Hosts can report the stage and field names.
     - `ProviderDependencyError`: An adapter requires a missing library. Also catchable by either legacy base.
   - `ProviderError`: Raised for errors originating from an LLM provider.

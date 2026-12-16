@@ -27,7 +27,7 @@ From `PROVIDER_MAP` in `src/llmcore/providers/manager.py`. The name is what goes
 | `vllm` | — | `VLLMProvider` | yes | `VLLM_API_KEY` | `llmcore[vllm]` | — | [Local_servers_usage.md](../Local_servers_usage.md) |
 | `mistral` | — | `MistralProvider` | yes | `MISTRAL_API_KEY` | `llmcore[mistral]` | `mistral-small-latest` | — |
 | `huggingface` | — | `HuggingFaceProvider` | yes | `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` | `llmcore[huggingface]` | `openai/gpt-oss-120b` | [HuggingFace_media_usage.md](../HuggingFace_media_usage.md) |
-| `kimi` | `moonshot` | `KimiProvider` | yes | `MOONSHOT_API_KEY`, `KIMI_API_KEY` | `llmcore[kimi]` | `kimi-k3.1-pro` | — |
+| `kimi` | `moonshot` | `KimiProvider` | yes | `MOONSHOT_API_KEY` | `llmcore[kimi]` | `kimi-k3.1-pro` | — |
 | `deepinfra` | — | `DeepInfraProvider` | yes | `DEEPINFRA_API_KEY`, `DEEPINFRA_TOKEN` | `llmcore[deepinfra]` | `deepseek-ai/DeepSeek-V4-Flash` | — |
 | `gpuai` | — | `GpuAiProvider` | yes | `GPUAI_API_KEY`, `GPU_AI_API_KEY` | `namandu-llmcore[openai]` | — | [GpuAI_provider_usage.md](../GpuAI_provider_usage.md) |
 | `zai` | `bigmodel`, `glm`, `zhipu`, `zhipuai` | `ZaiProvider` | yes | `ZAI_API_KEY`, `GLM_API_KEY` | `llmcore[zai]` | `glm-5.3` | — |
