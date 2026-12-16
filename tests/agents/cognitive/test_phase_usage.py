@@ -29,6 +29,7 @@ from llmcore.agents.cognitive.models import (
 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle
 from llmcore.agents.cognitive.phases.usage import PhaseUsage, extract_usage
 from llmcore.config.agents_config import AgentsConfig
+from llmcore.model_cards.schema import ModelPricing, TokenPricing
 
 
 def _response(prompt: int, completion: int, total: int | None = None) -> dict:
@@ -44,9 +45,18 @@ def _response(prompt: int, completion: int, total: int | None = None) -> dict:
 
 
 class TestExtractUsage:
-    def test_responses_phase_meter_prices_both_cache_lifetimes(self):
+    @pytest.mark.parametrize(
+        ("extended_rate", "expected_cost"), [(5.0, pytest.approx(0.0305)), (None, None)],
+        ids=["priced", "unknown-rate"],
+    )
+    def test_responses_phase_meter_prices_both_cache_lifetimes(self, monkeypatch, extended_rate, expected_cost):
         from llmcore.providers.openai_responses import normalize_response
 
+        pricing = ModelPricing(per_million_tokens=TokenPricing(
+            input=2.0, output=10.0, cached_input=0.1, cache_write=2.5, cache_write_12h=extended_rate,
+        ))
+        lookup = Mock(return_value=pricing)
+        monkeypatch.setattr("llmcore.agents.cognitive.phases.usage._pricing_for", lookup)
         response = normalize_response({"id": "resp_cache", "usage": {
             "input_tokens": 12_000, "output_tokens": 60,
             "input_tokens_details": {
@@ -54,11 +64,12 @@ class TestExtractUsage:
                 "cache_write_tokens_details": {"ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000},
             },
         }})
-        phase = extract_usage(response, "openai", "gpt-6.2-sol")
+        phase = extract_usage(response, "openai", "fixture-responses")
+        lookup.assert_called_once_with("openai", "fixture-responses")
         assert (phase.prompt_tokens, phase.total_tokens) == (12_000, 12_060)
         assert (phase.cached_tokens, phase.cache_write_tokens, phase.cache_write_12h_tokens) == (4_000, 7_000, 4_000)
         assert phase.cache_write_in_prompt is True
-        assert phase.cost == pytest.approx(0.0305)
+        assert phase.cost == expected_cost
 
     def test_reads_usage_block(self):
         usage = extract_usage(_response(100, 50, 150), "test_provider", "test_model")
