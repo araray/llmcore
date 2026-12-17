@@ -17,7 +17,7 @@ import pathlib
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack, aclosing, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
@@ -109,7 +109,7 @@ from .models import (
     Tool,
 )
 from .providers.base import BaseProvider, adapter_name, chat_model_card_namespaces, find_chat_model_card
-from .providers.manager import ProviderAPIKeyResolver, ProviderManager
+from .providers.manager import ProviderAPIKeyResolver, ProviderManager, startup_provider_names
 from .providers.openrouter_spending import (
     OPENROUTER_CHARGE_METADATA, OPENROUTER_FINISH_REASON_METADATA, OpenRouterAccountingPending, OpenRouterTextQuote,
     generation_fingerprint, managed_charge_receipt, managed_spend_proof, openrouter_lookup_options,
@@ -398,6 +398,7 @@ class LLMCore:
     supports_guarded_pool_context_recovery = True
     supports_guarded_chat_pools = True
     supports_optional_default_provider = True
+    supports_scoped_provider_startup = True
     supports_guarded_pool_input_recovery = True
     supports_preparation_input_retry = True
     supports_guarded_pool_preparation_recovery = True
@@ -455,6 +456,7 @@ class LLMCore:
         self._observability = None
         self._provider_api_key_resolver: ProviderAPIKeyResolver | None = None
         self._require_default_provider = True
+        self._startup_providers: frozenset[str] | None = None
         self._load_dotenv_file = True
         self._media_manager: Any | None = None
         self._runtime_manager: Any | None = None
@@ -585,6 +587,7 @@ class LLMCore:
         load_dotenv_file: bool = True,
         validate_config: Callable[[ConfyConfig], None] | None = None,
         require_default_provider: bool = True,
+        startup_providers: Iterable[str] | None = None,
     ) -> "LLMCore":
         """
         Asynchronously creates and initializes an LLMCore instance.
@@ -621,6 +624,9 @@ class LLMCore:
             require_default_provider: When false, let explicitly routed operations use
                 their own providers even if the configured default could not load.
                 An unrouted request still requires its configured default.
+            startup_providers: Initialize only these configured instances, including
+                during reload. None loads all configured instances. To activate a
+                deferred instance, use ensure_configured_provider_async().
 
         Returns:
             Fully initialized LLMCore instance
@@ -638,6 +644,7 @@ class LLMCore:
         instance = cls()
         instance._provider_api_key_resolver = provider_api_key_resolver
         instance._require_default_provider = require_default_provider
+        instance._startup_providers = startup_provider_names(startup_providers)
         instance._load_dotenv_file = load_dotenv_file
         instance._reload_config_options = {
             "config_overrides": deepcopy(config_overrides),
@@ -932,6 +939,8 @@ class LLMCore:
             provider_options = {"event_logger": event_logger, "model_card_lookup": self.get_model_card}
             if not self._require_default_provider:
                 provider_options["require_default_provider"] = False
+            if self._startup_providers is not None:
+                provider_options["startup_providers"] = self._startup_providers
             if self._provider_api_key_resolver is None:
                 self._provider_manager = ProviderManager(self.config, self._log_raw_payloads_enabled, **provider_options)
             else:

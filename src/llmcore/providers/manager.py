@@ -12,7 +12,7 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
 from copy import deepcopy
 from functools import partial
 from importlib import import_module
@@ -186,6 +186,19 @@ _PROVIDER_INSTANCE_ALIASES: dict[str, str] = {
     "friendli_ai": "friendli",
 }
 
+
+def startup_provider_names(names: Iterable[str] | None) -> frozenset[str] | None:
+    """Normalize an optional set of configured instances for initial loading."""
+    if names is None:
+        return None
+    if not isinstance(names, Iterable) or isinstance(names, (str, bytes, Mapping)):
+        raise ConfigError("startup_providers must contain configured provider names")
+    values = tuple(names)
+    if any(not isinstance(name, str) or not name.strip() for name in values):
+        raise ConfigError("startup_providers must contain nonempty provider names")
+    return frozenset(name.strip().lower() for name in values)
+
+
 # Well-known defaults for providers that reuse OpenAIProvider.
 # Keys must match the ``PROVIDER_MAP`` section names above.
 # ``env_var``  - conventional environment variable for the API key
@@ -265,6 +278,7 @@ class ProviderManager:
         api_key_resolver: ProviderAPIKeyResolver | None = None,
         model_card_lookup: ModelCardLookup | None = None,
         require_default_provider: bool = True,
+        startup_providers: Iterable[str] | None = None,
         _defer_configured_load: bool = False,
     ):
         """
@@ -282,6 +296,7 @@ class ProviderManager:
                               provider type, and effective provider settings.
             model_card_lookup: Optional exact-namespace lookup in this client's card library.
             require_default_provider: Require the configured default to load at startup.
+            startup_providers: Configured instances to initialize at startup, or None for all.
 
         Raises:
             ConfigError: If the default provider is not configured or supported.
@@ -299,6 +314,7 @@ class ProviderManager:
         self._warm_up_complete = False
         self._closing = False
         self._require_default_provider = require_default_provider
+        self._startup_providers = startup_provider_names(startup_providers)
         self._default_provider_name = self._config.get("llmcore.default_provider", "ollama").lower()
         logger.debug(
             f"ProviderManager initialized. Default provider set to '{self._default_provider_name}'."
@@ -320,6 +336,7 @@ class ProviderManager:
         api_key_resolver: ProviderAPIKeyResolver,
         model_card_lookup: ModelCardLookup | None = None,
         require_default_provider: bool = True,
+        startup_providers: Iterable[str] | None = None,
     ) -> "ProviderManager":
         """Construct configured providers with blocking credential reads off the event loop."""
         from .._cleanup import finish_cleanup
@@ -327,11 +344,11 @@ class ProviderManager:
         manager = cls(
             config, log_raw_payloads, event_logger,
             api_key_resolver=api_key_resolver, model_card_lookup=model_card_lookup,
-            require_default_provider=require_default_provider,
+            require_default_provider=require_default_provider, startup_providers=startup_providers,
             _defer_configured_load=True,
         )
         try:
-            for section_name, settings in tuple(manager._configured_providers().items()):
+            for section_name, settings in manager._startup_provider_entries():
                 await manager._load_configured_provider_async(section_name, settings, api_key_resolver, replace=True)
             manager._validate_default_provider()
         except asyncio.CancelledError as cancellation:
@@ -791,8 +808,22 @@ class ProviderManager:
         1. The explicitly passed parameter to __init__ (if True)
         2. Otherwise, the config value 'llmcore.log_raw_payloads'
         """
-        for section_name, settings in self._configured_providers().items():
+        for section_name, settings in self._startup_provider_entries():
             self._load_configured_provider(section_name, settings, self._api_key_resolver)
+
+    def _startup_provider_entries(self) -> tuple[tuple[str, Any], ...]:
+        entries = self._configured_providers()
+        if self._startup_providers is None:
+            return tuple(entries.items())
+        configured = {name.lower() for name in entries}
+        selected = {
+            name if name in configured else _PROVIDER_INSTANCE_ALIASES.get(name, name)
+            for name in self._startup_providers
+        }
+        return tuple((name, settings) for name, settings in entries.items() if name.lower() in selected)
+
+    def _has_scoped_configuration(self, name: str) -> bool:
+        return self._startup_providers is not None and self._configured_provider_entry(name) is not None
 
     def _configured_providers(self) -> dict[str, Any]:
         providers = self._config.get("providers", {})
@@ -1102,28 +1133,21 @@ class ProviderManager:
         """
         target_name_lower = name.lower() if name else self._default_provider_name
         provider_instance = self._providers.get(target_name_lower)
+        if provider_instance is not None:
+            return provider_instance
         canonical = _PROVIDER_INSTANCE_ALIASES.get(target_name_lower)
-
-        # Alias resolution: try canonical name if direct lookup failed
-        if provider_instance is None:
-            if canonical:
-                provider_instance = self._providers.get(canonical)
-                if provider_instance is not None:
-                    logger.debug(
-                        "Resolved provider alias '%s' → '%s'.",
-                        target_name_lower,
-                        canonical,
-                    )
-
-        if provider_instance is None:
-            for instance in (target_name_lower, canonical):
-                if instance and (dependency := self._missing_dependencies.get(instance)):
-                    raise ProviderDependencyError(*dependency, instance=instance)
-            raise ConfigError(
-                f"Provider instance '{target_name_lower}' not configured or failed to load. "
-                f"Available instances: {list(self._providers.keys())}"
-            )
-        return provider_instance
+        if canonical and self._has_scoped_configuration(target_name_lower):
+            canonical = None
+        if canonical and (provider_instance := self._providers.get(canonical)) is not None:
+            logger.debug("Resolved provider alias '%s' → '%s'.", target_name_lower, canonical)
+            return provider_instance
+        for instance in (target_name_lower, canonical):
+            if instance and (dependency := self._missing_dependencies.get(instance)):
+                raise ProviderDependencyError(*dependency, instance=instance)
+        raise ConfigError(
+            f"Provider instance '{target_name_lower}' not configured or failed to load. "
+            f"Available instances: {list(self._providers.keys())}"
+        )
 
     # ------------------------------------------------------------------
     # Dynamic target resolution (routing subsystem)
@@ -1175,9 +1199,13 @@ class ProviderManager:
         # 1. Presets win.
         if requested in self._providers:
             return self._providers[requested]
+        if self._has_scoped_configuration(requested):
+            raise ConfigError(f"Configured provider '{requested}' is unavailable in this client")
         alias = _PROVIDER_INSTANCE_ALIASES.get(requested)
         if alias and alias in self._providers:
             return self._providers[alias]
+        if alias and self._has_scoped_configuration(alias):
+            raise ConfigError(f"Configured provider '{alias}' is unavailable in this client")
         if spec.instance:
             # An explicit instance pin that does not exist is a configuration
             # error, not an invitation to build something similar.
@@ -1223,9 +1251,13 @@ class ProviderManager:
         requested = (spec.instance or spec.provider).lower()
         if requested in self._providers:
             return None
+        if self._has_scoped_configuration(requested):
+            return f"Configured provider '{requested}' is unavailable in this client"
         alias = _PROVIDER_INSTANCE_ALIASES.get(requested)
         if alias and alias in self._providers:
             return None
+        if alias and self._has_scoped_configuration(alias):
+            return f"Configured provider '{alias}' is unavailable in this client"
         if spec.instance:
             return f"instance '{spec.instance}' is not configured"
 

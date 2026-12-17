@@ -60,6 +60,69 @@ async def test_explicit_pool_can_start_without_the_default_provider(tmp_path, mo
         assert quote.output_limit == 100
 
 
+@pytest.mark.parametrize("use_key_resolver", [False, True], ids=["sync-providers", "async-providers"])
+async def test_scoped_startup_preserves_exact_configured_instances(tmp_path, monkeypatch, use_key_resolver):
+    from llmcore.providers.manager import ProviderManager
+    from llmcore.routing.models import Target
+
+    pytest.importorskip("openai")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if use_key_resolver:
+        monkeypatch.delenv("LLMCORE_TEST_SCOPE_KEY", raising=False)
+    else:
+        monkeypatch.setenv("LLMCORE_TEST_SCOPE_KEY", "offline-fixture")
+    profile = tmp_path / "llmcore.toml"
+    profile.write_text(
+        '[llmcore]\ndefault_provider="kimi"\nprovider_warm_up_enabled=false\n'
+        '[storage.session]\ntype="json"\n'
+        '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+        + "".join(
+            f'[providers.{name}]\ntype="deepseek"\nbase_url="https://{name}.fixture.invalid/v1"\n'
+            'api_key_env_var="LLMCORE_TEST_SCOPE_KEY"\n'
+            for name in ("kimi", "moonshot", "deepseek")
+        ),
+        encoding="utf-8",
+    )
+    initialized = []
+    resolved = []
+    initialize = ProviderManager._initialize_configured_provider
+
+    def observe(self, name, *args):
+        initialized.append(name)
+        return initialize(self, name, *args)
+
+    def resolve_key(instance, _provider, _settings):
+        resolved.append(instance)
+        return "offline-fixture"
+
+    monkeypatch.setattr(ProviderManager, "_initialize_configured_provider", observe)
+    async with await LLMCore.create(
+        config_file_path=str(profile), env_prefix=None, load_dotenv_file=False,
+        config_overrides={"storage.session.path": str(tmp_path / "sessions")},
+        provider_api_key_resolver=resolve_key if use_key_resolver else None,
+        startup_providers=(" Kimi ",),
+    ) as client:
+        assert initialized == ["kimi"]
+        assert resolved == (["kimi"] if use_key_resolver else [])
+        manager = client._provider_manager
+        for name in ("moonshot", "deepseek"):
+            assert client.config.get(f"providers.{name}.base_url") == f"https://{name}.fixture.invalid/v1"
+            target = Target(provider=name, model="deepseek-chat")
+            with pytest.raises(ConfigError, match=name):
+                client.get_provider(name)
+            with pytest.raises(ConfigError, match=f"Configured provider '{name}' is unavailable"):
+                manager.resolve_target(target)
+            assert manager.resolution_problem(target) == f"Configured provider '{name}' is unavailable in this client"
+
+        assert await client.ensure_configured_provider_async("moonshot")
+        pinned = Target(provider="kimi", instance="moonshot", model="deepseek-chat")
+        assert manager.resolution_problem(pinned) is None
+        assert manager.resolve_target(pinned) is client.get_provider("moonshot")
+        assert client.get_provider("moonshot") is not client.get_provider("kimi")
+        assert initialized == ["kimi", "moonshot"]
+        assert resolved == (["kimi", "moonshot"] if use_key_resolver else [])
+
+
 @pytest.mark.parametrize("repeat", [False, True], ids=["once", "during-cleanup"])
 async def test_cancelled_startup_releases_the_open_sqlite_store(tmp_path, monkeypatch, repeat):
     from llmcore.storage.manager import StorageManager
