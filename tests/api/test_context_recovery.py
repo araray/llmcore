@@ -1358,6 +1358,26 @@ async def test_guarded_context_keeps_complete_input_and_priced_quote(native, pri
     assert llm.get_last_interaction_context_info("guarded-input").max_context_length == window
 
 
+@pytest.mark.parametrize("stream", [False, True])
+async def test_guarded_quote_requires_current_query_to_fit_without_reactive_policy(native, priced_guard, stream):
+    llm, sent, _ = native
+    model = "deepseek-fixture"
+    draft = " record" * 9000
+    with pytest.raises(RequiredContextOverflow) as preview:
+        await llm.preview_context_for_chat(
+            draft, provider_name="deepseek", model_name=model, local_only=True, guarded_input_limit=8192,
+        )
+    with pytest.raises(RequiredContextOverflow) as dispatch:
+        await llm.chat_with_usage(
+            draft, target=f"deepseek:{model}", spend_guard=priced_guard, stream=stream, save_session=False,
+        )
+    assert dispatch.value.request_not_sent and dispatch.value.source == "chat_request"
+    assert dispatch.value.required_input == preview.value.required_input
+    assert dispatch.value.available_input == preview.value.available_input
+    assert not sent
+    priced_guard.admit.assert_not_awaited()
+
+
 async def test_metered_guarded_streams_keep_receipts_call_local(native, priced_guard, monkeypatch):
     llm, sent, _ = native
     other_guard = AsyncMock()

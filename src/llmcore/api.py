@@ -2824,6 +2824,11 @@ class LLMCore:
             guarded_window = await self._memory_manager.guarded_context_window(active_provider, actual_model, local_limit)
             local_limit = guarded_window.tokens
             response_token_reserve = max(self.default_response_token_reserve, guarded_attempt.quote.output_limit)
+        elif guarded_attempt is not None and response_token_reserve is None:
+            # Guarded preparation must preserve the current query and refuse an
+            # oversized mandatory payload before the adapter admits spending.
+            reserves = context_reserves or self.default_context_reserves
+            response_token_reserve = reserves.reserved_response_tokens
         tool_schema_tokens = (
             estimate_tool_schema_tokens(tools, model=actual_model, counter=EstimateCounter())
             if local_limit is not None else estimate_tool_schema_tokens(tools, model=actual_model)
@@ -5190,6 +5195,9 @@ class LLMCore:
                 window_evidence = ContextWindowEvidence(limit, "provider_tokenizer")
         elif local_only:
             limit = guarded_input_limit
+            if limit is not None:
+                # Match the mandatory input policy of a priced dispatch.
+                response_token_reserve = self.default_response_token_reserve
             if include_window_evidence:
                 window_evidence = (
                     ContextWindowEvidence(limit, "guarded_input") if limit is not None
