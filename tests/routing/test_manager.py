@@ -59,7 +59,8 @@ def manager(provider_manager, config, **kwargs) -> RoutingManager:
 
 
 @pytest.mark.asyncio
-async def test_verified_pool_cooldown_is_recorded_before_fallback_and_expires(provider_manager, make_config):
+@pytest.mark.parametrize("durable", [True, False], ids=["retained", "storage-failure"])
+async def test_verified_pool_cooldown_is_recorded_before_fallback_and_expires(provider_manager, make_config, durable):
     from httpx import Request, Response
     from openai import RateLimitError
 
@@ -69,11 +70,15 @@ async def test_verified_pool_cooldown_is_recorded_before_fallback_and_expires(pr
     original = manager(provider_manager, config)
     request = RoutingRequest(prompt="Review this source.")
     recorded = []
+    attempted = []
 
     async def record(target, until_ms):
+        if not durable:
+            raise OSError("Fixture lost its journal.")
         recorded.append((target.key, until_ms))
 
     async def refuse_primary(provider, target, params):
+        attempted.append(target.key)
         if target.key == "alpha:big":
             response = Response(429, request=Request("POST", "https://fixture.invalid/v1/chat/completions"))
             original_error = RateLimitError("Fixture throttle.", response=response, body=None)
@@ -82,6 +87,13 @@ async def test_verified_pool_cooldown_is_recorded_before_fallback_and_expires(pr
             raise SpendUnconfirmed(provider_error=error, rejected_before_response=True)
         assert len(recorded) == 1
         return "fallback"
+
+    if not durable:
+        with pytest.raises(SpendUnconfirmed, match="Could not retain"):
+            await original.execute(request, refuse_primary, pool="main", guarded_pool=True,
+                                   guarded_record_cooldown=record)
+        assert attempted == ["alpha:big"]
+        return
 
     answer = await original.execute(request, refuse_primary, pool="main", guarded_pool=True,
                                     guarded_record_cooldown=record)
