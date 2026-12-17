@@ -189,6 +189,7 @@ class StorageManager:
                 config_dict = {
                     "storage": {
                         "session": self._config.get("storage.session", {}),
+                        "sqlite": self._config.get("storage.sqlite", {}),
                         "vector": self._config.get("storage.vector", {}),
                     }
                 }
@@ -358,6 +359,11 @@ class StorageManager:
 
         self._session_storage_type = session_storage_type.lower()
         self._session_storage_config = session_storage_config
+        if self._session_storage_type == "sqlite":
+            sqlite_config = self._config.get("storage.sqlite", {})
+            self._session_storage_config = {
+                **session_storage_config, "journal_mode": sqlite_config.get("journal_mode", "preserve"),
+            }
         logger.debug(f"Session storage type '{session_storage_type}' configured.")
 
     async def _parse_vector_storage_config(self) -> None:

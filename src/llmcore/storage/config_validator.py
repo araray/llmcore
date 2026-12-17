@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+SQLITE_JOURNAL_MODES = ("preserve", "wal", "delete")
 
 
 # =============================================================================
@@ -285,6 +286,17 @@ class StorageConfigValidator:
         # Validate session storage
         session_config = storage_config.get("session", {})
         self._validate_session_storage(session_config, result)
+        if str(session_config.get("type", "")).lower() == "sqlite":
+            sqlite_config = storage_config.get("sqlite", {})
+            if not isinstance(sqlite_config, dict):
+                result.add_issue(ValidationIssue(
+                    ValidationSeverity.ERROR, "storage.sqlite", "SQLite options must be a table",
+                ))
+            elif sqlite_config.get("journal_mode", "preserve") not in SQLITE_JOURNAL_MODES:
+                result.add_issue(ValidationIssue(
+                    ValidationSeverity.ERROR, "storage.sqlite.journal_mode",
+                    "Choose preserve, wal, or delete",
+                ))
 
         # Validate vector storage
         vector_config = storage_config.get("vector", {})

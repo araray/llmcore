@@ -17,7 +17,9 @@ import json
 import logging
 import os
 import pathlib
+import sqlite3
 from collections import defaultdict
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import wraps
 from typing import Any, Optional
@@ -30,6 +32,7 @@ except ImportError:
     aiosqlite_available = False
     aiosqlite = None
 
+from .._cleanup import finish_cleanup
 from ..exceptions import ConfigError, SessionStorageError, StorageError
 from ..models import (
     ChatSession,
@@ -46,6 +49,7 @@ from .base_session import (
     embed_tool_fields_in_metadata,
     extract_tool_fields_from_metadata,
 )
+from .config_validator import SQLITE_JOURNAL_MODES
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +121,9 @@ class SqliteSessionStorage(BaseSessionStorage):
         db_path_str = config.get("path")
         if not db_path_str:
             raise ConfigError("SQLite session storage 'path' not specified in configuration.")
+        journal_mode = config.get("journal_mode", "preserve")
+        if journal_mode not in SQLITE_JOURNAL_MODES:
+            raise ConfigError("Choose preserve, wal, or delete", fields=("storage.sqlite.journal_mode",))
 
         self._db_path = pathlib.Path(os.path.expanduser(db_path_str))
         self._sessions_table_name = config.get("sessions_table_name", DEFAULT_SESSIONS_TABLE)
@@ -137,13 +144,44 @@ class SqliteSessionStorage(BaseSessionStorage):
             self._conn = await aiosqlite.connect(self._db_path)
             self._conn.row_factory = aiosqlite.Row
             await self._conn.execute("PRAGMA foreign_keys = ON;")
+            if journal_mode != "preserve":
+                await self._select_journal_mode(journal_mode)
             # SQLite autocommits standalone DDL. Publish the whole schema in one commit.
-            await self._conn.execute("BEGIN;")
+            await self._conn.execute("BEGIN IMMEDIATE;")
             await self._create_tables_if_not_exist()
             await self._conn.commit()
             logger.debug(f"SQLite storage initialized at: {self._db_path.resolve()}")
-        except aiosqlite.Error as e:
-            raise SessionStorageError(f"Could not initialize SQLite database: {e}")
+        except BaseException as exc:
+            connection, self._conn = self._conn, None
+            if connection is not None:
+                with suppress(Exception):
+                    await finish_cleanup(connection.close())
+            if isinstance(exc, aiosqlite.Error):
+                raise SessionStorageError(f"Could not initialize SQLite database: {exc}") from exc
+            raise
+
+    async def _select_journal_mode(self, requested: str) -> None:
+        # The mode-changing PRAGMA can return SQLITE_BUSY immediately while
+        # another connection opens the store, bypassing SQLite's busy handler.
+        async with self._conn.execute("PRAGMA busy_timeout;") as cursor:
+            (busy_ms,) = await cursor.fetchone()
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + busy_ms / 1000
+        while True:
+            try:
+                async with self._conn.execute(f"PRAGMA journal_mode = {requested};") as cursor:
+                    (mode,) = await cursor.fetchone()
+                break
+            except aiosqlite.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0)
+                remaining = deadline - clock()
+                if (code & 0xFF) != sqlite3.SQLITE_BUSY or remaining <= 0:
+                    raise
+                await asyncio.sleep(min(0.05, remaining))
+        if mode != requested:
+            raise SessionStorageError(f"SQLite kept journal mode {mode} while opening a {requested} session store.")
+        if mode == "wal":
+            await self._conn.execute("PRAGMA synchronous = FULL;")
 
     async def _create_tables_if_not_exist(self) -> None:
         """Creates all required tables in the SQLite database."""

@@ -1266,6 +1266,7 @@ Persistence backends for conversation history and RAG documents.
 | `storage.session.type` | enum |  | `sqlite` | Type: Determines the storage backend. - "json": Simple, human-readable. Good for |
 | `storage.session.path` | path |  | `~/.llmcore/sessions.db` | Path: Filesystem path for "json" and "sqlite" backends. The `~` character is exp *(when `storage.session.type != 'postgres'`)* |
 | `storage.session.db_url` | string |  | — | Database URL: Full connection URL for "postgres". It is STRONGLY recommended to  *(when `storage.session.type == 'postgres'`)* |
+| `storage.sqlite.journal_mode` | enum |  | `preserve` | Journal mode for SQLite session storage. *(when `storage.session.type == 'sqlite'`)* |
 | `storage.vector.type` | enum |  | `chromadb` | Type: Determines the vector database backend. - "chromadb": (Default) Easy to se |
 | `storage.vector.default_collection` | string |  | `llmcore_default_rag` | Default Collection: A namespace for RAG documents. Allows you to maintain multip |
 | `storage.vector.path` | path |  | `~/.llmcore/chroma_db` | Path: Filesystem path for file-based vector stores like "chromadb". *(when `storage.vector.type == 'chromadb'`)* |
@@ -1288,6 +1289,16 @@ Path: Filesystem path for "json" and "sqlite" backends. The `~` character is exp
 ### `storage.session.db_url`
 
 Database URL: Full connection URL for "postgres". It is STRONGLY recommended to set this via an environment variable.
+
+### `storage.sqlite.journal_mode`
+
+The default `preserve` keeps the database's journal mode. Set `wal` for
+write-ahead logging on a local filesystem with an SQLite build that contains
+the WAL-reset fix. llmcore uses FULL synchronization for this mode. SQLite
+persists WAL selection in the database. Set `delete` to return to rollback
+journaling. Close other users of the database before switching it back.
+The database path and the stored session IDs retain their values.
+[SQLite WAL behavior and version information](https://sqlite.org/wal.html)
 
 ### `storage.vector.type`
 

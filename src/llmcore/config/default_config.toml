@@ -2603,6 +2603,13 @@ affinity = "session"
   # Example: db_url = "postgresql://user:password@host:port/database_name"
   db_url = ""
 
+  [storage.sqlite]
+  # Journal mode for SQLite session storage.
+  # "preserve" uses the database's current mode. "wal" enables write-ahead
+  # logging with FULL synchronous commits. "delete" selects rollback journaling.
+  # Environment Variable: LLMCORE_STORAGE__SQLITE__JOURNAL_MODE
+  journal_mode = "preserve"
+
   # --- Vector Storage for RAG (Semantic Memory) ---
   # Configures the vector store for RAG documents and their embeddings.
   [storage.vector]

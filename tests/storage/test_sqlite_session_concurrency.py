@@ -9,6 +9,7 @@ import pytest
 
 from llmcore.exceptions import SessionStorageError
 from llmcore.models import ChatSession, ContextItem, Episode, Message
+from llmcore.storage.config_validator import StorageConfigValidator
 from llmcore.storage.sqlite_session import SqliteSessionStorage
 
 pytest.importorskip("aiosqlite")
@@ -16,6 +17,59 @@ pytest.importorskip("aiosqlite")
 
 def _session(name, reply):
     return ChatSession(id=name, messages=[Message(role="assistant", content=reply)])
+
+
+@pytest.mark.asyncio
+async def test_existing_database_can_switch_modes_and_open_concurrently(tmp_path):
+    path = tmp_path / "sessions.db"
+    storage = SqliteSessionStorage()
+    profile = {"path": str(path)}
+    await storage.initialize(profile)
+    try:
+        await storage.save_session(_session("original", "kept"))
+    finally:
+        await storage.close()
+
+    writers = [SqliteSessionStorage() for _ in range(3)]
+    try:
+        await asyncio.gather(*(writer.initialize({**profile, "journal_mode": "wal"}) for writer in writers))
+        for writer in writers:
+            async with writer._conn.execute("PRAGMA journal_mode") as cursor:
+                assert (await cursor.fetchone())[0] == "wal"
+            async with writer._conn.execute("PRAGMA synchronous") as cursor:
+                assert (await cursor.fetchone())[0] == 2
+            assert (await writer.get_session("original")).messages[0].content == "kept"
+        await asyncio.gather(*(writer.save_session(_session(f"seat-{i}", str(i))) for i, writer in enumerate(writers)))
+    finally:
+        await asyncio.gather(*(writer.close() for writer in writers))
+
+    for options, expected in ((profile, "wal"), ({**profile, "journal_mode": "delete"}, "delete")):
+        await storage.initialize(options)
+        try:
+            async with storage._conn.execute("PRAGMA journal_mode") as cursor:
+                assert (await cursor.fetchone())[0] == expected
+            assert (await storage.get_session("original")).messages[0].content == "kept"
+            for index in range(len(writers)):
+                assert (await storage.get_session(f"seat-{index}")).messages[0].content == str(index)
+        finally:
+            await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_explicit_wal_refuses_a_store_that_cannot_enter_wal():
+    storage = SqliteSessionStorage()
+    with pytest.raises(SessionStorageError, match="SQLite kept journal mode memory"):
+        await storage.initialize({"path": ":memory:", "journal_mode": "wal"})
+    assert storage._conn is None
+
+
+def test_invalid_sqlite_journal_mode_reports_its_configuration_path(tmp_path):
+    result = StorageConfigValidator().validate({
+        "storage": {"session": {"type": "sqlite", "path": str(tmp_path / "sessions.db")},
+                    "sqlite": {"journal_mode": "bad"}},
+    })
+    assert not result.valid
+    assert [issue.field for issue in result.errors] == ["storage.sqlite.journal_mode"]
 
 
 @pytest.mark.asyncio
@@ -159,9 +213,10 @@ async def test_failed_snapshot_replacement_rolls_back_parent_and_children(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_parallel_saves_keep_every_worker_reply(tmp_path, monkeypatch):
+@pytest.mark.parametrize("journal_mode", ["preserve", "wal"])
+async def test_parallel_saves_keep_every_worker_reply(tmp_path, monkeypatch, journal_mode):
     storage = SqliteSessionStorage()
-    profile = {"path": str(tmp_path / "sessions.db")}
+    profile = {"path": str(tmp_path / "sessions.db"), "journal_mode": journal_mode}
     await storage.initialize(profile)
     started, release = asyncio.Event(), asyncio.Event()
     commit = storage._conn.commit

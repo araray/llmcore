@@ -2565,6 +2565,20 @@
           "condition": "storage.session.type == 'postgres'"
         },
         {
+          "key": "storage.sqlite.journal_mode",
+          "title": "SQLite session journal mode",
+          "type": "enum",
+          "required": false,
+          "description": "Use the database's current journal mode, enable WAL with FULL synchronization, or select DELETE rollback journaling.",
+          "default": "preserve",
+          "options": [
+            {"value": "preserve", "label": "Preserve current mode"},
+            {"value": "wal", "label": "Write-ahead log"},
+            {"value": "delete", "label": "DELETE rollback journal"}
+          ],
+          "condition": "storage.session.type == 'sqlite'"
+        },
+        {
           "key": "storage.vector.type",
           "title": "Type",
           "type": "enum",
