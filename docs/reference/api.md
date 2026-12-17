@@ -534,6 +534,7 @@ async recover_card_native_completion(
     spend_guard,
     attempts: list[str],
     verify_reply: Callable[[SavedChatCompletion], Any],
+    adopt_if: Callable[[SavedChatCompletion], bool] | None = None,
 ) -> SavedChatCompletion | None
 async recover_openrouter_native_completion(
     input_pin: SessionInputPin,

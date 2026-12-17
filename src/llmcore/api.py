@@ -5416,8 +5416,12 @@ class LLMCore:
     async def recover_card_native_completion(
         self, input_pin: SessionInputPin, completion_key: str, *, spend_guard,
         attempts: list[str], verify_reply: Callable[[SavedChatCompletion], Any],
+        adopt_if: Callable[[SavedChatCompletion], bool] | None = None,
     ) -> SavedChatCompletion | None:
-        """Settle and publish a verified card-priced stream from the host's private store."""
+        """Settle and publish a verified card-priced stream from the host's private store.
+
+        If adopt_if declines an unpublished reply, leave the draft and charge intact.
+        """
         prior = await self._session_manager.get_session_if_exists(input_pin.session_id)
         if saved := read_completion(prior, input_pin, completion_key):
             return saved
@@ -5441,6 +5445,8 @@ class LLMCore:
                 or not 0 <= counts["prompt_tokens"] <= quote["input_limit"]
                 or not 0 <= counts["completion_tokens"] <= quote["output_limit"]):
             raise SpendUnconfirmed("The pending native reply differs from its route, token limits, or charge")
+        if adopt_if is not None and not adopt_if(reply):
+            return None
         verify_reply(reply)
         if not settled:
             await spend_guard.finish(attempt, usage=counts, model=quote["model"])

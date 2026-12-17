@@ -10,17 +10,21 @@ from __future__ import annotations
 
 import socket
 from collections.abc import AsyncGenerator
+from dataclasses import asdict
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from llmcore import LLMCore
 from llmcore.models import Role
 from llmcore.providers.openrouter_spending import OpenRouterTextQuote, generation_fingerprint
+from llmcore.routing.reservations import SpendQuote
+from llmcore.sessions.completion import seal_completion
 from llmcore.sessions.input_pin import SessionInputPin
 from llmcore.sessions.openrouter_pending import OpenRouterStreamTerminal, stage_payload
+from llmcore.sessions.pending_reply import session_delta
 
 MINI = "gpt-5.4-mini"
 FULL = "gpt-5.4"
@@ -114,6 +118,42 @@ async def _ask(llm: LLMCore, model: str, *, session_id: str = "s", stream: bool 
 
 async def _records(llm: LLMCore, session_id: str = "s") -> list[dict[str, Any]]:
     return (await llm.get_session(session_id)).metadata.get("interactions", [])
+
+
+async def test_declined_card_reply_preserves_the_draft_and_charge(llm):
+    prior = await llm.create_session(session_id="s", name="Offline recovery")
+    pin = SessionInputPin.from_session("s", prior)
+    key, destination = "1" * 32, "2" * 64
+    quote = SpendQuote("openai", MINI, "3" * 64, 64, 12, 20, 30, configured_instance="openai")
+    usage = {"prompt_tokens": 4, "completion_tokens": 2}
+    draft = prior.model_copy(deep=True)
+    draft.add_message("Review the migration.", Role.USER)
+    draft.add_message("Use the verified migration.", Role.ASSISTANT, metadata={
+        "provider": "openai", "configured_instance": "openai", "model": MINI, "reported_model": MINI,
+        "destination_revision": destination, **usage, "total_tokens": 6, "token_usage_source": "provider",
+    })
+    seal_completion(draft, pin, key, "openai", stream_finish_reason="stop", guarded=True)
+    retained = {"version": 1, "pin": asdict(pin), "key": key, "attempt": key, "quote": asdict(quote),
+                "destination": destination, "usage": usage, "delta": session_delta(draft, prior, pin)}
+    guard = SimpleNamespace(
+        read_card_native_completion=AsyncMock(return_value=(retained, False)),
+        finish=AsyncMock(), require_settled=AsyncMock(), discard_card_native_completion=AsyncMock(),
+    )
+    verify = Mock()
+    assert await llm.recover_card_native_completion(
+        pin, key, spend_guard=guard, attempts=[key], verify_reply=verify, adopt_if=lambda reply: False,
+    ) is None
+    verify.assert_not_called()
+    guard.finish.assert_not_awaited()
+    guard.require_settled.assert_not_awaited()
+    guard.discard_card_native_completion.assert_not_awaited()
+    assert await llm.get_session_input_pin("s") == pin
+
+    reply = await llm.recover_card_native_completion(pin, key, spend_guard=guard, attempts=[key], verify_reply=verify)
+    assert reply.assistant.content == "Use the verified migration."
+    verify.assert_called_once_with(reply)
+    guard.finish.assert_awaited_once_with(key, usage=usage, model=MINI)
+    guard.discard_card_native_completion.assert_awaited_once_with(key)
 
 
 async def test_adopted_openrouter_reply_accounts_for_the_same_call_once(llm, monkeypatch):
