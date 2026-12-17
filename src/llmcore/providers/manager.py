@@ -15,6 +15,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from copy import deepcopy
 from functools import partial
+from importlib import import_module
 from types import MappingProxyType
 from typing import Any
 
@@ -26,107 +27,120 @@ except ImportError:
 
 
 from ..exceptions import ConfigError, ProviderDependencyError, ProviderError
-from .anthropic_provider import AnthropicProvider
-from .commandcode_provider import CommandCodeProvider
 from .base import BaseProvider, ContextPayload, ModelCardLookup
-from .deepgram_provider import DeepgramProvider
-from .deepinfra_provider import DeepInfraProvider
-from .gpuai_provider import GpuAiProvider
-from .deepseek_provider import DeepSeekProvider
-from .elevenlabs_provider import ElevenLabsProvider
-from .fal_provider import FalProvider
-from .friendli_provider import FriendliProvider
-from .gemini_provider import GeminiProvider
-from .higgsfield_provider import HiggsfieldProvider
-from .huggingface_provider import HuggingFaceProvider
-from .kimi_provider import KimiProvider
-from .mistral_provider import MistralProvider
 
-# Import concrete implementations
-from .ollama_provider import OllamaProvider
-from .openai_provider import OpenAIProvider
-from .openrouter_provider import OpenRouterProvider
-from .poe_provider import PoeProvider
-from .replicate_provider import ReplicateProvider
 from .retry_scope import owns_retries
-from .typesafe_provider import TypeSafeProvider
-from .vllm_provider import VLLMProvider
-from .zai_provider import ZaiProvider
 
 logger = logging.getLogger(__name__)
 
 ProviderAPIKeyResolver = Callable[[str, str, Mapping[str, Any]], str | None]
+PROVIDER_MAP: dict[str, type[BaseProvider]]
 
 # --- Mapping from config provider name string to class ---
 # Native providers have dedicated implementations.  OpenAI-compatible
 # services (DeepSeek, xAI, etc.) reuse OpenAIProvider with a
 # custom ``base_url``.  The "google" alias maps to GeminiProvider for
 # configs that use ``[providers.google]`` instead of ``[providers.gemini]``.
-PROVIDER_MAP: dict[str, type[BaseProvider]] = {
+_BUILTIN_PROVIDER_TYPES: dict[str, tuple[str, str]] = {
     # Native providers
-    "ollama": OllamaProvider,
-    "openai": OpenAIProvider,
-    "anthropic": AnthropicProvider,
-    "deepseek": DeepSeekProvider,
-    "gemini": GeminiProvider,
-    "openrouter": OpenRouterProvider,
-    "poe": PoeProvider,
-    "vllm": VLLMProvider,
-    "mistral": MistralProvider,
-    "huggingface": HuggingFaceProvider,
-    "kimi": KimiProvider,
-    "deepinfra": DeepInfraProvider,
-    "gpuai": GpuAiProvider,
+    "ollama": (".ollama_provider", "OllamaProvider"),
+    "openai": (".openai_provider", "OpenAIProvider"),
+    "anthropic": (".anthropic_provider", "AnthropicProvider"),
+    "deepseek": (".deepseek_provider", "DeepSeekProvider"),
+    "gemini": (".gemini_provider", "GeminiProvider"),
+    "openrouter": (".openrouter_provider", "OpenRouterProvider"),
+    "poe": (".poe_provider", "PoeProvider"),
+    "vllm": (".vllm_provider", "VLLMProvider"),
+    "mistral": (".mistral_provider", "MistralProvider"),
+    "huggingface": (".huggingface_provider", "HuggingFaceProvider"),
+    "kimi": (".kimi_provider", "KimiProvider"),
+    "deepinfra": (".deepinfra_provider", "DeepInfraProvider"),
+    "gpuai": (".gpuai_provider", "GpuAiProvider"),
     # Z.ai (Zhipu AI) — GLM family of models.
-    "zai": ZaiProvider,
+    "zai": (".zai_provider", "ZaiProvider"),
     # FriendliAI: Model APIs (serverless), Dedicated Endpoints, and Container.
-    "friendli": FriendliProvider,
+    "friendli": (".friendli_provider", "FriendliProvider"),
     # fal.ai: generative-media marketplace (image/video/audio) behind one
     # queue. Media-only — chat_completion() intentionally raises.
-    "fal": FalProvider,
+    "fal": (".fal_provider", "FalProvider"),
     # ElevenLabs: voice/audio provider (TTS, streaming TTS, STT, SFX, music,
     # voice design). Media-only — chat_completion() intentionally raises.
-    "elevenlabs": ElevenLabsProvider,
+    "elevenlabs": (".elevenlabs_provider", "ElevenLabsProvider"),
     # Replicate: one generic prediction adapter for the whole catalog, driven
     # by each model's published schema. Media-only.
-    "replicate": ReplicateProvider,
+    "replicate": (".replicate_provider", "ReplicateProvider"),
     # Higgsfield: generative image/video (Soul, plus hosted Kling and Hailuo)
     # behind one async request API. Media-only.
-    "higgsfield": HiggsfieldProvider,
+    "higgsfield": (".higgsfield_provider", "HiggsfieldProvider"),
     # Deepgram: speech/audio provider (STT/TTS/Voice Agent) — native SDK.
-    "deepgram": DeepgramProvider,
+    "deepgram": (".deepgram_provider", "DeepgramProvider"),
     # Command Code: one key for 110+ models over three wire protocols, routed
     # per model from the live catalog (see commandcode_provider).
-    "commandcode": CommandCodeProvider,
-    "command_code": CommandCodeProvider,
-    "command-code": CommandCodeProvider,
+    "commandcode": (".commandcode_provider", "CommandCodeProvider"),
+    "command_code": (".commandcode_provider", "CommandCodeProvider"),
+    "command-code": (".commandcode_provider", "CommandCodeProvider"),
     # TypeSafe.ai: System One typed-judgment provider (noul/choice/score) —
     # not a chat API; the real surface is TypeSafeProvider.system_one().
-    "typesafe": TypeSafeProvider,
+    "typesafe": (".typesafe_provider", "TypeSafeProvider"),
     # Alias for TypeSafe: jev (the model family).
-    "jev": TypeSafeProvider,
+    "jev": (".typesafe_provider", "TypeSafeProvider"),
     # Alias: moonshot → kimi (Moonshot AI is the vendor; Kimi is the brand).
-    "moonshot": KimiProvider,
+    "moonshot": (".kimi_provider", "KimiProvider"),
     # Alias for fal.ai: fal_ai.
-    "fal_ai": FalProvider,
+    "fal_ai": (".fal_provider", "FalProvider"),
     # Alias for ElevenLabs: eleven_labs.
-    "eleven_labs": ElevenLabsProvider,
+    "eleven_labs": (".elevenlabs_provider", "ElevenLabsProvider"),
     # Aliases for FriendliAI: friendliai (brand) / friendli_ai.
-    "friendliai": FriendliProvider,
-    "friendli_ai": FriendliProvider,
+    "friendliai": (".friendli_provider", "FriendliProvider"),
+    "friendli_ai": (".friendli_provider", "FriendliProvider"),
     # Aliases for Z.ai: glm (brand) and zhipu/zhipuai/bigmodel (vendor).
-    "glm": ZaiProvider,
-    "zhipu": ZaiProvider,
-    "zhipuai": ZaiProvider,
-    "bigmodel": ZaiProvider,
+    "glm": (".zai_provider", "ZaiProvider"),
+    "zhipu": (".zai_provider", "ZaiProvider"),
+    "zhipuai": (".zai_provider", "ZaiProvider"),
+    "bigmodel": (".zai_provider", "ZaiProvider"),
     # Alias: google → gemini
-    "google": GeminiProvider,
+    "google": (".gemini_provider", "GeminiProvider"),
     # OpenAI-compatible providers
-    "xai": OpenAIProvider,
-    "groq": OpenAIProvider,
-    "together": OpenAIProvider,
+    "xai": (".openai_provider", "OpenAIProvider"),
+    "groq": (".openai_provider", "OpenAIProvider"),
+    "together": (".openai_provider", "OpenAIProvider"),
 }
-# --- End Mapping ---
+_PROVIDER_CLASS_MODULES = {name: module for module, name in _BUILTIN_PROVIDER_TYPES.values()}
+
+
+def provider_type_names() -> tuple[str, ...]:
+    """List registered provider types without importing their adapters."""
+    return tuple(globals().get("PROVIDER_MAP", _BUILTIN_PROVIDER_TYPES))
+
+
+def get_provider_type(name: str | None) -> type[BaseProvider] | None:
+    """Return the adapter for a registered type, importing that adapter on demand."""
+    if name is None:
+        return None
+    if "PROVIDER_MAP" in globals():
+        return globals()["PROVIDER_MAP"].get(name)
+    if spec := _BUILTIN_PROVIDER_TYPES.get(name):
+        module, class_name = spec
+        return getattr(import_module(module, __package__), class_name)
+    return None
+
+
+def __getattr__(name: str) -> Any:
+    if name == "PROVIDER_MAP":
+        # Keep the original dictionary API for extensions that edit the registry.
+        adapters = {
+            key: getattr(import_module(module, __package__), class_name)
+            for key, (module, class_name) in _BUILTIN_PROVIDER_TYPES.items()
+        }
+        return globals().setdefault(name, adapters)
+    if module := _PROVIDER_CLASS_MODULES.get(name):
+        return getattr(import_module(module, __package__), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(globals().keys() | _PROVIDER_CLASS_MODULES.keys() | {"PROVIDER_MAP"})
+
 
 # Runtime aliases: when a caller requests a provider by an alternative
 # name (e.g. ``get_provider("google")``), resolve it to the canonical
@@ -187,7 +201,7 @@ def _configured_provider_settings(instance: str, provider_type: str, settings: d
 
     candidates = []
     # A reserved vendor name must not supply another vendor's credential.
-    if (instance != provider_type or compatible) and (instance not in PROVIDER_MAP or instance == compatible_type):
+    if (instance != provider_type or compatible) and (instance not in provider_type_names() or instance == compatible_type):
         candidates.append(f"{instance.upper()}_API_KEY")
     if compatible:
         candidates.append(compatible["env_var"])
@@ -847,7 +861,7 @@ class ProviderManager:
                 logger.warning("Provider type for section '%s' must be a string. Skipping.", name)
             return None
         provider_type = kind.lower()
-        if provider_type not in PROVIDER_MAP:
+        if provider_type not in provider_type_names():
             if report:
                 logger.warning("Provider type '%s' for section '%s' is not supported. Skipping.", provider_type, name)
             return None
@@ -888,7 +902,10 @@ class ProviderManager:
         log_raw_payloads = bool(self._log_raw_payloads_override or self._config.get("llmcore.log_raw_payloads", False))
         try:
             settings["_instance_name"] = name
-            provider = PROVIDER_MAP[provider_type](settings, log_raw_payloads=log_raw_payloads)
+            provider_class = get_provider_type(provider_type)
+            if provider_class is None:
+                return False
+            provider = provider_class(settings, log_raw_payloads=log_raw_payloads)
             if isinstance(provider, BaseProvider):
                 provider._model_card_lookup = self._model_card_lookup
             self._providers[name] = provider
@@ -954,11 +971,11 @@ class ProviderManager:
                 *replace*, or construction fails.
         """
         key = name.lower()
-        provider_cls = PROVIDER_MAP.get(provider_type.lower())
+        provider_cls = get_provider_type(provider_type.lower())
         if provider_cls is None:
             raise ConfigError(
                 f"Cannot register provider '{key}': type '{provider_type}' is not supported. "
-                f"Known types: {', '.join(sorted(PROVIDER_MAP))}"
+                f"Known types: {', '.join(sorted(provider_type_names()))}"
             )
         if key in self._providers and not replace:
             raise ConfigError(
@@ -1149,10 +1166,10 @@ class ProviderManager:
         provider_type = _PROVIDER_INSTANCE_ALIASES.get(
             spec.provider.lower(), spec.provider.lower()
         )
-        if provider_type not in PROVIDER_MAP:
+        if provider_type not in provider_type_names():
             raise ConfigError(
                 f"Unknown provider '{spec.provider}'. Known provider types: "
-                f"{sorted(k for k in PROVIDER_MAP if k not in _PROVIDER_INSTANCE_ALIASES)}."
+                f"{sorted(k for k in provider_type_names() if k not in _PROVIDER_INSTANCE_ALIASES)}."
             )
 
         if not autoprovision:
@@ -1192,7 +1209,7 @@ class ProviderManager:
         provider_type = _PROVIDER_INSTANCE_ALIASES.get(
             spec.provider.lower(), spec.provider.lower()
         )
-        if provider_type not in PROVIDER_MAP:
+        if provider_type not in provider_type_names():
             return f"unknown provider '{spec.provider}'"
         if not autoprovision:
             return (

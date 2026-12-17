@@ -139,6 +139,50 @@ def test_the_check_catches_a_missing_module():
     assert "pydantic" in result.stderr
 
 
+def test_provider_discovery_only_imports_the_selected_adapter():
+    script = textwrap.dedent(
+        """
+        import sys
+
+        from llmcore import LLMCore
+        from llmcore.providers import manager
+
+        unrelated = ("anthropic", "llmcore.providers.anthropic_provider")
+        assert all(name not in sys.modules for name in unrelated)
+        names = manager.provider_type_names()
+        assert {"openai", "deepseek", "anthropic", "moonshot"} <= set(names)
+        assert manager.get_provider_type("unknown") is None
+        assert "llmcore.providers.deepseek_provider" not in sys.modules
+        assert manager.get_provider_type("deepseek").__name__ == "DeepSeekProvider"
+        assert manager.get_provider_type("moonshot") is manager.get_provider_type("kimi")
+        assert all(name not in sys.modules for name in unrelated)
+
+        registry = manager.PROVIDER_MAP
+        assert type(registry) is dict
+        assert registry is manager.PROVIDER_MAP
+        assert tuple(registry) == names
+        assert registry["anthropic"] is manager.AnthropicProvider
+        marker = type("CustomProvider", (), {})
+        registry["custom"] = marker
+        del registry["deepseek"]
+        assert "custom" in manager.provider_type_names()
+        assert manager.get_provider_type("custom") is marker
+        assert "deepseek" not in manager.provider_type_names()
+        assert manager.get_provider_type("deepseek") is None
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=ROOT,
+        env={"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin", "HOME": str(ROOT)},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_lite_prompt_registry_keeps_darwin_exports_deferred():
     import llmcore
 

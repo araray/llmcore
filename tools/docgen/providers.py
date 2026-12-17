@@ -73,6 +73,11 @@ def _class_map(mod: Module, name: str) -> list[tuple[str, str]]:
     return out
 
 
+def _builtin_provider_specs(manager: Module) -> dict[str, tuple[str, str]]:
+    node = _assigned(manager, "_BUILTIN_PROVIDER_TYPES")
+    return ast.literal_eval(node) if node is not None else {}
+
+
 def _enum_values(mod: Module, cls_name: str) -> dict[str, str]:
     cls = find_class(mod, cls_name)
     out: dict[str, str] = {}
@@ -204,7 +209,7 @@ def registered_names() -> dict[str, list[str]]:
     search = load(SRC / "search" / "manager.py")
     alias_node = _assigned(manager, "_PROVIDER_INSTANCE_ALIASES")
     aliases: dict[str, str] = ast.literal_eval(alias_node) if alias_node is not None else {}
-    names = [key for key, _ in _class_map(manager, "PROVIDER_MAP")]
+    names = _builtin_provider_specs(manager)
     return {
         "providers": [key for key in names if key not in aliases],
         "aliases": [key for key in names if key in aliases],
@@ -219,10 +224,10 @@ def _chat_providers() -> str:
         _enum_values(load(SRC / "media" / "models.py"), "MediaCapability").values()
     )
     capability_names = _enum_values(load(SRC / "media" / "models.py"), "MediaCapability")
-    registry = _class_map(manager, "PROVIDER_MAP")
+    specs = _builtin_provider_specs(manager)
+    registry = [(key, cls_name) for key, (_, cls_name) in specs.items()]
     alias_node = _assigned(manager, "_PROVIDER_INSTANCE_ALIASES")
     aliases: dict[str, str] = ast.literal_eval(alias_node) if alias_node is not None else {}
-    imported = imports_of("llmcore.providers.manager")
     credentials = _credentials(manager)
     extras = _extras()
     defaults = _default_config().get("providers", {})
@@ -232,8 +237,8 @@ def _chat_providers() -> str:
     for key, cls_name in registry:
         if key in aliases:
             continue
-        origin = imported.get(cls_name)
-        path = module_file(origin[0]) if origin else None
+        module, _ = specs[key]
+        path = module_file(f"llmcore.providers{module}")
         mod = load(path) if path else None
         cls = find_class(mod, cls_name) if mod else None
         shared = sum(1 for k, c in registry if c == cls_name and k not in aliases) > 1
