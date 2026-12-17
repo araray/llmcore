@@ -3185,18 +3185,23 @@ class LLMCore:
             }
             if expected_destinations != current:
                 raise DestinationChanged()
+        cooldown_routes = {}
         if cooldown_recovery is not None:
-            targets = {member.target.spec(): member.target.key for member in members.values()}
+            for spec in self._routing_manager.pools()[pool]:
+                target = Target.parse(spec)
+                resolved = self.preview_chat_target(replace(target, params={}).spec())
+                cooldown_routes[resolved.spec()] = target.key
             previous = dict(cooldown_recovery.previous)
-            if not previous.keys() <= targets.keys() or any(
+            if not previous.keys() <= cooldown_routes.keys() or any(
                 type(deadline) is not int or not 0 < deadline <= 253402300799999 for deadline in previous.values()
             ):
                 raise SpendError("A saved cooldown differs from its guarded pool")
             now = datetime.now(UTC)
             for spec, deadline in previous.items():
                 await self._routing_manager.state.restore_cooldown(
-                    targets[spec], datetime.fromtimestamp(deadline / 1000, UTC), now=now,
+                    cooldown_routes[spec], datetime.fromtimestamp(deadline / 1000, UTC), now=now,
                 )
+        cooldown_specs = {key: spec for spec, key in cooldown_routes.items()}
         if input_recovery is not None:
             for proof in input_recovery.previous:
                 selected = members.get((proof.instance, proof.model))
@@ -3216,8 +3221,7 @@ class LLMCore:
         async def record_cooldown(target, until):
             # The configured pool target may use an alias. Persist the resolved
             # adapter and instance that passed destination admission.
-            member = members[(target.instance or target.provider, target.model)]
-            await cooldown_recovery.record(member.target.spec(), until)
+            await cooldown_recovery.record(cooldown_specs[target.key], until)
 
         async def select(stack=None):
             async def run(provider, target, params):
