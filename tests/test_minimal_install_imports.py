@@ -8,7 +8,7 @@ nothing in a plain install brought it in. ``pip install "namandu-llmcore[openai]
 produced a package whose import failed.
 
 The test starts a fresh interpreter in which every module that belongs only to
-an extra cannot be imported, and imports the package there.
+an extra cannot be imported, and imports the package and its main client there.
 """
 
 from __future__ import annotations
@@ -99,6 +99,8 @@ def _import_without(blocked: set[str]) -> subprocess.CompletedProcess[str]:
 
         importlib.util.find_spec = find_spec
         import llmcore
+        from llmcore import LLMCore
+        assert LLMCore is llmcore.LLMCore
         print("IMPORTED", llmcore.__version__)
         """
     )
@@ -130,7 +132,7 @@ def test_the_package_imports_with_core_dependencies_only():
 
 
 def test_the_check_catches_a_missing_module():
-    """The blocker works: with ``pydantic`` refused the import must fail."""
+    """The client cannot import with its core ``pydantic`` dependency blocked."""
     result = _import_without({"pydantic"})
 
     assert "IMPORTED" not in result.stdout
@@ -146,6 +148,13 @@ def test_lite_prompt_registry_keeps_darwin_exports_deferred():
 
         sys.path.insert(0, sys.argv[1])
         import llmcore
+        from llmcore import LLMCoreError
+        from llmcore.exceptions import LLMCoreError as Error
+        assert LLMCoreError is Error
+        assert "LLMCore" in dir(llmcore)
+        assert "llmcore.api" not in sys.modules
+        assert "llmcore.providers.manager" not in sys.modules
+        assert "llmcore.storage" not in sys.modules
         from grimoire import Grimoire
         from llmcore.config.grimoire_config import GrimoireConfig
         from llmcore.grimoire_runtime import build_prompt_registry, bundled_pack_path
@@ -166,8 +175,10 @@ def test_lite_prompt_registry_keeps_darwin_exports_deferred():
         from llmcore import EnhancedAgentManager, HITLManager
         from llmcore.agents.manager import EnhancedAgentManager as Manager
         from llmcore.agents.hitl import HITLManager as HITL
+        from llmcore.tokens import get_counter
         assert EnhancedAgentManager is llmcore.agents.EnhancedAgentManager is Manager
         assert HITLManager is HITL
+        assert llmcore.get_token_counter is get_counter
         assert not hasattr(llmcore.agents, "__missing_lazy_export__")
         assert not hasattr(llmcore, "__missing_lazy_export__")
 
