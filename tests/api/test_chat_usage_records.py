@@ -70,6 +70,7 @@ async def llm(tmp_path, monkeypatch):
 
     instance = await LLMCore.create(
         config_overrides={
+            "llmcore": {"default_provider": "openai"},
             "providers": {"openai": {"api_key": "sk-test"}},
             "storage": {
                 "vector": {"type": ""},
