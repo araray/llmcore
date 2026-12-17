@@ -167,6 +167,46 @@ async def test_prepared_guarded_pool_restores_only_matching_cooldown_destination
 
 
 @pytest.mark.asyncio
+async def test_prepared_guarded_pool_consults_the_runners_current_account_schedule(provider_manager, make_config):
+    from types import SimpleNamespace
+
+    from llmcore.api import LLMCore, RoutingFacade
+
+    core = SimpleNamespace(_routing_manager=manager(provider_manager, make_config(BASIC)))
+
+    def preview(spec):
+        target = Target.parse(spec)
+        return Target(target.provider, target.model, instance=target.provider)
+
+    core.preview_chat_target = preview
+    core._filter_provider_kwargs = LLMCore._filter_provider_kwargs.__get__(core)
+    core._guarded_pool_schedule_cooldowns = LLMCore._guarded_pool_schedule_cooldowns.__get__(core)
+    routing = RoutingFacade(core)
+    deadlines = {"alpha": (datetime.now(timezone.utc) + timedelta(seconds=60)).timestamp()}
+
+    class Schedule:
+        async def pool_cooldowns(self, instances):
+            assert instances == ("alpha", "beta", "gamma")
+            return deadlines
+
+        def slot(self, provider, model):
+            pytest.fail("The prepared phase runner owns the slot")
+
+    async def runner(provider, target, params):
+        return target.key
+
+    request = RoutingRequest(prompt="Continue the prepared phase.", session_id="fixture")
+    options = {"request_schedule": Schedule(), "served_member": ("alpha", "big")}
+    available = await routing.execute_prepared_guarded_pool("main", request, runner, **options)
+    assert available.value == "beta:mid" and len(available.attempts) == 1
+    cooling = await core._routing_manager.state.get_health("alpha:big")
+    assert cooling.cooldown_until is None and cooling.total_failures == 0
+    deadlines.clear()
+    restored = await routing.execute_prepared_guarded_pool("main", request, runner, **options)
+    assert restored.value == "alpha:big" and len(restored.attempts) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cap", [1, 2])
 async def test_prepared_guarded_pool_retains_the_original_attempt_ceiling(provider_manager, make_config, cap):
     from types import SimpleNamespace

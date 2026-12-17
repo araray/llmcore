@@ -1025,6 +1025,7 @@ async execute_prepared_guarded_pool(
     input_rejections: tuple[LocalInputLimitRejection, ...] = (),
     expected_destinations: Mapping[str, str] | None = None,
     cooldown_deadlines: Mapping[str, int] | None = None,
+    request_schedule: RequestSchedule | None = None,
 ) -> RoutingResult
 pools() -> dict[str, list[str]]
 lanes() -> dict[str, str]

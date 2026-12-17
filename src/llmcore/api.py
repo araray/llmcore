@@ -8896,6 +8896,7 @@ class RoutingFacade:
 
     supports_prepared_input_failover = True
     supports_prepared_pool_cooldowns = True
+    supports_prepared_pool_schedule = True
 
     def guarded_pool_retry_at_ms(self, error: BaseException) -> int | None:
         """Compute the original deadline for a verified pre-answer SDK 429."""
@@ -8921,6 +8922,7 @@ class RoutingFacade:
         input_rejections: tuple[LocalInputLimitRejection, ...] = (),
         expected_destinations: Mapping[str, str] | None = None,
         cooldown_deadlines: Mapping[str, int] | None = None,
+        request_schedule: RequestSchedule | None = None,
     ) -> RoutingResult:
         """Route a host-prepared phase without reconstructing its messages.
 
@@ -8933,10 +8935,15 @@ class RoutingFacade:
         Recover affinity with the last member confirmed for the same session.
         Recovery can also restore verified cooldown deadlines across phases
         when the complete expected destination map still matches the pool.
+        Supply the runner's request schedule to consider its live pool
+        cooldowns during selection. The runner acquires the selected slot.
         """
         manager = self._core._routing_manager
         if expected_destinations is not None or cooldown_deadlines is not None:
             await self._core._restore_guarded_pool_cooldowns(pool, cooldown_deadlines or {}, expected_destinations)
+        schedule_cooldowns = (
+            self._core._guarded_pool_schedule_cooldowns(pool, request_schedule) if request_schedule is not None else None
+        )
 
         async def dispatch(provider, target, params):
             options = self._core._filter_provider_kwargs(provider, target.model, params, settings=manager.settings, from_pool=True)
@@ -8946,6 +8953,7 @@ class RoutingFacade:
             request, dispatch, pool=pool, guarded_pool=True, guarded_rejected_members=rejected_members,
             guarded_served_member=served_member, guarded_input_limit_failover=input_limit_failover,
             guarded_input_rejections=input_rejections,
+            guarded_schedule_cooldowns=schedule_cooldowns,
         )
 
     # -- introspection ---------------------------------------------------
