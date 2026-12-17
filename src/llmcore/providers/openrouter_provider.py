@@ -833,6 +833,8 @@ class OpenRouterProvider(OpenAIProvider):
                 "The dispatched OpenRouter stream has no verified managed settlement", provider_error=throttle,
                 rejected_before_response=response is None and http_throttle,
             ) from None
+        if attempt.observation is not None:
+            attempt.observation.mark_stream_drained()
         terminal = OpenRouterStreamTerminal(generation_id)
         if attempt.stage_native_openrouter:
             yield terminal

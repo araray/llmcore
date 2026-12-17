@@ -766,6 +766,7 @@ class GuardedAttempt:
                     rejected_before_response=not responded and sdk_rejection,
                 ) from exc
             if self.observation is not None:
+                self.observation.mark_stream_drained()
                 self.observation.received({"model": self.quote.model, "usage": reported_usage}, sdk=sdk)
             if size_limit and text_parts is not None and size <= size_limit:
                 await self._stage_text_reply(attempt, "".join(text_parts), reason, usage, body, reported_usage)

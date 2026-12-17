@@ -4367,6 +4367,8 @@ class LLMCore:
                     raise SpendUnconfirmed("OpenRouter stream returned without a managed charge receipt")
                 tool_results = self._require_stream_tool_feedback(tool_result_capture, guarded=guarded)
                 drained = True
+                if observation is not None:
+                    observation.mark_stream_drained()
         finally:
             legacy_partial = evidence is None and not guarded and bool(full_response)
             if (drained and (finish_reason is not None or guarded)) or legacy_partial:

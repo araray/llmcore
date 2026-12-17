@@ -92,7 +92,7 @@ PreparedQueryObserver = Callable[[str, str], None]
 
 @dataclass(frozen=True, slots=True)
 class StreamActivity:
-    """Counts from normalized adapter chunks, before any host text rendering."""
+    """Normalized chunk counts and a confirmed end of the provider stream."""
 
     request_id: str
     attempt_id: str
@@ -102,6 +102,7 @@ class StreamActivity:
     tool_call_chunks: int
     usage_chunks: int
     latest_payload: Literal["reasoning", "text", "tool_call"] | None
+    drained: bool = False
 
 
 StreamActivityObserver = Callable[[StreamActivity], None]
@@ -217,6 +218,7 @@ class ResolvedObservation:
         self.reasoning_tokens = None
         self.http_capture: HttpCapture | None = None
         self._stream_observer = getattr(request.context_policy, "stream_activity_observer", None) if streaming else None
+        self._stream_drained = False
         if self._stream_observer is not None:
             self._stream_counts = {"reasoning_chunks": 0, "text_chunks": 0, "tool_call_chunks": 0, "usage_chunks": 0}
             self._latest_payload = None
@@ -361,12 +363,18 @@ class ResolvedObservation:
         self._stream_counts["usage_chunks"] += int(isinstance(chunk.get("usage"), dict) and bool(chunk["usage"]))
         return first_payload
 
-    def _publish_stream_activity(self):
-        if self.chunks == self._last_activity_count:
+    def mark_stream_drained(self):
+        """Report a clean, validated drain before staging the reply or settling its charge."""
+        if self._stream_observer is not None and not self._stream_drained:
+            self._stream_drained = True
+            self._publish_stream_activity(force=True)
+
+    def _publish_stream_activity(self, *, force=False):
+        if not force and self.chunks == self._last_activity_count:
             return
         self._last_activity_count = self.chunks
         activity = StreamActivity(self.request.id, self.id, self.chunks, latest_payload=self._latest_payload,
-                                  **self._stream_counts)
+                                  drained=self._stream_drained, **self._stream_counts)
         try:
             result = self._stream_observer(activity)
             if inspect.iscoroutine(result):
