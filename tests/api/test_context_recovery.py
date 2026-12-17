@@ -19,6 +19,7 @@ from llmcore.context import (
     ContextRequestRejected,
     ContextRetryRefused,
     HistoryHandoff,
+    ToolResultProjection,
     history_handoff_digest,
 )
 from llmcore.context.tool_feedback import (
@@ -2879,6 +2880,32 @@ async def test_guarded_pool_rechecks_destination_for_fallback(native, priced_gua
         assert usage.destination_revision == bindings["deepseek:deepseek-fixture#deepseek"]
         assert events[-1].destination_revision == usage.destination_revision
         assert len(sent) == priced_guard.admit.await_count == 2
+
+
+async def test_guarded_pool_fallback_preserves_required_staged_projection(native, priced_guard):
+    llm, sent, failures = native
+    offers = llm.preview_guarded_pool("proof", guarded_output_tokens=priced_guard.output_limit, stream=True)
+    destinations = {target.spec(): llm.preview_chat_destination(target.spec()).revision for target, _ in offers}
+    pin = await llm.get_session_input_pin("guarded-staged-feedback")
+    assistant = Message(role=Role.ASSISTANT, content="", tool_calls=[{
+        "id": "search", "type": "function", "function": {"name": "read", "arguments": "{}"},
+    }])
+    result = Message(role=Role.TOOL, content="Old source evidence.", tool_call_id="search", session_id=pin.session_id)
+    projected = ToolResultProjection(result.id, history_handoff_digest((result,)), "Source has been superseded.")
+    failures.append((429, "rate_limit"))
+    response, usage = await llm.chat_with_usage(
+        "Continue with current source evidence.", pool="proof", stream=True, spend_guard=priced_guard,
+        session_id=pin.session_id, session_input_pin=pin, completion_key="b" * 32, expected_destinations=destinations,
+        extra_messages=[assistant, result], required_tool_result_ids=(result.id,),
+        required_staged_tool_result_projections=(projected,),
+    )
+    assert response == "Saved stream." and usage.configured_instance == "deepseek"
+    assert [body["model"] for body in sent] == ["kimi-fixture", "deepseek-fixture"]
+    for body in sent:
+        [wire] = [m for m in body["messages"] if m["role"] == "tool"]
+        assert wire["tool_call_id"] == "search" and wire["content"] == projected.text
+    stored = (await llm.get_session(pin.session_id)).messages
+    assert [(m.id, m.content) for m in stored if m.role == Role.TOOL] == [(result.id, result.content)]
 
 
 @pytest.mark.parametrize("boundary", ["live", "restored", "wrong-allowance", "recorder-error", "after-send"])
