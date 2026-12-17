@@ -100,7 +100,7 @@ from ..routing.destination import native_chat_revision
 from ..routing.http_observation import (
     HttpCapture, chat_http_hooks, has_scheduled_chat_request, http_scope, native_chat_http_client,
 )
-from ..routing.reservations import GuardedAttempt, SpendError
+from ..routing.reservations import CardStreamTerminal, GuardedAttempt, SpendError
 from ..tokens import cached_model_encoding
 from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
@@ -1590,9 +1590,9 @@ class OpenAIProvider(BaseProvider):
                 raise self._in_band_error(choice.get("error") or response.get("error") or {}, model_name)
 
     async def _compat_stream(
-        self, stream: AsyncGenerator[dict[str, Any], None], model_name: str, *,
+        self, stream: AsyncGenerator[dict[str, Any] | CardStreamTerminal, None], model_name: str, *,
         verify_stream_terminal: bool = False,
-    ) -> AsyncGenerator[dict[str, Any], None]:
+    ) -> AsyncGenerator[dict[str, Any] | CardStreamTerminal, None]:
         """An OpenAI-compatible vendor's stream, made replayable and honest.
 
         The reasoning of the turn arrives in pieces (``reasoning`` /
@@ -1609,6 +1609,10 @@ class OpenAIProvider(BaseProvider):
         terminal = False
         async with aclosing(stream):
             async for chunk in stream:
+                if isinstance(chunk, CardStreamTerminal):
+                    # The facade verifies and settles this receipt after the provider stream drains.
+                    yield chunk
+                    continue
                 if check_errors and chunk.get("error"):
                     raise self._in_band_error(chunk["error"], model_name)
                 for choice in chunk.get("choices") or []:
