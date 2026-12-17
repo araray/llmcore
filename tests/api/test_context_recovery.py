@@ -708,6 +708,12 @@ async def test_guarded_preview_matches_smaller_fallback_sdk_input(native, priced
                 draft, local_only=True, guarded_input_limit=quote.input_limit, **options, **common,
             )
             assert details["max_context_length"] == quote.input_limit
+            stricter = await core.preview_context_for_chat(
+                draft, local_only=True, guarded_input_limit=quote.input_limit,
+                guarded_output_limit=800, **options, **common,
+            )
+            assert stricter["max_context_length"] == quote.input_limit
+            assert stricter["reserved_response_tokens"] == max(800, details["reserved_response_tokens"])
             previews.append(details)
         with pytest.raises(RequiredContextOverflow) as refused:
             await core.preview_context_for_chat(draft, local_only=True, guarded_input_limit=64, **common)
@@ -715,6 +721,11 @@ async def test_guarded_preview_matches_smaller_fallback_sdk_input(native, priced
         for local_only, limit in [(False, 2048), (True, True), (True, 0), (True, -1), (True, 2.5)]:
             with pytest.raises(ValueError, match="requires local_only=True and a positive integer"):
                 await core.preview_context_for_chat(draft, local_only=local_only, guarded_input_limit=limit)
+        for window, reserve in [(None, 800), (2048, True), (2048, 0), (2048, 1.5)]:
+            with pytest.raises(ValueError, match="requires a guarded input limit and a positive integer"):
+                await core.preview_context_for_chat(
+                    draft, local_only=True, guarded_input_limit=window, guarded_output_limit=reserve,
+                )
         assert await core.get_session_input_pin(session.id) == pin
         assert not sent
         priced_guard.admit.assert_not_awaited()

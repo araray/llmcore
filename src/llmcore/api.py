@@ -5086,6 +5086,7 @@ class LLMCore:
         prompt_template_values: dict[str, str] | None = None,
         local_only: bool = False,
         guarded_input_limit: int | None = None,
+        guarded_output_limit: int | None = None,
         tools: list[Tool] | None = None,
         extra_messages: list[Message] | None = None,
         required_tool_result_ids: tuple[str, ...] = (),
@@ -5128,6 +5129,10 @@ class LLMCore:
             guarded_input_limit: Use this positive SpendQuote input limit as the
                 total window for local preparation, as guarded chat does.
                 Requires local_only=True.
+            guarded_output_limit: Use the larger of the quoted output limit and
+                the default response reserve, as strict guarded preparation does.
+                Requires guarded_input_limit. Local preview uses the quoted window;
+                the serving window and native request are checked at dispatch.
             tools: Tool schemas to reserve space for
             extra_messages: Already assembled messages before the draft user query
             history_handoff: Optional replacement of a verified stored history prefix
@@ -5169,6 +5174,10 @@ class LLMCore:
             not local_only or type(guarded_input_limit) is not int or guarded_input_limit <= 0
         ):
             raise ValueError("A guarded input limit requires local_only=True and a positive integer")
+        if guarded_output_limit is not None and (
+            guarded_input_limit is None or type(guarded_output_limit) is not int or guarded_output_limit <= 0
+        ):
+            raise ValueError("A guarded output limit requires a guarded input limit and a positive integer")
 
         active_provider = self._provider_manager.get_provider(provider_name)
         actual_model = model_name or active_provider.default_model
@@ -5197,7 +5206,7 @@ class LLMCore:
             limit = guarded_input_limit
             if limit is not None:
                 # Match the mandatory input policy of a priced dispatch.
-                response_token_reserve = self.default_response_token_reserve
+                response_token_reserve = max(self.default_response_token_reserve, guarded_output_limit or 0)
             if include_window_evidence:
                 window_evidence = (
                     ContextWindowEvidence(limit, "guarded_input") if limit is not None
