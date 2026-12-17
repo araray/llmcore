@@ -207,6 +207,67 @@ async def test_tool_result_projection_refuses_drift_and_unsettled_sources(fake_l
     assert await llm.get_session(session_id) == original
 
 
+async def test_required_staged_projection_preserves_exchange_and_saved_results(fake_llm, monkeypatch):
+    llm, fake = fake_llm
+
+    async def narrow(*args):
+        return 96
+
+    monkeypatch.setattr(llm._memory_manager, "_get_precise_context_length", narrow)
+    session_id = "staged-projection"
+    request, result = _extra_feedback_messages()
+    result = result.model_copy(update={"content": "old search excerpt " * 200})
+    request.tool_calls = [*request.tool_calls, {**request.tool_calls[0], "id": "sibling"}]
+    sibling = Message(role=Role.TOOL, content="approved edit result", tool_call_id="sibling")
+    normalized = result.model_copy(update={"session_id": session_id})
+    projection = ToolResultProjection(result.id, history_handoff_digest((normalized,)), "superseded source")
+    options = {
+        "session_id": session_id,
+        "extra_messages": [request, result, sibling],
+        "required_tool_result_ids": (result.id, sibling.id),
+        "response_token_reserve": 12,
+    }
+    # The full original feedback cannot cross this context floor.
+    with pytest.raises(RequiredContextOverflow):
+        await llm.chat("continue", **options)
+    assert not fake.received_contexts
+    options["required_staged_tool_result_projections"] = (projection,)
+    preview = await llm.preview_context_for_chat("continue", local_only=True, **options)
+    assert ("required_staged_tool_result", "tool_exchange", 1) in preview["preparation_evidence"]["changes"]
+    expected = [(result.id, projection.text), (sibling.id, sibling.content)]
+    assert [(m["id"], m["content"]) for m in preview["prepared_messages"] if m["role"] == Role.TOOL] == expected
+    await llm.chat_with_usage("continue", **options)
+    prepared = fake.received_contexts[-1]
+    assert [(m.id, m.content) for m in prepared if m.role == Role.TOOL] == expected
+    assert next(m for m in prepared if m.role == Role.ASSISTANT).tool_calls == request.tool_calls
+    saved = (await llm.get_session(session_id)).messages
+    assert [(m.id, m.content) for m in saved if m.role == Role.TOOL] == [(result.id, result.content), expected[1]]
+
+
+@pytest.mark.parametrize("case", ["optional", "digest", "new-assistant", "duplicate", "saved-result"])
+async def test_required_staged_projection_rejects_wrong_sources(fake_llm, case):
+    llm, fake = fake_llm
+    session_id = "invalid-staged-projection"
+    request, result = _extra_feedback_messages()
+    base = (request if case == "new-assistant" else result).model_copy(update={"session_id": session_id})
+    digest = history_handoff_digest((base,)) if case != "digest" else "sha256:" + "0" * 64
+    projection = ToolResultProjection(base.id, digest, "replacement")
+    if case == "saved-result":
+        await llm.chat("observe", session_id=session_id, extra_messages=[request, result])
+    else:
+        await llm.chat("observe", session_id=session_id)
+    fake.received_contexts.clear()
+    before = (await llm.get_session(session_id)).messages
+    with pytest.raises(ContextError):
+        await llm.chat(
+            "continue", session_id=session_id, extra_messages=[] if case == "saved-result" else [request, result],
+            required_tool_result_ids=() if case == "optional" else (result.id,),
+            required_staged_tool_result_projections=(projection,) * (2 if case == "duplicate" else 1),
+        )
+    assert not fake.received_contexts
+    assert (await llm.get_session(session_id)).messages == before
+
+
 async def test_request_guidance_reaches_only_the_prepared_user_query(fake_llm):
     llm, fake = fake_llm
     await llm.chat("first", session_id="guidance", system_message="authority", request_guidance="older scope")

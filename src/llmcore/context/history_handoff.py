@@ -28,7 +28,7 @@ class HistoryHandoff:
 
 @dataclass(frozen=True, slots=True)
 class ToolResultProjection:
-    """Replace the text of one verified saved native result for this request."""
+    """Replace the text of one verified native result for this request."""
 
     message_id: str
     source_digest: str
@@ -134,19 +134,22 @@ def resolve_history_handoffs(
 
 def project_tool_result_history(
     messages: list[Message], projections: tuple[ToolResultProjection, ...], *, protected_ids: set[str],
+    required_projections: tuple[ToolResultProjection, ...] = (), required_result_ids: tuple[str, ...] = (),
 ) -> list[Message]:
     """Verify occurrence and native pairing, then copy the history for request preparation."""
-    if not isinstance(projections, tuple) or any(
+    if not isinstance(projections, tuple) or not isinstance(required_projections, tuple) or any(
         not isinstance(item, ToolResultProjection) or not isinstance(item.message_id, str) or not item.message_id
         or not isinstance(item.text, str)
-        for item in projections
+        for item in (*projections, *required_projections)
     ):
         raise ContextError("Tool result projections need a tuple of identified text replacements")
-    pending = {item.message_id: item for item in projections}
-    if len(pending) != len(projections):
-        raise ContextError("Tool result projections repeat a saved occurrence")
-    if pending.keys() & protected_ids:
+    pending = {item.message_id: item for item in (*projections, *required_projections)}
+    if len(pending) != len(projections) + len(required_projections):
+        raise ContextError("Tool result projections repeat an occurrence")
+    if any(item.message_id in required_result_ids for item in projections) or pending.keys() & protected_ids:
         raise ContextError("Tool result projections overlap mandatory feedback or a history handoff")
+    if any(item.message_id not in required_result_ids for item in required_projections):
+        raise ContextError("Required staged projections need mandatory result occurrences")
     if not pending:
         return messages
 

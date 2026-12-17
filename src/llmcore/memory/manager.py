@@ -288,6 +288,7 @@ class MemoryManager:
         history_handoff: ResolvedHistoryHandoff | None = None,
         active_history_handoff: ResolvedHistoryHandoff | None = None,
         tool_result_projections: tuple[ToolResultProjection, ...] = (),
+        required_staged_tool_result_projections: tuple[ToolResultProjection, ...] = (),
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
         observe_context_window: Callable[[ContextWindowEvidence], None] | None = None,
@@ -379,6 +380,8 @@ class MemoryManager:
             **({"history_handoff": history_handoff} if history_handoff is not None else {}),
             **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
             **({"tool_result_projections": tool_result_projections} if tool_result_projections else {}),
+            **({"required_staged_tool_result_projections": required_staged_tool_result_projections}
+               if required_staged_tool_result_projections else {}),
             **({"request_guidance": request_guidance} if request_guidance is not None else {}),
             **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
             **({"measured_input_count": measured_input_count} if measured_input_count is not None else {}),

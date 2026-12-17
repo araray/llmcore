@@ -323,13 +323,24 @@ class LLMCoreProtocol(Protocol):
 
 
 
-def _require_saved_tool_results(
-    projections: tuple[ToolResultProjection, ...], extras: list[Message] | None,
+def _validate_tool_projection_sources(
+    projections: tuple[ToolResultProjection, ...], staged: tuple[ToolResultProjection, ...],
+    extras: list[Message] | None, session_id: str | None,
 ) -> None:
-    if projections and extras:
-        fresh_ids = {message.id for message in extras}
-        if any(isinstance(item, ToolResultProjection) and item.message_id in fresh_ids for item in projections):
-            raise ContextError("Tool result projections cannot replace newly supplied feedback")
+    if not projections and not staged:
+        return
+    if not isinstance(projections, tuple) or not isinstance(staged, tuple):
+        raise ContextError("Tool result projections must be tuples")
+    if staged and not session_id:
+        raise ContextError("Required staged projections need an explicit session ID")
+    fresh_ids = {message.id for message in extras or ()}
+    if any(isinstance(item, ToolResultProjection) and item.message_id in fresh_ids for item in projections):
+        raise ContextError("Tool result projections cannot replace newly supplied feedback")
+    if any(
+        not isinstance(item, ToolResultProjection) or not isinstance(item.message_id, str) or item.message_id not in fresh_ids
+        for item in staged
+    ):
+        raise ContextError("Required staged projections need newly supplied result occurrences")
 
 
 def _card_capability(card: Any, flag: str) -> bool | None:
@@ -1586,6 +1597,7 @@ class LLMCore:
         history_handoff: HistoryHandoff | None = None,
         active_history_handoff: HistoryHandoff | None = None,
         tool_result_projections: tuple[ToolResultProjection, ...] = (),
+        required_staged_tool_result_projections: tuple[ToolResultProjection, ...] = (),
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
         context_reserves: ContextReserves | None = None,
@@ -1838,6 +1850,9 @@ class LLMCore:
                 The original interval remains in the stored transcript.
             tool_result_projections: Replace verified, optional native result
                 text for preparation only. The native exchange and stored result are preserved.
+            required_staged_tool_result_projections: Replace mandatory results from extra_messages
+                for preparation only. Supply a session ID and compute each source digest after
+                assigning that session ID to the original message.
             request_guidance: User-role guidance prepended only to the prepared
                 query. It is required on every route and stays out of saved messages.
             session_input_pin: Require the saved session to match before routing.
@@ -1917,6 +1932,8 @@ class LLMCore:
                 ...     session_id=session_id
                 ... )
         """
+        _validate_tool_projection_sources(tool_result_projections, required_staged_tool_result_projections,
+                                          extra_messages, session_id)
         # Routing decides the target when asked to, and otherwise stays out of
         # the way: with no routing argument and no pool, lane or classifier
         # chain configured, `routing_plan` is None and resolution below is
@@ -1975,6 +1992,7 @@ class LLMCore:
                     "validate_tool_proposal": validate_tool_proposal,
                     "history_handoff": history_handoff, "active_history_handoff": active_history_handoff,
                     "tool_result_projections": tool_result_projections,
+                    "required_staged_tool_result_projections": required_staged_tool_result_projections,
                     "request_guidance": request_guidance,
                     **({"require_guarded_context": True} if require_guarded_context else {}),
                     "session_input_pin": session_input_pin, "completion_key": completion_key,
@@ -2125,13 +2143,12 @@ class LLMCore:
         # Load or create session
         if chat_session is None:
             chat_session = await self._session_manager.load_or_create_session(session_id, system_message)
-        _require_saved_tool_results(tool_result_projections, extra_messages)
         if _guarded_pool_member is not None or require_guarded_context:
             # A candidate can fail before dispatch. Keep the pinned session untouched even
             # with a storage implementation that returns shared objects.
             chat_session = chat_session.model_copy(deep=True)
         handoff, active_handoff = resolve_history_handoffs(chat_session, history_handoff, active_history_handoff)
-        if handoff is not None or active_handoff is not None or tool_result_projections:
+        if handoff is not None or active_handoff is not None or tool_result_projections or required_staged_tool_result_projections:
             chat_session = chat_session.model_copy(update={"messages": list(chat_session.messages)})
         chat_session = self._with_initial_system_message(chat_session, system_message)
         if not session_id:  # If it was a temporary session, cache it
@@ -2160,7 +2177,7 @@ class LLMCore:
         # results) to the session before this turn's user message. They are
         # stored — and persisted via save_session — like any other message.
         if extra_messages:
-            if retain_tool_requests:
+            if retain_tool_requests or required_staged_tool_result_projections:
                 extra_messages = reconcile_feedback(chat_session.messages, extra_messages)
             for extra in extra_messages:
                 if extra.session_id != chat_session.id:
@@ -2178,7 +2195,9 @@ class LLMCore:
             active_context_item_ids=active_context_item_ids, explicitly_staged_items=explicitly_staged_items,
             prompt_template_values=prompt_template_values, required_tool_result_ids=required_tool_result_ids,
             image_ids=image_ids, handoff=handoff, active_handoff=active_handoff,
-            tool_result_projections=tool_result_projections, request_guidance=request_guidance,
+            tool_result_projections=tool_result_projections,
+            required_staged_tool_result_projections=required_staged_tool_result_projections,
+            request_guidance=request_guidance,
             response_token_reserve=response_token_reserve, context_reserves=context_reserves, extra_messages=extra_messages,
             rendered_context_limit=rendered_context_limit, measured_input_count=measured_input_count,
             context_recovery=context_recovery, bound_recovery=bound_recovery, routing_plan=routing_plan,
@@ -2747,6 +2766,7 @@ class LLMCore:
         handoff: ResolvedHistoryHandoff | None,
         active_handoff: ResolvedHistoryHandoff | None,
         tool_result_projections: tuple[ToolResultProjection, ...],
+        required_staged_tool_result_projections: tuple[ToolResultProjection, ...],
         request_guidance: str | None,
         response_token_reserve: int | None,
         context_reserves: ContextReserves | None,
@@ -2810,6 +2830,8 @@ class LLMCore:
             preparation_options["active_history_handoff"] = active_handoff
         if tool_result_projections:
             preparation_options["tool_result_projections"] = tool_result_projections
+        if required_staged_tool_result_projections:
+            preparation_options["required_staged_tool_result_projections"] = required_staged_tool_result_projections
         if request_guidance is not None:
             preparation_options["request_guidance"] = request_guidance
         if response_token_reserve is not None:
@@ -3566,7 +3588,7 @@ class LLMCore:
                     attempt_context_kwargs = context_kwargs
                     if any(context_kwargs.get(field) for field in (
                         "required_tool_result_ids", "history_handoff", "active_history_handoff",
-                        "tool_result_projections", "request_guidance",
+                        "tool_result_projections", "required_staged_tool_result_projections", "request_guidance",
                     )):
                         attempt_context_kwargs = {
                             **context_kwargs, "tool_schema_tokens": estimate_tool_schema_tokens(tools, model=attempt_model),
@@ -3737,6 +3759,7 @@ class LLMCore:
         history_handoff: HistoryHandoff | None = None,
         active_history_handoff: HistoryHandoff | None = None,
         tool_result_projections: tuple[ToolResultProjection, ...] = (),
+        required_staged_tool_result_projections: tuple[ToolResultProjection, ...] = (),
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
         context_reserves: ContextReserves | None = None,
@@ -3812,6 +3835,7 @@ class LLMCore:
                 to :meth:`chat`.
             active_history_handoff: Pass a verified replacement for settled active-turn history to :meth:`chat`.
             tool_result_projections: Pass verified native result text replacements to :meth:`chat`.
+            required_staged_tool_result_projections: Pass verified mandatory staged result replacements to :meth:`chat`.
             request_guidance: Pass required guidance for the current query to :meth:`chat`.
             require_guarded_context: Require the complete guarded query and system input before dispatch.
             response_token_reserve: Reserve this many tokens for generation during
@@ -3926,6 +3950,8 @@ class LLMCore:
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
                 **({"tool_result_projections": tool_result_projections} if tool_result_projections else {}),
+                **({"required_staged_tool_result_projections": required_staged_tool_result_projections}
+                   if required_staged_tool_result_projections else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"response_token_reserve": response_token_reserve} if response_token_reserve is not None else {}),
                 **({"context_reserves": context_reserves} if context_reserves is not None else {}),
@@ -5000,9 +5026,11 @@ class LLMCore:
         guarded_input_limit: int | None = None,
         tools: list[Tool] | None = None,
         extra_messages: list[Message] | None = None,
+        required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: HistoryHandoff | None = None,
         active_history_handoff: HistoryHandoff | None = None,
         tool_result_projections: tuple[ToolResultProjection, ...] = (),
+        required_staged_tool_result_projections: tuple[ToolResultProjection, ...] = (),
         request_guidance: str | None = None,
         response_token_reserve: int | None = None,
         include_window_evidence: bool = False,
@@ -5043,6 +5071,8 @@ class LLMCore:
             history_handoff: Optional replacement of a verified stored history prefix
             active_history_handoff: Optional verified active-turn interval after the saved task.
             tool_result_projections: Optional verified native result text replacements as in :meth:`chat`.
+            required_tool_result_ids: Keep this complete native feedback exchange as in :meth:`chat`.
+            required_staged_tool_result_projections: Mandatory staged result replacements as in :meth:`chat`.
             request_guidance: Guidance prepended to this request's user query
             response_token_reserve: Generation capacity to reserve as in :meth:`chat`.
                 Requires an ordinary model context window.
@@ -5128,14 +5158,19 @@ class LLMCore:
             chat_session = chat_session.model_copy(deep=True)
         else:
             chat_session = ChatSession(id=str(uuid.uuid4()), name="preview_session")
-        _require_saved_tool_results(tool_result_projections, extra_messages)
+        _validate_tool_projection_sources(tool_result_projections, required_staged_tool_result_projections,
+                                          extra_messages, session_id)
         handoff, active_handoff = resolve_history_handoffs(chat_session, history_handoff, active_history_handoff)
+        if required_tool_result_ids:
+            preparation_options["required_tool_result_ids"] = required_tool_result_ids
         if handoff is not None:
             preparation_options["history_handoff"] = handoff
         if active_handoff is not None:
             preparation_options["active_history_handoff"] = active_handoff
         if tool_result_projections:
             preparation_options["tool_result_projections"] = tool_result_projections
+        if required_staged_tool_result_projections:
+            preparation_options["required_staged_tool_result_projections"] = required_staged_tool_result_projections
         if request_guidance is not None:
             preparation_options["request_guidance"] = request_guidance
         if response_token_reserve is not None:
@@ -5143,6 +5178,8 @@ class LLMCore:
         if context_reserves is not None:
             preparation_options["context_reserves"] = context_reserves
         chat_session = self._with_initial_system_message(chat_session, system_message)
+        if extra_messages and required_staged_tool_result_projections:
+            extra_messages = reconcile_feedback(chat_session.messages, extra_messages)
         for extra in extra_messages or ():
             extra = extra.model_copy(deep=True)
             extra.session_id = chat_session.id
