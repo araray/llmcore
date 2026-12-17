@@ -138,6 +138,7 @@ from .sessions.completion import (
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
 from .sessions.openrouter_pending import OpenRouterStreamTerminal, restore_payload, stage_payload
+from .sessions.pending_reply import restore_session, session_delta
 from .sessions.usage_observation import (
     PROVIDER_USAGE_METADATA, StreamUsageObservation, observed_provider_usage, observed_usd,
 )
@@ -234,7 +235,7 @@ from llmcore.routing.destination import ChatDestination
 from llmcore.routing.observations import AttemptObserver, ObservationRequest, ResolvedObservation
 from llmcore.routing.reservations import (
     DestinationChanged,
-    GuardedAttempt, GuardedPoolCooldownRecovery, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed,
+    CardStreamTerminal, GuardedAttempt, GuardedPoolCooldownRecovery, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed,
     pooled_fallback_error, reported_token_counts,
 )
 from llmcore.routing.scheduling import RequestSchedule, call_provider
@@ -2103,6 +2104,10 @@ class LLMCore:
             active_provider = self._provider_manager.get_provider(provider_name)
             actual_model = model_name or active_provider.default_model
 
+        stage_native_card = bool(
+            guarded_stream and openrouter_quote is None and save_session and session_input_pin is not None
+            and callable(getattr(spend_guard, "stage_card_native_completion", None))
+        )
         bound_route = self._bind_chat_route(
             active_provider, actual_model, routing_plan, target, provider_name,
             stream=stream, completion_key=completion_key, guarded_stream=guarded_stream,
@@ -2115,7 +2120,7 @@ class LLMCore:
             context_recovery=context_recovery, recorded_context_stream=recorded_context_stream,
             bound_recovery=bound_recovery, openrouter_quote=openrouter_quote,
             rendered_context_window=rendered_context_window, timeout_target=admission.timeout_target,
-            provider_for_timeout=admission.provider_for_timeout,
+            provider_for_timeout=admission.provider_for_timeout, stage_native_card=stage_native_card,
         )
         active_instance = bound_route.instance
         destination_revision = bound_route.destination_revision
@@ -2161,6 +2166,7 @@ class LLMCore:
             target=target, active_instance=active_instance, destination_revision=destination_revision,
             completion_key=completion_key, validate_tool_proposal=validate_tool_proposal,
             openrouter_quote=openrouter_quote, pool_member=_guarded_pool_member, stream=stream,
+            stage_native_card=bool(stage_native_card and stream_receipt and active_instance and destination_revision),
         )
 
         # Load or create session
@@ -2333,6 +2339,8 @@ class LLMCore:
                 **({"managed_openrouter": True} if openrouter_quote is not None else {}),
                 **({"native_openrouter_attempt": guarded_attempt}
                    if guarded_attempt and guarded_attempt.stage_native_openrouter else {}),
+                **({"native_card_attempt": guarded_attempt}
+                   if guarded_attempt and guarded_attempt.stage_native_card else {}),
                 destination_revision=destination_revision,
                 instance=active_instance,
                 **({"deferred_open": True} if scheduled_recorded_stream else {}),
@@ -2639,6 +2647,7 @@ class LLMCore:
         rendered_context_window: RenderedChatWindow | None,
         timeout_target: Target | None,
         provider_for_timeout: BaseProvider | None,
+        stage_native_card: bool = False,
     ) -> _ChatRouteBinding:
         """Bind the selected provider's native capabilities and destination to this request."""
         stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider, actual_model)
@@ -2700,6 +2709,8 @@ class LLMCore:
                 expected_destinations is not None and expected_destinations != {resolved.spec(): destination_revision}
             ):
                 raise DestinationChanged()
+        elif stage_native_card and stream_receipt and active_instance:
+            destination_revision = active_provider.chat_destination_for_model(actual_model)
         if bound_recovery and Target(
             provider=adapter_name(active_provider), instance=active_instance, model=actual_model,
         ).spec() != bound_recovery:
@@ -2723,6 +2734,7 @@ class LLMCore:
         openrouter_quote: OpenRouterTextQuote | None,
         pool_member: _GuardedPoolMember | None,
         stream: bool,
+        stage_native_card: bool = False,
     ) -> GuardedAttempt | None:
         """Bind spending to the selected model, tariff and expected destination."""
         guarded_attempt = None
@@ -2759,6 +2771,7 @@ class LLMCore:
                 spend_guard, quote, completion_key=spend_attempt,
                 expected_destination_revision=destination_revision,
                 allow_tool_proposal_rejection=validate_tool_proposal is not None,
+                stage_native_card=stage_native_card,
                 stage_native_openrouter=bool(
                     openrouter_quote is not None and openrouter_quote.local_tools
                     and callable(getattr(spend_guard, "stage_openrouter_native_completion", None))
@@ -4147,6 +4160,7 @@ class LLMCore:
         guarded: bool = False,
         managed_openrouter: bool = False,
         native_openrouter_attempt: GuardedAttempt | None = None,
+        native_card_attempt: GuardedAttempt | None = None,
         accept_truncated_tool_stream: bool = False,
         accept_tools_disabled_stream_rejection: bool = False,
         destination_revision: str | None = None,
@@ -4187,6 +4201,90 @@ class LLMCore:
         tool_results = None
         drained = False
         observed_http = observation is not None and observation.http_capture is not None
+        assistant = None
+        discard_staged_reply = None
+
+        def check_terminal():
+            nonlocal replay_metadata
+            reason, calls = evidence.require_terminal(
+                validate_tool_proposal, accept_truncated_tools=accept_truncated_tool_stream, proposal_tools=proposal_tools,
+            )
+            if evidence.truncated_tools:
+                replay_metadata = {}
+            if evidence.tool_rejection:
+                replay_metadata.pop("anthropic_content", None)
+            return reason, calls
+
+        def prepare_assistant(completion_tokens, *, retain_usage):
+            if stream_usage is not None:
+                context_details.prompt_tokens = stream_usage["prompt_tokens"]
+            provider_usage = (usage_observation.latest or stream_usage) if retain_usage else None
+            context_details.completion_tokens = completion_tokens
+            context_details.total_tokens = context_details.prompt_tokens + completion_tokens
+
+            self._record_chat_interaction(
+                session,
+                provider,
+                model,
+                provider_usage,
+                context_details.prompt_tokens,
+                completion_tokens,
+            )
+
+            # Build assistant message metadata (Issue 3 fix: track provider/model)
+            assistant_metadata: dict[str, Any] = {
+                **replay_metadata,
+                "provider": provider.get_name(),
+                "model": model,
+                "prompt_tokens": context_details.prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": context_details.total_tokens,
+            }
+            assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
+            assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
+            assistant_metadata.pop(TRUNCATED_NATIVE_TOOL_STREAM, None)
+            assistant_metadata.pop(PROVIDER_USAGE_METADATA, None)
+            if context_details.rag_used:
+                assistant_metadata["rag_used"] = True
+                if context_details.rag_documents_retrieved:
+                    assistant_metadata["rag_docs_count"] = (
+                        context_details.rag_documents_retrieved
+                    )
+            if instance:
+                assistant_metadata["configured_instance"] = instance
+            if retain_usage and usage_observation.latest is not None:
+                assistant_metadata[PROVIDER_USAGE_METADATA] = usage_observation.latest
+            if evidence is not None or guarded or stream_usage is not None:
+                assistant_metadata["token_usage_source"] = "provider" if stream_usage is not None else "local_estimate"
+            if evidence is not None or guarded:
+                reported = managed_receipt["model"] if managed_receipt is not None else (
+                    model if guarded else evidence.reported_model
+                )
+                if reported:
+                    assistant_metadata["reported_model"] = reported
+
+            if destination_revision:
+                assistant_metadata["destination_revision"] = destination_revision
+            assistant = session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
+            if evidence and evidence.tool_rejection:
+                assistant.metadata.update(evidence.tool_rejection.metadata())
+            if evidence and evidence.truncated_tools:
+                assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] = True
+            if tool_calls:
+                assistant.tool_calls = tool_calls
+            return assistant
+
+        def seal_assistant():
+            if completion is not None and finish_reason is not None:
+                pin, key = completion
+                seal_completion(
+                    session, pin, key, adapter_name(provider),
+                    stream_finish_reason=finish_reason, guarded=guarded,
+                    tool_results=tool_results, pool=pool_member.pool if pool_member else None,
+                    openrouter_spend=(managed_spend_proof(managed_receipt[OPENROUTER_CHARGE_METADATA])
+                                      if managed_receipt is not None else None),
+                )
+
         try:
             with observation.consume_stream(emit_consumed=not deferred_open) if observation is not None else nullcontext():
                 stream_close = aclosing(provider_stream) if evidence is not None or guarded or observed_http else nullcontext()
@@ -4195,17 +4293,25 @@ class LLMCore:
                         if isinstance(chunk, OpenRouterStreamTerminal):
                             if native_openrouter_attempt is None or evidence is None or completion is None:
                                 raise SpendUnconfirmed("The native OpenRouter stream has no staging scope")
-                            finish_reason, tool_calls = evidence.require_terminal(
-                                validate_tool_proposal, accept_truncated_tools=accept_truncated_tool_stream,
-                                proposal_tools=proposal_tools,
-                            )
-                            if evidence.truncated_tools:
-                                replay_metadata = {}
-                            if evidence.tool_rejection:
-                                replay_metadata.pop("anthropic_content", None)
+                            finish_reason, tool_calls = check_terminal()
                             await self._stage_openrouter_native_reply(
                                 native_openrouter_attempt, session, completion, chunk, full_response, evidence,
                                 finish_reason, tool_calls, replay_metadata,
+                            )
+                            discard_staged_reply = partial(
+                                self._discard_pending_openrouter_reply, native_openrouter_attempt.guard, completion[1],
+                            )
+                            continue
+                        if isinstance(chunk, CardStreamTerminal):
+                            if (native_card_attempt is None or completion is None or stream_usage != chunk.usage
+                                    or chunk.attempt != native_card_attempt.completion_key or assistant is not None):
+                                raise SpendUnconfirmed("The native card stream has no matching staging scope")
+                            finish_reason, tool_calls = check_terminal()
+                            tool_results = self._require_stream_tool_feedback(tool_result_capture, guarded=guarded)
+                            assistant = prepare_assistant(stream_usage["completion_tokens"], retain_usage=True)
+                            seal_assistant()
+                            discard_staged_reply = await self._stage_card_native_reply(
+                                native_card_attempt, session, completion, chunk,
                             )
                             continue
                         if observation is not None:
@@ -4225,107 +4331,34 @@ class LLMCore:
                             full_response += text_delta
                             yield text_delta
                 if evidence is not None and finish_reason is None:
-                    finish_reason, tool_calls = evidence.require_terminal(
-                        validate_tool_proposal, accept_truncated_tools=accept_truncated_tool_stream,
-                        proposal_tools=proposal_tools,
-                    )
-                    if evidence.truncated_tools:
-                        replay_metadata = {}
-                    if evidence.tool_rejection:
-                        replay_metadata.pop("anthropic_content", None)
+                    finish_reason, tool_calls = check_terminal()
                 if guarded and stream_usage is None:
                     raise SpendUnconfirmed("Guarded stream returned without confirmed provider usage")
                 if managed_openrouter and managed_receipt is None:
                     raise SpendUnconfirmed("OpenRouter stream returned without a managed charge receipt")
-                if tool_result_capture is not None:
-                    tool_results = tool_result_capture.results
-                    if tool_results is None:
-                        if guarded:
-                            raise SpendUnconfirmed("Guarded stream did not observe its native request body")
-                        raise StreamCompletionUnconfirmed("Scheduled stream did not observe its native request body")
+                tool_results = self._require_stream_tool_feedback(tool_result_capture, guarded=guarded)
                 drained = True
         finally:
             legacy_partial = evidence is None and not guarded and bool(full_response)
             if (drained and (finish_reason is not None or guarded)) or legacy_partial:
                 if drained and evidence is None and not guarded:
                     stream_usage = usage_observation.latest
-                if stream_usage is not None:
-                    context_details.prompt_tokens = stream_usage["prompt_tokens"]
-                    completion_tokens = stream_usage["completion_tokens"]
-                elif evidence is not None:
-                    # Commit the terminal reply without another provider request for a token estimate.
-                    completion_tokens = EstimateCounter().count(full_response) + evidence.estimate_tool_tokens()
-                else:
-                    completion_tokens = await self._count_completion_tokens(full_response, provider, model)
-                context_details.completion_tokens = completion_tokens
-                context_details.total_tokens = context_details.prompt_tokens + completion_tokens
-
-                # Cache the updated context details
+                if assistant is None:
+                    if stream_usage is not None:
+                        completion_tokens = stream_usage["completion_tokens"]
+                    elif evidence is not None:
+                        # Commit the terminal reply without another provider request for a token estimate.
+                        completion_tokens = EstimateCounter().count(full_response) + evidence.estimate_tool_tokens()
+                    else:
+                        completion_tokens = await self._count_completion_tokens(full_response, provider, model)
+                    assistant = prepare_assistant(completion_tokens, retain_usage=drained)
+                    if do_save:
+                        seal_assistant()
                 self._transient_last_interaction_info_cache[session.id] = context_details
-
-                self._record_chat_interaction(
-                    session,
-                    provider,
-                    model,
-                    (usage_observation.latest or stream_usage) if drained else None,
-                    context_details.prompt_tokens,
-                    completion_tokens,
-                )
-
-                # Build assistant message metadata (Issue 3 fix: track provider/model)
-                assistant_metadata: dict[str, Any] = {
-                    **replay_metadata,
-                    "provider": provider.get_name(),
-                    "model": model,
-                    "prompt_tokens": context_details.prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": context_details.total_tokens,
-                }
-                assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
-                assistant_metadata.pop(TOOL_PROPOSAL_ISSUE, None)
-                assistant_metadata.pop(TRUNCATED_NATIVE_TOOL_STREAM, None)
-                assistant_metadata.pop(PROVIDER_USAGE_METADATA, None)
-                if context_details.rag_used:
-                    assistant_metadata["rag_used"] = True
-                    if context_details.rag_documents_retrieved:
-                        assistant_metadata["rag_docs_count"] = (
-                            context_details.rag_documents_retrieved
-                        )
-                if instance:
-                    assistant_metadata["configured_instance"] = instance
-                if drained and usage_observation.latest is not None:
-                    assistant_metadata[PROVIDER_USAGE_METADATA] = usage_observation.latest
-                if evidence is not None or guarded or stream_usage is not None:
-                    assistant_metadata["token_usage_source"] = "provider" if stream_usage is not None else "local_estimate"
-                if evidence is not None or guarded:
-                    reported = managed_receipt["model"] if managed_receipt is not None else (
-                        model if guarded else evidence.reported_model
-                    )
-                    if reported:
-                        assistant_metadata["reported_model"] = reported
-
-                if destination_revision:
-                    assistant_metadata["destination_revision"] = destination_revision
-                assistant = session.add_message(full_response, Role.ASSISTANT, metadata=assistant_metadata)
-                if evidence and evidence.tool_rejection:
-                    assistant.metadata.update(evidence.tool_rejection.metadata())
-                if evidence and evidence.truncated_tools:
-                    assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] = True
-                if tool_calls:
-                    assistant.tool_calls = tool_calls
                 if do_save:
-                    if completion is not None and finish_reason is not None:
-                        pin, key = completion
-                        seal_completion(
-                            session, pin, key, adapter_name(provider),
-                            stream_finish_reason=finish_reason, guarded=guarded,
-                            tool_results=tool_results, pool=pool_member.pool if pool_member else None,
-                            openrouter_spend=(managed_spend_proof(managed_receipt[OPENROUTER_CHARGE_METADATA])
-                                              if managed_receipt is not None else None),
-                        )
                     await self._session_manager.save_session(session)
-                    if native_openrouter_attempt is not None and completion is not None:
-                        await self._discard_pending_openrouter_reply(native_openrouter_attempt.guard, completion[1])
+                    if discard_staged_reply is not None:
+                        await discard_staged_reply()
                 if guarded:
                     receipt = _completion_receipt.get()
                     if receipt is not None and receipt.session_id == session.id:
@@ -4340,6 +4373,32 @@ class LLMCore:
                         if pool_member:
                             receipt.pool = pool_member.pool
                             receipt.spend_attempt_id = pool_member.spend_attempt_id
+
+    @staticmethod
+    def _require_stream_tool_feedback(capture, *, guarded):
+        if capture is None:
+            return None
+        if capture.results is None:
+            if guarded:
+                raise SpendUnconfirmed("Guarded stream did not observe its native request body")
+            raise StreamCompletionUnconfirmed("Scheduled stream did not observe its native request body")
+        return capture.results
+
+    async def _stage_card_native_reply(self, attempt, session, completion, terminal):
+        pin, key = completion
+        prior = await self._session_manager.get_session_if_exists(pin.session_id)
+        payload = {
+            "version": 1, "pin": asdict(pin), "key": key, "attempt": terminal.attempt,
+            "quote": asdict(attempt.quote), "destination": attempt.expected_destination_revision,
+            "usage": terminal.usage, "delta": session_delta(session, prior, pin),
+        }
+        try:
+            retained = await attempt.guard.stage_card_native_completion(terminal.attempt, payload)
+        except Exception as exc:
+            raise SpendUnconfirmed("The verified native reply could not be retained") from exc
+        if retained:
+            return partial(self._discard_pending_card_reply, attempt.guard, terminal.attempt)
+        return None
 
     async def _stage_openrouter_native_reply(
         self, attempt, session, completion, terminal, text, evidence, finish_reason, tool_calls, replay_metadata,
@@ -4375,6 +4434,13 @@ class LLMCore:
                 await discard(key)
             except Exception:
                 logger.warning("Could not discard an already published OpenRouter draft")
+
+    @staticmethod
+    async def _discard_pending_card_reply(guard, attempt):
+        try:
+            await guard.discard_card_native_completion(attempt)
+        except Exception:
+            logger.warning("Could not discard an already published card-priced draft")
 
     def _record_chat_interaction(
         self,
@@ -5346,6 +5412,45 @@ class LLMCore:
             raise ValueError("Reading a saved completion requires a session input pin")
         session = await self._session_manager.get_session_if_exists(input_pin.session_id)
         return read_completion(session, input_pin, completion_key)
+
+    async def recover_card_native_completion(
+        self, input_pin: SessionInputPin, completion_key: str, *, spend_guard,
+        attempts: list[str], verify_reply: Callable[[SavedChatCompletion], Any],
+    ) -> SavedChatCompletion | None:
+        """Settle and publish a verified card-priced stream from the host's private store."""
+        prior = await self._session_manager.get_session_if_exists(input_pin.session_id)
+        if saved := read_completion(prior, input_pin, completion_key):
+            return saved
+        retained = await spend_guard.read_card_native_completion(attempts)
+        if retained is None:
+            return None
+        pending, settled = retained
+        if (pending.get("version") != 1 or pending.get("pin") != asdict(input_pin)
+                or pending.get("key") != completion_key or pending.get("attempt") not in attempts):
+            raise SpendUnconfirmed("The pending native reply differs from its admitted input")
+        session = restore_session(pending["delta"], prior, input_pin)
+        reply = read_completion(session, input_pin, completion_key)
+        attempt, quote, counts = pending["attempt"], pending["quote"], pending["usage"]
+        if reply is None:
+            raise SpendUnconfirmed("The pending native reply has no verified session seal")
+        usage = reply.usage
+        if (reply.spend_attempt_id != attempt or not reply.stream_finish_reason or not usage.destination_revision
+                or (usage.adapter_provider, usage.configured_instance, usage.reported_model, usage.destination_revision)
+                != (quote["provider"], quote["configured_instance"], quote["model"], pending["destination"])
+                or counts != {"prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens}
+                or not 0 <= counts["prompt_tokens"] <= quote["input_limit"]
+                or not 0 <= counts["completion_tokens"] <= quote["output_limit"]):
+            raise SpendUnconfirmed("The pending native reply differs from its route, token limits, or charge")
+        verify_reply(reply)
+        if not settled:
+            await spend_guard.finish(attempt, usage=counts, model=quote["model"])
+        await spend_guard.require_settled(attempt=attempt, model=quote["model"], quote=quote, **counts)
+        current = await self._session_manager.get_session_if_exists(input_pin.session_id)
+        if saved := read_completion(current, input_pin, completion_key):
+            return saved
+        await self._session_manager.save_session(session)
+        await self._discard_pending_card_reply(spend_guard, attempt)
+        return reply
 
     async def recover_openrouter_native_completion(
         self, input_pin: SessionInputPin, completion_key: str, *, quote: OpenRouterTextQuote,

@@ -1,12 +1,15 @@
 import hashlib
 import json
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from llmcore.model_cards.schema import ModelCard
 from llmcore.routing.observations import ObservationRequest, TransportFailure
-from llmcore.routing.reservations import GuardedAttempt, SpendError, SpendQuote, SpendUnconfirmed, VerifiedTextReply
+from llmcore.routing.reservations import (
+    CardStreamTerminal, GuardedAttempt, SpendError, SpendQuote, SpendUnconfirmed, VerifiedTextReply,
+)
 from llmcore.routing.scheduling import call_provider
 from llmcore.routing.verified_chat import VerifiedChatCapture
 
@@ -154,6 +157,38 @@ async def test_native_chat_reply_handoff_is_bound_to_wire_before_settlement(stre
     assert "do not retain" not in proof.response_json
     calls = [call[0] for call in guard.mock_calls]
     assert calls.index("stage_native") < calls.index("finish")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opted_in, tokens", [(False, 2), (True, 2), (True, 3)])
+async def test_card_native_stage_boundary_does_not_publish_unverified_usage(opted_in, tokens):
+    guard = AsyncMock()
+    guard.verified_text_reply_limit = 0
+    key = "0" * 32
+    dispatch = GuardedAttempt(guard, quote(), completion_key=key, expected_destination_revision="destination",
+                              stage_native_card=opted_in)
+    usage = {"prompt_tokens": 1, "completion_tokens": tokens}
+    frame = {"id": "response", "model": "review", "usage": usage,
+             "choices": [{"delta": {"content": "reviewed"}, "finish_reason": "stop"}]}
+
+    async def frames():
+        yield frame
+
+    @asynccontextmanager
+    async def prepare():
+        yield frames()
+
+    stream = dispatch._verified_stream({"messages": []}, prepare, extract_text=lambda _: "reviewed")
+    assert await anext(stream) == frame
+    if opted_in and tokens == 2:
+        assert await anext(stream) == CardStreamTerminal(key, usage)
+        guard.finish.assert_not_awaited()
+        # If the consumer stops at the boundary the verified usage is still owed.
+        await stream.aclose()
+    else:
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+    guard.finish.assert_awaited_once_with(key, usage=usage, model="review")
 
 
 @pytest.mark.asyncio

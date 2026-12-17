@@ -53,6 +53,7 @@ async create(
     load_dotenv_file: bool = True,
     validate_config: Callable[[ConfyConfig], None] | None = None,
     require_default_provider: bool = True,
+    startup_providers: Iterable[str] | None = None,
 ) -> "LLMCore"
 async close() -> None
 async reload_config() -> None
@@ -129,12 +130,14 @@ async chat(
     history_handoff: HistoryHandoff | None = None,
     active_history_handoff: HistoryHandoff | None = None,
     tool_result_projections: tuple[ToolResultProjection, ...] = (),
+    required_staged_tool_result_projections: tuple[ToolResultProjection, ...] = (),
     request_guidance: str | None = None,
     response_token_reserve: int | None = None,
     context_reserves: ContextReserves | None = None,
     rendered_context_window: RenderedChatWindow | None = None,
     context_recovery: ContextRecovery | None = None,
     guarded_pool_input_recovery: GuardedPoolInputRecovery | None = None,
+    guarded_pool_cooldown_recovery: GuardedPoolCooldownRecovery | None = None,
     session_input_pin: SessionInputPin | None = None,
     completion_key: str | None = None,
     observe_tool_results: tuple[str, ...] = (),
@@ -183,6 +186,7 @@ async chat_with_usage(
     history_handoff: HistoryHandoff | None = None,
     active_history_handoff: HistoryHandoff | None = None,
     tool_result_projections: tuple[ToolResultProjection, ...] = (),
+    required_staged_tool_result_projections: tuple[ToolResultProjection, ...] = (),
     request_guidance: str | None = None,
     response_token_reserve: int | None = None,
     context_reserves: ContextReserves | None = None,
@@ -211,11 +215,14 @@ async preview_context_for_chat(
     prompt_template_values: dict[str, str] | None = None,
     local_only: bool = False,
     guarded_input_limit: int | None = None,
+    guarded_output_limit: int | None = None,
     tools: list[Tool] | None = None,
     extra_messages: list[Message] | None = None,
+    required_tool_result_ids: tuple[str, ...] = (),
     history_handoff: HistoryHandoff | None = None,
     active_history_handoff: HistoryHandoff | None = None,
     tool_result_projections: tuple[ToolResultProjection, ...] = (),
+    required_staged_tool_result_projections: tuple[ToolResultProjection, ...] = (),
     request_guidance: str | None = None,
     response_token_reserve: int | None = None,
     include_window_evidence: bool = False,
@@ -483,6 +490,7 @@ Inspect a configured route, pin the stored session input, and reopen a verified 
 | `can_observe_scheduled_stream_results` | sync | Check for terminal receipts and a pinned native request boundary. |
 | `get_session_input_pin` | async | Inspect the stored input without creating a session or sending a model request. |
 | `get_saved_chat_completion` | async | Read the matching session head, or return None for the unchanged input. |
+| `recover_card_native_completion` | async | Settle and publish a verified card-priced stream from the host's private store. |
 | `recover_openrouter_native_completion` | async | Publish a staged reply after verifying its charge. |
 
 ```python
@@ -518,6 +526,14 @@ async get_session_input_pin(session_id: str) -> SessionInputPin
 async get_saved_chat_completion(
     input_pin: SessionInputPin,
     completion_key: str,
+) -> SavedChatCompletion | None
+async recover_card_native_completion(
+    input_pin: SessionInputPin,
+    completion_key: str,
+    *,
+    spend_guard,
+    attempts: list[str],
+    verify_reply: Callable[[SavedChatCompletion], Any],
 ) -> SavedChatCompletion | None
 async recover_openrouter_native_completion(
     input_pin: SessionInputPin,
@@ -981,6 +997,7 @@ Reached as `llm.routing`. Inspection only: routing itself happens inside `chat()
 
 | Member | Kind | Summary |
 |---|---|---|
+| `guarded_pool_retry_at_ms` | sync | Compute the original deadline for a verified pre-answer SDK 429. |
 | `execute_prepared_guarded_pool` | async | Route a host-prepared phase without reconstructing its messages. |
 | `pools` | sync | Configured pools and their members. |
 | `lanes` | sync | Configured lanes and what each one points at. |
@@ -995,6 +1012,7 @@ Reached as `llm.routing`. Inspection only: routing itself happens inside `chat()
 | `why` | async | :meth:`explain`, rendered as readable lines. |
 
 ```python
+guarded_pool_retry_at_ms(error: BaseException) -> int | None
 async execute_prepared_guarded_pool(
     pool: str,
     request: RoutingRequest,
@@ -1004,6 +1022,8 @@ async execute_prepared_guarded_pool(
     served_member: tuple[str, str] | None = None,
     input_limit_failover: bool = False,
     input_rejections: tuple[LocalInputLimitRejection, ...] = (),
+    expected_destinations: Mapping[str, str] | None = None,
+    cooldown_deadlines: Mapping[str, int] | None = None,
 ) -> RoutingResult
 pools() -> dict[str, list[str]]
 lanes() -> dict[str, str]

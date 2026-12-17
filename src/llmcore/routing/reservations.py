@@ -183,6 +183,14 @@ class VerifiedTextReply:
     cached_prompt_tokens: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CardStreamTerminal:
+    """Internal boundary for retaining a verified native reply before settlement."""
+
+    attempt: str
+    usage: dict[str, int]
+
+
 _RESPONSES_COUNT_FIELDS = frozenset({
     "model", "input", "instructions", "tools", "tool_choice", "reasoning", "text", "parallel_tool_calls", "truncation",
 })
@@ -233,6 +241,7 @@ class GuardedAttempt:
     allow_tool_proposal_rejection: bool = False
     stage_native_openrouter: bool = False
     verified_chat_capture: VerifiedChatCapture | None = None
+    stage_native_card: bool = False
 
     def __post_init__(self):
         if self.verified_chat_capture is not None and getattr(self.quote, "charge_basis", None) is not None:
@@ -515,7 +524,7 @@ class GuardedAttempt:
         map_error: Callable[[Exception, str], Exception],
         context_recovery: ContextRecoveryDispatch | None = None,
         allow_usage_trailer: bool = False,
-    ) -> AsyncGenerator[dict[str, Any], None]:
+    ) -> AsyncGenerator[dict[str, Any] | CardStreamTerminal, None]:
         """Open one SDK request on first pull and settle verified terminal usage."""
         body = self._stream_body(messages, params, output_key)
         context_evidence = context_recovery.check(body, guarded_output_tokens=body[output_key]) if context_recovery else None
@@ -641,7 +650,7 @@ class GuardedAttempt:
         named_tool_stop: str | None = None,
         context_recovery: ContextRecoveryDispatch | None = None,
         classify_context_rejection: Callable[[Any, Any], ContextRequestRejected | None] | None = None,
-    ) -> AsyncGenerator[dict[str, Any], None]:
+    ) -> AsyncGenerator[dict[str, Any] | CardStreamTerminal, None]:
         """Stream a pinned HTTPX Chat Completions request with one budget admission."""
         from llmcore.routing.destination import native_chat_request_revision
 
@@ -677,7 +686,7 @@ class GuardedAttempt:
     def _verified_stream(
         self, body, prepare, *, extract_text, map_error=None, context_evidence=None, allow_usage_trailer=False,
         named_tool_stop=None, sdk=False, api=CHAT_COMPLETIONS_API,
-    ) -> AsyncGenerator[dict[str, Any], None]:
+    ) -> AsyncGenerator[dict[str, Any] | CardStreamTerminal, None]:
         if self.tool_result_capture is not None:
             if api == RESPONSES_API:
                 self.tool_result_capture.observe_openai_responses(body)
@@ -687,7 +696,7 @@ class GuardedAttempt:
         digest = self._capture_request(body)
         capture_limit = self.verified_chat_capture.max_bytes if self.verified_chat_capture else 0
 
-        async def consume() -> AsyncGenerator[dict[str, Any], None]:
+        async def consume() -> AsyncGenerator[dict[str, Any] | CardStreamTerminal, None]:
             opened = prepare()
             text_limit = max(size_limit, capture_limit)
             text_parts: list[str] | None = [] if text_limit else None
@@ -766,7 +775,14 @@ class GuardedAttempt:
                     message["tool_calls"] = calls
                 raw = {"id": evidence.response_id, "usage": reported_usage,
                        "choices": [{"message": message, "finish_reason": reason}]}
-            await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage, model=self.quote.model)
+            try:
+                limit = min(self.quote.output_limit, body.get("max_output_tokens", self.quote.output_limit))
+                if (self.stage_native_card and usage["prompt_tokens"] <= self.quote.input_limit
+                        and usage["completion_tokens"] <= limit):
+                    yield CardStreamTerminal(attempt, usage)
+            finally:
+                # A local staging failure still leaves verified provider usage.
+                await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage, model=self.quote.model)
             if api == RESPONSES_API and (
                 usage["prompt_tokens"] > self.quote.input_limit or usage["completion_tokens"] > body["max_output_tokens"]
             ):

@@ -4,11 +4,11 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from ..exceptions import SessionInputChanged
-from ..models import ChatSession, Role
+from ..models import Role
 from ..providers.openrouter_spending import generation_fingerprint
 from ..routing.reservations import SpendUnconfirmed
 from ..usage import ObservedToolResult
-from .input_pin import SessionInputPin
+from .pending_reply import restore_session, session_delta
 from .usage_observation import PROVIDER_USAGE_METADATA, observed_provider_usage
 
 
@@ -21,17 +21,6 @@ class OpenRouterStreamTerminal:
 
 
 def stage_payload(session, prior, pin, key, quote, terminal, finish_reason, tool_results):
-    if SessionInputPin.from_session(pin.session_id, prior) != pin:
-        raise SessionInputChanged()
-    base = prior.model_dump(mode="json") if prior is not None else {}
-    result = session.model_dump(mode="json")
-    original_messages = base.pop("messages", [])
-    messages = result.pop("messages")
-    prefix = 0
-    for old, new in zip(original_messages, messages):
-        if old != new:
-            break
-        prefix += 1
     return {
         "version": 1,
         "pin": asdict(pin),
@@ -39,9 +28,7 @@ def stage_payload(session, prior, pin, key, quote, terminal, finish_reason, tool
         "generation": generation_fingerprint(terminal.generation_id),
         "quote": quote.record(),
         "destination": session.messages[-1].metadata["destination_revision"],
-        "fields": {name: value for name, value in result.items() if name not in base or base[name] != value},
-        "prefix": prefix,
-        "suffix": messages[prefix:],
+        **session_delta(session, prior, pin),
         "finish_reason": finish_reason,
         "tool_results": [asdict(row) for row in tool_results or ()],
     }
@@ -55,14 +42,7 @@ def restore_payload(pending: dict[str, Any], prior, pin, key, quote, destination
         or pending.get("generation") != receipt.get("openrouter_generation_sha256")
     ):
         raise SpendUnconfirmed("The pending OpenRouter reply no longer matches the settled attempt")
-    if SessionInputPin.from_session(pin.session_id, prior) != pin:
-        raise SessionInputChanged()
-    base = prior.model_dump(mode="json") if prior is not None else {}
-    messages = base.pop("messages", [])
-    prefix = pending["prefix"]
-    if type(prefix) is not int or not 0 <= prefix <= len(messages) or not pending["suffix"]:
-        raise SessionInputChanged()
-    session = ChatSession.model_validate({**base, **pending["fields"], "messages": messages[:prefix] + pending["suffix"]})
+    session = restore_session(pending, prior, pin)
     assistant = session.messages[-1]
     if (
         session.id != pin.session_id or assistant.role != Role.ASSISTANT
