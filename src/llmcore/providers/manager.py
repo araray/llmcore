@@ -106,6 +106,11 @@ _BUILTIN_PROVIDER_TYPES: dict[str, tuple[str, str]] = {
     "together": (".openai_provider", "OpenAIProvider"),
 }
 _PROVIDER_CLASS_MODULES = {name: module for module, name in _BUILTIN_PROVIDER_TYPES.values()}
+_BUILTIN_MODEL_CARD_NAMESPACES = {
+    "DeepSeekProvider": "deepseek",
+    "KimiProvider": "kimi",
+    "OpenRouterProvider": "openrouter",
+}
 
 
 def provider_type_names() -> tuple[str, ...]:
@@ -122,6 +127,24 @@ def get_provider_type(name: str | None) -> type[BaseProvider] | None:
     if spec := _BUILTIN_PROVIDER_TYPES.get(name):
         module, class_name = spec
         return getattr(import_module(module, __package__), class_name)
+    return None
+
+
+def provider_model_card_namespace(name: str | None) -> str | None:
+    """Return a registered type's card namespace without importing its adapter.
+
+    The type name is the default namespace. Adapters with a fixed namespace
+    may share it across aliases. A runtime registration uses its class's
+    `model_card_provider` attribute. Unknown types return None.
+    """
+    if name is None:
+        return None
+    if (adapters := globals().get("PROVIDER_MAP")) is not None:
+        adapter = adapters.get(name)
+        return (getattr(adapter, "model_card_provider", None) or name) if adapter is not None else None
+    if spec := _BUILTIN_PROVIDER_TYPES.get(name):
+        _, class_name = spec
+        return _BUILTIN_MODEL_CARD_NAMESPACES.get(class_name, name)
     return None
 
 
