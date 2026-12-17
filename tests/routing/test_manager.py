@@ -11,6 +11,8 @@ These are the spec's phase gates, written as tests. The ones that matter most:
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from llmcore.exceptions import (
@@ -54,6 +56,53 @@ max_tokens = 512
 
 def manager(provider_manager, config, **kwargs) -> RoutingManager:
     return RoutingManager(provider_manager, config=config, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_verified_pool_cooldown_is_recorded_before_fallback_and_expires(provider_manager, make_config):
+    from httpx import Request, Response
+    from openai import RateLimitError
+
+    from llmcore.routing.reservations import SpendUnconfirmed
+
+    config = make_config(BASIC)
+    original = manager(provider_manager, config)
+    request = RoutingRequest(prompt="Review this source.")
+    recorded = []
+
+    async def record(target, until_ms):
+        recorded.append((target.key, until_ms))
+
+    async def refuse_primary(provider, target, params):
+        if target.key == "alpha:big":
+            response = Response(429, request=Request("POST", "https://fixture.invalid/v1/chat/completions"))
+            original_error = RateLimitError("Fixture throttle.", response=response, body=None)
+            error = ProviderError("Fixture throttle.", status_code=429, original_exception=original_error,
+                                  retry_after_seconds=90)
+            raise SpendUnconfirmed(provider_error=error, rejected_before_response=True)
+        assert len(recorded) == 1
+        return "fallback"
+
+    answer = await original.execute(request, refuse_primary, pool="main", guarded_pool=True,
+                                    guarded_record_cooldown=record)
+    assert answer.target.key == "beta:mid"
+    [(key, until_ms)] = recorded
+    assert key == "alpha:big"
+    deadline = datetime.fromtimestamp(until_ms / 1000, timezone.utc)
+    now = datetime.now(timezone.utc)
+    assert now < deadline <= now + timedelta(seconds=91)
+
+    restored = manager(provider_manager, config)
+    await restored.state.restore_cooldown(key, deadline, now=now)
+    await restored.state.restore_cooldown(key, deadline - timedelta(seconds=1), now=now)
+    assert (await restored.plan(request, pool="main")).chosen.key == "beta:mid"
+    health = await restored.state.get_health(key)
+    assert health.cooldown_until == deadline and health.total_failures == 0
+    assert health.cooldown_remaining(now=deadline) == 0
+
+    expired = manager(provider_manager, config)
+    await expired.state.restore_cooldown(key, deadline, now=deadline)
+    assert (await expired.plan(request, pool="main")).chosen.key == "alpha:big"
 
 
 @pytest.mark.asyncio

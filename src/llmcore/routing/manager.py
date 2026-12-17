@@ -30,6 +30,7 @@ import random
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from math import ceil
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from ..context.recovery import (
@@ -711,6 +712,7 @@ class RoutingManager:
         guarded_served_member: tuple[str, str] | None = None,
         guarded_input_limit_failover: bool = False,
         guarded_input_rejections: tuple[PoolInputRejection, ...] = (),
+        guarded_record_cooldown: Callable[[Target, int], Awaitable[None]] | None = None,
     ) -> RoutingResult:
         """Route and call, failing over as the failure taxonomy dictates.
 
@@ -730,6 +732,7 @@ class RoutingManager:
             guarded_served_member: Last verified member in this session, for pool affinity.
             guarded_input_limit_failover: Let a proved local input refusal advance the pool.
             guarded_input_rejections: The guarded host's verified local refusals for this phase.
+            guarded_record_cooldown: Retain the deadline of a verified pre-answer 429 before fallback.
 
         Returns:
             A :class:`RoutingResult`.
@@ -919,6 +922,7 @@ class RoutingManager:
                     plan=plan,
                     attempt=attempt_index,
                     guarded_pool=guarded_pool,
+                    guarded_record_cooldown=guarded_record_cooldown,
                 )
             except RequiredContextOverflow as exc:
                 if guarded_pool and dispatched:
@@ -1023,6 +1027,7 @@ class RoutingManager:
         plan: RoutingPlan,
         attempt: int,
         guarded_pool: bool = False,
+        guarded_record_cooldown: Callable[[Target, int], Awaitable[None]] | None = None,
     ) -> tuple[Outcome, Any, BaseException | None]:
         """Call one target, retrying it in place where that is sensible.
 
@@ -1057,7 +1062,8 @@ class RoutingManager:
                     # Local budget and context policy are not provider health.
                     raise
                 elapsed = time.perf_counter() - started
-                if guarded_pool and (rejection := pooled_fallback_error(exc)):
+                rejection = pooled_fallback_error(exc) if guarded_pool else None
+                if rejection is not None:
                     kind, retry_after = FailureKind.RATE_LIMIT, rejection.retry_after_seconds
                 else:
                     kind, retry_after = classify_failure(exc)
@@ -1072,6 +1078,13 @@ class RoutingManager:
                 )
                 if not (guarded_pool and _pool_input_refusal(exc, provider, target)):
                     await self._state.record(target.key, outcome)
+                if rejection is not None and guarded_record_cooldown is not None:
+                    until = self._state.health_sync(target.key).cooldown_until
+                    if until is not None and until > datetime.now(timezone.utc):
+                        try:
+                            await guarded_record_cooldown(target, ceil(until.timestamp() * 1000))
+                        except Exception as error:
+                            raise SpendUnconfirmed("Could not retain the guarded pool cooldown before fallback") from error
                 events.emit_attempt(outcome, attempt=attempt, pool=plan.pool)
                 if kind.retry_same and same_attempt < retries:
                     logger.info(

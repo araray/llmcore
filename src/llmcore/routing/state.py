@@ -127,6 +127,15 @@ class InMemoryRoutingState:
                     now=now,
                 )
 
+    async def restore_cooldown(self, target_key: str, until: datetime, *, now: datetime) -> None:
+        """Extend a route's cooldown to a verified deadline without replaying its failure."""
+        if until <= now:
+            return
+        async with self._lock:
+            health = self._health.setdefault(target_key, TargetHealth(target_key=target_key))
+            if health.cooldown_until is None or health.cooldown_until < until:
+                health.cooldown_until = until
+
     async def clear(self, target_key: str | None = None) -> None:
         """Forget health for one target, or all of them.
 

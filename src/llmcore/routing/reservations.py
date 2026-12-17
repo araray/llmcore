@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import uuid
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, Decimal
@@ -72,6 +72,14 @@ def pooled_fallback_error(error: BaseException | None) -> ProviderError | None:
         if isinstance(original, APIStatusError) and original.status_code == 429:
             return provider_error
     return None
+
+
+@dataclass(frozen=True)
+class GuardedPoolCooldownRecovery:
+    """Retain verified pool cooldowns and restore their original UTC deadlines in milliseconds."""
+
+    record: Callable[[str, int], Awaitable[None]]
+    previous: Mapping[str, int]
 
 
 @dataclass(frozen=True)

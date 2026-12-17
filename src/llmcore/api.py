@@ -232,7 +232,8 @@ from llmcore.routing.destination import ChatDestination
 from llmcore.routing.observations import AttemptObserver, ObservationRequest, ResolvedObservation
 from llmcore.routing.reservations import (
     DestinationChanged,
-    GuardedAttempt, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed, reported_token_counts,
+    GuardedAttempt, GuardedPoolCooldownRecovery, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed,
+    reported_token_counts,
 )
 from llmcore.routing.scheduling import RequestSchedule, call_provider
 from llmcore.tokens import EstimateCounter, estimate_generated_tool_tokens
@@ -400,6 +401,7 @@ class LLMCore:
     supports_optional_default_provider = True
     supports_scoped_provider_startup = True
     supports_guarded_pool_input_recovery = True
+    supports_guarded_pool_cooldown_recovery = True
     supports_preparation_input_retry = True
     supports_guarded_pool_preparation_recovery = True
     supports_guarded_pool_window_recovery = True
@@ -1613,6 +1615,7 @@ class LLMCore:
         rendered_context_window: RenderedChatWindow | None = None,
         context_recovery: ContextRecovery | None = None,
         guarded_pool_input_recovery: GuardedPoolInputRecovery | None = None,
+        guarded_pool_cooldown_recovery: GuardedPoolCooldownRecovery | None = None,
         session_input_pin: SessionInputPin | None = None,
         completion_key: str | None = None,
         observe_tool_results: tuple[str, ...] = (),
@@ -1898,6 +1901,9 @@ class LLMCore:
                 input limit, commit each unsent local refusal before selecting another member. Supply only
                 verified previous refusals for the same input on recovery. Opt into
                 preparation refusals separately from serialized native input limits.
+            guarded_pool_cooldown_recovery: Retain verified pre-answer 429 cooldown deadlines
+                and restore them from the same destination-bound saved pool. Cooldowns do not
+                count as dispatches or extend on recovery.
             http_read_timeout: Per-request HTTP read timeout in seconds for a supported
                 direct unguarded route. The provider instance and model must be explicit.
                 The call dispatches once and leaves automatic retries to the caller.
@@ -1974,6 +1980,11 @@ class LLMCore:
             and self._routing_manager.settings.reroute_on_context_overflow
         ):
             raise SpendError("Input fallback requires a saved guarded pool stream with an initial native input limit")
+        if guarded_pool_cooldown_recovery is not None and not (
+            isinstance(guarded_pool_cooldown_recovery, GuardedPoolCooldownRecovery)
+            and spend_guard is not None and pool is not None and stream and completion_key and expected_destinations
+        ):
+            raise SpendError("Cooldown recovery requires a saved guarded stream with pinned pool destinations")
         if spend_guard is not None and pool is not None:
             if not isinstance(pool, str) or not pool or any(value is not None for value in (
                 target, provider_name, model_name, lane, profile, complexity, effort, routing,
@@ -1991,6 +2002,7 @@ class LLMCore:
                 pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs,
                 expected_destinations=expected_destinations, context_recovery=context_recovery,
                 input_recovery=guarded_pool_input_recovery,
+                cooldown_recovery=guarded_pool_cooldown_recovery,
                 options={
                     "save_session": save_session, "tool_choice": tool_choice, "extra_messages": extra_messages,
                     "active_context_item_ids": active_context_item_ids,
@@ -3144,7 +3156,7 @@ class LLMCore:
 
     async def _chat_guarded_pool(
         self, pool, message, stream, spend_guard, session_id, system_message, tools, provider_kwargs, *,
-        options, expected_destinations, context_recovery=None, input_recovery=None,
+        options, expected_destinations, context_recovery=None, input_recovery=None, cooldown_recovery=None,
     ):
         key = options["completion_key"]
         if key is not None:
@@ -3173,6 +3185,18 @@ class LLMCore:
             }
             if expected_destinations != current:
                 raise DestinationChanged()
+        if cooldown_recovery is not None:
+            targets = {member.target.spec(): member.target.key for member in members.values()}
+            previous = dict(cooldown_recovery.previous)
+            if not previous.keys() <= targets.keys() or any(
+                type(deadline) is not int or not 0 < deadline <= 253402300799999 for deadline in previous.values()
+            ):
+                raise SpendError("A saved cooldown differs from its guarded pool")
+            now = datetime.now(UTC)
+            for spec, deadline in previous.items():
+                await self._routing_manager.state.restore_cooldown(
+                    targets[spec], datetime.fromtimestamp(deadline / 1000, UTC), now=now,
+                )
         if input_recovery is not None:
             for proof in input_recovery.previous:
                 selected = members.get((proof.instance, proof.model))
@@ -3188,6 +3212,12 @@ class LLMCore:
         request = self._build_routing_request(
             message, system_message=system_message, session_id=session_id, tools=tools,
         )
+
+        async def record_cooldown(target, until):
+            # The configured pool target may use an alias. Persist the resolved
+            # adapter and instance that passed destination admission.
+            member = members[(target.instance or target.provider, target.model)]
+            await cooldown_recovery.record(member.target.spec(), until)
 
         async def select(stack=None):
             async def run(provider, target, params):
@@ -3229,6 +3259,7 @@ class LLMCore:
                     guarded_member_key=retry_member.target.key if retry_member else None,
                     guarded_input_limit_failover=input_recovery is not None,
                     guarded_input_rejections=input_recovery.previous if input_recovery is not None else (),
+                    guarded_record_cooldown=record_cooldown if cooldown_recovery is not None else None,
                 )
             except NoTargetAvailableError as exc:
                 if retry_member is None:
