@@ -16,7 +16,6 @@ Environment variables:
     - Nested keys use double underscores: LLMCORE_AGENTS__SANDBOX__MODE
 """
 
-# Configuration-related exports can be added here as needed
-# Example:
-# from .loader import ConfigLoader
-# __all__ = ["ConfigLoader"]
+from .loader import load_config
+
+__all__ = ["load_config"]

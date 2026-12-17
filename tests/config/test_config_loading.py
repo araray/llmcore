@@ -15,6 +15,8 @@ used as config sources.
 """
 
 import os
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -49,6 +51,53 @@ def _make_user_config(tmp_path: Path, **overrides) -> str:
     default_model = "{model}"
     """
     return _write_toml(tmp_path / "user_config.toml", content)
+
+
+def test_standalone_provider_profile_preserves_layers_without_runtime_imports(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LLMCORE_PROVIDERS__REVIEW__DEFAULT_MODEL", "from-environment")
+    dotenv_key = "LLMCORE_PROVIDERS__REVIEW__BASE_URL"
+    monkeypatch.delenv(dotenv_key, raising=False)
+    (tmp_path / ".env").write_text(f"{dotenv_key}=https://unselected.example/v1\n", encoding="utf-8")
+    user = tmp_path / ".config" / "llmcore"
+    user.mkdir(parents=True)
+    _write_toml(user / "config.toml", """
+        [providers.review]
+        type = "deepseek"
+        default_model = "user-model"
+        timeout = 30
+    """)
+    selected = _write_toml(tmp_path / "profile.toml", """
+        [providers.review]
+        default_model = "project-model"
+        base_url = "https://selected.example/v1"
+        timeout = 45
+        [wairu.providers.local]
+        type = "example"
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import os
+import sys
+
+from llmcore.config import load_config
+
+config = load_config(sys.argv[1], config_overrides={"providers.review.timeout": 90},
+                     load_dotenv_file=False, probe_vector_backend=False)
+assert config.get("providers.review.type") == "deepseek"
+assert config.get("providers.review.default_model") == "from-environment"
+assert config.get("providers.review.timeout") == 90
+assert config.get("providers.review.base_url") == "https://selected.example/v1"
+assert config.get("wairu.providers.local.type") == "example"
+assert config.get("providers.local") is None
+assert "LLMCORE_PROVIDERS__REVIEW__BASE_URL" not in os.environ
+for module in ("llmcore.api", "llmcore.storage.chromadb_vector", "chromadb"):
+    assert module not in sys.modules, module
+""", selected],
+        cwd=tmp_path, text=True, capture_output=True, timeout=45,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # ---------------------------------------------------------------------------

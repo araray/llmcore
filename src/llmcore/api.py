@@ -10,7 +10,6 @@ accepting pre-constructed context via explicitly_staged_items parameter.
 """
 
 import asyncio
-import importlib.resources
 import inspect
 import logging
 import os
@@ -35,6 +34,7 @@ from typing import (
 )
 
 from ._cleanup import finish_cleanup
+from .config import loader as config_loader
 from .context.budgeting import (
     ContextReserves,
     ContextWindowEvidence,
@@ -236,14 +236,6 @@ from llmcore.routing.reservations import (
 )
 from llmcore.routing.scheduling import RequestSchedule, call_provider
 from llmcore.tokens import EstimateCounter, estimate_generated_tool_tokens
-
-try:
-    import tomllib
-except ImportError:
-    try:
-        import tomli as tomllib
-    except ImportError:
-        tomllib = None  # type: ignore [assignment]
 
 try:
     import tomli_w
@@ -810,25 +802,7 @@ class LLMCore:
 
     @staticmethod
     def _load_package_defaults() -> dict[str, Any]:
-        """Load default configuration from the package's ``default_config.toml``.
-
-        Returns:
-            Parsed TOML defaults as a dict, or minimal fallback on error.
-        """
-        try:
-            if hasattr(importlib.resources, "files"):
-                config_files = importlib.resources.files("llmcore.config")
-                default_config_path = config_files / "default_config.toml"
-                with default_config_path.open("rb") as f:
-                    return tomllib.load(f)
-            else:
-                with importlib.resources.open_binary("llmcore.config", "default_config.toml") as f:
-                    return tomllib.load(f)
-        except Exception as e:
-            logger.warning(
-                f"Could not load default config from package: {e}. Using minimal defaults."
-            )
-            return {"llmcore": {"default_provider": "ollama"}}
+        return config_loader._load_package_defaults()
 
     @classmethod
     def load_config(
@@ -841,57 +815,20 @@ class LLMCore:
     ) -> ConfyConfig:
         """Read effective configuration without opening providers or storage.
 
-        Pass ``load_dotenv_file=False`` to use the inherited environment
+        Pass `load_dotenv_file=False` to use the inherited environment
         without discovering a dotenv file or adding its entries to the process.
         """
-        from confy.loader import Config as ActualConfyConfig
-
-        return ActualConfyConfig(
-            **cls._config_sources(config_file_path),
-            prefix=env_prefix,
-            overrides_dict=config_overrides,
+        return config_loader._load_config(
+            cls._config_sources(config_file_path),
+            config_overrides=config_overrides,
+            env_prefix=env_prefix,
             load_dotenv_file=load_dotenv_file,
         )
 
     @classmethod
     def _config_sources(cls, config_file_path: str | None) -> dict[str, Any]:
         """Supply the same file layers and defaults to inspection and startup."""
-        from confy.loader import Config as ActualConfyConfig
-
-        from .storage.chromadb_vector import chromadb_available
-
-        defaults = cls._load_package_defaults()
-        vector = defaults.get("storage", {}).get("vector", {})
-        if vector.get("type") == "chromadb" and not chromadb_available:
-            # Apply this only to packaged defaults. An explicit backend must
-            # retain its configuration and report failures opening that store.
-            vector["type"] = ""
-        file_paths = []
-        user_config = pathlib.Path("~/.config/llmcore/config.toml").expanduser()
-        if user_config.exists():
-            file_paths.append(str(user_config))
-        if config_file_path:
-            file_paths.append(config_file_path)
-
-        # A shared profile may carry Wairu's separate research settings.
-        app_defaults: dict[str, dict[str, Any]] = {"wairu": {}}
-        app_prefixes: dict[str, str] = {}
-        try:
-            from semantiscan.config.loader import DEFAULT_CONFIG as SS_DEFAULTS
-
-            app_defaults["semantiscan"] = SS_DEFAULTS
-            app_prefixes["semantiscan"] = "SEMANTISCAN"
-        except ImportError:
-            pass
-
-        return {
-            "defaults": defaults,
-            "file_paths": file_paths or None,
-            **({"required_file_paths": (config_file_path,)} if config_file_path
-               and getattr(ActualConfyConfig, "supports_required_file_paths", False) is True else {}),
-            "app_defaults": app_defaults,
-            "app_prefixes": app_prefixes or None,
-        }
+        return config_loader._config_sources(config_file_path, defaults=cls._load_package_defaults())
 
     async def _initialize_from_config(
         self,
