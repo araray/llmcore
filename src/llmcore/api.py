@@ -4389,7 +4389,7 @@ class LLMCore:
         prior = await self._session_manager.get_session_if_exists(pin.session_id)
         payload = {
             "version": 1, "pin": asdict(pin), "key": key, "attempt": terminal.attempt,
-            "quote": asdict(attempt.quote), "destination": attempt.expected_destination_revision,
+            "quote": asdict(terminal.quote), "destination": attempt.expected_destination_revision,
             "usage": terminal.usage, "delta": session_delta(session, prior, pin),
         }
         try:

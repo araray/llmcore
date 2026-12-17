@@ -181,7 +181,7 @@ async def test_card_native_stage_boundary_does_not_publish_unverified_usage(opte
     stream = dispatch._verified_stream({"messages": []}, prepare, extract_text=lambda _: "reviewed")
     assert await anext(stream) == frame
     if opted_in and tokens == 2:
-        assert await anext(stream) == CardStreamTerminal(key, usage)
+        assert await anext(stream) == CardStreamTerminal(key, dispatch.quote, usage)
         guard.finish.assert_not_awaited()
         # If the consumer stops at the boundary the verified usage is still owed.
         await stream.aclose()

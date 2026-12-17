@@ -188,6 +188,7 @@ class CardStreamTerminal:
     """Internal boundary for retaining a verified native reply before settlement."""
 
     attempt: str
+    quote: SpendQuote
     usage: dict[str, int]
 
 
@@ -779,7 +780,7 @@ class GuardedAttempt:
                 limit = min(self.quote.output_limit, body.get("max_output_tokens", self.quote.output_limit))
                 if (self.stage_native_card and usage["prompt_tokens"] <= self.quote.input_limit
                         and usage["completion_tokens"] <= limit):
-                    yield CardStreamTerminal(attempt, usage)
+                    yield CardStreamTerminal(attempt, self.quote, usage)
             finally:
                 # A local staging failure still leaves verified provider usage.
                 await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage, model=self.quote.model)
