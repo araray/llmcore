@@ -1876,6 +1876,7 @@ async def test_guarded_stream_dispatch_and_persistent_provider_counts(native, pr
     assert [part async for part in stream] == []
     attempt, quote = priced_guard.admit.await_args.args
     assert len(sent) == 1
+    assert (quote.configured_instance, quote.model) == (provider, f"{provider}-fixture")
     cap = "max_completion_tokens" if provider == "kimi" else "max_tokens"
     assert sent[0][cap] == quote.output_limit == 40
     assert sent[0]["stream_options"] == {"include_usage": True}

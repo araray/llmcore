@@ -2728,6 +2728,7 @@ class LLMCore:
                 quote = self._quote_chat_request(
                     active_provider, actual_model, min(limit, spend_guard.output_limit), stream=stream,
                 )
+                quote = replace(quote, configured_instance=active_instance)
             spend_attempt = completion_key
             if pool_member:
                 expected = pool_member
@@ -2739,7 +2740,6 @@ class LLMCore:
                     or quote.ceiling_nusd > expected.quote.ceiling_nusd
                 ):
                     raise SpendError("The guarded pool member changed after local preview")
-                quote = replace(quote, configured_instance=active_instance)
                 spend_attempt = expected.spend_attempt_id
             guarded_attempt = GuardedAttempt(
                 spend_guard, quote, completion_key=spend_attempt,
