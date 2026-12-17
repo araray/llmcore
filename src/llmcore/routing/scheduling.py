@@ -20,6 +20,13 @@ from llmcore.routing.reservations import SpendUnconfirmed
 
 
 class RequestSchedule(Protocol):
+    """Admit the resolved provider attempt.
+
+    A schedule may also implement async `pool_cooldowns(instances)` and return
+    a mapping from configured instance names to Unix-second deadlines.
+    Guarded pools use those deadlines for ordering. The slot remains authoritative.
+    """
+
     def slot(self, provider: str, model: str) -> AbstractAsyncContextManager[None]: ...
 
 

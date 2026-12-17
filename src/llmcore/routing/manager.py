@@ -364,6 +364,7 @@ class RoutingManager:
         profile: str | None = None,
         exclude: frozenset[str] | None = None,
         min_context_tokens: int | None = None,
+        scheduled_cooldowns: Mapping[str, float] | None = None,
     ) -> RoutingPlan:
         """Decide where a request should go, without sending it.
 
@@ -495,6 +496,7 @@ class RoutingManager:
             rng=self._rng,
             cursor=self._round_robin_cursors.get(pool_name, 0),
             now=datetime.now(timezone.utc),
+            scheduled_cooldowns=scheduled_cooldowns,
         )
         if unusable:
             candidates = tuple(
@@ -713,6 +715,7 @@ class RoutingManager:
         guarded_input_limit_failover: bool = False,
         guarded_input_rejections: tuple[PoolInputRejection, ...] = (),
         guarded_record_cooldown: Callable[[Target, int], Awaitable[None]] | None = None,
+        guarded_schedule_cooldowns: Callable[[], Awaitable[Mapping[str, float]]] | None = None,
     ) -> RoutingResult:
         """Route and call, failing over as the failure taxonomy dictates.
 
@@ -733,6 +736,7 @@ class RoutingManager:
             guarded_input_limit_failover: Let a proved local input refusal advance the pool.
             guarded_input_rejections: The guarded host's verified local refusals for this phase.
             guarded_record_cooldown: Retain the deadline of a verified pre-answer 429 before fallback.
+            guarded_schedule_cooldowns: Read the caller schedule's current deadlines before selecting a member.
 
         Returns:
             A :class:`RoutingResult`.
@@ -812,6 +816,7 @@ class RoutingManager:
                 profile=profile,
                 exclude=frozenset(tried),
                 min_context_tokens=min_context_tokens,
+                scheduled_cooldowns=await guarded_schedule_cooldowns() if guarded_schedule_cooldowns else None,
             )
             for candidate in plan.candidates:
                 if not candidate.eligible and candidate.reason:

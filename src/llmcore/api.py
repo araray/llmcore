@@ -85,6 +85,7 @@ from .exceptions import (
     LLMCoreError,
     NoTargetAvailableError,
     ProviderError,
+    RequestScheduleError,
     RequiredContextOverflow,
     SessionNotFoundError,
     StreamCompletionUnconfirmed,
@@ -3225,6 +3226,7 @@ class LLMCore:
         request = self._build_routing_request(
             message, system_message=system_message, session_id=session_id, tools=tools,
         )
+        schedule_cooldowns = self._guarded_pool_schedule_cooldowns(pool, options["request_schedule"])
 
         async def record_cooldown(target, until):
             # The configured pool target may use an alias. Persist the resolved
@@ -3272,6 +3274,7 @@ class LLMCore:
                     guarded_input_limit_failover=input_recovery is not None,
                     guarded_input_rejections=input_recovery.previous if input_recovery is not None else (),
                     guarded_record_cooldown=record_cooldown if cooldown_recovery is not None else None,
+                    guarded_schedule_cooldowns=schedule_cooldowns,
                 )
             except NoTargetAvailableError as exc:
                 if retry_member is None:
@@ -3289,6 +3292,32 @@ class LLMCore:
         if stream:
             return consume()
         return (await select()).value
+
+    def _guarded_pool_schedule_cooldowns(self, pool: str, schedule: RequestSchedule | None):
+        read_cooldowns = getattr(schedule, "pool_cooldowns", None)
+        if not callable(read_cooldowns):
+            return None
+        instances = {}
+        for spec in self._routing_manager.pools()[pool]:
+            target = Target.parse(spec)
+            resolved = self.preview_chat_target(replace(target, params={}).spec())
+            instances[target.key] = resolved.instance
+        instance_names = tuple(dict.fromkeys(instances.values()))
+
+        async def read():
+            try:
+                deadlines = await read_cooldowns(instance_names)
+                if not isinstance(deadlines, Mapping) or any(
+                    instance not in instance_names or type(deadline) not in (int, float)
+                    or not isfinite(deadline) or deadline < 0
+                    for instance, deadline in deadlines.items()
+                ):
+                    raise ValueError("Invalid caller schedule cooldowns")
+            except Exception as exc:
+                raise RequestScheduleError("Could not read provider cooldowns from the request schedule") from exc
+            return {key: deadlines[instance] for key, instance in instances.items() if instance in deadlines}
+
+        return read
 
     async def _restore_guarded_pool_cooldowns(self, pool, previous, expected_destinations):
         cooldown_routes = {}

@@ -476,6 +476,7 @@ def select(
     rng: random.Random | None = None,
     cursor: int = 0,
     now: datetime | None = None,
+    scheduled_cooldowns: Mapping[str, float] | None = None,
 ) -> tuple[Target | None, tuple[Candidate, ...]]:
     """Order ``pool``'s members for this request.
 
@@ -496,6 +497,8 @@ def select(
         rng: Injectable randomness, so ``weighted`` is testable.
         cursor: Rotation counter for ``round_robin``.
         now: Injectable clock.
+        scheduled_cooldowns: Optional caller schedule deadlines by target key, as Unix seconds.
+            Prefer a ready member. If every usable member must queue, prefer the earliest slot.
 
     Returns:
         ``(chosen, candidates)``. ``chosen`` is ``None`` when every member was
@@ -520,6 +523,18 @@ def select(
             now=now,
         )
         rows.append((target, health, ok, reason, cooldown))
+
+    if scheduled_cooldowns:
+        timestamp = now.timestamp()
+        delays = {key: max(0.0, deadline - timestamp) for key, deadline in scheduled_cooldowns.items()}
+        earliest = min((delays.get(target.key, 0.0) for target, _, ok, _, _ in rows if ok), default=0.0)
+        deferred = {key for key, delay in delays.items() if delay > earliest}
+        rows = [
+            (target, health, ok and target.key not in deferred,
+             "caller schedule is cooling down" if ok and target.key in deferred else reason,
+             max(cooldown, delays.get(target.key, 0.0)))
+            for target, health, ok, reason, cooldown in rows
+        ]
 
     # Order tiers gate eligibility: hold back a higher tier entirely while a
     # lower one still has something usable.

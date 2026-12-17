@@ -40,6 +40,27 @@ def keys(candidates, *, eligible=True) -> list[str]:
     return [c.target.key for c in candidates if c.eligible is eligible]
 
 
+def test_caller_schedule_prefers_ready_members_across_order_tiers(state):
+    pool = pool_of("openai:gpt-4o?order=1", "anthropic:claude-opus-4-1?order=2")
+    deadlines = {"openai:gpt-4o": NOW.timestamp() + 20}
+    chosen, candidates = select(pool, state=state, now=NOW, scheduled_cooldowns=deadlines)
+    assert chosen == pool.targets[1]
+    deferred = candidates[1]
+    assert not deferred.eligible and deferred.reason == "caller schedule is cooling down"
+    assert deferred.cooldown_remaining == 20
+
+
+def test_caller_schedule_queues_the_earliest_usable_member(state):
+    pool = pool_of("openai:gpt-4o?order=1", "anthropic:claude-opus-4-1?order=2")
+    deadlines = {"openai:gpt-4o": NOW.timestamp() + 20, "anthropic:claude-opus-4-1": NOW.timestamp() + 5}
+    chosen, candidates = select(pool, state=state, now=NOW, scheduled_cooldowns=deadlines)
+    assert chosen == pool.targets[1] and candidates[0].cooldown_remaining == 5
+    pinned, _ = select(pool, state=state, now=NOW, scheduled_cooldowns=deadlines, exclude={chosen.key})
+    assert pinned == pool.targets[0]
+    after_expiry, _ = select(pool, state=state, now=NOW + timedelta(seconds=21), scheduled_cooldowns=deadlines)
+    assert after_expiry == pool.targets[0]
+
+
 # ---------------------------------------------------------------------------
 # Construction
 # ---------------------------------------------------------------------------
