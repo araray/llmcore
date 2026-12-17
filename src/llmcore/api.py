@@ -24,6 +24,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from math import ceil, isfinite
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -213,6 +214,7 @@ class _ChatRouteBinding:
 _completion_receipt: ContextVar[_CompletionReceipt | None] = ContextVar(
     "llmcore_completion_receipt", default=None
 )
+_MAX_COOLDOWN_EPOCH_MS = 253402300799999
 
 if TYPE_CHECKING:
     from .model_cards import ModelCard, ModelCardSummary
@@ -226,14 +228,14 @@ except ImportError:
 # annotations`), and routing imports nothing from here, so a plain import is
 # safe and keeps a missing-routing failure from silently reconfiguring
 # ConfyConfig above.
-from llmcore.routing import RoutingPlan, RoutingRequest, RoutingResult, RoutingSettings, Target
+from llmcore.routing import FailureKind, RoutingPlan, RoutingRequest, RoutingResult, RoutingSettings, Target
 from llmcore.routing.context_manifest import AttemptContextPolicy
 from llmcore.routing.destination import ChatDestination
 from llmcore.routing.observations import AttemptObserver, ObservationRequest, ResolvedObservation
 from llmcore.routing.reservations import (
     DestinationChanged,
     GuardedAttempt, GuardedPoolCooldownRecovery, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed,
-    reported_token_counts,
+    pooled_fallback_error, reported_token_counts,
 )
 from llmcore.routing.scheduling import RequestSchedule, call_provider
 from llmcore.tokens import EstimateCounter, estimate_generated_tool_tokens
@@ -3178,30 +3180,18 @@ class LLMCore:
                 context_recovery=context_recovery is not None,
             )
         }
-        if expected_destinations is not None:
+        cooldown_specs = {}
+        if cooldown_recovery is not None:
+            cooldown_specs = await self._restore_guarded_pool_cooldowns(
+                pool, cooldown_recovery.previous, expected_destinations,
+            )
+        elif expected_destinations is not None:
             current = {
                 member.target.spec(): self.preview_chat_destination(member.target.spec()).revision
                 for member in members.values()
             }
             if expected_destinations != current:
                 raise DestinationChanged()
-        cooldown_routes = {}
-        if cooldown_recovery is not None:
-            for spec in self._routing_manager.pools()[pool]:
-                target = Target.parse(spec)
-                resolved = self.preview_chat_target(replace(target, params={}).spec())
-                cooldown_routes[resolved.spec()] = target.key
-            previous = dict(cooldown_recovery.previous)
-            if not previous.keys() <= cooldown_routes.keys() or any(
-                type(deadline) is not int or not 0 < deadline <= 253402300799999 for deadline in previous.values()
-            ):
-                raise SpendError("A saved cooldown differs from its guarded pool")
-            now = datetime.now(UTC)
-            for spec, deadline in previous.items():
-                await self._routing_manager.state.restore_cooldown(
-                    cooldown_routes[spec], datetime.fromtimestamp(deadline / 1000, UTC), now=now,
-                )
-        cooldown_specs = {key: spec for spec, key in cooldown_routes.items()}
         if input_recovery is not None:
             for proof in input_recovery.previous:
                 selected = members.get((proof.instance, proof.model))
@@ -3281,6 +3271,29 @@ class LLMCore:
         if stream:
             return consume()
         return (await select()).value
+
+    async def _restore_guarded_pool_cooldowns(self, pool, previous, expected_destinations):
+        cooldown_routes = {}
+        destinations = {}
+        for spec in self._routing_manager.pools().get(pool, ()):
+            target = Target.parse(spec)
+            destination = self.preview_chat_destination(replace(target, params={}).spec())
+            resolved = Target(destination.provider, destination.model, instance=destination.instance).spec()
+            cooldown_routes[resolved] = target.key
+            destinations[resolved] = destination.revision
+        if not destinations or None in destinations.values() or expected_destinations != destinations:
+            raise DestinationChanged()
+        previous = dict(previous)
+        if not previous.keys() <= cooldown_routes.keys() or any(
+            type(deadline) is not int or not 0 < deadline <= _MAX_COOLDOWN_EPOCH_MS for deadline in previous.values()
+        ):
+            raise SpendError("A saved cooldown differs from its guarded pool")
+        now = datetime.now(UTC)
+        for spec, deadline in previous.items():
+            await self._routing_manager.state.restore_cooldown(
+                cooldown_routes[spec], datetime.fromtimestamp(deadline / 1000, UTC), now=now,
+            )
+        return {key: spec for spec, key in cooldown_routes.items()}
 
     def preview_chat_target(
         self, target: str, *, guarded_output_tokens: int | None = None, guarded_stream: bool = False,
@@ -8725,6 +8738,19 @@ class RoutingFacade:
         self._core = core
 
     supports_prepared_input_failover = True
+    supports_prepared_pool_cooldowns = True
+
+    def guarded_pool_retry_at_ms(self, error: BaseException) -> int | None:
+        """Compute the original deadline for a verified pre-answer SDK 429."""
+        if (rejection := pooled_fallback_error(error)) is None:
+            return None
+        delay = rejection.retry_after_seconds
+        if delay is None:
+            delay = self._core._routing_manager.settings.cooldown_for(FailureKind.RATE_LIMIT)
+        if delay is None or not isfinite(delay) or delay <= 0:
+            return None
+        deadline = (time.time() + delay) * 1000
+        return ceil(deadline) if deadline <= _MAX_COOLDOWN_EPOCH_MS else None
 
     async def execute_prepared_guarded_pool(
         self,
@@ -8736,6 +8762,8 @@ class RoutingFacade:
         served_member: tuple[str, str] | None = None,
         input_limit_failover: bool = False,
         input_rejections: tuple[LocalInputLimitRejection, ...] = (),
+        expected_destinations: Mapping[str, str] | None = None,
+        cooldown_deadlines: Mapping[str, int] | None = None,
     ) -> RoutingResult:
         """Route a host-prepared phase without reconstructing its messages.
 
@@ -8746,8 +8774,12 @@ class RoutingFacade:
         host's verified native input-limit receipts from the same phase.
         Both kinds of rejection count against the original pool attempt limit.
         Recover affinity with the last member confirmed for the same session.
+        Recovery can also restore verified cooldown deadlines across phases
+        when the complete expected destination map still matches the pool.
         """
         manager = self._core._routing_manager
+        if expected_destinations is not None or cooldown_deadlines is not None:
+            await self._core._restore_guarded_pool_cooldowns(pool, cooldown_deadlines or {}, expected_destinations)
 
         async def dispatch(provider, target, params):
             options = self._core._filter_provider_kwargs(provider, target.model, params, settings=manager.settings, from_pool=True)

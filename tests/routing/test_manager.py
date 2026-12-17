@@ -118,6 +118,55 @@ async def test_verified_pool_cooldown_is_recorded_before_fallback_and_expires(pr
 
 
 @pytest.mark.asyncio
+async def test_prepared_guarded_pool_restores_only_matching_cooldown_destinations(provider_manager, make_config):
+    from types import SimpleNamespace
+
+    from llmcore.api import LLMCore, RoutingFacade
+    from llmcore.routing.destination import ChatDestination
+    from llmcore.routing.reservations import DestinationChanged, SpendError
+
+    config = make_config(BASIC.replace('strategy = "priority"', 'strategy = "priority"\nmax_attempts = 1', 1))
+    mgr = manager(provider_manager, config)
+
+    def destination(spec):
+        target = Target.parse(spec)
+        return ChatDestination(target.provider, target.provider, target.model, "resolved", target.provider * 16)
+
+    core = SimpleNamespace(_routing_manager=mgr, preview_chat_destination=destination)
+    core._restore_guarded_pool_cooldowns = LLMCore._restore_guarded_pool_cooldowns.__get__(core)
+    core._filter_provider_kwargs = LLMCore._filter_provider_kwargs.__get__(core)
+    facade = RoutingFacade(core)
+    expected = {f"{provider}:{model}#{provider}": provider * 16 for provider, model in
+                (("alpha", "big"), ("beta", "mid"), ("gamma", "small"))}
+    now = datetime.now(timezone.utc)
+    deadline = int((now + timedelta(seconds=60)).timestamp() * 1000)
+    saved = {"alpha:big#alpha": deadline}
+    calls = []
+
+    async def run(provider, target, params):
+        calls.append(target.key)
+        return "confirmed"
+
+    request = RoutingRequest(prompt="Continue the recorded phase.")
+    with pytest.raises(DestinationChanged):
+        changed = {**expected, "alpha:big#alpha": "different"}
+        await facade.execute_prepared_guarded_pool(
+            "main", request, run, expected_destinations=changed, cooldown_deadlines=saved,
+        )
+    with pytest.raises(SpendError, match="differs from its guarded pool"):
+        await facade.execute_prepared_guarded_pool(
+            "main", request, run, expected_destinations=expected, cooldown_deadlines={"other:big#other": deadline},
+        )
+    assert calls == []
+    assert not await mgr.state.snapshot()
+    restored = await facade.execute_prepared_guarded_pool(
+        "main", request, run, expected_destinations=expected, cooldown_deadlines=saved,
+    )
+    assert restored.value == "confirmed" and calls == ["beta:mid"]
+    assert len(restored.attempts) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cap", [1, 2])
 async def test_prepared_guarded_pool_retains_the_original_attempt_ceiling(provider_manager, make_config, cap):
     from types import SimpleNamespace
