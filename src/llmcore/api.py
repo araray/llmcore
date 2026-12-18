@@ -3161,6 +3161,11 @@ class LLMCore:
     # Routing helpers
     # =========================================================================
 
+    def _configured_chat_provider(self, target: Target) -> BaseProvider:
+        if target.instance is None:
+            return self._provider_manager.get_provider(target.provider)
+        return self._provider_manager.resolve_target(target, autoprovision=False)
+
     def preview_guarded_pool(
         self, pool: str, *, guarded_output_tokens: int, stream: bool = False, context_recovery: bool = False,
     ) -> tuple[tuple[Target, SpendQuote], ...]:
@@ -3174,7 +3179,7 @@ class LLMCore:
             member = Target.parse(spec)
             if not member.model:
                 raise SpendError("Guarded pool members require explicit models")
-            provider = self._provider_manager.resolve_target(member, autoprovision=False)
+            provider = self._configured_chat_provider(member)
             instance = self._provider_manager.configured_name(provider, member.instance or member.provider)
             if not instance or (instance, member.model) in seen:
                 raise SpendError("Guarded pool members require distinct configured instance and model pairs")
@@ -3372,7 +3377,7 @@ class LLMCore:
         if not requested.model or requested.params:
             raise ValueError("An exact chat target requires a model and no routing parameters")
         instance = requested.instance or requested.provider
-        provider = self._provider_manager.resolve_target(requested, autoprovision=False)
+        provider = self._configured_chat_provider(requested)
         if guarded_stream:
             if guarded_output_tokens is None:
                 raise SpendError("Guarded stream preview requires an output cap")
