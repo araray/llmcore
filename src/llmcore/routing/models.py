@@ -76,6 +76,8 @@ class Target:
     def __post_init__(self) -> None:
         if not self.provider:
             raise ValueError("Target.provider is required.")
+        if self.instance is not None and (not isinstance(self.instance, str) or not self.instance.strip()):
+            raise ValueError("A target instance pin requires a nonempty name.")
 
     @property
     def key(self) -> str:
@@ -140,7 +142,8 @@ class Target:
         if not provider:
             raise ValueError(f"Target spec {spec!r} has no provider.")
         model = (match.group("model") or "").strip() or None
-        instance = (match.group("instance") or "").strip() or None
+        raw_instance = match.group("instance")
+        instance = raw_instance.strip() if raw_instance is not None else None
         raw_params = match.group("params") or ""
         params = {k: _parse_scalar(v) for k, v in parse_qsl(raw_params, keep_blank_values=True)}
         return cls(provider=provider, model=model, params=params, instance=instance)

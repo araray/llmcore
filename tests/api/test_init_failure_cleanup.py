@@ -16,6 +16,7 @@ message pointed at storage.
 from __future__ import annotations
 
 import asyncio
+from functools import wraps
 
 import pytest
 
@@ -121,6 +122,43 @@ async def test_scoped_startup_preserves_exact_configured_instances(tmp_path, mon
         assert client.get_provider("moonshot") is not client.get_provider("kimi")
         assert initialized == ["kimi", "moonshot"]
         assert resolved == (["kimi", "moonshot"] if use_key_resolver else [])
+
+
+@pytest.mark.parametrize("surface", ["chat", "target-preview", "guarded-pool"])
+async def test_an_explicit_alias_pin_requires_its_own_instance(tmp_path, monkeypatch, surface):
+    pinned = "deepseek:deepseek-chat#moonshot"
+    alias = "moonshot:deepseek-chat"
+    overrides = {
+        "llmcore": {"default_provider": "kimi"},
+        "providers": {"kimi": {
+            "type": "deepseek", "api_key": "placeholder", "base_url": "https://fixture.invalid/v1",
+        }},
+        "routing": {"pools": {"pinned": {"targets": [pinned]}, "alias": {"targets": [alias]}}},
+        "storage": {"session": {"type": "json", "path": str(tmp_path / "sessions")}, "vector": {"type": ""}},
+        "embedding": {"enabled": False},
+    }
+    async with await LLMCore.create(config_overrides=overrides, env_prefix=None, load_dotenv_file=False) as client:
+        provider = client.get_provider("kimi")
+
+        @wraps(provider.chat_completion)
+        async def unexpected_dispatch(*args, **kwargs):
+            pytest.fail("The missing instance pin reached provider transport")
+
+        monkeypatch.setattr(provider, "chat_completion", unexpected_dispatch)
+        assert client.preview_chat_target(alias).instance == "kimi"
+        assert client.preview_chat_target("deepseek:deepseek-chat#kimi").instance == "kimi"
+        [(member, quote)] = client.preview_guarded_pool("alias", guarded_output_tokens=100, stream=True)
+        assert member.instance == quote.configured_instance == "kimi"
+
+        with pytest.raises(ConfigError, match="pins instance 'moonshot'"):
+            if surface == "chat":
+                await client.chat("Use the pinned instance", target=pinned, save_session=False)
+            elif surface == "target-preview":
+                client.preview_chat_target(pinned)
+            else:
+                client.preview_guarded_pool("pinned", guarded_output_tokens=100, stream=True)
+        assert client._provider_manager.resolution_problem(alias) is None
+        assert client._provider_manager.resolution_problem(pinned) == "instance 'moonshot' is not configured"
 
 
 @pytest.mark.parametrize("repeat", [False, True], ids=["once", "during-cleanup"])

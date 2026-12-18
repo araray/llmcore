@@ -1201,11 +1201,6 @@ class ProviderManager:
             return self._providers[requested]
         if self._has_scoped_configuration(requested):
             raise ConfigError(f"Configured provider '{requested}' is unavailable in this client")
-        alias = _PROVIDER_INSTANCE_ALIASES.get(requested)
-        if alias and alias in self._providers:
-            return self._providers[alias]
-        if alias and self._has_scoped_configuration(alias):
-            raise ConfigError(f"Configured provider '{alias}' is unavailable in this client")
         if spec.instance:
             # An explicit instance pin that does not exist is a configuration
             # error, not an invitation to build something similar.
@@ -1213,6 +1208,11 @@ class ProviderManager:
                 f"Target pins instance '{spec.instance}', which is not configured. "
                 f"Configured instances: {sorted(self._providers)}."
             )
+        alias = _PROVIDER_INSTANCE_ALIASES.get(requested)
+        if alias and alias in self._providers:
+            return self._providers[alias]
+        if alias and self._has_scoped_configuration(alias):
+            raise ConfigError(f"Configured provider '{alias}' is unavailable in this client")
 
         provider_type = _PROVIDER_INSTANCE_ALIASES.get(
             spec.provider.lower(), spec.provider.lower()
@@ -1253,14 +1253,13 @@ class ProviderManager:
             return None
         if self._has_scoped_configuration(requested):
             return f"Configured provider '{requested}' is unavailable in this client"
+        if spec.instance:
+            return f"instance '{spec.instance}' is not configured"
         alias = _PROVIDER_INSTANCE_ALIASES.get(requested)
         if alias and alias in self._providers:
             return None
         if alias and self._has_scoped_configuration(alias):
             return f"Configured provider '{alias}' is unavailable in this client"
-        if spec.instance:
-            return f"instance '{spec.instance}' is not configured"
-
         provider_type = _PROVIDER_INSTANCE_ALIASES.get(
             spec.provider.lower(), spec.provider.lower()
         )

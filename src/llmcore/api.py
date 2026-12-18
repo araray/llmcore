@@ -3174,10 +3174,8 @@ class LLMCore:
             member = Target.parse(spec)
             if not member.model:
                 raise SpendError("Guarded pool members require explicit models")
-            instance = member.instance or member.provider
-            pinned = Target(provider=member.provider, instance=instance, model=member.model)
-            provider = self._provider_manager.resolve_target(pinned, autoprovision=False)
-            instance = self._provider_manager.configured_name(provider, instance)
+            provider = self._provider_manager.resolve_target(member, autoprovision=False)
+            instance = self._provider_manager.configured_name(provider, member.instance or member.provider)
             if not instance or (instance, member.model) in seen:
                 raise SpendError("Guarded pool members require distinct configured instance and model pairs")
             seen.add((instance, member.model))
@@ -3374,8 +3372,7 @@ class LLMCore:
         if not requested.model or requested.params:
             raise ValueError("An exact chat target requires a model and no routing parameters")
         instance = requested.instance or requested.provider
-        pinned = Target(provider=requested.provider, model=requested.model, instance=instance)
-        provider = self._provider_manager.resolve_target(pinned, autoprovision=False)
+        provider = self._provider_manager.resolve_target(requested, autoprovision=False)
         if guarded_stream:
             if guarded_output_tokens is None:
                 raise SpendError("Guarded stream preview requires an output cap")

@@ -69,9 +69,12 @@ provider ":" [model] ["#" instance] ["?" params]
 
 The provider is everything before the **first** colon, because model names
 routinely contain colons (`llama3.3:70b`) and slashes (`Qwen/Qwen3-30B`).
-`#instance` pins a configured instance and is never autoprovisioned — naming
-something that does not exist is an error, not a request to build something
-similar.
+`#instance` requires the exact configured instance name. An empty pin or
+an unavailable instance raises an error before dispatch. Provider aliases
+such as `moonshot` still resolve in the provider position when the target
+omits `#instance`. For example, `moonshot:model` can use a configured
+`kimi` instance. `moonshot:model#moonshot` requires an instance actually
+named `moonshot`.
 
 llmcore builds a missing instance on demand, marks it ephemeral, and tears it
 down with `close()`. To forbid that:

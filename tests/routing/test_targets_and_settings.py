@@ -96,10 +96,14 @@ class TestTargetParsing:
     def test_round_trips(self, spec):
         assert Target.parse(Target.parse(spec).spec()) == Target.parse(spec)
 
-    @pytest.mark.parametrize("spec", ["", "   ", ":model", "?effort=high"])
+    @pytest.mark.parametrize("spec", ["", "   ", ":model", "?effort=high", "openai:model#", "openai:model# ?effort=high"])
     def test_rejects_unusable_specs(self, spec):
         with pytest.raises(ValueError):
             Target.parse(spec)
+
+    def test_an_explicit_instance_has_a_name(self):
+        with pytest.raises(ValueError, match="instance pin"):
+            Target(provider="openai", model="gpt-5.4", instance=" ")
 
     def test_parsing_a_target_is_idempotent(self):
         target = Target.parse("openai:gpt-5.4")
