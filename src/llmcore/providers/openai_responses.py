@@ -64,7 +64,7 @@ PASSTHROUGH_PARAMS: tuple[str, ...] = (
 
 
 class ResponsesFailed(Exception):
-    """A response came back with ``status: "failed"`` or an ``error`` event.
+    """A response failed or did not establish a consistent terminal result.
 
     Carries the payload's ``error`` object, so the provider can map it onto its
     own exception type.
@@ -412,8 +412,6 @@ def _finish_reason(response: Mapping[str, Any], has_calls: bool) -> str:
 def _normalize_function_calls(
     items: list[Mapping[str, Any]], status: str | None, partial: str | None,
 ) -> list[dict[str, Any]]:
-    if items and status not in (None, "completed", "incomplete"):
-        raise ResponsesFailed({"message": "Responses tool group came from an unfinished response"}, partial=partial)
     calls = []
     for item in items:
         arguments = item.get("arguments")
@@ -442,12 +440,14 @@ def normalize_response(response: Mapping[str, Any]) -> dict[str, Any]:
     reasoning_items: list[dict[str, Any]] = []
     function_items: list[Mapping[str, Any]] = []
     other_items: list[dict[str, Any]] = []
+    unfinished_message = False
 
     for item in response.get("output") or []:
         if not isinstance(item, Mapping):
             continue
         kind = item.get("type")
         if kind == "message":
+            unfinished_message |= item.get("status") not in (None, "completed")
             for part in item.get("content") or []:
                 if part.get("type") == "output_text":
                     texts.append(part.get("text") or "")
@@ -468,6 +468,10 @@ def normalize_response(response: Mapping[str, Any]) -> dict[str, Any]:
     text = "".join(texts) or None
     if status == "failed":
         raise ResponsesFailed(response.get("error"), partial=text)
+    if status not in (None, "completed", "incomplete"):
+        raise ResponsesFailed({"message": "Responses reply came from an unfinished response"}, partial=text)
+    if status != "incomplete" and unfinished_message:
+        raise ResponsesFailed({"message": "Responses reply contained an unfinished message"}, partial=text)
     tool_calls = _normalize_function_calls(function_items, status, text)
 
     message: dict[str, Any] = {"role": "assistant", "content": text}
@@ -520,6 +524,21 @@ class _StreamedFunction:
         )
 
 
+@dataclass
+class _StreamedText:
+    item_id: str
+    fragments: list[str]
+    finalized: bool = False
+
+
+def _text_parts(item: Mapping[str, Any]) -> dict[int, Any]:
+    content = item.get("content")
+    return {
+        index: part.get("text") for index, part in enumerate(content if isinstance(content, list) else ())
+        if isinstance(part, Mapping) and part.get("type") == "output_text"
+    }
+
+
 class ResponsesStreamNormalizer:
     """Turns Responses stream events into Chat Completions chunks.
 
@@ -545,6 +564,8 @@ class ResponsesStreamNormalizer:
         self._finished = False
         self._calls: list[_StreamedFunction] = []
         self._function_item_ids: set[str] = set()
+        self._text_parts: dict[tuple[int, int], _StreamedText] = {}
+        self._message_items_done: dict[int, tuple[str, str | None, dict[int, Any]]] = {}
 
     def _unconfirmed(self, message: str) -> ResponsesFailed:
         return ResponsesFailed({"message": message}, partial="".join(self._text) or None)
@@ -575,6 +596,53 @@ class ResponsesStreamNormalizer:
                 call.status = status
         call.finalized = True
 
+    def _verify_text_part(self, event: Mapping[str, Any], text: Any, *, done: bool = False) -> None:
+        if not isinstance(text, str):
+            raise self._unconfirmed("Responses stream supplied invalid text")
+        keys = ("item_id", "output_index", "content_index")
+        if not done and not any(key in event for key in keys):
+            return
+        item_id, output_index, content_index = (event.get(key) for key in keys)
+        if (not isinstance(item_id, str) or not item_id or type(output_index) is not int or output_index < 0
+                or type(content_index) is not int or content_index < 0):
+            raise self._unconfirmed("Responses stream had invalid text coordinates")
+        part = self._text_parts.setdefault((output_index, content_index), _StreamedText(item_id, []))
+        if part.item_id != item_id or part.finalized or output_index in self._message_items_done:
+            raise self._unconfirmed("Responses stream changed or reopened a text part")
+        if done:
+            if text != "".join(part.fragments):
+                raise self._unconfirmed("Responses stream finalized different text")
+            part.finalized = True
+        else:
+            part.fragments.append(text)
+
+    def _record_message_done(self, event: Mapping[str, Any], item: Mapping[str, Any]) -> None:
+        output_index, item_id, status = event.get("output_index"), item.get("id"), item.get("status")
+        if (type(output_index) is not int or output_index < 0 or output_index in self._tool_index
+                or not isinstance(item_id, str) or not item_id or status not in (None, "completed", "incomplete")):
+            raise self._unconfirmed("Responses stream finalized an invalid message item")
+        snapshot = item_id, status, _text_parts(item)
+        if self._message_items_done.setdefault(output_index, snapshot) != snapshot:
+            raise self._unconfirmed("Responses stream changed a finalized message item")
+
+    def _verify_terminal_text(self, output: list[Any], *, complete: bool) -> None:
+        def message(index: int, item_id: str) -> Mapping[str, Any]:
+            item = output[index] if index < len(output) else None
+            if not isinstance(item, Mapping) or item.get("type") != "message" or item.get("id") != item_id:
+                raise self._unconfirmed("Responses terminal message did not match its streamed identity")
+            return item
+
+        for (output_index, content_index), part in self._text_parts.items():
+            item = message(output_index, part.item_id)
+            if _text_parts(item).get(content_index) != "".join(part.fragments):
+                raise self._unconfirmed("Responses terminal text part did not match the streamed text")
+        for output_index, (item_id, status, texts) in self._message_items_done.items():
+            item = message(output_index, item_id)
+            terminal_status = item.get("status")
+            if ((status is not None and terminal_status is not None and status != terminal_status)
+                    or (complete and status == "incomplete") or texts != _text_parts(item)):
+                raise self._unconfirmed("Responses terminal message disagreed with its finalization")
+
     def _verify_output(self, kind: str, response: Mapping[str, Any], message: Mapping[str, Any]) -> None:
         self._verify_identity(response)
         status = "completed" if kind == "response.completed" else "incomplete"
@@ -598,6 +666,7 @@ class ResponsesStreamNormalizer:
             or (status == "incomplete" and calls and not confirmed_tool_cutoff)
         ):
             raise self._unconfirmed("Responses terminal output did not verify the streamed reply")
+        self._verify_terminal_text(response["output"], complete=status == "completed")
         self.response_id = response["id"]
         self.model = response["model"]
         self._finished = True
@@ -616,8 +685,15 @@ class ResponsesStreamNormalizer:
         kind = event.get("type")
         if self.verify_terminal and self._finished:
             raise self._unconfirmed("Responses stream contained an event after its terminal snapshot")
+        if self.verify_terminal and kind == "response.output_text.done":
+            self._verify_text_part(event, event.get("text"), done=True)
+            return []
         if self.verify_terminal and kind in ("response.function_call_arguments.done", "response.output_item.done"):
-            self._verify_function_finalization(kind, event)
+            item = event.get("item")
+            if kind == "response.output_item.done" and isinstance(item, Mapping) and item.get("type") == "message":
+                self._record_message_done(event, item)
+            else:
+                self._verify_function_finalization(kind, event)
             return []
         if kind in ("response.created", "response.in_progress"):
             resp = event.get("response") or {}
@@ -627,7 +703,10 @@ class ResponsesStreamNormalizer:
             self.model = resp.get("model") or self.model
             return []
         if kind == "response.output_text.delta":
-            text = event.get("delta") or ""
+            text = event.get("delta", "")
+            if self.verify_terminal:
+                self._verify_text_part(event, text)
+            text = text or ""
             self._text.append(text)
             return [self._chunk({"role": "assistant", "content": text})] if text else []
         if kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):

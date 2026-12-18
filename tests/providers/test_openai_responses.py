@@ -199,6 +199,26 @@ class TestResponse:
                                       "output": [REASONING_ITEM]})
         assert out["choices"][0]["finish_reason"] == "length"
 
+    @pytest.mark.parametrize(("status", "item_status"), [
+        ("queued", None), ("in_progress", "completed"), ("cancelled", "completed"),
+        ("completed", "incomplete"), (None, "in_progress"),
+    ])
+    def test_buffered_response_rejects_unfinished_text(self, status, item_status):
+        message = {"type": "message", "id": "msg_1", "status": item_status,
+                   "content": [{"type": "output_text", "text": "Partial reply."}]}
+        with pytest.raises(rsp.ResponsesFailed, match="unfinished") as info:
+            rsp.normalize_response({"status": status, "output": [message]})
+        assert info.value.partial == "Partial reply."
+
+    def test_buffered_text_at_output_limit_remains_usable_as_partial_evidence(self):
+        message = {"type": "message", "status": "incomplete",
+                   "content": [{"type": "output_text", "text": "Partial reply."}]}
+        reply = rsp.normalize_response({
+            "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": [message],
+        })
+        [choice] = reply["choices"]
+        assert choice["finish_reason"] == "length" and choice["message"]["content"] == "Partial reply."
+
     def test_failed_raises_with_partial(self):
         with pytest.raises(rsp.ResponsesFailed) as info:
             rsp.normalize_response({"status": "failed", "error": {"code": "server_error",
@@ -210,6 +230,57 @@ class TestResponse:
 
 
 class TestStream:
+    @pytest.mark.parametrize("case", [
+        "match", "omitted-finalization", "unindexed", "output-limit", "wrong-done-text",
+        "wrong-done-position", "different-terminal-id", "reopened-text", "incomplete-done-message",
+        "changed-done-message", "swapped-text-parts",
+    ])
+    def test_verified_stream_matches_each_text_part(self, case):
+        stream = rsp.ResponsesStreamNormalizer(verify_terminal=True)
+        coords = {"item_id": "msg_1", "output_index": 0, "content_index": 0}
+        identity = {"id": "resp_1", "model": "gpt-6-luna"}
+        final_message = {"id": "msg_1", "type": "message", "status": "completed",
+                         "content": [{"type": "output_text", "text": "Hi."}]}
+        terminal = {"type": "response.completed", "response": {
+            **identity, "status": "completed", "output": [final_message],
+        }}
+        delta = {"type": "response.output_text.delta", **coords, "delta": "Hi."}
+        done = {"type": "response.output_text.done", **coords, "text": "Hi."}
+        item_done = {"type": "response.output_item.done", "output_index": 0, "item": dict(final_message)}
+        events = [delta, done, item_done, terminal]
+        if case == "omitted-finalization":
+            events = [delta, terminal]
+        elif case == "unindexed":
+            delta = {key: value for key, value in delta.items() if key not in coords}
+            events = [delta, terminal]
+        elif case == "output-limit":
+            terminal["type"] = "response.incomplete"
+            terminal["response"].update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+            final_message["status"] = item_done["item"]["status"] = "incomplete"
+        elif case == "wrong-done-text":
+            done["text"] = "Different text."
+        elif case == "wrong-done-position":
+            done["content_index"] = 1
+        elif case == "different-terminal-id":
+            final_message["id"] = "msg_other"
+        elif case == "reopened-text":
+            events.insert(2, {**delta, "delta": " More."})
+            final_message["content"] = item_done["item"]["content"] = [{"type": "output_text", "text": "Hi. More."}]
+        elif case == "incomplete-done-message":
+            item_done["item"]["status"] = "incomplete"
+        elif case == "changed-done-message":
+            item_done["item"]["content"] = [{"type": "output_text", "text": "Different text."}]
+        elif case == "swapped-text-parts":
+            final_message["content"] = [{"type": "output_text", "text": "Hi"}, {"type": "output_text", "text": "."}]
+            events = [{**delta, "delta": "Hi", "content_index": 1}, {**delta, "delta": "."}, terminal]
+        if case in {"match", "omitted-finalization", "unindexed", "output-limit"}:
+            chunks = [chunk for event in events for chunk in stream.feed(event)]
+            assert chunks[-1]["choices"][0]["finish_reason"] == ("length" if case == "output-limit" else "stop")
+        else:
+            with pytest.raises(rsp.ResponsesFailed):
+                for event in events:
+                    stream.feed(event)
+
     def test_text_tool_calls_and_final_chunk(self):
         n = rsp.ResponsesStreamNormalizer()
         events = [
