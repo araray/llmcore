@@ -375,7 +375,7 @@ async def test_ambiguous_metered_attempt_is_not_replayed(tmp_path):
         await client.aclose()
 
 
-@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "expired"])
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "cancelled-behind-writer", "expired"])
 @respx.mock
 async def test_metered_search_settles_once_through_a_real_sqlite_write_lock(
     tmp_path, monkeypatch, outcome,
@@ -391,9 +391,10 @@ async def test_metered_search_settles_once_through_a_real_sqlite_write_lock(
     now = 100.0
     for ledger in (client.ledger, control):
         monkeypatch.setattr(ledger, "_clock", lambda: now)
+    cancelled = outcome.startswith("cancelled")
     observed_busy = asyncio.Event()
     retry_allowed = Event()
-    if outcome != "cancelled":
+    if not cancelled:
         retry_allowed.set()
     loop = asyncio.get_running_loop()
     errors = []
@@ -434,13 +435,22 @@ async def test_metered_search_settles_once_through_a_real_sqlite_write_lock(
                     # The terminal read stays possible even with the write lock held.
                     assert await asyncio.wait_for(run, 5) == "running"
                 lock.rollback()
-                if outcome == "cancelled":
+                if cancelled:
                     await asyncio.to_thread(control.cancel, job)
+                    if outcome == "cancelled-behind-writer":
+                        # The cancellation is committed, but another writer has the lock.
+                        lock.execute("BEGIN IMMEDIATE")
                     retry_allowed.set()
-                assert await asyncio.wait_for(run, 10) == ("running" if outcome == "expired" else outcome)
+                expected = {"cancelled-behind-writer": "cancelled", "expired": "running"}.get(outcome, outcome)
+                timeout = 5 if outcome == "cancelled-behind-writer" else 10
+                assert await asyncio.wait_for(run, timeout) == expected
+                if outcome == "cancelled-behind-writer":
+                    assert lock.in_transaction
             finally:
                 lock.rollback()
                 retry_allowed.set()
+                if not run.done():
+                    run.cancel()
                 await asyncio.gather(run, return_exceptions=True)
 
         if outcome == "expired":

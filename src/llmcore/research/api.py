@@ -1111,6 +1111,13 @@ class ResearchClient:
             await asyncio.sleep(min(self._cancel_poll_s, self.ledger._lease_time_left(expires_at)))
             if not self.ledger._lease_time_left(expires_at):
                 raise LeaseLostError("Research lease expired before result settlement")
+            # A WAL reader can see a committed cancellation or a replacement
+            # lease while another writer still blocks the settlement transaction.
+            try:
+                await asyncio.to_thread(self.ledger.check_lease, lease)
+            except sqlite3.OperationalError as exc:
+                if not _is_sqlite_contention(exc):
+                    raise
 
     async def _execute(
         self,
