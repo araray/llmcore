@@ -465,10 +465,17 @@ async def test_native_history_limits_are_projected_and_pin_replay(retry_excerpt)
 
 
 @pytest.mark.asyncio
-async def test_hosted_history_result_projection_replays_without_rewriting_effects():
+@pytest.mark.parametrize("prepared", [False, True], ids=["synchronous", "async-preparation"])
+async def test_hosted_history_result_projection_replays_without_rewriting_effects(prepared):
     old = "the original tool output"
     retained = "the projected historical output"
     phases, effects = [], []
+    prepared_ordinal = None
+
+    async def prepare(ordinal):
+        nonlocal prepared_ordinal
+        await asyncio.sleep(0)
+        prepared_ordinal = ordinal
 
     async def model(request):
         if request.ordinal == 1:
@@ -495,6 +502,8 @@ async def test_hosted_history_result_projection_replays_without_rewriting_effect
     def project(ordinal, name, result):
         assert ordinal == 2 and name == READER.name
         assert result == effects[0] and result.content == old
+        if prepared:
+            assert prepared_ordinal == ordinal
         return retained
 
     def project_context(ordinal, field, text):
@@ -503,12 +512,16 @@ async def test_hosted_history_result_projection_replays_without_rewriting_effect
         return None
 
     descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, project_history_results=True,
-                                              project_history_context=True, reflection_mode="on_failure")
+                                              project_history_context=True, reflection_mode="on_failure",
+                                              prepare_history_results=prepared)
     options = {"descriptor": descriptor, "reflection_mode": "on_failure", "planning_mode": "on_failure",
                "project_history_result": project, "project_history_context": project_context}
+    if prepared:
+        options["prepare_history_results"] = prepare
     completed = await run(model, effect, replay=HostedReplay(save), **options)
     assert completed.status == "returned" and len(phases) == 2
     replay = HostedReplay(save, tuple(phases), reconcile)
+    prepared_ordinal = None
     assert (await run(model, effect, replay=replay, **options)).response == completed.response
     assert len(effects) == 1 and effects[0].content == old
     changed = await run(model, effect, replay=replay, **{**options, "project_history_result": lambda *_: "different"})

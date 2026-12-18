@@ -446,6 +446,7 @@ class CognitiveCycle:
         compact_observation_actions: bool = False,
         reflection_skip_reason: Callable[[], str | None] | None = None,
         history_result_content: Callable[[str, "ToolResult"], str | None] | None = None,
+        prepare_history_results: Callable[[], Awaitable[None]] | None = None,
     ):
         """
         Initialize the cognitive cycle orchestrator.
@@ -497,6 +498,7 @@ class CognitiveCycle:
         self.compact_observation_actions = compact_observation_actions
         self._reflection_skip_reason = reflection_skip_reason
         self._history_result_content = history_result_content
+        self._prepare_history_results = prepare_history_results
         self._history_summary_projection: Callable[[dict[str, Any], int], dict[str, Any]] | None = None
         self._prepare_history_projection: Callable[[EnhancedAgentState, tuple[int, ...]], Awaitable[None]] | None = None
         self._project_observation: Callable[[EnhancedAgentState, CycleIteration, int], Awaitable[str | None]] | None = None
@@ -2006,6 +2008,8 @@ class CognitiveCycle:
             if max_observation_chars is None
             else max(1, int(max_observation_chars))
         )
+        if self._prepare_history_results is not None:
+            await self._prepare_history_results()
         history_state = agent_state
         if self._history_result_content is not None:
             history_state = agent_state.model_copy(update={
@@ -2067,6 +2071,8 @@ class CognitiveCycle:
         return iteration.model_copy(update={
             "act_output": iteration.act_output.model_copy(update={"tool_result": updated}),
             "observe_output": observation,
+            **({"reflect_output": iteration.reflect_output.model_copy(update={"next_focus": None})}
+               if self._prepare_history_results is not None and iteration.reflect_output is not None else {}),
         })
 
 

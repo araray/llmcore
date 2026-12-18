@@ -750,6 +750,7 @@ describe_hosted_tool_engine(
     reflect_initial_context: bool = False,
     project_history_results: bool = False,
     project_history_context: bool = False,
+    prepare_history_results: bool = False,
 ) -> dict
 async run_hosted_tool_engine(engine: str, **admission: Any) -> Any
 ```

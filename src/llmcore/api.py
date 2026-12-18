@@ -709,6 +709,7 @@ class LLMCore:
         reflect_initial_context: bool = False,
         project_history_results: bool = False,
         project_history_context: bool = False,
+        prepare_history_results: bool = False,
     ) -> dict:
         """Describe an engine that submits native tool proposals to the host."""
         from .agents.cognitive.hosted_tools import describe_hosted_darwin_tools
@@ -726,6 +727,7 @@ class LLMCore:
             allow_host_handoff=allow_host_handoff,
             retry_history_iterations=retry_history_iterations, reflect_initial_context=reflect_initial_context,
             project_history_results=project_history_results, project_history_context=project_history_context,
+            prepare_history_results=prepare_history_results,
         )
 
     async def run_hosted_tool_engine(self, engine: str, **admission: Any) -> Any:

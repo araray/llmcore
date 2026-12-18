@@ -302,7 +302,7 @@ async def _run_hosted_cycle(
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
     history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False, on_tool_limit=None,
     retry_history_iterations=0, retry_history_excerpt_chars=None, history_result_content=None,
-    project_history_context=None,
+    project_history_context=None, prepare_history_results=None,
 ):
     def tool_limit_reached():
         return finalize_on_tool_limit and tools.remaining == 0
@@ -335,6 +335,7 @@ async def _run_hosted_cycle(
         compact_observation_actions=compact_observation_actions, **(history_options or {}),
         reflection_skip_reason=reflection_skip_reason if finalize_on_tool_limit else None,
         history_result_content=history_result_content,
+        prepare_history_results=prepare_history_results,
     )
     state = EnhancedAgentState(goal=question, context=context, session_id=uuid4().hex)
     try:
