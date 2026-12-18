@@ -3,7 +3,6 @@
 Pytest configuration and fixtures for HITL tests.
 """
 
-import asyncio
 import tempfile
 from pathlib import Path
 
@@ -22,19 +21,6 @@ from llmcore.agents.hitl import (
     RiskAssessment,
     TimeoutPolicy,
 )
-
-# =============================================================================
-# EVENT LOOP CONFIGURATION
-# =============================================================================
-
-
-@pytest.fixture(scope="session")
-def event_loop():
-    """Create event loop for async tests."""
-    loop = asyncio.get_event_loop_policy().new_event_loop()
-    yield loop
-    loop.close()
-
 
 # =============================================================================
 # COMMON FIXTURES

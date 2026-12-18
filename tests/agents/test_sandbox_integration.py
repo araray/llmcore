@@ -14,7 +14,6 @@ Tests cover:
     - Error handling scenarios
 """
 
-import asyncio
 import tempfile
 from pathlib import Path
 from typing import Generator
@@ -38,19 +37,6 @@ from llmcore.agents.sandbox.config import (
     VolumeConfig,
 )
 from llmcore.agents.sandbox.registry import SandboxMode, SandboxRegistry, SandboxRegistryConfig
-
-# ==============================================================================
-# Event Loop Configuration
-# ==============================================================================
-
-
-@pytest.fixture(scope="session")
-def event_loop():
-    """Create event loop for async tests."""
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
-
 
 # ==============================================================================
 # Mock Fixtures

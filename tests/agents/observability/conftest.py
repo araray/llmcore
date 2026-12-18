@@ -11,7 +11,6 @@ Provides shared fixtures for testing the observability module including:
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 
 # =============================================================================
@@ -159,19 +158,6 @@ from llmcore.agents.observability.replay import (  # noqa: E402
     # Replay
     ExecutionReplay,
 )
-
-# =============================================================================
-# EVENT LOOP CONFIGURATION
-# =============================================================================
-
-
-@pytest.fixture(scope="session")
-def event_loop():
-    """Create event loop for async tests."""
-    loop = asyncio.get_event_loop_policy().new_event_loop()
-    yield loop
-    loop.close()
-
 
 # =============================================================================
 # TIME HELPERS

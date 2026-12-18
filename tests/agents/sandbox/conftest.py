@@ -9,7 +9,6 @@ This module provides fixtures for:
     - Temporary directories
 """
 
-import asyncio
 import tempfile
 from pathlib import Path
 from typing import AsyncGenerator, Generator
@@ -27,19 +26,6 @@ from llmcore.agents.sandbox.base import (
     SandboxStatus,
 )
 from llmcore.agents.sandbox.registry import SandboxMode, SandboxRegistryConfig
-
-# ==============================================================================
-# Event Loop Configuration
-# ==============================================================================
-
-
-@pytest.fixture(scope="session")
-def event_loop():
-    """Create event loop for async tests."""
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
-
 
 # ==============================================================================
 # Docker Availability

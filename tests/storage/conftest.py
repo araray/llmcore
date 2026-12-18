@@ -23,7 +23,6 @@ Usage:
     LLMCORE_SKIP_PG_TESTS=1 pytest tests/storage/
 """
 
-import asyncio
 import os
 import sys
 from pathlib import Path
@@ -104,14 +103,6 @@ def pytest_collection_modifyitems(config, items):
 # =============================================================================
 # FIXTURES
 # =============================================================================
-
-
-@pytest.fixture(scope="session")
-def event_loop():
-    """Create event loop for async tests."""
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
 
 
 @pytest.fixture(scope="session")
