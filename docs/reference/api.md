@@ -535,6 +535,7 @@ async recover_card_native_completion(
     attempts: list[str],
     verify_reply: Callable[[SavedChatCompletion], Any],
     adopt_if: Callable[[SavedChatCompletion], bool] | None = None,
+    settled_only: bool = False,
 ) -> SavedChatCompletion | None
 async recover_openrouter_native_completion(
     input_pin: SessionInputPin,
@@ -544,6 +545,8 @@ async recover_openrouter_native_completion(
     destination_revision: str,
     spend_guard,
     wait_for_accounting: bool = True,
+    settled_only: bool = False,
+    adopt_if: Callable[[SavedChatCompletion], bool] | None = None,
 ) -> SavedChatCompletion | None
 ```
 
