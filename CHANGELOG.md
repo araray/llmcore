@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## v0.56.0 · Guarded model requests and recovery
+
+- Guarded requests can retain a verified reply before local settlement.
+  Recovery can adopt eligible retained replies using the recorded charge.
+- Guarded pools preserve configured account selection, verified cooldowns
+  and staged tool feedback across fallback and recovery.
+- Context preparation checks mandatory input and reserves the guarded output
+  allowance before dispatch. Hosted Darwin prepares the saved conversation
+  history before projecting tool results.
+- The Responses adapter verifies streamed function groups and returned text
+  before publishing recorded output. Attempt observations distinguish partial
+  usage reports from measured zero usage.
+- Provider adapters load on demand. Applications can use configuration and
+  model-card namespaces without importing every provider implementation.
+
 ## v0.55.0
 
 This release is for applications that run llmcore under a budget and must
