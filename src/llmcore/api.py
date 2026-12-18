@@ -5479,10 +5479,12 @@ class LLMCore:
         self, input_pin: SessionInputPin, completion_key: str, *, spend_guard,
         attempts: list[str], verify_reply: Callable[[SavedChatCompletion], Any],
         adopt_if: Callable[[SavedChatCompletion], bool] | None = None,
+        settled_only: bool = False,
     ) -> SavedChatCompletion | None:
         """Settle and publish a verified card-priced stream from the host's private store.
 
         If adopt_if declines an unpublished reply, leave the draft and charge intact.
+        Set settled_only to require an existing charge before publishing an unpublished reply.
         """
         prior = await self._session_manager.get_session_if_exists(input_pin.session_id)
         if saved := read_completion(prior, input_pin, completion_key):
@@ -5491,6 +5493,8 @@ class LLMCore:
         if retained is None:
             return None
         pending, settled = retained
+        if settled_only and not settled:
+            return None
         if (pending.get("version") != 1 or pending.get("pin") != asdict(input_pin)
                 or pending.get("key") != completion_key or pending.get("attempt") not in attempts):
             raise SpendUnconfirmed("The pending native reply differs from its admitted input")

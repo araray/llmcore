@@ -120,7 +120,8 @@ async def _records(llm: LLMCore, session_id: str = "s") -> list[dict[str, Any]]:
     return (await llm.get_session(session_id)).metadata.get("interactions", [])
 
 
-async def test_declined_card_reply_preserves_the_draft_and_charge(llm):
+@pytest.mark.parametrize("already_settled", [False, True])
+async def test_declined_card_reply_preserves_the_draft_and_charge(llm, already_settled):
     prior = await llm.create_session(session_id="s", name="Offline recovery")
     pin = SessionInputPin.from_session("s", prior)
     key, destination = "1" * 32, "2" * 64
@@ -136,7 +137,7 @@ async def test_declined_card_reply_preserves_the_draft_and_charge(llm):
     retained = {"version": 1, "pin": asdict(pin), "key": key, "attempt": key, "quote": asdict(quote),
                 "destination": destination, "usage": usage, "delta": session_delta(draft, prior.model_dump(mode="json"))}
     guard = SimpleNamespace(
-        read_card_native_completion=AsyncMock(return_value=(retained, False)),
+        read_card_native_completion=AsyncMock(return_value=(retained, already_settled)),
         finish=AsyncMock(), require_settled=AsyncMock(), discard_card_native_completion=AsyncMock(),
     )
     verify = Mock()
@@ -149,10 +150,24 @@ async def test_declined_card_reply_preserves_the_draft_and_charge(llm):
     guard.discard_card_native_completion.assert_not_awaited()
     assert await llm.get_session_input_pin("s") == pin
 
-    reply = await llm.recover_card_native_completion(pin, key, spend_guard=guard, attempts=[key], verify_reply=verify)
+    if not already_settled:
+        assert await llm.recover_card_native_completion(
+            pin, key, spend_guard=guard, attempts=[key], verify_reply=verify, settled_only=True,
+        ) is None
+        verify.assert_not_called()
+        guard.finish.assert_not_awaited()
+        guard.require_settled.assert_not_awaited()
+        guard.discard_card_native_completion.assert_not_awaited()
+        assert await llm.get_session_input_pin("s") == pin
+    reply = await llm.recover_card_native_completion(
+        pin, key, spend_guard=guard, attempts=[key], verify_reply=verify, settled_only=already_settled,
+    )
     assert reply.assistant.content == "Use the verified migration."
     verify.assert_called_once_with(reply)
-    guard.finish.assert_awaited_once_with(key, usage=usage, model=MINI)
+    if already_settled:
+        guard.finish.assert_not_awaited()
+    else:
+        guard.finish.assert_awaited_once_with(key, usage=usage, model=MINI)
     guard.discard_card_native_completion.assert_awaited_once_with(key)
 
 
