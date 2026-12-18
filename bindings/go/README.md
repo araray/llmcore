@@ -3,30 +3,26 @@
 Go client for the **llmcore bridge** over gRPC, generated from the frozen
 `llmcore.v1` contract. Depends only on the contract, never on Python.
 
-> **Build status / sandbox note.** The generated stubs (`gen/`) and a compiled
-> build were **not produced in the authoring sandbox**: no Go toolchain was
-> available there and the Go module proxy was not reachable. The hand-written
-> client is complete and written against the stable `google.golang.org/grpc` +
-> `protoc-gen-go` APIs; the `buf.gen.go.yaml` template was validated by `buf`
-> 1.71 (it parsed and only failed on the absent `protoc-gen-go` binary). Run the
-> two steps below in any environment with Go to generate + build + test.
+## Build from a checkout
 
-## One-time: generate stubs and resolve deps
+Use Go 1.26 or later and Buf v2-compatible tooling. The module pins gRPC-Go
+1.86.0 and records the resolved dependency checksums in `go.sum`. A fresh
+checkout needs generated stubs before the client, examples or tests can build.
 
 ```bash
-# protoc plugins (Go):
-go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-# buf (https://buf.build) must be on PATH.
-
+go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+# Put both plugins and the buf executable on PATH.
 cd bindings/go
-make gen     # buf generate (managed mode) -> gen/llmcore/v1/*.pb.go, *_grpc.pb.go
-make tidy    # go mod tidy  -> fills go.sum + indirect deps
-make build   # go build ./...
+make gen
+go mod verify
+make build vet
 ```
 
-`make gen` uses **managed mode**, so the `.proto` files are not edited; the Go
-import path is injected as `<module>/gen/...`.
+Buf reads the shared contract in `bindings/proto` and writes the Go sources
+under `gen/llmcore/v1/`. Run `make tidy` after changing dependencies and
+commit both `go.mod` and `go.sum`. The bridge tests use the Python
+interpreter selected by `LLMCORE_BRIDGE_PYTHON` (see **Test** below).
 
 ## Quick start
 
