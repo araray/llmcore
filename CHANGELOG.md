@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## v0.56.0 · Guarded model requests and recovery
 
+- The repository's Go bridge client now requires Go 1.26 and uses
+  gRPC-Go 1.86.0 with `golang.org/x/net` 0.65.0. These updates resolve
+  the five gRPC-Go Dependabot alerts and the additional networking
+  advisory GO-2026-7052. The client ships separately from the Python wheel.
 - Guarded requests can retain a verified reply before local settlement.
   Recovery can adopt eligible retained replies using the recorded charge.
 - Guarded pools preserve configured account selection, verified cooldowns
