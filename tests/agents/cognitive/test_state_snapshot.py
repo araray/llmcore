@@ -106,7 +106,8 @@ def test_resume_snapshot_rehydrates_core_state() -> None:
     assert restored.metadata["_resume_snapshot_iterations"]
 
 
-def test_resume_snapshot_preserves_compressed_history_across_checkpoints(
+@pytest.mark.asyncio
+async def test_resume_snapshot_preserves_compressed_history_across_checkpoints(
     bundled_prompt_registry,
 ) -> None:
     state = EnhancedAgentState(goal="Do resumable work", session_id="session-resume")
@@ -133,7 +134,7 @@ def test_resume_snapshot_preserves_compressed_history_across_checkpoints(
         max_history_iterations=2,
         max_history_observation_chars=60,
     )
-    first_history = json.loads(cycle._build_history(restored))
+    first_history = json.loads(await cycle._build_history(restored))
     assert first_history["recent_iterations"][0]["observation"]["content"].startswith("prior")
     assert first_history["recent_iterations"][0]["tool_result"]["truncated"] is True
 
@@ -146,7 +147,7 @@ def test_resume_snapshot_preserves_compressed_history_across_checkpoints(
         restored.to_resume_snapshot(max_iterations=2, max_observation_chars=60)
     )
     assert second_restored.iteration_count == 2
-    second_history = json.loads(cycle._build_history(second_restored))
+    second_history = json.loads(await cycle._build_history(second_restored))
 
     observations = [
         summary["observation"]["content"]
@@ -159,7 +160,8 @@ def test_resume_snapshot_preserves_compressed_history_across_checkpoints(
 
 
 @pytest.mark.parametrize("standard_observation,large_argument", [(True, False), (False, False), (True, True)])
-def test_compact_model_history_keeps_distinct_evidence(bundled_prompt_registry, standard_observation, large_argument):
+@pytest.mark.asyncio
+async def test_compact_model_history_keeps_distinct_evidence(bundled_prompt_registry, standard_observation, large_argument):
     state = EnhancedAgentState(goal="Inspect the file")
     iteration = _iteration()
     action = iteration.think_output.proposed_action
@@ -182,7 +184,7 @@ def test_compact_model_history_keeps_distinct_evidence(bundled_prompt_registry, 
         compact_model_history=True, include_timing_in_history=False,
     )
     before = state.to_resume_snapshot()
-    [summary] = json.loads(cycle._build_history(state))["recent_iterations"]
+    [summary] = json.loads(await cycle._build_history(state))["recent_iterations"]
     assert summary["action"]["id"] == result.tool_call_id
     assert summary["tool_result"]["content"] == result.content
     assert summary["tool_result"]["is_error"] is True
@@ -196,7 +198,8 @@ def test_compact_model_history_keeps_distinct_evidence(bundled_prompt_registry, 
     assert state.to_resume_snapshot() == before
 
 
-def test_compact_history_keeps_a_distinct_restored_iteration_with_the_same_number(bundled_prompt_registry):
+@pytest.mark.asyncio
+async def test_compact_history_keeps_a_distinct_restored_iteration_with_the_same_number(bundled_prompt_registry):
     state = EnhancedAgentState(goal="Inspect the file")
     state.add_iteration(_iteration("Retained observation from the earlier checkpoint."))
     restored = EnhancedAgentState.from_resume_snapshot(state.to_resume_snapshot())
@@ -209,12 +212,13 @@ def test_compact_history_keeps_a_distinct_restored_iteration_with_the_same_numbe
         provider_manager=MagicMock(), memory_manager=MagicMock(), storage_manager=MagicMock(),
         tool_manager=MagicMock(), prompt_registry=bundled_prompt_registry, compact_model_history=True,
     )
-    original, live = json.loads(cycle._build_history(restored))["recent_iterations"]
+    original, live = json.loads(await cycle._build_history(restored))["recent_iterations"]
     assert original["observation"]["content"] == "Retained observation from the earlier checkpoint."
     assert "content" not in live["observation"]
 
 
-def test_compact_observation_preserves_clipped_action_without_repeating_result(bundled_prompt_registry):
+@pytest.mark.asyncio
+async def test_compact_observation_preserves_clipped_action_without_repeating_result(bundled_prompt_registry):
     state = EnhancedAgentState(goal="Read numbered lines")
     iteration = _iteration()
     action = iteration.think_output.proposed_action
@@ -228,8 +232,8 @@ def test_compact_observation_preserves_clipped_action_without_repeating_result(b
         "provider_manager": MagicMock(), "memory_manager": MagicMock(), "storage_manager": MagicMock(),
         "tool_manager": MagicMock(), "prompt_registry": bundled_prompt_registry, "compact_model_history": True,
     }
-    original = CognitiveCycle(**kwargs)._build_history(state)
-    projected = CognitiveCycle(**kwargs, compact_observation_actions=True)._build_history(state)
+    original = await CognitiveCycle(**kwargs)._build_history(state)
+    projected = await CognitiveCycle(**kwargs, compact_observation_actions=True)._build_history(state)
     [summary] = json.loads(projected)["recent_iterations"]
     assert summary["tool_result"]["content"] == result.content
     assert "content" not in summary["observation"]
@@ -276,7 +280,8 @@ def test_context_compression_cooldown_prevents_thrashing() -> None:
     assert state.should_compress_context(min_iterations_between=2) is True
 
 
-def test_cognitive_cycle_history_is_valid_bounded_json(bundled_prompt_registry) -> None:
+@pytest.mark.asyncio
+async def test_cognitive_cycle_history_is_valid_bounded_json(bundled_prompt_registry) -> None:
     state = EnhancedAgentState(goal="History")
     state.add_iteration(_iteration("B" * 500))
     cycle = CognitiveCycle(
@@ -288,7 +293,7 @@ def test_cognitive_cycle_history_is_valid_bounded_json(bundled_prompt_registry) 
         max_history_observation_chars=50,
     )
 
-    history = cycle._build_history(state)
+    history = await cycle._build_history(state)
     parsed = json.loads(history)
 
     observation = parsed["recent_iterations"][0]["observation"]
@@ -296,7 +301,8 @@ def test_cognitive_cycle_history_is_valid_bounded_json(bundled_prompt_registry) 
     assert len(observation["content"]) <= 50
 
 
-def test_run_history_projection_applies_to_live_and_restored_history(bundled_prompt_registry) -> None:
+@pytest.mark.asyncio
+async def test_run_history_projection_applies_to_live_and_restored_history(bundled_prompt_registry) -> None:
     state = EnhancedAgentState(goal="History")
     state.add_iteration(_iteration("original observation"))
     snapshot = state.to_resume_snapshot()
@@ -312,10 +318,44 @@ def test_run_history_projection_applies_to_live_and_restored_history(bundled_pro
 
     projected = cycle.with_history_summary_projection(project)
     for source in (state, restored):
-        history = json.loads(projected._build_history(source))
+        history = json.loads(await projected._build_history(source))
         assert history["recent_iterations"][0]["observation"]["content"] == "projected observation"
-        assert "original observation" in cycle._build_history(source)
+        assert "original observation" in await cycle._build_history(source)
         assert source.to_resume_snapshot()["iterations"] == snapshot["iterations"]
+
+
+@pytest.mark.asyncio
+async def test_cycle_prepares_the_selected_window_before_projecting_history(bundled_prompt_registry) -> None:
+    state = EnhancedAgentState(goal="History")
+    state.add_iteration(_iteration("original observation"))
+    state = EnhancedAgentState.from_resume_snapshot(state.to_resume_snapshot())
+    state.add_iteration(_iteration("new observation").model_copy(update={"iteration_number": 2}))
+    before = state.to_resume_snapshot()["iterations"]
+    cycle = CognitiveCycle(
+        provider_manager=MagicMock(),
+        memory_manager=MagicMock(),
+        storage_manager=MagicMock(),
+        tool_manager=MagicMock(),
+        prompt_registry=bundled_prompt_registry,
+        max_history_iterations=2,
+    )
+    windows = []
+
+    async def prepare(source, numbers):
+        assert source is state
+        windows.append(numbers)
+
+    def project(summary, bound):
+        assert windows
+        return {**summary, "observation": {**summary["observation"], "content": str(windows[-1])[:bound]}}
+
+    projected = cycle.with_history_summary_projection(project, prepare=prepare)
+    for count, numbers in ((None, (1, 2)), (1, (2,))):
+        history = json.loads(await projected._build_history(state, max_iterations=count))
+        assert [row["observation"]["content"] for row in history["recent_iterations"]] == [str(numbers)] * len(numbers)
+    assert windows == [(1, 2), (2,)]
+    assert "original observation" in await cycle._build_history(state)
+    assert state.to_resume_snapshot()["iterations"] == before
 
 
 def test_agent_result_to_dict_includes_state_snapshot() -> None:

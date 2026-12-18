@@ -19,7 +19,7 @@ import asyncio
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -425,6 +425,7 @@ class CognitiveCycle:
     supports_native_decision_resume = True
     supports_observe_resume = True
     supports_unregistered_observe_resume = True
+    supports_prompt_source_checks = True
 
     def __init__(
         self,
@@ -497,15 +498,27 @@ class CognitiveCycle:
         self._reflection_skip_reason = reflection_skip_reason
         self._history_result_content = history_result_content
         self._history_summary_projection: Callable[[dict[str, Any], int], dict[str, Any]] | None = None
+        self._prepare_history_projection: Callable[[EnhancedAgentState, tuple[int, ...]], Awaitable[None]] | None = None
+        self._project_observation: Callable[[EnhancedAgentState, CycleIteration, int], Awaitable[str | None]] | None = None
 
     def with_history_summary_projection(
-        self, project: Callable[[dict[str, Any], int], dict[str, Any]],
+        self, project: Callable[[dict[str, Any], int], dict[str, Any]], *,
+        prepare: Callable[[EnhancedAgentState, tuple[int, ...]], Awaitable[None]] | None = None,
+        project_observation: Callable[[EnhancedAgentState, CycleIteration, int], Awaitable[str | None]] | None = None,
     ) -> "CognitiveCycle":
-        """Copy the cycle with a per-run projection of live and restored prompt history."""
-        if not callable(project):
-            raise TypeError("The history summary projector must be callable")
+        """Copy the cycle with prompt-only hooks for one run.
+
+        ``prepare`` receives the ordered iteration numbers in the selected history window,
+        including restored iterations, before ``project`` renders each row.
+        ``project_observation`` may replace the content offered to OBSERVE while
+        ACT retains the original result for checkpoints and inspection.
+        """
+        if not callable(project) or any(hook is not None and not callable(hook) for hook in (prepare, project_observation)):
+            raise TypeError("The history summary projector and its hooks must be callable")
         cycle = copy(self)
         cycle._history_summary_projection = project
+        cycle._prepare_history_projection = prepare
+        cycle._project_observation = project_observation
         return cycle
 
     async def _prepare_iteration(
@@ -596,7 +609,7 @@ class CognitiveCycle:
             goal=agent_state.goal,
             current_step=current_step,
             current_step_spec=current_step_spec,
-            history=self._build_history(agent_state),
+            history=await self._build_history(agent_state),
             context=decision_context,
             available_tools=available_tools,
             remaining_steps=remaining_iterations,
@@ -875,9 +888,15 @@ class CognitiveCycle:
                     # (2.6). The isinstance guard keeps mock-based think
                     # outputs from leaking non-string sentinels in.
                     think_expected = iteration.think_output.expected_outcome
+                    source_result = iteration.act_output.tool_result
+                    observed_result = source_result
+                    if self._project_observation is not None:
+                        projected = await self._project_observation(agent_state, iteration, self.max_history_observation_chars)
+                        if projected is not None:
+                            observed_result = source_result.model_copy(update={"content": projected})
                     observe_input = ObserveInput(
                         action_taken=iteration.think_output.proposed_action,
-                        action_result=iteration.act_output.tool_result,
+                        action_result=observed_result,
                         expected_outcome=think_expected
                         if isinstance(think_expected, str)
                         else None,
@@ -886,6 +905,10 @@ class CognitiveCycle:
                     iteration.observe_output = await observe_phase(
                         agent_state=agent_state, observe_input=observe_input, tracer=self.tracer
                     )
+                    if observed_result is not source_result:
+                        iteration.observe_output = iteration.observe_output.model_copy(update={
+                            "matches_expectation": None, "insights": [], "follow_up_needed": True,
+                        })
 
                     # Conditional PLAN (2.5): on_failure mode and the failure
                     # escalation key off the LAST observed action's outcome.
@@ -1850,7 +1873,7 @@ class CognitiveCycle:
         try:
             # Raised history bounds: the synthesis pass is the last chance to
             # use the run's observations, so give it more than THINK's default.
-            history = self._build_history(
+            history = await self._build_history(
                 agent_state,
                 max_iterations=self.finalize_history_iterations or max(5, self.max_history_iterations),
                 max_observation_chars=(
@@ -1960,7 +1983,7 @@ class CognitiveCycle:
             return []
         return list(definitions) if isinstance(definitions, list) else []
 
-    def _build_history(
+    async def _build_history(
         self,
         agent_state: EnhancedAgentState,
         *,
@@ -1996,6 +2019,8 @@ class CognitiveCycle:
         )
         if not summaries:
             return "No previous actions"
+        if self._prepare_history_projection is not None:
+            await self._prepare_history_projection(agent_state, tuple(row["iteration_number"] for row in summaries))
         if self._history_summary_projection is not None:
             summaries = [self._history_summary_projection(summary, effective_observation_chars) for summary in summaries]
         if not self.include_timing_in_history or self.compact_model_history:
