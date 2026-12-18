@@ -50,6 +50,7 @@ from .context.history_handoff import (
     HistoryHandoff,
     ResolvedHistoryHandoff,
     ToolResultProjection,
+    project_tool_result_history,
     resolve_history_handoffs,
 )
 from .context.recovery import (
@@ -2989,6 +2990,15 @@ class LLMCore:
         if bound_recovery or (context_recovery is not None and context_recovery.checks_input_limit):
             required = [m for m in chat_session.messages if m.role == Role.SYSTEM]
             required.extend(m for m in extra_messages or () if m.role in (Role.USER, Role.TOOL))
+            if required_staged_tool_result_projections:
+                # Verify against the admitted staged projection while the session keeps its original tool results.
+                projected_ids = {item.message_id for item in required_staged_tool_result_projections}
+                projected = project_tool_result_history(
+                    chat_session.messages, (), protected_ids=set(), required_result_ids=required_tool_result_ids,
+                    required_projections=required_staged_tool_result_projections,
+                )
+                expected = {m.id: m for m in projected if m.id in projected_ids}
+                required = [expected.get(m.id, m) for m in required]
             query_text = prepend_request_guidance(message, request_guidance)
             verify_recovery_input(context_payload, current_query.id, query_text, required)
             if bound_recovery and context_details.final_token_count > budget.prompt_tokens_available:

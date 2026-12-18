@@ -3014,6 +3014,35 @@ async def test_guarded_pool_fallback_preserves_required_staged_projection(native
     assert [(m.id, m.content) for m in stored if m.role == Role.TOOL] == [(result.id, result.content)]
 
 
+async def test_input_window_retains_verified_required_staged_projection(native):
+    llm, sent, _ = native
+    session_id = "input-window-staged-projection"
+    assistant = Message(role=Role.ASSISTANT, content="", tool_calls=[
+        {"id": call_id, "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        for call_id in ("search", "sibling")
+    ])
+    result = Message(role=Role.TOOL, content="Old source evidence.", tool_call_id="search", session_id=session_id)
+    sibling = Message(role=Role.TOOL, content="Keep this result.", tool_call_id="sibling", session_id=session_id)
+    projection = ToolResultProjection(result.id, history_handoff_digest((result,)), "Source has been superseded.")
+
+    response = await llm.chat(
+        "Continue with current source evidence.", target="deepseek:deepseek-fixture#deepseek",
+        session_id=session_id, system_message="Preserve the required input.",
+        context_recovery=ContextRecovery(max_input_tokens=1024),
+        extra_messages=[assistant, result, sibling], required_tool_result_ids=(result.id, sibling.id),
+        required_staged_tool_result_projections=(projection,),
+    )
+    assert isinstance(response, str)
+    [wire] = sent
+    assert [(m["tool_call_id"], m["content"]) for m in wire["messages"] if m["role"] == "tool"] == [
+        ("search", projection.text), ("sibling", sibling.content),
+    ]
+    saved = await llm.get_session(session_id)
+    assert [(m.id, m.content) for m in saved.messages if m.role == Role.TOOL] == [
+        (result.id, result.content), (sibling.id, sibling.content),
+    ]
+
+
 @pytest.mark.parametrize("boundary", ["live", "restored", "wrong-allowance", "recorder-error", "after-send"])
 @pytest.mark.parametrize("limit_mode", ["fixed", "model-window"])
 async def test_saved_guarded_pool_retains_local_refusal_before_fallback(
