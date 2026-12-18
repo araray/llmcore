@@ -33,15 +33,24 @@ def _chunk(delta: dict, finish: str | None = None) -> dict:
 
 @respx.mock
 async def test_sdk_streaming_uses_complete():
-    assert not hasattr(friendli.AsyncFriendli(token="x").serverless.chat, "stream")
     route = respx.post(URL).mock(return_value=httpx.Response(
         200, headers={"content-type": "text/event-stream"},
         content=_sse(_chunk({"role": "assistant", "content": "", "reasoning_content": "Thin"}),
                      _chunk({"reasoning_content": "king"}),
                      _chunk({"content": "391"}, "stop"))))
-    p = FriendliProvider({"api_key": "flp_test", "backend": "sdk", "team": "team1"})
-    out = [c async for c in await p.chat_completion([Message(role=Role.USER, content="17*23?")],
-                                                    "zai-org/GLM-5.3", stream=True)]
+    p = FriendliProvider({"api_key": "flp_test", "backend": "sdk", "team_id": "team1"})
+    assert p._backend == "sdk"
+    assert not hasattr(p._sdk_client.serverless.chat, "stream")
+    transport = p._sdk_client.sdk_configuration.async_client
+    try:
+        stream = await p.chat_completion(
+            [Message(role=Role.USER, content="17*23?")], "zai-org/GLM-5.3", stream=True
+        )
+        out = [chunk async for chunk in stream]
+    finally:
+        await p.close()
+    assert transport.is_closed
+    assert route.calls[0].request.headers["X-Friendli-Team"] == "team1"
     assert json.loads(route.calls[0].request.content)["stream"] is True
     assert "".join(p.extract_delta_content(c) for c in out) == "391"
     # The SDK's chunk models drop reasoning_content (a known limitation of

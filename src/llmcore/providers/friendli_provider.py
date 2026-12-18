@@ -75,7 +75,6 @@ References:
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import json
 import logging
@@ -88,7 +87,7 @@ from typing import Any, Literal
 # fields, so reasoning_content is lost on this backend (see module docstring).
 try:
     from friendli import AsyncFriendli
-    from friendli.models import FriendliCoreError
+    from friendli.core.models import FriendliCoreError
 
     friendli_sdk_available = True
 except ImportError:
@@ -425,7 +424,6 @@ class FriendliProvider(BaseProvider):
                     token=self._api_key,
                     server_url=self._sdk_server_url(),
                     timeout_ms=int(self._timeout * 1000),
-                    x_friendli_team=self._team_id,
                 )
             # The "httpx" backend lazily creates its client on first use.
             logger.debug(
@@ -661,7 +659,9 @@ class FriendliProvider(BaseProvider):
         raw: list[dict[str, Any]] = []
         if self._backend == "sdk":
             try:
-                resp = await self._run_sdk(lambda: self._sdk_client.serverless.model.models())
+                resp = await self._run_sdk(
+                    lambda: self._sdk_client.serverless.model.models(**self._sdk_request_kwargs())
+                )
                 raw = [self._normalize_obj(m) for m in (getattr(resp, "data", None) or [])]
             except Exception as exc:
                 # friendli 0.16.6's response models require fields the live
@@ -1285,11 +1285,9 @@ class FriendliProvider(BaseProvider):
         rather than silently changing the request.
         """
         chat = self._sdk_namespace("chat")
-        call_kwargs: dict[str, Any] = {**native, **extras}
+        call_kwargs: dict[str, Any] = {**native, **extras, **self._sdk_request_kwargs()}
         if tools_payload:
             call_kwargs["tools"] = tools_payload
-        if self._endpoint_type == "container":
-            call_kwargs["server_url"] = self._base_url
 
         # friendli 0.16 removed chat.stream: streaming is complete(stream=True),
         # which returns an event stream (0.15 still has chat.stream).
@@ -1606,7 +1604,7 @@ class FriendliProvider(BaseProvider):
                     lambda: self._sdk_namespace("token").tokenize(
                         model=model_name,
                         prompt=text,
-                        **self._sdk_server_kwargs(),
+                        **self._sdk_request_kwargs(),
                     )
                 )
                 return list(self._normalize_obj(resp).get("tokens", []))
@@ -1636,7 +1634,7 @@ class FriendliProvider(BaseProvider):
                     lambda: self._sdk_namespace("token").detokenize(
                         model=model_name,
                         tokens=list(tokens),
-                        **self._sdk_server_kwargs(),
+                        **self._sdk_request_kwargs(),
                     )
                 )
                 return str(self._normalize_obj(resp).get("text", ""))
@@ -1681,7 +1679,7 @@ class FriendliProvider(BaseProvider):
                 resp = await self._run_sdk(
                     lambda: self._sdk_namespace("chat_render").render(
                         **body,
-                        **self._sdk_server_kwargs(),
+                        **self._sdk_request_kwargs(),
                     )
                 )
                 return str(self._normalize_obj(resp).get("text", ""))
@@ -1750,11 +1748,14 @@ class FriendliProvider(BaseProvider):
     # Auxiliary inference endpoints
     # =========================================================================
 
-    def _sdk_server_kwargs(self) -> dict[str, Any]:
-        """Per-call SDK kwargs that pin a self-hosted container's URL."""
+    def _sdk_request_kwargs(self) -> dict[str, Any]:
+        """Apply the configured team and container URL to each SDK operation."""
+        options: dict[str, Any] = {}
+        if self._team_id:
+            options["http_headers"] = self._team_headers()
         if self._endpoint_type == "container":
-            return {"server_url": self._base_url}
-        return {}
+            options["server_url"] = self._base_url
+        return options
 
     async def text_completion(
         self,
@@ -2193,11 +2194,7 @@ class FriendliProvider(BaseProvider):
             self._client = None
         if self._sdk_client is not None:
             try:
-                closer = getattr(self._sdk_client, "close", None)
-                if callable(closer):
-                    result = closer()
-                    if asyncio.iscoroutine(result):
-                        await result
+                await self._sdk_client.__aexit__(None, None, None)
             except Exception as e:
                 logger.error("Error closing Friendli SDK client: %s", e)
             self._sdk_client = None

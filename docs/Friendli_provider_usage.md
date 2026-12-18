@@ -38,6 +38,10 @@ The provider accepts every spelling in circulation, checked in this order:
 the spelling used throughout friendli.ai's own documentation examples. Both work,
 so no renaming is required if you already have one of them set.
 
+With `backend = "sdk"`, set `team_id` to send `X-Friendli-Team` on SDK
+operations, including model catalog reads, streaming chat and tokenization.
+Omit it to use the team selected by Friendli for that credential.
+
 ### `[providers.friendli]`
 
 ```toml

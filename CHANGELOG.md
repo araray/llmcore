@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gRPC-Go 1.86.0 with `golang.org/x/net` 0.65.0. These updates resolve
   the five gRPC-Go Dependabot alerts and the additional networking
   advisory GO-2026-7052. The client ships separately from the Python wheel.
+- An explicit Friendli SDK configuration works with the supported 0.16 series.
+  SDK requests carry the configured team ID, including streaming chat.
 - Guarded requests can retain a verified reply before local settlement.
   Recovery can adopt eligible retained replies using the recorded charge.
 - Guarded pools preserve configured account selection, verified cooldowns
