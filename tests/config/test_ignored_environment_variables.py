@@ -202,6 +202,13 @@ class TestVariablesTheCodeReadsItself:
 class TestTheFacade:
     def _overrides(self, root: pathlib.Path) -> dict[str, Any]:
         return {
+            "llmcore": {"default_provider": "fixture"},
+            "providers": {
+                "fixture": {
+                    "type": "openai", "backend": "httpx",
+                    "base_url": "http://127.0.0.1:9/v1", "api_key": "placeholder",
+                },
+            },
             "storage": {
                 "vector": {"type": ""},
                 "session": {"type": "json", "path": str(root / "sessions")},

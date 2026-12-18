@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from confy.loader import Config
 
 from llmcore.exceptions import ConfigError, ContextLengthError, ProviderError
 from llmcore.routing import (
@@ -439,13 +440,11 @@ class TestTargetResolution:
         from llmcore.providers.manager import ProviderManager
 
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-        mgr = ProviderManager.__new__(ProviderManager)
-        mgr._providers = {}
-        mgr._ephemeral_instances = set()
-        mgr._default_provider_name = "openai"
-        mgr._config = None
-        mgr._log_raw_payloads = False
-        return mgr
+        config = Config(
+            defaults={"llmcore": {"default_provider": "openai"}},
+            prefix=None, load_dotenv_file=False,
+        )
+        return ProviderManager(config, require_default_provider=False)
 
     def test_an_unknown_provider_lists_the_known_types(self, manager):
         with pytest.raises(ConfigError, match="Known provider types"):

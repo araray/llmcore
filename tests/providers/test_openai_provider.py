@@ -987,78 +987,33 @@ class TestProviderManagerAliasResolution:
         assert "google" in _PROVIDER_INSTANCE_ALIASES
         assert _PROVIDER_INSTANCE_ALIASES["google"] == "gemini"
 
-    def test_get_provider_resolves_google_to_gemini(self):
-        """When 'gemini' is configured but caller asks for 'google', it should resolve."""
-        from unittest.mock import MagicMock
-
+    @pytest.fixture
+    def manager(self):
+        from confy.loader import Config
         from llmcore.providers.manager import ProviderManager
 
-        mgr = object.__new__(ProviderManager)
+        config = Config(defaults={}, prefix=None, load_dotenv_file=False)
+        return ProviderManager(config, require_default_provider=False)
+
+    @pytest.mark.parametrize("name", ["google", "Google"])
+    def test_get_provider_resolves_google_to_gemini(self, manager, name):
         mock_gemini = MagicMock()
-        mgr._providers = {"gemini": mock_gemini, "openai": MagicMock()}
-        mgr._default_provider_name = "openai"
+        manager._providers.update(gemini=mock_gemini, openai=MagicMock())
+        assert manager.get_provider(name) is mock_gemini
 
-        result = mgr.get_provider("google")
-        assert result is mock_gemini
-
-    def test_get_provider_direct_lookup_still_works(self):
-        """Direct name lookup should still work without aliases."""
-        from unittest.mock import MagicMock
-
-        from llmcore.providers.manager import ProviderManager
-
-        mgr = object.__new__(ProviderManager)
+    @pytest.mark.parametrize("name", ["openai", "OpenAI"])
+    def test_get_provider_direct_lookup_still_works(self, manager, name):
         mock_openai = MagicMock()
-        mgr._providers = {"openai": mock_openai}
-        mgr._default_provider_name = "openai"
+        manager._providers["openai"] = mock_openai
+        assert manager.get_provider(name) is mock_openai
 
-        result = mgr.get_provider("openai")
-        assert result is mock_openai
-
-    def test_get_provider_unknown_still_raises(self):
+    def test_get_provider_unknown_still_raises(self, manager):
         """Unknown provider name (no alias either) should still raise ConfigError."""
-        from unittest.mock import MagicMock
-
         from llmcore.exceptions import ConfigError
-        from llmcore.providers.manager import ProviderManager
 
-        mgr = object.__new__(ProviderManager)
-        mgr._providers = {"openai": MagicMock()}
-        mgr._default_provider_name = "openai"
-        mgr._missing_dependencies = {}
-
-        import pytest
-
+        manager._providers["openai"] = MagicMock()
         with pytest.raises(ConfigError, match="not_real"):
-            mgr.get_provider("not_real")
-
-    def test_get_provider_case_insensitive(self):
-        """Provider name lookup should be case-insensitive."""
-        from unittest.mock import MagicMock
-
-        from llmcore.providers.manager import ProviderManager
-
-        mgr = object.__new__(ProviderManager)
-        mock_openai = MagicMock()
-        mgr._providers = {"openai": mock_openai}
-        mgr._default_provider_name = "openai"
-
-        result = mgr.get_provider("OpenAI")
-        assert result is mock_openai
-
-    def test_get_provider_alias_case_insensitive(self):
-        """Alias resolution should be case-insensitive."""
-        from unittest.mock import MagicMock
-
-        from llmcore.providers.manager import ProviderManager
-
-        mgr = object.__new__(ProviderManager)
-        mock_gemini = MagicMock()
-        mgr._providers = {"gemini": mock_gemini}
-        mgr._default_provider_name = "gemini"
-
-        result = mgr.get_provider("Google")
-        assert result is mock_gemini
+            manager.get_provider("not_real")
 
 
 # ---------------------------------------------------------------

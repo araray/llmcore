@@ -57,6 +57,7 @@ async def llm(tmp_path, monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", refuse)
 
     overrides: dict[str, Any] = {
+        "llmcore": {"default_provider": "openai"},
         "providers": {
             "openai": {"api_key": "sk-test"},
             "mistral": {"api_key": "test"},
@@ -67,7 +68,9 @@ async def llm(tmp_path, monkeypatch):
             "session": {"type": "json", "path": str(tmp_path / "sessions")},
         },
     }
-    instance = await LLMCore.create(config_overrides=overrides, load_dotenv_file=False)
+    instance = await LLMCore.create(
+        config_overrides=overrides, env_prefix=None, load_dotenv_file=False,
+    )
     instance._provider_manager._providers["local"] = TableProvider()
     try:
         yield instance
