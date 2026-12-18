@@ -37,6 +37,7 @@ from llmcore.model_cards.schema import ModelCard
 from llmcore.models import ChatSession, Message, Role, Tool
 from llmcore.routing.reservations import DestinationChanged, SpendError, SpendUnconfirmed
 from llmcore.sessions import SessionInputPin
+from llmcore.sessions.pending_reply import restore_session
 from llmcore.usage import ObservedToolResult
 
 
@@ -1708,6 +1709,15 @@ async def test_managed_native_tool_stream_saves_only_a_settled_proposal(native, 
     }}, generation)
     monkeypatch.setattr(provider, "prepare_managed_text_quote", AsyncMock(return_value=quote))
     monkeypatch.setattr(provider, "get_generation_usage", AsyncMock(return_value=charge))
+    lookup = AsyncMock(wraps=llm._session_manager.get_session_if_exists)
+    monkeypatch.setattr(llm._session_manager, "get_session_if_exists", lookup)
+    reads_at_stage = []
+
+    async def retain(attempt, generation_id, payload):
+        assert (attempt, generation_id) == (key, generation)
+        assert payload["finish_reason"] == "tool_calls"
+        reads_at_stage.append(lookup.await_count)
+        return True
 
     async def finish(attempt, *, usage, model, charge=None):
         assert attempt == key and usage is None and model is None and charge is not None
@@ -1716,6 +1726,8 @@ async def test_managed_native_tool_stream_saves_only_a_settled_proposal(native, 
         output_limit=quote.output_limit, admit=AsyncMock(), finish=finish,
         bind_openrouter_generation=AsyncMock(return_value=generation_fingerprint(generation)),
         require_settled=AsyncMock(side_effect=ValueError if fail_charge else None),
+        stage_openrouter_native_completion=retain,
+        discard_openrouter_native_completion=AsyncMock(),
     )
     pin, [_, (request, feedback)] = await feedback_session(llm, "managed-tools")
     key = "9" * 32
@@ -1731,6 +1743,7 @@ async def test_managed_native_tool_stream_saves_only_a_settled_proposal(native, 
     }
     stream = await llm.chat("complete", **options)
     assert not sent and await llm.get_saved_chat_completion(pin, key) is None
+    lookup.reset_mock()
     first = await anext(stream)
     guard.bind_openrouter_generation.assert_awaited_once_with(key, generation)
     provider.get_generation_usage.assert_not_awaited()
@@ -1758,6 +1771,8 @@ async def test_managed_native_tool_stream_saves_only_a_settled_proposal(native, 
                for row in native_request["messages"])
     guard.require_settled.assert_awaited_once()
     guard.bind_openrouter_generation.assert_awaited_once()
+    assert reads_at_stage == [0]
+    assert guard.discard_openrouter_native_completion.await_count == int(not fail_charge)
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
@@ -1881,6 +1896,65 @@ async def test_direct_guarded_stream_can_save_empty_observations(native, priced_
     marker = saved.assistant.metadata["llmcore_saved_completion"]
     assert marker["version"] == 3 and marker["tool_results"] == []
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("native", ["json", "sqlite"], indirect=True)
+@pytest.mark.parametrize("change", ["existing", "missing", "edited-during-settlement"])
+async def test_guarded_stream_stages_before_reopening_the_session(native, priced_guard, monkeypatch, change):
+    llm, sent, _ = native
+    session_id = "reply-stage"
+    original = None
+    if change != "missing":
+        original = ChatSession(id=session_id, name="Original")
+        original.add_message("Earlier task", Role.USER)
+        await llm._session_manager.save_session(original)
+        original = await llm.get_session(session_id)
+    pin = await llm.get_session_input_pin(session_id)
+    key = "a3" * 16
+    lookup = AsyncMock(wraps=llm._session_manager.get_session_if_exists)
+    monkeypatch.setattr(llm._session_manager, "get_session_if_exists", lookup)
+    staged = []
+    reads_at_stage = []
+
+    async def retain(attempt, payload):
+        assert attempt == key
+        reads_at_stage.append(lookup.await_count)
+        staged.append(payload)
+        return True
+
+    async def finish(*args, **kwargs):
+        if change == "edited-during-settlement":
+            edited = original.model_copy(update={"name": "Concurrent edit"})
+            await llm._session_manager.save_session(edited)
+
+    priced_guard.stage_card_native_completion.side_effect = retain
+    priced_guard.finish.side_effect = finish
+    stream = await llm.chat(
+        "complete", stream=True, target="deepseek:deepseek-fixture", session_id=session_id,
+        session_input_pin=pin, completion_key=key, spend_guard=priced_guard,
+    )
+    if change == "edited-during-settlement":
+        with pytest.raises(SpendUnconfirmed, match="session changed before.*publish") as failure:
+            async for _ in stream:
+                pass
+        assert not getattr(failure.value, "request_not_sent", False)
+        assert (await llm.get_session(session_id)).name == "Concurrent edit"
+        priced_guard.discard_card_native_completion.assert_not_awaited()
+        await llm._session_manager.save_session(original)
+        priced_guard.read_card_native_completion.return_value = (staged[0], True)
+        reply = await llm.recover_card_native_completion(
+            pin, key, spend_guard=priced_guard, attempts=[key], verify_reply=lambda reply: None,
+        )
+        assert reply.assistant.content == "Saved stream."
+    else:
+        assert [part async for part in stream] == ["Saved stream."]
+    assert reads_at_stage == [0]
+    [payload] = staged
+    assert len(sent) == priced_guard.finish.await_count == 1
+    priced_guard.discard_card_native_completion.assert_awaited_once_with(key)
+    rebuilt = restore_session(payload["delta"], original, pin)
+    assert rebuilt == await llm.get_session(session_id)
+    assert (await llm.get_saved_chat_completion(pin, key)).assistant.content == "Saved stream."
 
 
 async def test_guarded_tools_cannot_open_an_unpinned_stream(native, priced_guard):

@@ -134,7 +134,7 @@ async def test_declined_card_reply_preserves_the_draft_and_charge(llm):
     })
     seal_completion(draft, pin, key, "openai", stream_finish_reason="stop", guarded=True)
     retained = {"version": 1, "pin": asdict(pin), "key": key, "attempt": key, "quote": asdict(quote),
-                "destination": destination, "usage": usage, "delta": session_delta(draft, prior, pin)}
+                "destination": destination, "usage": usage, "delta": session_delta(draft, prior.model_dump(mode="json"))}
     guard = SimpleNamespace(
         read_card_native_completion=AsyncMock(return_value=(retained, False)),
         finish=AsyncMock(), require_settled=AsyncMock(), discard_card_native_completion=AsyncMock(),
@@ -185,7 +185,7 @@ async def test_adopted_openrouter_reply_accounts_for_the_same_call_once(llm, mon
         "model": quote.model, "reported_model": quote.model, "destination_revision": destination,
     })
     terminal = OpenRouterStreamTerminal("gen-recovered-fixture")
-    pending = stage_payload(draft, prior, pin, key, quote, terminal, "stop", ())
+    pending = stage_payload(draft, prior.model_dump(mode="json"), pin, key, quote, terminal, "stop", ())
     receipt = {
         "usage": {"prompt_tokens": 500, "completion_tokens": 32}, "model": quote.model,
         "openrouter_generation_sha256": generation_fingerprint(terminal.generation_id),

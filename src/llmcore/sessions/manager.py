@@ -195,6 +195,18 @@ class SessionManager:
             # Wrap unexpected errors in SessionStorageError
             raise SessionStorageError(f"Failed to save session '{session.id}': {e}")
 
+    async def save_session_if_input(self, session: ChatSession, pin: SessionInputPin) -> None:
+        """Publish a reply only against its admitted session input."""
+        if pin.session_id != session.id:
+            raise ValueError("The input pin must name the saved session")
+        if callable(save_if_input := getattr(self._storage, "save_session_if_input", None)):
+            await save_if_input(session, pin)
+            return
+        current = await self.get_session_if_exists(session.id)
+        if SessionInputPin.from_session(session.id, current) != pin:
+            raise SessionInputChanged()
+        await self.save_session(session)
+
     async def update_session_name(self, session_id: str, new_name: str) -> bool:
         """
         Updates the name of a specific session in the storage backend by

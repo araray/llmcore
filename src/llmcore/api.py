@@ -87,6 +87,7 @@ from .exceptions import (
     ProviderError,
     RequestScheduleError,
     RequiredContextOverflow,
+    SessionInputChanged,
     SessionNotFoundError,
     StreamCompletionUnconfirmed,
     VectorStorageError,
@@ -139,7 +140,7 @@ from .sessions.completion import (
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
 from .sessions.openrouter_pending import OpenRouterStreamTerminal, restore_payload, stage_payload
-from .sessions.pending_reply import restore_session, session_delta
+from .sessions.pending_reply import restore_session, session_delta, snapshot_reply_input
 from .sessions.usage_observation import (
     PROVIDER_USAGE_METADATA, StreamUsageObservation, observed_provider_usage, observed_usd,
 )
@@ -2048,13 +2049,25 @@ class LLMCore:
         guarded_stream = stream_admission.guarded
         scheduled_recorded_stream = stream_admission.scheduled
         result_ids = stream_admission.result_ids
+        stage_native_card = bool(
+            guarded_stream and openrouter_quote is None and save_session and session_input_pin is not None
+            and callable(getattr(spend_guard, "stage_card_native_completion", None))
+        )
+        stage_native_openrouter = bool(
+            guarded_stream and openrouter_quote is not None and openrouter_quote.local_tools
+            and callable(getattr(spend_guard, "stage_openrouter_native_completion", None))
+        )
         chat_session = None
+        reply_input = None
         if session_input_pin is not None:
             if not isinstance(session_input_pin, SessionInputPin) or session_input_pin.session_id != session_id:
                 raise ValueError("The input pin must name the selected persistent session")
             # Verify the actual loaded object before routing or context preparation.
             chat_session = await self._session_manager.load_or_create_session(
                 session_id, system_message, input_pin=session_input_pin,
+            )
+            reply_input = snapshot_reply_input(
+                chat_session, session_input_pin, retain=stage_native_card or stage_native_openrouter,
             )
         target, model_name, bound_recovery, recorded_context_stream = self._authorize_chat_recovery(
             target, provider_name, model_name, context_recovery,
@@ -2105,10 +2118,6 @@ class LLMCore:
             active_provider = self._provider_manager.get_provider(provider_name)
             actual_model = model_name or active_provider.default_model
 
-        stage_native_card = bool(
-            guarded_stream and openrouter_quote is None and save_session and session_input_pin is not None
-            and callable(getattr(spend_guard, "stage_card_native_completion", None))
-        )
         bound_route = self._bind_chat_route(
             active_provider, actual_model, routing_plan, target, provider_name,
             stream=stream, completion_key=completion_key, guarded_stream=guarded_stream,
@@ -2168,6 +2177,7 @@ class LLMCore:
             completion_key=completion_key, validate_tool_proposal=validate_tool_proposal,
             openrouter_quote=openrouter_quote, pool_member=_guarded_pool_member, stream=stream,
             stage_native_card=bool(stage_native_card and stream_receipt and active_instance and destination_revision),
+            stage_native_openrouter=stage_native_openrouter,
         )
 
         # Load or create session
@@ -2342,6 +2352,7 @@ class LLMCore:
                    if guarded_attempt and guarded_attempt.stage_native_openrouter else {}),
                 **({"native_card_attempt": guarded_attempt}
                    if guarded_attempt and guarded_attempt.stage_native_card else {}),
+                reply_input=reply_input,
                 destination_revision=destination_revision,
                 instance=active_instance,
                 **({"deferred_open": True} if scheduled_recorded_stream else {}),
@@ -2736,6 +2747,7 @@ class LLMCore:
         pool_member: _GuardedPoolMember | None,
         stream: bool,
         stage_native_card: bool = False,
+        stage_native_openrouter: bool = False,
     ) -> GuardedAttempt | None:
         """Bind spending to the selected model, tariff and expected destination."""
         guarded_attempt = None
@@ -2773,10 +2785,7 @@ class LLMCore:
                 expected_destination_revision=destination_revision,
                 allow_tool_proposal_rejection=validate_tool_proposal is not None,
                 stage_native_card=stage_native_card,
-                stage_native_openrouter=bool(
-                    openrouter_quote is not None and openrouter_quote.local_tools
-                    and callable(getattr(spend_guard, "stage_openrouter_native_completion", None))
-                ),
+                stage_native_openrouter=stage_native_openrouter,
             )
         return guarded_attempt
 
@@ -4190,6 +4199,7 @@ class LLMCore:
         managed_openrouter: bool = False,
         native_openrouter_attempt: GuardedAttempt | None = None,
         native_card_attempt: GuardedAttempt | None = None,
+        reply_input: dict | None = None,
         accept_truncated_tool_stream: bool = False,
         accept_tools_disabled_stream_rejection: bool = False,
         destination_revision: str | None = None,
@@ -4320,19 +4330,21 @@ class LLMCore:
                 async with stream_close:
                     async for chunk in provider_stream:
                         if isinstance(chunk, OpenRouterStreamTerminal):
-                            if native_openrouter_attempt is None or evidence is None or completion is None:
+                            if (native_openrouter_attempt is None or evidence is None or completion is None
+                                    or reply_input is None):
                                 raise SpendUnconfirmed("The native OpenRouter stream has no staging scope")
                             finish_reason, tool_calls = check_terminal()
                             await self._stage_openrouter_native_reply(
                                 native_openrouter_attempt, session, completion, chunk, full_response, evidence,
-                                finish_reason, tool_calls, replay_metadata,
+                                finish_reason, tool_calls, replay_metadata, reply_input,
                             )
                             discard_staged_reply = partial(
                                 self._discard_pending_openrouter_reply, native_openrouter_attempt.guard, completion[1],
                             )
                             continue
                         if isinstance(chunk, CardStreamTerminal):
-                            if (native_card_attempt is None or completion is None or stream_usage != chunk.usage
+                            if (native_card_attempt is None or completion is None or reply_input is None
+                                    or stream_usage != chunk.usage
                                     or chunk.attempt != native_card_attempt.completion_key or assistant is not None):
                                 raise SpendUnconfirmed("The native card stream has no matching staging scope")
                             finish_reason, tool_calls = check_terminal()
@@ -4340,7 +4352,7 @@ class LLMCore:
                             assistant = prepare_assistant(stream_usage["completion_tokens"], retain_usage=True)
                             seal_assistant()
                             discard_staged_reply = await self._stage_card_native_reply(
-                                native_card_attempt, session, completion, chunk,
+                                native_card_attempt, session, completion, chunk, reply_input,
                             )
                             continue
                         if observation is not None:
@@ -4387,7 +4399,7 @@ class LLMCore:
                         seal_assistant()
                 self._transient_last_interaction_info_cache[session.id] = context_details
                 if do_save:
-                    await self._session_manager.save_session(session)
+                    await self._save_stream_session(session, completion[0] if guarded and completion is not None else None)
                     if discard_staged_reply is not None:
                         await discard_staged_reply()
                 if guarded:
@@ -4405,6 +4417,15 @@ class LLMCore:
                             receipt.pool = pool_member.pool
                             receipt.spend_attempt_id = pool_member.spend_attempt_id
 
+    async def _save_stream_session(self, session: ChatSession, pin: SessionInputPin | None) -> None:
+        if pin is None:
+            await self._session_manager.save_session(session)
+            return
+        try:
+            await self._session_manager.save_session_if_input(session, pin)
+        except SessionInputChanged as exc:
+            raise SpendUnconfirmed("The saved session changed before the guarded reply could publish") from exc
+
     @staticmethod
     def _require_stream_tool_feedback(capture, *, guarded):
         if capture is None:
@@ -4415,13 +4436,12 @@ class LLMCore:
             raise StreamCompletionUnconfirmed("Scheduled stream did not observe its native request body")
         return capture.results
 
-    async def _stage_card_native_reply(self, attempt, session, completion, terminal):
+    async def _stage_card_native_reply(self, attempt, session, completion, terminal, reply_input):
         pin, key = completion
-        prior = await self._session_manager.get_session_if_exists(pin.session_id)
         payload = {
             "version": 1, "pin": asdict(pin), "key": key, "attempt": terminal.attempt,
             "quote": asdict(terminal.quote), "destination": attempt.expected_destination_revision,
-            "usage": terminal.usage, "delta": session_delta(session, prior, pin),
+            "usage": terminal.usage, "delta": session_delta(session, reply_input),
         }
         try:
             retained = await attempt.guard.stage_card_native_completion(terminal.attempt, payload)
@@ -4433,6 +4453,7 @@ class LLMCore:
 
     async def _stage_openrouter_native_reply(
         self, attempt, session, completion, terminal, text, evidence, finish_reason, tool_calls, replay_metadata,
+        reply_input,
     ):
         pin, key = completion
         if attempt.tool_result_capture is None:
@@ -4453,8 +4474,7 @@ class LLMCore:
             assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] = True
         if tool_calls:
             assistant.tool_calls = tool_calls
-        prior = await self._session_manager.get_session_if_exists(pin.session_id)
-        payload = stage_payload(draft, prior, pin, key, attempt.quote, terminal, finish_reason, results)
+        payload = stage_payload(draft, reply_input, pin, key, attempt.quote, terminal, finish_reason, results)
         terminal.staged = await attempt.guard.stage_openrouter_native_completion(key, terminal.generation_id, payload) is True
 
     @staticmethod
@@ -5444,6 +5464,17 @@ class LLMCore:
         session = await self._session_manager.get_session_if_exists(input_pin.session_id)
         return read_completion(session, input_pin, completion_key)
 
+    async def _publish_recovered_completion(
+        self, session: ChatSession, input_pin: SessionInputPin, completion_key: str,
+    ) -> SavedChatCompletion | None:
+        try:
+            await self._session_manager.save_session_if_input(session, input_pin)
+        except SessionInputChanged:
+            if saved := await self.get_saved_chat_completion(input_pin, completion_key):
+                return saved
+            raise
+        return None
+
     async def recover_card_native_completion(
         self, input_pin: SessionInputPin, completion_key: str, *, spend_guard,
         attempts: list[str], verify_reply: Callable[[SavedChatCompletion], Any],
@@ -5482,10 +5513,8 @@ class LLMCore:
         if not settled:
             await spend_guard.finish(attempt, usage=counts, model=quote["model"])
         await spend_guard.require_settled(attempt=attempt, model=quote["model"], quote=quote, **counts)
-        current = await self._session_manager.get_session_if_exists(input_pin.session_id)
-        if saved := read_completion(current, input_pin, completion_key):
+        if saved := await self._publish_recovered_completion(session, input_pin, completion_key):
             return saved
-        await self._session_manager.save_session(session)
         await self._discard_pending_card_reply(spend_guard, attempt)
         return reply
 
@@ -5557,7 +5586,8 @@ class LLMCore:
             openrouter_spend=managed_spend_proof({**receipt, "attempt": completion_key}),
         )
         saved = read_completion(session, input_pin, completion_key)
-        await self._session_manager.save_session(session)
+        if published := await self._publish_recovered_completion(session, input_pin, completion_key):
+            return published
         await self._discard_pending_openrouter_reply(spend_guard, completion_key)
         return saved
 

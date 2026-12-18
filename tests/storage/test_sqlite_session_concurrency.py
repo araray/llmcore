@@ -7,8 +7,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from llmcore.exceptions import SessionStorageError
+from llmcore.exceptions import SessionInputChanged, SessionStorageError
 from llmcore.models import ChatSession, ContextItem, Episode, Message
+from llmcore.sessions.input_pin import SessionInputPin
 from llmcore.storage.config_validator import StorageConfigValidator
 from llmcore.storage.sqlite_session import SqliteSessionStorage
 
@@ -280,4 +281,40 @@ async def test_cancelled_write_rolls_back_before_next_operation(tmp_path, monkey
         if not writer.done():
             writer.cancel()
             await asyncio.gather(writer, return_exceptions=True)
+        await storage.close()
+
+
+async def test_pinned_publication_excludes_other_writers_until_commit(tmp_path, monkeypatch):
+    path = tmp_path / "sessions.db"
+    storage = SqliteSessionStorage()
+    await storage.initialize({"path": str(path), "journal_mode": "wal"})
+    write_rows = storage._save_session_rows
+    observed_transaction = False
+
+    async def check_transaction(*args, **kwargs):
+        nonlocal observed_transaction
+        if not observed_transaction:
+            def second_writer():
+                with closing(sqlite3.connect(path, timeout=0)) as connection:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        connection.execute("BEGIN IMMEDIATE")
+
+            await asyncio.to_thread(second_writer)
+            observed_transaction = True
+        return await write_rows(*args, **kwargs)
+
+    try:
+        await storage.save_session(_session("worker", "original"))
+        prior = await storage.get_session("worker")
+        pin = SessionInputPin.from_session(prior.id, prior)
+        reply = prior.model_copy(deep=True)
+        reply.name = "Published"
+        monkeypatch.setattr(storage, "_save_session_rows", check_transaction)
+        await storage.save_session_if_input(reply, pin)
+        assert observed_transaction
+        with pytest.raises(SessionInputChanged):
+            await storage.save_session_if_input(prior, pin)
+        assert not storage._conn.in_transaction
+        assert (await storage.get_session("worker")).name == "Published"
+    finally:
         await storage.close()

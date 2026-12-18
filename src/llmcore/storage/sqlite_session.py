@@ -12,6 +12,8 @@ The logic for Context Presets and Episodes has been moved to
 `sqlite_preset_helpers.py` and `sqlite_episode_helpers.py` respectively.
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
@@ -22,7 +24,7 @@ from collections import defaultdict
 from contextlib import suppress
 from datetime import UTC, datetime
 from functools import wraps
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 try:
     import aiosqlite
@@ -33,7 +35,7 @@ except ImportError:
     aiosqlite = None
 
 from .._cleanup import finish_cleanup
-from ..exceptions import ConfigError, SessionStorageError, StorageError
+from ..exceptions import ConfigError, SessionInputChanged, SessionStorageError, StorageError
 from ..models import (
     ChatSession,
     ContextItem,
@@ -50,6 +52,9 @@ from .base_session import (
     extract_tool_fields_from_metadata,
 )
 from .config_validator import SQLITE_JOURNAL_MODES
+
+if TYPE_CHECKING:
+    from ..sessions.input_pin import SessionInputPin
 
 logger = logging.getLogger(__name__)
 
@@ -247,10 +252,26 @@ class SqliteSessionStorage(BaseSessionStorage):
     @_connection_operation
     async def save_session(self, session: ChatSession) -> None:
         """Saves or updates a session, its messages, and context items."""
+        await self._save_session(session)
+
+    @_connection_operation
+    async def save_session_if_input(self, session: ChatSession, input_pin: SessionInputPin) -> None:
+        """Check the input and publish its successor in one write transaction."""
+        if input_pin.session_id != session.id:
+            raise ValueError("The input pin must name the saved session")
+        await self._save_session(session, input_pin=input_pin)
+
+    async def _save_session(self, session: ChatSession, *, input_pin: SessionInputPin | None = None) -> None:
+        from ..sessions.input_pin import SessionInputPin
+
         if not self._conn:
             raise SessionStorageError("Database connection not initialized.")
         try:
-            await self._conn.execute("BEGIN;")
+            await self._conn.execute("BEGIN IMMEDIATE" if input_pin is not None else "BEGIN;")
+            if input_pin is not None:
+                current = await self._get_session(session.id)
+                if SessionInputPin.from_session(session.id, current) != input_pin:
+                    raise SessionInputChanged()
             await self._conn.execute(
                 f"""
                 INSERT INTO {self._sessions_table_name} (id, name, created_at, updated_at, metadata)
@@ -368,6 +389,9 @@ class SqliteSessionStorage(BaseSessionStorage):
     @_connection_operation
     async def get_session(self, session_id: str) -> ChatSession | None:
         """Retrieves a complete session from SQLite."""
+        return await self._get_session(session_id)
+
+    async def _get_session(self, session_id: str) -> ChatSession | None:
         if not self._conn:
             raise SessionStorageError("Database connection not initialized.")
         try:

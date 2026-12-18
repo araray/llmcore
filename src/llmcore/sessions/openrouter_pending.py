@@ -20,7 +20,7 @@ class OpenRouterStreamTerminal:
     staged: bool = False
 
 
-def stage_payload(session, prior, pin, key, quote, terminal, finish_reason, tool_results):
+def stage_payload(session, snapshot, pin, key, quote, terminal, finish_reason, tool_results):
     return {
         "version": 1,
         "pin": asdict(pin),
@@ -28,7 +28,7 @@ def stage_payload(session, prior, pin, key, quote, terminal, finish_reason, tool
         "generation": generation_fingerprint(terminal.generation_id),
         "quote": quote.record(),
         "destination": session.messages[-1].metadata["destination_revision"],
-        **session_delta(session, prior, pin),
+        **session_delta(session, snapshot),
         "finish_reason": finish_reason,
         "tool_results": [asdict(row) for row in tool_results or ()],
     }
