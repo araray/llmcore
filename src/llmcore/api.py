@@ -3099,7 +3099,7 @@ class LLMCore:
         if observed_usage is not None:
             assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
         self._record_chat_interaction(
-            chat_session, active_provider, actual_model, observed_usage,
+            chat_session, active_provider.get_name(), actual_model, observed_usage,
             context_details.prompt_tokens, completion_tokens,
         )
         assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
@@ -4263,7 +4263,7 @@ class LLMCore:
 
             self._record_chat_interaction(
                 session,
-                provider,
+                provider.get_name(),
                 model,
                 provider_usage,
                 context_details.prompt_tokens,
@@ -4496,7 +4496,7 @@ class LLMCore:
     def _record_chat_interaction(
         self,
         session: ChatSession,
-        provider: BaseProvider,
+        provider_name: str,
         model: str,
         observed: dict | None,
         prompt_estimate: int,
@@ -4508,7 +4508,7 @@ class LLMCore:
         try:
             record: dict[str, Any] = {
                 "timestamp": (timestamp or datetime.now(UTC)).isoformat(),
-                "provider": provider.get_name(),
+                "provider": provider_name,
                 "model": model,
                 "source": "chat",
                 "usage_source": "provider" if observed is not None else "estimated",
@@ -5525,10 +5525,14 @@ class LLMCore:
     async def recover_openrouter_native_completion(
         self, input_pin: SessionInputPin, completion_key: str, *, quote: OpenRouterTextQuote,
         destination_revision: str, spend_guard, wait_for_accounting: bool = True,
+        settled_only: bool = False,
+        adopt_if: Callable[[SavedChatCompletion], bool] | None = None,
     ) -> SavedChatCompletion | None:
         """Publish a staged reply after verifying its charge.
 
         Hosts that pace their own recovery can ask for one accounting lookup.
+        Set settled_only to recover from a stored charge without opening the provider.
+        If adopt_if declines the unpublished reply, keep the draft intact.
         """
         saved = await self.get_saved_chat_completion(input_pin, completion_key)
         if saved is not None:
@@ -5540,16 +5544,22 @@ class LLMCore:
         if draft is None:
             return None
         pending, generation_id, receipt = draft
-        provider = self.get_provider(quote.configured_instance)
+        quoted_route = quote.record()
         if (
-            not quote.local_tools or adapter_name(provider) != "openrouter"
-            or provider.chat_destination_revision() != destination_revision
+            not quote.local_tools or quote.provider != "openrouter"
             or pending.get("pin") != asdict(input_pin) or pending.get("key") != completion_key
-            or pending.get("destination") != destination_revision or pending.get("quote") != quote.record()
+            or pending.get("destination") != destination_revision or pending.get("quote") != quoted_route
+        ):
+            raise SpendUnconfirmed("The pending OpenRouter reply differs from its admitted route or input")
+        provider = None if settled_only else self.get_provider(quote.configured_instance)
+        if provider is not None and (
+            adapter_name(provider) != "openrouter" or provider.chat_destination_revision() != destination_revision
         ):
             raise SpendUnconfirmed("The pending OpenRouter reply differs from its admitted route or input")
         generation = pending["generation"]
         if receipt is None:
+            if provider is None:
+                return None
             if generation_fingerprint(generation_id) != generation:
                 raise SpendUnconfirmed("The accounting lookup ID differs from the pending reply")
             try:
@@ -5564,12 +5574,12 @@ class LLMCore:
                     "OpenRouter accounting is pending for the saved native reply",
                     provider_error=exc if isinstance(exc, ProviderError) else None,
                 ) from None
-            receipt, _ = managed_charge_receipt(quote.record(), generation, charge)
+            receipt, _ = managed_charge_receipt(quoted_route, generation, charge)
             await spend_guard.finish(completion_key, usage=None, model=None, charge=charge)
         if "openrouter_cancelled" in receipt:
             raise SpendUnconfirmed("A cancelled OpenRouter generation cannot confirm a saved reply")
         await spend_guard.require_settled(
-            attempt=completion_key, model=quote.model, quote=quote.record(), generation_sha256=generation,
+            attempt=completion_key, model=quote.model, quote=quoted_route, generation_sha256=generation,
             reported_fee_usd=receipt["reported_fee_usd"], **receipt["usage"],
         )
         prior = await self._session_manager.get_session_if_exists(input_pin.session_id)
@@ -5581,7 +5591,8 @@ class LLMCore:
         assistant = session.messages[-1]
         usage = assistant.metadata[PROVIDER_USAGE_METADATA]
         self._record_chat_interaction(
-            session, provider, quote.model, usage, usage["prompt_tokens"], usage["completion_tokens"],
+            session, quote.configured_instance if provider is None else provider.get_name(), quote.model,
+            usage, usage["prompt_tokens"], usage["completion_tokens"],
             timestamp=assistant.timestamp,
         )
         seal_completion(
@@ -5590,6 +5601,10 @@ class LLMCore:
             openrouter_spend=managed_spend_proof({**receipt, "attempt": completion_key}),
         )
         saved = read_completion(session, input_pin, completion_key)
+        if saved is None:
+            raise SpendUnconfirmed("The pending OpenRouter reply has no verified session seal")
+        if adopt_if is not None and not adopt_if(saved):
+            return None
         if published := await self._publish_recovered_completion(session, input_pin, completion_key):
             return published
         await self._discard_pending_openrouter_reply(spend_guard, completion_key)

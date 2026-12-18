@@ -20,7 +20,7 @@ import pytest
 from llmcore import LLMCore
 from llmcore.models import Role
 from llmcore.providers.openrouter_spending import OpenRouterTextQuote, generation_fingerprint
-from llmcore.routing.reservations import SpendQuote
+from llmcore.routing.reservations import SpendQuote, SpendUnconfirmed
 from llmcore.sessions.completion import seal_completion
 from llmcore.sessions.input_pin import SessionInputPin
 from llmcore.sessions.openrouter_pending import OpenRouterStreamTerminal, stage_payload
@@ -171,7 +171,8 @@ async def test_declined_card_reply_preserves_the_draft_and_charge(llm, already_s
     guard.discard_card_native_completion.assert_awaited_once_with(key)
 
 
-async def test_adopted_openrouter_reply_accounts_for_the_same_call_once(llm, monkeypatch):
+@pytest.mark.parametrize("settled_only", [False, True], ids=["active-provider", "offline"])
+async def test_adopted_openrouter_reply_accounts_for_the_same_call_once(llm, monkeypatch, settled_only):
     await _ask(llm, MINI)
     prior = await llm.get_session("s")
     pin = SessionInputPin.from_session("s", prior)
@@ -192,7 +193,12 @@ async def test_adopted_openrouter_reply_accounts_for_the_same_call_once(llm, mon
             return destination
 
     provider = FixtureProvider()
-    monkeypatch.setattr(llm, "get_provider", lambda name: provider)
+    def get_provider(name):
+        assert not settled_only, "Offline recovery tried to open the configured provider"
+        assert name == quote.configured_instance
+        return provider
+
+    monkeypatch.setattr(llm, "get_provider", get_provider)
     draft = prior.model_copy(deep=True)
     draft.add_message("Review the migration.", Role.USER)
     draft.add_message("Use the verified migration.", Role.ASSISTANT, metadata={
@@ -208,13 +214,27 @@ async def test_adopted_openrouter_reply_accounts_for_the_same_call_once(llm, mon
     }
     guard = SimpleNamespace(
         read_openrouter_native_completion=AsyncMock(return_value=(pending, terminal.generation_id, receipt)),
-        require_settled=AsyncMock(), discard_openrouter_native_completion=AsyncMock(),
+        require_settled=AsyncMock(), finish=AsyncMock(), discard_openrouter_native_completion=AsyncMock(),
     )
 
-    async def recover():
+    async def recover(*, destination_revision=destination, adopt_if=None):
         return await llm.recover_openrouter_native_completion(
-            pin, key, quote=quote, destination_revision=destination, spend_guard=guard,
+            pin, key, quote=quote, destination_revision=destination_revision, spend_guard=guard,
+            settled_only=settled_only, adopt_if=adopt_if,
         )
+
+    if settled_only:
+        guard.read_openrouter_native_completion.return_value = (pending, terminal.generation_id, None)
+        assert await recover() is None
+        guard.require_settled.assert_not_awaited()
+        guard.read_openrouter_native_completion.return_value = (pending, None, receipt)
+        with pytest.raises(SpendUnconfirmed, match="admitted route or input"):
+            await recover(destination_revision="4" * 64)
+        assert await recover(adopt_if=lambda reply: False) is None
+        assert await llm.get_session_input_pin("s") == pin
+        guard.discard_openrouter_native_completion.assert_not_awaited()
+        guard.read_openrouter_native_completion.reset_mock()
+        guard.require_settled.reset_mock()
 
     first = await recover()
     assert first.usage.provider_usage == {
@@ -222,7 +242,12 @@ async def test_adopted_openrouter_reply_accounts_for_the_same_call_once(llm, mon
     }
     assert await recover() == first
     guard.read_openrouter_native_completion.assert_awaited_once_with(key)
-    guard.require_settled.assert_awaited_once()
+    guard.require_settled.assert_awaited_once_with(
+        attempt=key, model=quote.model, quote=quote.record(),
+        generation_sha256=receipt["openrouter_generation_sha256"], reported_fee_usd=receipt["reported_fee_usd"],
+        **receipt["usage"],
+    )
+    guard.finish.assert_not_awaited()
     guard.discard_openrouter_native_completion.assert_awaited_once_with(key)
     before, adopted = await _records(llm)
     assert before["prompt_tokens"] == 12000
