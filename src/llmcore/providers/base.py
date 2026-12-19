@@ -29,14 +29,21 @@ ModelCardLookup = Callable[[str, str], "ModelCard | None"]
 ContextPayload = list[Message]
 
 
+# Exact SDK data residency hosts only. Never infer a trusted endpoint from a suffix.
+_OPENAI_HOSTS = frozenset({
+    "api.openai.com", "us.api.openai.com", "eu.api.openai.com", "ae.api.openai.com",
+    "au.api.openai.com", "in.api.openai.com", "jp.api.openai.com",
+})
+
+
 def is_openai_api_endpoint(url: str | None) -> bool:
-    """Recognize the default OpenAI endpoint and its explicit HTTPS origin."""
+    """Recognize the default and regional HTTPS endpoints of the OpenAI SDK."""
     if not url:
         return True
     try:
         endpoint = urlsplit(url)
         return (
-            endpoint.scheme == "https" and endpoint.hostname == "api.openai.com"
+            endpoint.scheme == "https" and endpoint.hostname in _OPENAI_HOSTS
             and endpoint.port in {None, 443} and endpoint.username is None and endpoint.password is None
         )
     except (ValueError, TypeError):

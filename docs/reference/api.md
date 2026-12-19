@@ -254,6 +254,7 @@ What is configured, what each provider serves, and direct access to a provider i
 |---|---|---|
 | `get_available_providers` | sync | Returns a list of provider names that are currently configured and available. |
 | `get_provider` | sync | Return an LLM-provider instance by name, or the default. |
+| `get_openai_provider` | sync | Return a configured native OpenAI provider for typed SDK and OpenAPI calls. |
 | `ensure_configured_provider` | sync | Retry a configured provider unavailable at startup, without replacing live clients. |
 | `ensure_configured_provider_async` | async | Retry a configured provider while any private credential is read off the event loop. |
 | `get_provider_details` | sync | Gets detailed information about a specific provider or the default provider. |
@@ -265,6 +266,7 @@ What is configured, what each provider serves, and direct access to a provider i
 ```python
 get_available_providers() -> list[str]
 get_provider(provider_name: str | None = None) -> BaseProvider
+get_openai_provider(provider_name: str = "openai") -> "OpenAIProvider"
 ensure_configured_provider(
     name: str,
     *,
@@ -826,7 +828,7 @@ Reached as `llm.media.images`.
 | Member | Kind | Summary |
 |---|---|---|
 | `generate` | async | Generate images from a text prompt. |
-| `edit` | async | Edit an existing image according to a prompt. |
+| `edit` | async | Edit an image, including providers with stored edits or native image references. |
 | `upscale` | async | Increase an image's resolution. |
 | `ocr` | async | Extract text from a document or image. |
 
@@ -846,7 +848,7 @@ async generate(
 async edit(
     prompt: str,
     *,
-    image: MediaRef,
+    image: MediaRef | None = None,
     mask: MediaRef | None = None,
     provider: str | None = None,
     model: str | None = None,

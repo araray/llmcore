@@ -5,31 +5,24 @@ OpenAI Embedding model implementation for LLMCore.
 Supports dimensions parameter for Matryoshka embeddings and
 encoding_format for base64 transfer efficiency.
 
-Tested against openai Python SDK v2.31.0.
 """
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
+import struct
 from typing import Any
 
 try:
     import openai
-    from openai import AsyncOpenAI
-    from openai._exceptions import (
+    from openai import (
         APIConnectionError as OpenAIAPIConnectionError,
-    )
-    from openai._exceptions import (
         APIError as OpenAIAPIError,
-    )
-    from openai._exceptions import (
         APIStatusError as OpenAIAPIStatusError,
-    )
-    from openai._exceptions import (
         APITimeoutError as OpenAIAPITimeoutError,
-    )
-    from openai._exceptions import (
+        AsyncOpenAI,
         OpenAIError,
     )
 
@@ -124,6 +117,25 @@ class OpenAIEmbedding(BaseEmbeddingModel):
             kwargs["encoding_format"] = self._encoding_format
         return kwargs
 
+    def _vectors(self, data, count: int) -> list[list[float]]:
+        """Restore input order and decode explicit base64 output to float32 vectors."""
+        vectors = {}
+        for position, item in enumerate(data):
+            index = getattr(item, "index", position)
+            if type(index) is not int or index in vectors or not 0 <= index < count:
+                raise EmbeddingError(model_name=self._model_name, message="Invalid embedding index.")
+            vector = item.embedding
+            if isinstance(vector, str):
+                try:
+                    raw = base64.b64decode(vector, validate=True)
+                    vector = [value for (value,) in struct.iter_unpack("<f", raw)]
+                except (ValueError, struct.error) as exc:
+                    raise EmbeddingError(model_name=self._model_name, message="Invalid base64 embedding.") from exc
+            if not vector or (self._dimensions is not None and len(vector) != self._dimensions):
+                raise EmbeddingError(model_name=self._model_name, message="Invalid embedding dimensions.")
+            vectors[index] = vector
+        return [vectors[i] for i in range(count)]
+
     async def generate_embedding(self, text: str) -> list[float]:
         if not self._client:
             raise EmbeddingError(model_name=self._model_name, message="Client not initialized.")
@@ -134,8 +146,8 @@ class OpenAIEmbedding(BaseEmbeddingModel):
                 input=[text_to_embed],
                 **self._build_embed_kwargs(),
             )
-            if response.data and len(response.data) > 0:
-                return response.data[0].embedding
+            if response.data and len(response.data) == 1:
+                return self._vectors(response.data, 1)[0]
             raise EmbeddingError(model_name=self._model_name, message="No data returned.")
         except OpenAIAPIStatusError as e:
             raise EmbeddingError(
@@ -167,7 +179,7 @@ class OpenAIEmbedding(BaseEmbeddingModel):
                 **self._build_embed_kwargs(),
             )
             if response.data and len(response.data) == len(texts):
-                return [item.embedding for item in response.data]
+                return self._vectors(response.data, len(texts))
             raise EmbeddingError(model_name=self._model_name, message="Mismatched batch data.")
         except OpenAIAPIStatusError as e:
             raise EmbeddingError(

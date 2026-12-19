@@ -21,17 +21,11 @@ from collections.abc import Mapping
 from typing import Any
 
 try:
-    from openai import AsyncOpenAI
-    from openai._exceptions import (
+    from openai import (
         APIConnectionError as OpenAIAPIConnectionError,
-    )
-    from openai._exceptions import (
         APIStatusError as OpenAIAPIStatusError,
-    )
-    from openai._exceptions import (
         APITimeoutError as OpenAIAPITimeoutError,
-    )
-    from openai._exceptions import (
+        AsyncOpenAI,
         OpenAIError,
     )
 
@@ -45,6 +39,8 @@ except ImportError:
     OpenAIAPITimeoutError = Exception  # type: ignore
 
 from ..exceptions import ConfigError, ModerationError
+from ..providers.base import is_openai_api_endpoint
+from ..providers.openai_sdk import resolve_openai_sdk_url, route_bound_openai
 from .models import ModerationAction, ModerationResult
 
 __all__ = ["DEFAULT_MODERATION_MODEL", "OpenAIModerationGateway"]
@@ -107,11 +103,12 @@ class OpenAIModerationGateway:
         if not openai_available:
             raise ImportError("OpenAI library not installed (required for moderation gateway).")
 
+        base_url = resolve_openai_sdk_url(config.get("base_url"))
         api_key = config.get("api_key")
         api_key_env_var = config.get("api_key_env_var")
         if not api_key and api_key_env_var:
             api_key = os.environ.get(str(api_key_env_var))
-        if not api_key:
+        if not api_key and is_openai_api_endpoint(base_url):
             api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
             raise ConfigError(
@@ -128,11 +125,10 @@ class OpenAIModerationGateway:
             "timeout": self.timeout,
             "max_retries": self.max_retries,
         }
-        base_url = config.get("base_url")
         if base_url:
             client_kwargs["base_url"] = base_url
         try:
-            self._client = AsyncOpenAI(**client_kwargs)
+            self._client = route_bound_openai(AsyncOpenAI)(**client_kwargs)
         except Exception as e:
             raise ConfigError(f"OpenAI moderation client initialization failed: {e}") from e
 

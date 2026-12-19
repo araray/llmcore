@@ -264,7 +264,7 @@ OpenAI models, and any OpenAI-compatible API reached through `base_url`. The sam
 |-----|------|----------|---------|-------------|
 | `providers.openai.api_key` | secret |  | *(unset)* | API key. Resolution order: this key, `api_key_env_var`, then `OPENAI_API_KEY`. |
 | `providers.openai.api_key_env_var` | string |  | *(unset)* | Environment variable that holds the API key. Not listed in the default config. |
-| `providers.openai.base_url` | url |  | *(unset)* | API root for a proxy or an OpenAI-compatible service. Unset uses `https://api.openai.com/v1` or an `OPENAI_BASE_URL` with that HTTPS origin. Set the provider field explicitly for any other origin. |
+| `providers.openai.base_url` | url |  | *(unset)* | API root for OpenAI, a proxy or an OpenAI-compatible service. Unset uses `https://api.openai.com/v1` or an `OPENAI_BASE_URL` on a global or regional OpenAI HTTPS origin. Set the provider field explicitly for any other origin. |
 | `providers.openai.default_model` | string |  | `gpt-6-luna` | Model used when a call names none. |
 | `providers.openai.timeout` | integer |  | `120` | Request timeout in seconds. When the key is absent the provider uses 60. |
 | `providers.openai.max_retries` | integer |  | `2` | Retries performed by the SDK client. Not listed in the default config. |
@@ -272,14 +272,16 @@ OpenAI models, and any OpenAI-compatible API reached through `base_url`. The sam
 | `providers.openai.project` | string |  | *(unset)* | OpenAI project id passed to the SDK client. Not listed in the default config. |
 | `providers.openai.transport` | enum |  | `sdk` | How requests are sent: `sdk` (the `openai` package) or `httpx` (direct REST). An unknown value, or `httpx` without the `httpx` package, falls back to `sdk` with a warning. |
 | `providers.openai.default_headers` | table |  | *(unset)* | Extra HTTP headers sent on every request, on both transports. |
-| `providers.openai.responses_api` | enum |  | *(unset)* | Which API serves a chat call: `auto`, `always` or `never`. Unset means `auto` when `base_url` is unset or points at `api.openai.com`, and `never` for any other base URL. |
+| `providers.openai.responses_api` | enum |  | *(unset)* | Which API serves a chat call: `auto`, `always` or `never`. Unset means `auto` for global and regional OpenAI endpoints, and `never` for any other base URL. |
 | `providers.openai.guarded_responses_input_count` | bool |  | `false` | Count the prepared input through the official OpenAI SDK Responses destination before quoting a guarded stream. The full model-window quote applies when a usable count is unavailable. |
-| `providers.openai.param_policy` | enum |  | *(unset)* | `adapt`: a parameter the model rejects is renamed, dropped or moved to the nearest supported value, the call is retried once and the rule is remembered for that model. `strict`: the call fails. Unset means `adapt` for `api.openai.com` and `strict` for any other base URL. |
+| `providers.openai.param_policy` | enum |  | *(unset)* | `adapt`: a parameter the model rejects is renamed, dropped or moved to the nearest supported value, the call is retried once and the rule is remembered for that model. `strict`: the call fails. Unset means `adapt` for global and regional OpenAI endpoints and `strict` for any other base URL. |
 
 The SDK applies `OPENAI_CUSTOM_HEADERS`, `OPENAI_ORG_ID` and
-`OPENAI_PROJECT_ID` to the official OpenAI origin. Set the headers
+`OPENAI_PROJECT_ID` to official OpenAI origins. Set the headers
 and credentials for a proxy or compatible provider in its own section.
-The same origin rules apply to OpenAI-compatible embedding SDK clients.
+The same origin rules apply to embedding and moderation clients. Compatible
+endpoints do not inherit `OPENAI_ADMIN_KEY` or `OPENAI_WEBHOOK_SECRET`.
+See the [OpenAI guide](OpenAI_provider_usage.md) for native SDK and REST access.
 
 ### `providers.openai.responses_api`
 

@@ -381,7 +381,8 @@ max_retries = 2
   # Environment Variable: OPENAI_API_KEY
   # api_key = "sk-..."
 
-  # Base URL: Override for proxies or compatible APIs.
+  # Use the official global endpoint or a regional SDK endpoint such as
+  # https://eu.api.openai.com/v1. Set proxies or compatible APIs explicitly.
   # Example for Groq: base_url = "https://api.groq.com/openai/v1"
   # base_url = "https://api.openai.com/v1"
 
@@ -394,7 +395,7 @@ max_retries = 2
 
   # --- Responses API ---
   # Which API a call uses. Both return the same response shape.
-  #   "auto"   (default for api.openai.com) - the o-series and GPT-5+ use
+  #   "auto"   (default for native OpenAI) - the o-series and GPT-5+ use
   #            /responses (pro and codex models exist only there, and reasoning
   #            carries across tool turns only there); gpt-4.x, *-search-api and
   #            audio models use /chat/completions.
@@ -412,7 +413,7 @@ max_retries = 2
   # --- Per-model parameter rules ---
   # Each OpenAI model accepts a different parameter set (gpt-6-luna rejects
   # temperature unless effort is "none"; gpt-5 takes effort "minimal" but not
-  # "none"; o3 rejects top_p). With "adapt" (default for api.openai.com) a
+  # "none"; o3 rejects top_p). With "adapt" (default for native OpenAI) a
   # rejected parameter is renamed, dropped or moved to the nearest supported
   # value, the call is retried once, and the rule is remembered for that model.
   # Each adjustment is logged once. "strict" fails instead.

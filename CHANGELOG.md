@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- The OpenAI extra now requires SDK 3.74.1 or later in the 3.x series,
+  Realtime support and JSON Schema validation. `get_openai_provider()`
+  exposes the typed async SDK and the packaged OpenAPI contract.
+- OpenAI chat handles current Responses and Chat Completions options,
+  preserves the native Responses snapshot and respects server retry hints.
+- Image edits support multiple inputs, JSON references and continuation by
+  request ID. Speech streams decode SSE audio and the embedding subsystem
+  decodes base64 vectors in input order.
+- Compatible endpoints no longer inherit OpenAI administrative or webhook
+  credentials. Moderation applies the same origin checks as embeddings.
+
 ## v0.56.0 · Guarded model requests and recovery
 
 - The repository's Go bridge client now requires Go 1.26 and uses

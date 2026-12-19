@@ -13,6 +13,7 @@ Every command, argument and option, read from the argument parsers. Options list
 | `python -m llmcore.research` | Ships with the package; run it with `python -m`. | [Research_usage.md](../Research_usage.md) |
 | `python -m tools.cardctl` | Repository tool: run it from the root of a checkout. | [model_cards.md](../model_cards.md) |
 | `python -m tools.diagrams` | Repository tool: run it from the root of a checkout. | [Diagrams_usage.md](../Diagrams_usage.md) |
+| `python -m tools.openai_contract` | Repository tool: run it from the root of a checkout. | [OpenAI_provider_usage.md](../OpenAI_provider_usage.md) |
 | `python -m tools.docgen` | Repository tool: run it from the root of a checkout. | — |
 
 ## `llmcore-routing`
@@ -876,6 +877,22 @@ python -m tools.diagrams [options]
 | `--check` | flag |  | verify the committed SVGs match this source; write nothing |
 | `--krita` | flag |  | print font-substituted fragments for visual checking |
 | `--out` | text |  | write somewhere other than docs/diagrams |
+
+## `python -m tools.openai_contract`
+
+Repository tool: run it from the root of a checkout.
+
+Refresh or check the OpenAI specification and async SDK operation index offline.
+
+```text
+python -m tools.openai_contract [options]
+```
+
+| Option | Value | Default | Description |
+|---|---|---|---|
+| `--spec` | path |  | **Required.** openai-openapi checkout |
+| `--sdk` | path |  | **Required.** openai-python checkout |
+| `--check` | flag |  | — |
 
 ## `python -m tools.docgen`
 

@@ -60,6 +60,17 @@ PASSTHROUGH_PARAMS: tuple[str, ...] = (
     "max_tool_calls",
     "top_logprobs",
     "safety_identifier",
+    "access_programs",
+    "background",
+    "background_options",
+    "context_management",
+    "conversation",
+    "image",
+    "moderation",
+    "prompt",
+    "prompt_cache_options",
+    "storage_routing",
+    "stream_options",
 )
 
 
@@ -298,7 +309,9 @@ def build_responses_request(
             body.setdefault(new, value)
 
     reasoning = dict(params.pop("reasoning", None) or {})
-    effort = params.pop("effort", None) or params.pop("reasoning_effort", None)
+    effort = params.pop("effort", None)
+    reasoning_effort = params.pop("reasoning_effort", None)
+    effort = effort or reasoning_effort
     if effort and "effort" not in reasoning:
         reasoning["effort"] = str(effort).strip().lower()
     summary = params.pop("reasoning_summary", None)
@@ -501,6 +514,7 @@ def normalize_response(response: Mapping[str, Any]) -> dict[str, Any]:
         "usage": normalize_usage(response.get("usage")),
         "response_id": response.get("id"),
         "status": status,
+        "native_response": dict(response),
     }
 
 
@@ -782,14 +796,16 @@ class ResponsesStreamNormalizer:
             if self.verify_terminal:
                 self._verify_output(kind, resp, message)
             delta: dict[str, Any] = {"role": "assistant", "content": ""}
-            if message.get("reasoning_items"):
-                delta["reasoning_items"] = message["reasoning_items"]
+            for name in ("reasoning_items", "annotations", "output_items"):
+                if message.get(name):
+                    delta[name] = message[name]
             return [
                 self._chunk(
                     delta,
                     final["choices"][0]["finish_reason"],
                     usage=final["usage"],
                     response_id=resp.get("id"),
+                    native_response=final["native_response"],
                 )
             ]
         if kind == "response.failed":
@@ -828,11 +844,7 @@ def _valid_terminal_usage(usage: object) -> bool:
 SDK_RESPONSES_KWARGS: frozenset[str] = frozenset(
     {
         "model", "input", "instructions", "tools", "tool_choice", "stream",
-        "max_output_tokens", "temperature", "top_p", "reasoning", "text", "include",
-        "store", "metadata", "user", "service_tier", "truncation",
-        "parallel_tool_calls", "previous_response_id", "prompt_cache_key",
-        "prompt_cache_retention", "max_tool_calls", "top_logprobs",
-        "safety_identifier", "background", "stream_options", "conversation",
+        "reasoning", "text", *PASSTHROUGH_PARAMS,
     }
 )
 

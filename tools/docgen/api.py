@@ -80,6 +80,7 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
         [
             "get_available_providers",
             "get_provider",
+            "get_openai_provider",
             "ensure_configured_provider",
             "ensure_configured_provider_async",
             "get_provider_details",

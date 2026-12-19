@@ -994,7 +994,7 @@
           "key": "providers.openai.base_url",
           "title": "Base Url",
           "type": "url",
-          "description": "API root for a proxy or an OpenAI-compatible service. Unset uses the SDK default, https://api.openai.com/v1.",
+          "description": "API root for OpenAI, a proxy or an OpenAI-compatible service. Unset uses https://api.openai.com/v1 or OPENAI_BASE_URL on a global or regional OpenAI HTTPS origin.",
           "placeholder": "https://api.openai.com/v1",
           "examples": ["https://api.groq.com/openai/v1", "https://api.together.ai/v1"],
           "validation": {
@@ -1142,7 +1142,7 @@
           "title": "Responses Api",
           "type": "enum",
           "required": false,
-          "description": "Which API serves a chat call: auto, always or never. Unset means auto when base_url is unset or points at api.openai.com, and never for any other base URL. auto sends the o-series and GPT-5 and later models to /responses and the rest to /chat/completions. A Chat-only parameter (n, logprobs, seed, stop) keeps a call on Chat Completions; a Responses-only parameter (reasoning, text, include) moves it to /responses. Override per call with llm.chat(..., responses=True) or responses=False. An unknown value is treated as auto with a warning.",
+          "description": "Which API serves a chat call: auto, always or never. Unset means auto for global and regional OpenAI endpoints, and never for any other base URL. auto sends the o-series and GPT-5 and later models to /responses and the rest to /chat/completions. A Chat-only parameter (n, logprobs, seed, stop) keeps a call on Chat Completions; a Responses-only parameter (reasoning, text, include) moves it to /responses. Override per call with llm.chat(..., responses=True) or responses=False. An unknown value is treated as auto with a warning.",
           "options": [
             {
               "value": "auto",
@@ -1171,7 +1171,7 @@
           "title": "Param Policy",
           "type": "enum",
           "required": false,
-          "description": "adapt: a parameter the model rejects is renamed, dropped or moved to the nearest supported value, the call is retried once and the rule is remembered for that model. strict: the call fails. Unset means adapt for api.openai.com and strict for any other base URL.",
+          "description": "adapt: a parameter the model rejects is renamed, dropped or moved to the nearest supported value, the call is retried once and the rule is remembered for that model. strict: the call fails. Unset means adapt for global and regional OpenAI endpoints and strict for any other base URL.",
           "options": [
             {
               "value": "adapt",

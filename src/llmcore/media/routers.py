@@ -143,7 +143,7 @@ class ImageRouter(_BaseRouter):
         self,
         prompt: str,
         *,
-        image: MediaRef,
+        image: MediaRef | None = None,
         mask: MediaRef | None = None,
         provider: str | None = None,
         model: str | None = None,
@@ -151,7 +151,9 @@ class ImageRouter(_BaseRouter):
         size: str | None = None,
         **kwargs: Any,
     ) -> MediaResult | MediaJob:
-        """Edit an existing image according to a prompt."""
+        """Edit an image, including providers with stored edits or native image references."""
+        if image is None and not (kwargs.get("images") or kwargs.get("previous_request_id")):
+            raise ValueError("An edit requires an image, native image references or a stored edit")
         return await self._dispatch(
             MediaCapability.IMAGE_EDIT,
             "edit_image_media",

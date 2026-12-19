@@ -7,12 +7,13 @@ Accepts context as List[Message] and supports standardized tool-calling,
 multimodal content (vision, audio input), structured output, and
 extended token usage extraction.
 
-Tested against openai Python SDK v3.51.0 (live, 2026-11-16).
+The native SDK and OpenAPI contract are also available without chat normalization.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ import re
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from types import MappingProxyType
+from urllib.parse import urlencode
 
 try:
     import httpx
@@ -34,29 +36,15 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 try:
     import openai
-    from openai import AsyncOpenAI
-    from openai._exceptions import (
+    from openai import (
         APIConnectionError as OpenAIAPIConnectionError,
-    )
-    from openai._exceptions import (
         APIError as OpenAIAPIError,
-    )
-    from openai._exceptions import (
         APIStatusError as OpenAIAPIStatusError,
-    )
-    from openai._exceptions import (
         APITimeoutError as OpenAIAPITimeoutError,
-    )
-    from openai._exceptions import (
+        AsyncOpenAI,
         AuthenticationError as OpenAIAuthError,
-    )
-    from openai._exceptions import (
         BadRequestError as OpenAIBadRequestError,
-    )
-    from openai._exceptions import (
         OpenAIError,
-    )
-    from openai._exceptions import (
         RateLimitError as OpenAIRateLimitError,
     )
     from openai.types.chat import ChatCompletionChunk
@@ -106,13 +94,14 @@ from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail, is_openai_api_endpoint
-from .openai_sdk import OPENAI_API_BASE_URL, resolve_openai_sdk_url, route_bound_openai
+from .openai_sdk import OPENAI_API_BASE_URL, openai_status_error, resolve_openai_sdk_url, route_bound_openai
 from .retry_scope import retry_aware
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import AsyncIterator
 
     from ..media.models import MediaCapability, MediaExecution, MediaRef, MediaResult, MediaUsage
+    from .openai_api import OpenAIAPI
 
 logger = logging.getLogger(__name__)
 
@@ -218,9 +207,9 @@ _CHAT_PREFERRED = re.compile(r"(search-api|search-preview|audio|realtime|chat-la
 #: keeps the call on Chat Completions, whatever the policy.
 CHAT_ONLY_PARAMS = frozenset(
     {
-        "n", "logprobs", "top_logprobs", "seed", "stop", "logit_bias",
+        "n", "logprobs", "seed", "stop", "logit_bias",
         "frequency_penalty", "presence_penalty", "modalities", "audio",
-        "prediction", "web_search_options", "stream_options", "functions",
+        "prediction", "web_search_options", "functions",
         "function_call",
     }
 )
@@ -231,7 +220,8 @@ RESPONSES_ONLY_PARAMS = frozenset(
     {
         "reasoning", "reasoning_summary", "text", "include", "previous_response_id",
         "max_output_tokens", "truncation", "instructions", "extra_tools",
-        "max_tool_calls", "safety_identifier", "background", "conversation",
+        "max_tool_calls", "background", "conversation", "prompt", "context_management",
+        "access_programs", "background_options", "image", "storage_routing",
     }
 )
 
@@ -288,7 +278,14 @@ _RESPONSES_EXTRA_PARAMS: dict[str, Any] = {
         "description": "Raw Responses tools (web_search, file_search, code_interpreter, mcp, …).",
     },
     "max_tool_calls": {"type": "integer", "minimum": 1},
-    "safety_identifier": {"type": "string"},
+    "background": {"type": "boolean", "description": "For background jobs use sdk.responses.create."},
+    "background_options": {"type": "object"},
+    "access_programs": {"type": "object"},
+    "context_management": {"type": "array", "items": {"type": "object"}},
+    "conversation": {"type": ["string", "object", "null"]},
+    "prompt": {"type": "object"},
+    "image": {"type": "object"},
+    "storage_routing": {"type": "object"},
 }
 
 
@@ -745,24 +742,44 @@ class OpenAIProvider(BaseProvider):
     # Direct transport
     # ------------------------------------------------------------------
 
+    @property
+    def is_native_openai(self) -> bool:
+        return self._native_openai and self.config.get("_provider_type", "openai") == "openai"
+
+    @property
+    def sdk(self) -> AsyncOpenAI:
+        """Borrow the provider's typed async SDK client, including native streaming helpers."""
+        if not self._client:
+            raise ProviderError(self.get_name(), "Client not initialized.", retryable=False)
+        return self._client
+
+    @property
+    def openapi(self) -> OpenAIAPI:
+        """Access every operation and schema in the bundled OpenAI specification."""
+        from .openai_api import OpenAIAPI
+
+        if type(self) is not OpenAIProvider or not self.is_native_openai:
+            raise ConfigError("The OpenAI contract requires the native OpenAI endpoint")
+        return OpenAIAPI(self)
+
     def _direct_base_url(self) -> str:
         """Return the REST root for the direct transport."""
         return str(self.base_url or OPENAI_API_BASE_URL).rstrip("/")
 
+    def _openai_headers(self) -> dict[str, str]:
+        """Use the same tenant and configured headers for HTTP and WebSockets."""
+        headers = httpx.Headers({"Authorization": f"Bearer {self.api_key}"})
+        for name, field in (("OpenAI-Organization", "organization"), ("OpenAI-Project", "project")):
+            value = getattr(self, "config", {}).get(field) or getattr(self._client, field, None)
+            if isinstance(value, str) and value:
+                headers[name] = value
+        headers.update(self._direct_headers)
+        return {key.decode("ascii"): value.decode("ascii") for key, value in headers.raw}
+
     def _get_http(self) -> Any:
         """Return the lazily-built direct HTTP client."""
         if self._http is None:
-            headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                **self._direct_headers,
-            }
-            org = self.config.get("organization") if hasattr(self, "config") else None
-            if org:
-                headers["OpenAI-Organization"] = str(org)
-            project = self.config.get("project") if hasattr(self, "config") else None
-            if project:
-                headers["OpenAI-Project"] = str(project)
+            headers = self._openai_headers()
             options = {}
             if self.supports_chat_http_observation:
                 options["event_hooks"] = chat_http_hooks(httpx, observe_responses=True)
@@ -823,7 +840,15 @@ class OpenAIProvider(BaseProvider):
                 f"The provider's default model is '{self.default_model}'. Please verify "
                 f"the model name is correct for this provider's API. "
                 f"Original error: {body}",
+                model_name=model_name, status_code=status, retryable=False, headers=headers,
             )
+        if self._native_openai:
+            try:
+                code = json.loads(body)["error"]["code"]
+            except (ValueError, KeyError, TypeError):
+                code = None
+            raise openai_status_error(self.get_name(), f"API Error ({status}): {body}", status,
+                                      model=model_name, headers=headers, code=code)
         raise ProviderError(
             self.get_name(),
             f"API Error ({status}): {body}",
@@ -937,10 +962,7 @@ class OpenAIProvider(BaseProvider):
         self, response: Any, *, verify_stream_terminal: bool = False, require_done: bool = False,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Decode the native chat stream without rewriting its usage trailer."""
-        async for line in response.aiter_lines():
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
+        async for payload in _sse_data(response.aiter_lines()):
             if payload == "[DONE]":
                 return
             try:
@@ -1123,8 +1145,17 @@ class OpenAIProvider(BaseProvider):
         if not is_reasoning or self._native_openai:
             # Renamed to max_completion_tokens on the way out for OpenAI itself.
             params["max_tokens"] = {"type": "integer", "minimum": 1}
+        if self._native_openai:
+            params.update({
+                "functions": {"type": "array", "items": {"type": "object"}},
+                "function_call": {"type": ["string", "object"]},
+                "moderation": {"type": "object"},
+                "prompt_cache_options": {"type": "object"},
+                "safety_identifier": {"type": "string", "maxLength": 128},
+            })
         if self._responses_policy != "never":
             params.update(_RESPONSES_EXTRA_PARAMS)
+            params.setdefault("safety_identifier", {"type": "string"})
         params["extra_body"] = {"type": "object", "description": "Extra request-body fields."}
         if self._vendor is not None:
             for name in self._vendor.extra_params:
@@ -1318,6 +1349,8 @@ class OpenAIProvider(BaseProvider):
             # Checked before routing, so neither route sends anything for a
             # parameter this provider does not know.
             raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
+        if self._native_openai:
+            self._check_native_options(kwargs, stream)
         if guarded_attempt is not None:
             return await self._guarded_responses(
                 context, model_name, stream, tools, tool_choice, native_search, prefer, kwargs, guarded_attempt,
@@ -1367,6 +1400,8 @@ class OpenAIProvider(BaseProvider):
         for _attempt in range(attempts):
             call_kwargs = dict(kwargs) if exact_effort else self._apply_model_rules(model_name, dict(kwargs))
             use_responses = self._use_responses(model_name, call_kwargs, context, prefer)
+            if self._native_openai:
+                self._check_route_options(call_kwargs, use_responses)
             if scheduled_responses and not use_responses:
                 raise ConfigError("The scheduled OpenAI worker requires its pinned Responses route")
             if _http_dispatch is not None and use_responses:
@@ -1417,6 +1452,28 @@ class OpenAIProvider(BaseProvider):
     # Routing and learned parameter rules
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _check_native_options(kwargs: Mapping[str, Any], stream: bool) -> None:
+        if kwargs.get("background"):
+            raise ValueError("Background jobs return a handle. Use provider.sdk.responses.create(background=True).")
+        if kwargs.get("conversation") is not None and kwargs.get("previous_response_id") is not None:
+            raise ValueError("conversation and previous_response_id cannot be combined")
+        if kwargs.get("stream_options") is not None and not stream:
+            raise ValueError("stream_options requires stream=True")
+
+    @staticmethod
+    def _chat_stream_options(kwargs: Mapping[str, Any]) -> bool:
+        options = kwargs.get("stream_options")
+        return isinstance(options, Mapping) and "include_usage" in options
+
+    def _check_route_options(self, kwargs: Mapping[str, Any], responses: bool) -> None:
+        invalid = (CHAT_ONLY_PARAMS if responses else RESPONSES_ONLY_PARAMS).intersection(kwargs)
+        if responses and self._chat_stream_options(kwargs):
+            invalid.add("stream_options.include_usage")
+        if invalid:
+            route = "Responses" if responses else "Chat Completions"
+            raise ValueError(f"{', '.join(sorted(invalid))} incompatible with {route}")
+
     def _use_responses(
         self, model: str, kwargs: Mapping[str, Any], context: Any, prefer: bool | None
     ) -> bool:
@@ -1430,7 +1487,7 @@ class OpenAIProvider(BaseProvider):
             return bool(prefer)
         if self._responses_policy == "never":
             return False
-        if CHAT_ONLY_PARAMS & set(kwargs):
+        if CHAT_ONLY_PARAMS & set(kwargs) or self._chat_stream_options(kwargs):
             return False
         if RESPONSES_ONLY_PARAMS & set(kwargs):
             return True
@@ -1656,6 +1713,15 @@ class OpenAIProvider(BaseProvider):
             response.status_code, response.text, model_name, headers=getattr(response, "headers", None),
         )
 
+    def _sdk_status_error(self, exc: OpenAIAPIStatusError, label: str, model: str | None = None) -> ProviderError:
+        message = f"{label} ({exc.status_code}): {exc}"
+        code = getattr(exc, "code", None)
+        if self._native_openai:
+            return openai_status_error(self.get_name(), message, exc.status_code,
+                                       model=model, exception=exc, code=code)
+        return ProviderError(self.get_name(), message, model_name=model, status_code=exc.status_code,
+                             original_exception=exc, retryable=False if code == "insufficient_quota" else None)
+
     def _sdk_rate_limit_error(self, error: OpenAIAPIStatusError, model_name: str) -> ProviderError | None:
         """Hook: interpret vendor-specific metadata on an SDK HTTP 429."""
         return None
@@ -1734,7 +1800,6 @@ class OpenAIProvider(BaseProvider):
             extra_tools.append({"type": "web_search"})
         elif native_search and (profile := self._profile()) is not None and profile.search_route == "responses":
             extra_tools.extend(dict(t) for t in profile.search_tools)
-        kwargs.pop("stream_options", None)
         input_indices: list[int] | None = (
             [] if native_recovery is not None and (native_recovery.policy.image_limits or native_recovery.prepared_media)
             else None
@@ -1808,10 +1873,7 @@ class OpenAIProvider(BaseProvider):
                 if resp.status_code >= 400:
                     await resp.aread()
                     self._raise_http_error(resp, model_name)
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue  # `event:` lines repeat the payload's own `type`
-                    payload = line[5:].strip()
+                async for payload in _sse_data(resp.aiter_lines()):
                     if not payload or payload == "[DONE]":
                         continue
                     try:
@@ -1834,9 +1896,6 @@ class OpenAIProvider(BaseProvider):
         except httpx.HTTPError as e:
             raise ProviderError(self.get_name(), f"Connection error: {e}", model_name=model_name) from e
 
-    #: ``responses.create`` keywords the OpenAI SDK knows (shared table).
-    _SDK_RESPONSES_KWARGS: ClassVar[frozenset[str]] = rsp.SDK_RESPONSES_KWARGS
-
     async def _responses_sdk(
         self, body: dict[str, Any], model_name: str, normalizer: rsp.ResponsesStreamNormalizer | None, *,
         disable_sdk_retries: bool = False,
@@ -1852,12 +1911,8 @@ class OpenAIProvider(BaseProvider):
             elif type(self) is OpenAIProvider and has_scheduled_chat_request():
                 result = await send_pinned_responses(self._client, body, stream=stream)
             else:
-                sdk_kwargs = {k: v for k, v in body.items() if k in self._SDK_RESPONSES_KWARGS}
-                extra = {k: v for k, v in body.items() if k not in self._SDK_RESPONSES_KWARGS}
-                if extra:
-                    sdk_kwargs["extra_body"] = extra
                 client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
-                result = await client.responses.create(**sdk_kwargs)  # type: ignore[union-attr]
+                result = await client.responses.create(**rsp.sdk_kwargs(body))  # type: ignore[union-attr]
         except OpenAIAPIStatusError as e:
             if e.status_code == 429 and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None:
                 raise throttle from None
@@ -1868,13 +1923,7 @@ class OpenAIProvider(BaseProvider):
                     actual=0,
                     message=str(e),
                 ) from e
-            raise ProviderError(
-                self.get_name(),
-                f"API Error ({e.status_code}): {e}",
-                model_name=model_name,
-                status_code=e.status_code,
-                original_exception=e,
-            ) from e
+            raise self._sdk_status_error(e, "API Error", model_name) from e
         except OpenAIAPITimeoutError as e:
             raise ProviderError(self.get_name(), f"Timeout: {e}", model_name=model_name) from e
         except OpenAIAPIConnectionError as e:
@@ -1891,14 +1940,19 @@ class OpenAIProvider(BaseProvider):
     async def _responses_stream_sdk(
         self, events: Any, model_name: str, normalizer: rsp.ResponsesStreamNormalizer,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        async with events if hasattr(events, "__aenter__") else nullcontext():
-            async for event in events:
-                try:
+        try:
+            async with events if hasattr(events, "__aenter__") else nullcontext():
+                async for event in events:
                     chunks = normalizer.feed(event.model_dump(exclude_none=True))
-                except rsp.ResponsesFailed as exc:
-                    raise self._responses_failed(exc, model_name) from None
-                for chunk in chunks:
-                    yield chunk
+                    for chunk in chunks:
+                        yield chunk
+        except rsp.ResponsesFailed as exc:
+            raise self._responses_failed(exc, model_name) from None
+        except OpenAIAPIStatusError as exc:
+            raise self._sdk_status_error(exc, "Responses stream error", model_name) from exc
+        except OpenAIError as exc:
+            raise ProviderError(self.get_name(), f"Responses stream error: {exc}", model_name=model_name,
+                                original_exception=exc, retryable=False) from exc
 
     # ------------------------------------------------------------------
     # Chat Completions
@@ -2097,14 +2151,7 @@ class OpenAIProvider(BaseProvider):
                     retryable=False,
                     original_exception=e,
                 ) from e
-            raise ProviderError(
-                self.get_name(),
-                f"API Error ({status}): {msg}",
-                model_name=model_name,
-                status_code=status,
-                retryable=None if code != "insufficient_quota" else False,
-                original_exception=e,
-            ) from e
+            raise self._sdk_status_error(e, "API Error", model_name) from e
         except OpenAIAPITimeoutError as e:
             logger.error(f"OpenAI timeout: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"Timeout: {e}")
@@ -2392,25 +2439,31 @@ class OpenAIProvider(BaseProvider):
         )
 
         try:
-            response = await self._client.audio.speech.create(**api_kwargs)
-            audio_bytes = response.content
+            if api_kwargs.get("stream_format") == "sse":
+                async with self._client.audio.speech.with_streaming_response.create(**api_kwargs) as response:
+                    audio_bytes = b"".join([chunk async for chunk in _speech_chunks(response, self.get_name())])
+            else:
+                response = await self._client.audio.speech.create(**api_kwargs)
+                audio_bytes = response.content
 
             return SpeechResult(
                 audio_data=audio_bytes,
                 format=response_format,
                 model=tts_model,
-                voice=voice,
+                voice=voice["id"] if isinstance(voice, Mapping) else voice,
                 metadata={},
             )
 
         except OpenAIAPIStatusError as e:
-            raise ProviderError(self.get_name(), f"TTS Error ({e.status_code}): {e}")
+            raise self._sdk_status_error(e, "TTS Error") from e
         except OpenAIAPITimeoutError as e:
             raise ProviderError(self.get_name(), f"TTS timeout: {e}")
         except OpenAIAPIConnectionError as e:
             raise ProviderError(self.get_name(), f"TTS connection error: {e}")
         except OpenAIError as e:
             raise ProviderError(self.get_name(), f"TTS error: {e}")
+        except ProviderError:
+            raise
         except Exception as e:
             logger.error(f"Unexpected TTS error: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"TTS unexpected error: {e}")
@@ -2463,6 +2516,8 @@ class OpenAIProvider(BaseProvider):
         if not self._client:
             raise ProviderError(self.get_name(), "Client not initialized.")
 
+        if kwargs.get("stream"):
+            raise ValueError("Use provider.sdk.audio.transcriptions.create for native transcription events")
         stt_model = model or (self._vendor.default_stt_model if self._vendor else None) or "whisper-1"
 
         # Build file parameter
@@ -2600,7 +2655,7 @@ class OpenAIProvider(BaseProvider):
             )
 
         except OpenAIAPIStatusError as e:
-            raise ProviderError(self.get_name(), f"STT Error ({e.status_code}): {e}")
+            raise self._sdk_status_error(e, "STT Error") from e
         except OpenAIAPITimeoutError as e:
             raise ProviderError(self.get_name(), f"STT timeout: {e}")
         except OpenAIAPIConnectionError as e:
@@ -2753,7 +2808,7 @@ class OpenAIProvider(BaseProvider):
         base = str(self.base_url or "https://api.openai.com/v1").rstrip("/")
         url = base.replace("https://", "wss://").replace("http://", "ws://") + "/realtime?intent=transcription"
         try:
-            websocket = await ws_connect(url, additional_headers={"Authorization": f"Bearer {self.api_key}"})
+            websocket = await ws_connect(url, additional_headers=self._openai_headers())
         except Exception as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
             raise ProviderError(
@@ -2834,9 +2889,9 @@ class OpenAIProvider(BaseProvider):
             session = _deep_merge(session, settings)
 
         base = str(self.base_url or "https://api.openai.com/v1").rstrip("/")
-        url = base.replace("https://", "wss://").replace("http://", "ws://") + f"/realtime?model={used_model}"
+        url = base.replace("https://", "wss://").replace("http://", "ws://") + "/realtime?" + urlencode({"model": used_model})
         try:
-            websocket = await ws_connect(url, additional_headers={"Authorization": f"Bearer {self.api_key}"})
+            websocket = await ws_connect(url, additional_headers=self._openai_headers())
         except Exception as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
             raise ProviderError(
@@ -2878,7 +2933,8 @@ class OpenAIProvider(BaseProvider):
 
         if reference_images:
             return await self.edit_image_media(
-                prompt, image=reference_images[0], model=model, n=n, size=size, **kwargs
+                prompt, image=reference_images[0] if len(reference_images) == 1 else reference_images,
+                model=model, n=n, size=size, **kwargs
             )
         for unsupported, value in (("seed", seed), ("negative_prompt", negative_prompt)):
             if value is not None:
@@ -2903,91 +2959,82 @@ class OpenAIProvider(BaseProvider):
         self,
         prompt: str,
         *,
-        image: "MediaRef",
-        mask: "MediaRef | None" = None,
+        image: MediaRef | Sequence[MediaRef] | None = None,
+        images: Sequence[Mapping[str, str]] | None = None,
+        mask: MediaRef | Mapping[str, str] | None = None,
+        previous_request_id: str | None = None,
+        store: bool | None = None,
         model: str | None = None,
         n: int = 1,
         size: str | None = None,
         **kwargs: Any,
-    ) -> "MediaResult":
-        """Edit an image via ``POST /v1/images/edits``.
+    ) -> MediaResult:
+        """Edit uploads or JSON image references, or continue an earlier stored edit.
 
-        Args:
-            prompt: What the edit should produce.
-            image: The image to edit. A remote ref is fetched first, because the
-                edits endpoint takes an upload rather than a URL.
-            mask: Optional transparency mask restricting the edited region.
-            model: Image model; defaults to ``gpt-image-1``.
-            n: Number of variants.
-            size: Output dimensions.
-            **kwargs: Extra OpenAI parameters (``quality``, ``background``,
-                ``input_fidelity``, ``output_format`` …).
-
-        Returns:
-            A :class:`~llmcore.media.MediaResult` with the edited images.
-
-        Raises:
-            ProviderError: If the client is missing or the API call fails.
+        Supply either image (one or more MediaRefs) or images (native JSON
+        references). With previous_request_id both can be omitted. The response
+        request ID and any per-image edit states are retained in result.raw.
         """
-        from ..media.models import MediaCapability, MediaResult, MediaUsage
-        from ..models_multimodal import GeneratedImage, ImageGenerationResult
+        from ..media.models import MediaCapability, MediaRef, MediaResult, MediaUsage
 
         if not self._client:
             raise ProviderError(self.get_name(), "Client not initialized.")
-
+        if image is not None and images is not None:
+            raise ValueError("Supply either image or images")
+        if kwargs.get("stream"):
+            raise ValueError("Use provider.sdk.images.edit or provider.openapi.stream for image events")
+        refs = [image] if isinstance(image, MediaRef) else list(image or ())
+        if not (refs or images or previous_request_id):
+            raise ValueError("An image edit requires input images or previous_request_id")
+        if len(refs) > 16:
+            raise ValueError("OpenAI accepts at most 16 input images")
         img_model = model or (self._vendor.default_image_model if self._vendor else None) or DEFAULT_IMAGE_MODEL
-        api_kwargs: dict[str, Any] = {
-            "prompt": prompt,
-            "model": img_model,
-            "n": n,
-            "image": await self._media_upload_tuple(image, "image.png"),
-        }
-        if mask is not None:
-            api_kwargs["mask"] = await self._media_upload_tuple(mask, "mask.png")
+        payload = {"prompt": prompt, "n": n, **kwargs}
         if size is not None:
-            api_kwargs["size"] = size
-        api_kwargs.update(kwargs)
+            payload["size"] = size
+        use_json = (images is not None or previous_request_id is not None or store is not None
+                    or isinstance(mask, Mapping) or "encrypted_edit_state" in kwargs)
+        if use_json:
+            if model is not None:
+                payload["model"] = model
+            if images is not None:
+                payload["images"] = list(images)
+            elif refs:
+                payload["images"] = [_json_image_ref(ref) for ref in refs]
+            if mask is not None:
+                payload["mask"] = dict(mask) if isinstance(mask, Mapping) else _json_image_ref(mask)
+            if previous_request_id is not None:
+                payload["previous_request_id"] = previous_request_id
+            payload["store"] = store if store is not None else False
+            response = await self.openapi.request("createImageEdit", body=payload)
+            result = _image_result(response.json(), model, kwargs, response.headers.get("x-request-id"))
+        else:
+            payload["model"] = img_model
+            uploads = [await self._media_upload_tuple(ref, "image.png") for ref in refs]
+            payload["image"] = uploads[0] if len(uploads) == 1 else uploads
+            if mask is not None:
+                payload["mask"] = await self._media_upload_tuple(mask, "mask.png")
+            try:
+                response = await self._client.images.edit(**payload)
+            except OpenAIAPIStatusError as e:
+                raise self._sdk_status_error(e, "Image edit error") from e
+            except OpenAIError as e:
+                raise ProviderError(self.get_name(), f"Image edit error: {e}", original_exception=e) from e
+            result = _image_result(response, img_model, kwargs)
 
-        try:
-            response = await self._client.images.edit(**api_kwargs)
-        except OpenAIAPIStatusError as e:
-            raise ProviderError(self.get_name(), f"Image edit error ({e.status_code}): {e}")
-        except OpenAIError as e:
-            raise ProviderError(self.get_name(), f"Image edit error: {e}")
-
-        images = [
-            GeneratedImage(
-                data=getattr(item, "b64_json", None),
-                url=getattr(item, "url", None),
-                revised_prompt=getattr(item, "revised_prompt", None),
-                format=kwargs.get("output_format", "png"),
-            )
-            for item in response.data
-        ]
-        result = ImageGenerationResult(
-            images=images,
-            model=img_model,
-            metadata={"created": getattr(response, "created", None)},
-        )
         return MediaResult(
             capability=MediaCapability.IMAGE_EDIT,
             provider=self.get_name(),
-            model=img_model,
+            model=result.model,
             artifacts=tuple(result.to_artifacts()),
-            usage=MediaUsage(
-                provider=self.get_name(),
-                model=img_model,
-                basis="per_image",
-                images=len(images),
-            ),
+            usage=MediaUsage(provider=self.get_name(), model=result.model, basis="per_image", images=len(result.images)),
             raw=dict(result.metadata),
         )
 
     async def _media_upload_tuple(self, ref: "MediaRef", fallback_name: str) -> Any:
         """Turn a :class:`MediaRef` into an OpenAI file-upload tuple.
 
-        The images endpoints take an upload, not a URL, so a remote ref is
-        fetched here rather than handed through.
+        The multipart form needs bytes even for a remote reference.
         """
         if ref.is_remote:
             from ..media.artifacts import default_fetcher
@@ -3071,10 +3118,12 @@ class OpenAIProvider(BaseProvider):
                 async with client.audio.speech.with_streaming_response.create(
                     **api_kwargs
                 ) as response:
-                    async for chunk in response.iter_bytes():
+                    chunks = (_speech_chunks(response, provider_name) if api_kwargs.get("stream_format") == "sse"
+                              else response.iter_bytes())
+                    async for chunk in chunks:
                         yield chunk
             except OpenAIAPIStatusError as e:
-                raise ProviderError(provider_name, f"TTS stream error ({e.status_code}): {e}")
+                raise self._sdk_status_error(e, "TTS stream error") from e
             except OpenAIError as e:
                 raise ProviderError(provider_name, f"TTS stream error: {e}")
 
@@ -3181,7 +3230,7 @@ class OpenAIProvider(BaseProvider):
         try:
             response = await self._client.embeddings.create(**api_kwargs)
         except OpenAIAPIStatusError as e:
-            raise ProviderError(self.get_name(), f"Embeddings error ({e.status_code}): {e}")
+            raise self._sdk_status_error(e, "Embeddings error") from e
         except OpenAIError as e:
             raise ProviderError(self.get_name(), f"Embeddings error: {e}")
         return response.model_dump(exclude_none=True)
@@ -3200,12 +3249,9 @@ class OpenAIProvider(BaseProvider):
     ) -> Any:
         """Generate images from a text prompt using OpenAI.
 
-        Models: ``dall-e-2``, ``dall-e-3``, ``gpt-image-1``,
-                ``gpt-image-1-mini``, ``gpt-image-1.5``.
-
         Args:
             prompt: Text description of desired image(s).
-            model: Image model.  Defaults to ``gpt-image-1``.
+            model: Image model.  Defaults to DEFAULT_IMAGE_MODEL.
             n: Number of images (1–10; dall-e-3 only supports 1).
             size: Dimensions (e.g. ``"1024x1024"``).
             quality: Quality level (standard, hd, low, medium, high, auto).
@@ -3216,7 +3262,8 @@ class OpenAIProvider(BaseProvider):
         Returns:
             ``ImageGenerationResult`` with generated images.
         """
-        from ..models_multimodal import GeneratedImage, ImageGenerationResult
+        if kwargs.get("stream"):
+            raise ValueError("Use provider.sdk.images.generate for native image events")
 
         if not self._client:
             raise ProviderError(self.get_name(), "Client not initialized.")
@@ -3251,27 +3298,9 @@ class OpenAIProvider(BaseProvider):
         try:
             response = await self._client.images.generate(**api_kwargs)
 
-            images: list[GeneratedImage] = []
-            for img_data in response.data:
-                images.append(
-                    GeneratedImage(
-                        data=getattr(img_data, "b64_json", None),
-                        url=getattr(img_data, "url", None),
-                        revised_prompt=getattr(img_data, "revised_prompt", None),
-                        format=kwargs.get("output_format", "png"),
-                    )
-                )
-
-            return ImageGenerationResult(
-                images=images,
-                model=img_model,
-                metadata={
-                    "created": getattr(response, "created", None),
-                },
-            )
-
+            return _image_result(response, img_model, kwargs)
         except OpenAIAPIStatusError as e:
-            raise ProviderError(self.get_name(), f"Image Error ({e.status_code}): {e}")
+            raise self._sdk_status_error(e, "Image Error") from e
         except OpenAIAPITimeoutError as e:
             raise ProviderError(self.get_name(), f"Image timeout: {e}")
         except OpenAIAPIConnectionError as e:
@@ -3283,6 +3312,80 @@ class OpenAIProvider(BaseProvider):
         except Exception as e:
             logger.error(f"Unexpected image error: {e}", exc_info=True)
             raise ProviderError(self.get_name(), f"Image unexpected error: {e}")
+
+
+async def _sse_data(lines: AsyncIterator[str]) -> AsyncIterator[str]:
+    """Collect multiline SSE data fields while ignoring comments and control fields."""
+    data = []
+    async for line in lines:
+        if not line:
+            if data:
+                yield "\n".join(data)
+                data.clear()
+        elif line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+        elif line == "data":
+            data.append("")
+    if data:
+        yield "\n".join(data)
+
+
+async def _speech_chunks(response, provider: str) -> AsyncIterator[bytes]:
+    async for payload in _sse_data(response.iter_lines()):
+        try:
+            event = json.loads(payload)
+            if event["type"] == "speech.audio.done":
+                return
+            if event["type"] == "speech.audio.delta":
+                yield base64.b64decode(event["audio"], validate=True)
+                continue
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise ProviderError(provider, "Invalid speech stream event", retryable=False)
+    raise ProviderError(provider, "Speech stream ended without speech.audio.done", retryable=False)
+
+
+def _json_image_ref(ref: MediaRef) -> dict[str, str]:
+    if ref.is_remote:
+        return {"image_url": ref.url}
+    encoded = base64.b64encode(ref.read_bytes()).decode("ascii")
+    return {"image_url": f"data:{ref.mime_type or 'image/png'};base64,{encoded}"}
+
+
+def _image_result(response, model, options, request_id=None):
+    """Keep image bytes in artifacts and preserve the metadata needed for subsequent edits."""
+    from ..models_multimodal import GeneratedImage, ImageGenerationResult
+
+    def field(obj, key):
+        return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+    def string(obj, key):
+        value = field(obj, key)
+        return value if isinstance(value, str) else None
+
+    metadata = {"created": field(response, "created")}
+    request_id = request_id or string(response, "_request_id")
+    if request_id:
+        metadata["request_id"] = request_id
+    for key in ("background", "output_format", "size", "quality", "usage", "svg_usage"):
+        value = field(response, key)
+        if hasattr(value, "model_dump"):
+            value = value.model_dump(exclude_none=True)
+        if isinstance(value, (str, dict)):
+            metadata[key] = value
+    data = field(response, "data") or []
+    states = [string(item, "encrypted_edit_state") for item in data]
+    if any(states):
+        metadata["encrypted_edit_states"] = states
+    images = [
+        GeneratedImage(
+            data=string(item, "b64_json"), url=string(item, "url"), revised_prompt=string(item, "revised_prompt"),
+            format=metadata.get("output_format") or options.get("output_format") or "png",
+        ) for item in data
+    ]
+    return ImageGenerationResult(
+        images=images, model=string(response, "model") or model or "unknown", metadata=metadata,
+    )
 
 
 def _transcription_usage(native: Any, provider: str, model: str) -> "MediaUsage | None":

@@ -71,6 +71,7 @@ others, the [providers reference](reference/providers.md) and the
 
 | Page | Provider | Kind |
 |---|---|---|
+| [OpenAI_provider_usage.md](OpenAI_provider_usage.md) | OpenAI | Chat, media, typed SDK access, REST operations and webhooks |
 | [CommandCode_provider_usage.md](CommandCode_provider_usage.md) | Command Code | 110+ chat models behind one key, over three wire formats |
 | [Friendli_provider_usage.md](Friendli_provider_usage.md) | FriendliAI | Chat: serverless, dedicated and container endpoints |
 | [GpuAI_provider_usage.md](GpuAI_provider_usage.md) | gpu.ai | Chat and embeddings |

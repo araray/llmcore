@@ -36,6 +36,7 @@ COMMANDS: list[tuple[str, str, str, str, str]] = [
         "checkout",
         "Diagrams_usage.md",
     ),
+    ("python -m tools.openai_contract", "tools.openai_contract", "main", "checkout", "OpenAI_provider_usage.md"),
     ("python -m tools.docgen", "tools.docgen.__main__", "main", "checkout", ""),
 ]
 

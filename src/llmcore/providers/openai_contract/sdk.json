@@ -1,0 +1,1876 @@
+{
+  "examples": {
+    "malformed_json": [
+      "RealtimeBetaClientEventConversationItemCreate",
+      "RealtimeBetaClientEventResponseCreate",
+      "RealtimeBetaServerEventConversationItemInputAudioTranscriptionCompleted",
+      "RealtimeClientEventResponseCreate"
+    ],
+    "schema_mismatch": [
+      "CreateEvalLabelModelGrader",
+      "LiveResponseItemCreateParam",
+      "RealtimeBetaClientEventSessionUpdate",
+      "RealtimeBetaServerEventConversationItemInputAudioTranscriptionFailed",
+      "RealtimeBetaServerEventConversationItemRetrieved",
+      "RealtimeBetaServerEventResponseCreated",
+      "RealtimeBetaServerEventResponseDone",
+      "RealtimeBetaServerEventResponseOutputItemDone",
+      "RealtimeBetaServerEventTranscriptionSessionCreated",
+      "RealtimeBetaServerEventTranscriptionSessionUpdated",
+      "RealtimeServerEventConversationItemInputAudioTranscriptionFailed",
+      "RealtimeServerEventResponseCreated",
+      "RealtimeServerEventResponseDone",
+      "RealtimeServerEventTranscriptionSessionUpdated",
+      "RealtimeSessionCreateRequest"
+    ],
+    "valid": 441
+  },
+  "header_overrides": {
+    "files.retrieve_content": {}
+  },
+  "headers": {
+    "CancelChatSessionMethod": {
+      "OpenAI-Beta": "chatkit_beta=v1"
+    },
+    "CreateChatSessionMethod": {
+      "OpenAI-Beta": "chatkit_beta=v1"
+    },
+    "DeleteContainer": {
+      "Accept": "*/*"
+    },
+    "DeleteContainerFile": {
+      "Accept": "*/*"
+    },
+    "DeleteThreadMethod": {
+      "OpenAI-Beta": "chatkit_beta=v1"
+    },
+    "GetSkillContent": {
+      "Accept": "application/binary"
+    },
+    "GetSkillVersionContent": {
+      "Accept": "application/binary"
+    },
+    "GetThreadMethod": {
+      "OpenAI-Beta": "chatkit_beta=v1"
+    },
+    "ListThreadItemsMethod": {
+      "OpenAI-Beta": "chatkit_beta=v1"
+    },
+    "ListThreadsMethod": {
+      "OpenAI-Beta": "chatkit_beta=v1"
+    },
+    "RetrieveContainerFileContent": {
+      "Accept": "application/binary"
+    },
+    "RetrieveVideoContent": {
+      "Accept": "application/binary"
+    },
+    "accept-live-session": {
+      "Accept": "*/*"
+    },
+    "accept-realtime-call": {
+      "Accept": "*/*"
+    },
+    "beta_deleteResponse": {
+      "Accept": "*/*"
+    },
+    "cancelRun": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "cancelVectorStoreFileBatch": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "create-realtime-call": {
+      "Accept": "application/sdp"
+    },
+    "create-realtime-session": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "create-realtime-transcription-session": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "createAgent": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createAgentAutomation": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createAgentAutomationInvocation": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createAgentEnvironment": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createAgentEnvironmentFile": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createAgentEnvironmentTemplate": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createAgentSession": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createAgentSessionEvents": {
+      "Accept": "*/*",
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createAssistant": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "createHistoryStore": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createMemoryNote": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createMemoryStore": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createMessage": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "createRun": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "createSpeech": {
+      "Accept": "application/octet-stream"
+    },
+    "createThread": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "createThreadAndRun": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "createVault": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createVaultCredential": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "createVectorStore": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "createVectorStoreFile": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "createVectorStoreFileBatch": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "deleteAgent": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "deleteAgentAutomation": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "deleteAgentEnvironmentTemplate": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "deleteAgentSession": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "deleteAgentSessionArtifact": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "deleteAssistant": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "deleteHistoryStore": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "deleteMemoryNote": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "deleteMessage": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "deleteResponse": {
+      "Accept": "*/*"
+    },
+    "deleteThread": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "deleteVault": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "deleteVaultCredential": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "deleteVectorStore": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "deleteVectorStoreFile": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "download-live-recording": {
+      "Accept": "application/binary"
+    },
+    "downloadFile": {
+      "Accept": "application/binary"
+    },
+    "getAgentAutomation": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "getAgentAutomationInvocation": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "getAgentSessionOutcomeEvaluation": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "getAssistant": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "getMessage": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "getRun": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "getRunStep": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "getThread": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "getVectorStore": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "getVectorStoreFile": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "getVectorStoreFileBatch": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "hangup-live-session": {
+      "Accept": "*/*"
+    },
+    "hangup-realtime-call": {
+      "Accept": "*/*"
+    },
+    "listAgentAutomationInvocations": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentAutomations": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentEnvironmentFiles": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentEnvironmentTemplates": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentEnvironments": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionArtifacts": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionEvents": {
+      "Accept": "text/event-stream",
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionItems": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionOutcomeEvaluations": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionSubagentItems": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionSubagentTurnItems": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionSubagentTurns": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionSubagents": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionTraces": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionTurnItems": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessionTurns": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgentSessions": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAgents": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listAssistants": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "listFilesInVectorStoreBatch": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "listHistoryStoreSessions": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listHistoryStores": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listMemoryNotes": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listMemoryStores": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listMessages": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "listRunSteps": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "listRuns": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "listVaultCredentials": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listVaults": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "listVectorStoreFiles": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "listVectorStores": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "modifyAssistant": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "modifyMessage": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "modifyRun": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "modifyThread": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "modifyVectorStore": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "pauseAgentAutomation": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "refer-live-session": {
+      "Accept": "*/*"
+    },
+    "refer-realtime-call": {
+      "Accept": "*/*"
+    },
+    "reject-live-session": {
+      "Accept": "*/*"
+    },
+    "reject-realtime-call": {
+      "Accept": "*/*"
+    },
+    "resumeAgentAutomation": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveAgent": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveAgentEnvironment": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveAgentEnvironmentTemplate": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveAgentSession": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveAgentSessionArtifact": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveAgentSessionArtifactContent": {
+      "Accept": "application/octet-stream",
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveAgentSessionSubagent": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveAgentSessionSubagentTurn": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveAgentSessionTurn": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveHistoryStore": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveMemoryNote": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveMemoryStore": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveVault": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveVaultCredential": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "retrieveVectorStoreFileContent": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "rotateVaultCredential": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "searchVectorStore": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "submitToolOuputsToRun": {
+      "OpenAI-Beta": "assistants=v2"
+    },
+    "updateAgent": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "updateAgentAutomation": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "updateAgentEnvironmentTemplate": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "updateAgentSession": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "updateHistoryStore": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "updateMemoryNote": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "updateMemoryStore": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "updateVault": {
+      "OpenAI-Beta": "agents=v1"
+    },
+    "updateVectorStoreFileAttributes": {
+      "OpenAI-Beta": "assistants=v2"
+    }
+  },
+  "helpers": [
+    "beta.agents.environments.files.prepare",
+    "beta.agents.environments.files.prepare_directory",
+    "beta.agents.environments.files.upload",
+    "beta.agents.sessions.artifacts.for_result",
+    "beta.agents.sessions.stream",
+    "beta.chat.completions.parse",
+    "beta.chat.completions.stream",
+    "beta.realtime.connect",
+    "beta.responses.connect",
+    "beta.threads.create_and_run_poll",
+    "beta.threads.create_and_run_stream",
+    "beta.threads.runs.create_and_poll",
+    "beta.threads.runs.create_and_stream",
+    "beta.threads.runs.poll",
+    "beta.threads.runs.stream",
+    "beta.threads.runs.submit_tool_outputs_and_poll",
+    "beta.threads.runs.submit_tool_outputs_stream",
+    "chat.completions.parse",
+    "chat.completions.stream",
+    "files.wait_for_processing",
+    "live.connect",
+    "live.forks.connect",
+    "live.sideband.connect",
+    "realtime.connect",
+    "realtime.translations.connect",
+    "responses.connect",
+    "responses.parse",
+    "responses.stream",
+    "uploads.upload_file_chunked",
+    "vector_stores.file_batches.create_and_poll",
+    "vector_stores.file_batches.poll",
+    "vector_stores.file_batches.upload_and_poll",
+    "vector_stores.files.create_and_poll",
+    "vector_stores.files.poll",
+    "vector_stores.files.upload",
+    "vector_stores.files.upload_and_poll",
+    "videos.create_and_poll",
+    "videos.poll",
+    "webhooks.unwrap",
+    "webhooks.verify_signature"
+  ],
+  "methods": {
+    "Addanexternalkeyconfigforanorganization": [
+      "admin.organization.external_keys.create"
+    ],
+    "CancelChatSessionMethod": [
+      "beta.chatkit.sessions.cancel"
+    ],
+    "Compactconversation": [
+      "responses.compact"
+    ],
+    "CreateChatSessionMethod": [
+      "beta.chatkit.sessions.create"
+    ],
+    "CreateContainer": [
+      "containers.create"
+    ],
+    "CreateContainerFile": [
+      "containers.files.create"
+    ],
+    "CreateOrganizationWebhookEndpoint": [
+      "admin.organization.webhooks.create"
+    ],
+    "CreatePlatformworkloadidentityfederationrule": [
+      "admin.organization.workload_identity_providers.federation_rules.create"
+    ],
+    "CreatePlatformworkloadidentityprovider": [
+      "admin.organization.workload_identity_providers.create"
+    ],
+    "CreateSkill": [
+      "skills.create"
+    ],
+    "CreateSkillVersion": [
+      "skills.versions.create"
+    ],
+    "CreateVideoCharacter": [
+      "videos.create_character"
+    ],
+    "CreateVideoEdit": [
+      "videos.edit"
+    ],
+    "CreateVideoExtend": [
+      "videos.extend"
+    ],
+    "CreateVideoRemix": [
+      "videos.remix"
+    ],
+    "CreateWebhookEndpoint": [
+      "webhooks.create"
+    ],
+    "Createahealthalertrule": [
+      "admin.organization.health.alert_rules.create"
+    ],
+    "CreateanAPIkeyforaserviceaccount": [
+      "admin.organization.projects.service_accounts.api_keys.create"
+    ],
+    "Createanexternalstorageconfiguration": [
+      "admin.organization.external_storage.create"
+    ],
+    "Createaprojecthealthalertrule": [
+      "admin.organization.projects.health.alert_rules.create"
+    ],
+    "Createcontentprovenancecheck": [
+      "content_provenance_checks.create"
+    ],
+    "DeleteContainer": [
+      "containers.delete"
+    ],
+    "DeleteContainerFile": [
+      "containers.files.delete"
+    ],
+    "DeleteOrganizationWebhookEndpoint": [
+      "admin.organization.webhooks.delete"
+    ],
+    "DeletePlatformworkloadidentityfederationrule": [
+      "admin.organization.workload_identity_providers.federation_rules.delete"
+    ],
+    "DeletePlatformworkloadidentityprovider": [
+      "admin.organization.workload_identity_providers.delete"
+    ],
+    "DeleteSkill": [
+      "skills.delete"
+    ],
+    "DeleteSkillVersion": [
+      "skills.versions.delete"
+    ],
+    "DeleteThreadMethod": [
+      "beta.chatkit.threads.delete"
+    ],
+    "DeleteVideo": [
+      "videos.delete"
+    ],
+    "DeleteWebhookEndpoint": [
+      "webhooks.delete"
+    ],
+    "Deleteahealthalertrule": [
+      "admin.organization.health.alert_rules.delete"
+    ],
+    "Deleteanexternalkeyconfigfortheuser'sorganization": [
+      "admin.organization.external_keys.delete"
+    ],
+    "Deleteanexternalstorageconfiguration": [
+      "admin.organization.external_storage.delete"
+    ],
+    "Deleteaprojecthealthalertrule": [
+      "admin.organization.projects.health.alert_rules.delete"
+    ],
+    "Deleteorganizationspendlimit": [
+      "admin.organization.spend_limit.delete"
+    ],
+    "Deleteprojectspendlimit": [
+      "admin.organization.projects.spend_limit.delete"
+    ],
+    "GetSkill": [
+      "skills.retrieve"
+    ],
+    "GetSkillContent": [
+      "skills.content.retrieve"
+    ],
+    "GetSkillVersion": [
+      "skills.versions.retrieve"
+    ],
+    "GetSkillVersionContent": [
+      "skills.versions.content.retrieve"
+    ],
+    "GetThreadMethod": [
+      "beta.chatkit.threads.retrieve"
+    ],
+    "GetVideo": [
+      "videos.retrieve"
+    ],
+    "GetVideoCharacter": [
+      "videos.get_character"
+    ],
+    "Getanexternalstorageconfiguration": [
+      "admin.organization.external_storage.retrieve"
+    ],
+    "Getinputtokencounts": [
+      "responses.input_tokens.count"
+    ],
+    "Getorganizationspendlimit": [
+      "admin.organization.spend_limit.retrieve"
+    ],
+    "Getorganizationtextwatermarkingsettings": [
+      "admin.organization.text_watermarking.retrieve"
+    ],
+    "Getprojectsafetyalert": [
+      "safety.alerts.retrieve"
+    ],
+    "Getprojectspendlimit": [
+      "admin.organization.projects.spend_limit.retrieve"
+    ],
+    "Getprojecttextwatermarkingsettings": [
+      "admin.organization.projects.text_watermarking.retrieve"
+    ],
+    "Getsafetycase": [
+      "safety.cases.retrieve"
+    ],
+    "ListContainerFiles": [
+      "containers.files.list"
+    ],
+    "ListContainers": [
+      "containers.list"
+    ],
+    "ListOrganizationWebhookEndpoints": [
+      "admin.organization.webhooks.list"
+    ],
+    "ListOrganizationWebhookEventTypes": [
+      "admin.organization.webhooks.event_types.list"
+    ],
+    "ListPlatformworkloadidentityfederationrules": [
+      "admin.organization.workload_identity_providers.federation_rules.list"
+    ],
+    "ListPlatformworkloadidentityproviders": [
+      "admin.organization.workload_identity_providers.list"
+    ],
+    "ListSkillVersions": [
+      "skills.versions.list"
+    ],
+    "ListSkills": [
+      "skills.list"
+    ],
+    "ListThreadItemsMethod": [
+      "beta.chatkit.threads.list_items"
+    ],
+    "ListThreadsMethod": [
+      "beta.chatkit.threads.list"
+    ],
+    "ListVideos": [
+      "videos.list"
+    ],
+    "ListWebhookEndpoints": [
+      "webhooks.list"
+    ],
+    "ListWebhookEventTypes": [
+      "webhooks.event_types.list"
+    ],
+    "Listexternalstorageconfigurations": [
+      "admin.organization.external_storage.list"
+    ],
+    "Listhealthalertrules": [
+      "admin.organization.health.alert_rules.list"
+    ],
+    "Listprojecthealthalertrules": [
+      "admin.organization.projects.health.alert_rules.list"
+    ],
+    "Listtheexternalkeyconfigsregisteredontheuser'sorganization": [
+      "admin.organization.external_keys.list"
+    ],
+    "OrganizationDecisionsusage": [
+      "admin.organization.usage.decisions"
+    ],
+    "RetrieveContainer": [
+      "containers.retrieve"
+    ],
+    "RetrieveContainerFile": [
+      "containers.files.retrieve"
+    ],
+    "RetrieveContainerFileContent": [
+      "containers.files.content.retrieve"
+    ],
+    "RetrieveOrganizationWebhookEndpoint": [
+      "admin.organization.webhooks.retrieve"
+    ],
+    "RetrievePlatformworkloadidentityfederationrule": [
+      "admin.organization.workload_identity_providers.federation_rules.retrieve"
+    ],
+    "RetrievePlatformworkloadidentityprovider": [
+      "admin.organization.workload_identity_providers.retrieve"
+    ],
+    "RetrieveVideoContent": [
+      "videos.download_content"
+    ],
+    "RetrieveWebhookEndpoint": [
+      "webhooks.retrieve"
+    ],
+    "Retrieveahealthalert": [
+      "admin.organization.health.alerts.retrieve"
+    ],
+    "Retrieveahealthalertrule": [
+      "admin.organization.health.alert_rules.retrieve"
+    ],
+    "Retrieveanexternalkeyregistration": [
+      "admin.organization.external_keys.retrieve"
+    ],
+    "Retrieveaprojecthealthalert": [
+      "admin.organization.projects.health.alerts.retrieve"
+    ],
+    "Retrieveaprojecthealthalertrule": [
+      "admin.organization.projects.health.alert_rules.retrieve"
+    ],
+    "Retrieveprojectservicetiersettings": [
+      "admin.organization.projects.service_tier_settings.retrieve"
+    ],
+    "RotateOrganizationWebhookEndpointSigningSecret": [
+      "admin.organization.webhooks.rotate_secret"
+    ],
+    "RotateWebhookEndpointSigningSecret": [
+      "webhooks.rotate_secret"
+    ],
+    "TestOrganizationWebhookEndpoint": [
+      "admin.organization.webhooks.test"
+    ],
+    "TestWebhookEndpoint": [
+      "webhooks.test"
+    ],
+    "UpdateOrganizationWebhookEndpoint": [
+      "admin.organization.webhooks.update"
+    ],
+    "UpdatePlatformworkloadidentityfederationrule": [
+      "admin.organization.workload_identity_providers.federation_rules.update"
+    ],
+    "UpdatePlatformworkloadidentityprovider": [
+      "admin.organization.workload_identity_providers.update"
+    ],
+    "UpdateSkillDefaultVersion": [
+      "skills.update"
+    ],
+    "UpdateWebhookEndpoint": [
+      "webhooks.update"
+    ],
+    "Updateahealthalertrule": [
+      "admin.organization.health.alert_rules.update"
+    ],
+    "Updateaprojecthealthalertrule": [
+      "admin.organization.projects.health.alert_rules.update"
+    ],
+    "Updateorganizationspendlimit": [
+      "admin.organization.spend_limit.update"
+    ],
+    "Updateorganizationtextwatermarkingsettings": [
+      "admin.organization.text_watermarking.update"
+    ],
+    "Updateprojectservicetiersettings": [
+      "admin.organization.projects.service_tier_settings.update"
+    ],
+    "Updateprojectspendlimit": [
+      "admin.organization.projects.spend_limit.update"
+    ],
+    "Updateprojecttextwatermarkingsettings": [
+      "admin.organization.projects.text_watermarking.update"
+    ],
+    "Validateanexternalkeyconfigfortheuser'sorganization": [
+      "admin.organization.external_keys.validate"
+    ],
+    "Validateanexternalstorageconfiguration": [
+      "admin.organization.external_storage.validate"
+    ],
+    "accept-live-session": [
+      "live.sessions.accept"
+    ],
+    "accept-realtime-call": [
+      "realtime.calls.accept"
+    ],
+    "activateOrganizationCertificates": [
+      "admin.organization.certificates.activate"
+    ],
+    "activateProjectCertificates": [
+      "admin.organization.projects.certificates.activate"
+    ],
+    "add-group-user": [
+      "admin.organization.groups.users.create"
+    ],
+    "add-project-group": [
+      "admin.organization.projects.groups.create"
+    ],
+    "addUploadPart": [
+      "uploads.parts.create"
+    ],
+    "admin-api-keys-create": [
+      "admin.organization.admin_api_keys.create"
+    ],
+    "admin-api-keys-delete": [
+      "admin.organization.admin_api_keys.delete"
+    ],
+    "admin-api-keys-get": [
+      "admin.organization.admin_api_keys.retrieve"
+    ],
+    "admin-api-keys-list": [
+      "admin.organization.admin_api_keys.list"
+    ],
+    "archive-project": [
+      "admin.organization.projects.archive"
+    ],
+    "assign-group-role": [
+      "admin.organization.groups.roles.create"
+    ],
+    "assign-project-group-role": [
+      "admin.organization.projects.groups.roles.create"
+    ],
+    "assign-project-user-role": [
+      "admin.organization.projects.users.roles.create"
+    ],
+    "assign-user-role": [
+      "admin.organization.users.roles.create"
+    ],
+    "beta_Compactconversation": [
+      "beta.responses.compact"
+    ],
+    "beta_Getinputtokencounts": [
+      "beta.responses.input_tokens.count"
+    ],
+    "beta_cancelResponse": [
+      "beta.responses.cancel"
+    ],
+    "beta_createResponse": [
+      "beta.responses.create"
+    ],
+    "beta_deleteResponse": [
+      "beta.responses.delete"
+    ],
+    "beta_getResponse": [
+      "beta.responses.retrieve"
+    ],
+    "beta_listInputItems": [
+      "beta.responses.input_items.list"
+    ],
+    "cancelBatch": [
+      "batches.cancel"
+    ],
+    "cancelEvalRun": [
+      "evals.runs.cancel"
+    ],
+    "cancelFineTuningJob": [
+      "fine_tuning.jobs.cancel"
+    ],
+    "cancelResponse": [
+      "responses.cancel"
+    ],
+    "cancelRun": [
+      "beta.threads.runs.cancel"
+    ],
+    "cancelUpload": [
+      "uploads.cancel"
+    ],
+    "cancelVectorStoreFileBatch": [
+      "vector_stores.file_batches.cancel"
+    ],
+    "completeUpload": [
+      "uploads.complete"
+    ],
+    "create-group": [
+      "admin.organization.groups.create"
+    ],
+    "create-live": [
+      "live.create"
+    ],
+    "create-organization-spend-alert": [
+      "admin.organization.spend_alerts.create"
+    ],
+    "create-project": [
+      "admin.organization.projects.create"
+    ],
+    "create-project-role": [
+      "admin.organization.projects.roles.create"
+    ],
+    "create-project-service-account": [
+      "admin.organization.projects.service_accounts.create"
+    ],
+    "create-project-spend-alert": [
+      "admin.organization.projects.spend_alerts.create"
+    ],
+    "create-project-user": [
+      "admin.organization.projects.users.create"
+    ],
+    "create-realtime-call": [
+      "realtime.calls.create"
+    ],
+    "create-realtime-client-secret": [
+      "realtime.client_secrets.create"
+    ],
+    "create-realtime-session": [
+      "beta.realtime.sessions.create"
+    ],
+    "create-realtime-transcription-session": [
+      "beta.realtime.transcription_sessions.create"
+    ],
+    "create-realtime-translation-client-secret": [
+      "realtime.translations.client_secrets.create"
+    ],
+    "create-role": [
+      "admin.organization.roles.create"
+    ],
+    "createAgent": [
+      "beta.agents.create"
+    ],
+    "createAgentAutomation": [
+      "beta.agents.automations.create"
+    ],
+    "createAgentAutomationInvocation": [
+      "beta.agents.automations.invocations.create"
+    ],
+    "createAgentEnvironment": [
+      "beta.agents.environments.create"
+    ],
+    "createAgentEnvironmentFile": [
+      "beta.agents.environments.files.create"
+    ],
+    "createAgentEnvironmentTemplate": [
+      "beta.agents.environments.templates.create"
+    ],
+    "createAgentSession": [
+      "beta.agents.sessions.create"
+    ],
+    "createAgentSessionEvents": [
+      "beta.agents.sessions.events.create"
+    ],
+    "createAssistant": [
+      "beta.assistants.create"
+    ],
+    "createBatch": [
+      "batches.create"
+    ],
+    "createChatCompletion": [
+      "beta.chat.completions.create",
+      "chat.completions.create"
+    ],
+    "createCompletion": [
+      "completions.create"
+    ],
+    "createConversation": [
+      "conversations.create"
+    ],
+    "createConversationItems": [
+      "conversations.items.create"
+    ],
+    "createDecision": [
+      "decisions.create"
+    ],
+    "createEmbedding": [
+      "embeddings.create"
+    ],
+    "createEval": [
+      "evals.create"
+    ],
+    "createEvalRun": [
+      "evals.runs.create"
+    ],
+    "createFile": [
+      "files.create"
+    ],
+    "createFineTuningCheckpointPermission": [
+      "fine_tuning.checkpoints.permissions.create"
+    ],
+    "createFineTuningJob": [
+      "fine_tuning.jobs.create"
+    ],
+    "createHistoryStore": [
+      "beta.agents.history_stores.create"
+    ],
+    "createImage": [
+      "images.generate"
+    ],
+    "createImageEdit": [
+      "images.edit"
+    ],
+    "createImageVariation": [
+      "images.create_variation"
+    ],
+    "createMemoryNote": [
+      "beta.agents.memory_stores.notes.create"
+    ],
+    "createMemoryStore": [
+      "beta.agents.memory_stores.create"
+    ],
+    "createMessage": [
+      "beta.threads.messages.create"
+    ],
+    "createModeration": [
+      "moderations.create"
+    ],
+    "createResponse": [
+      "responses.create"
+    ],
+    "createRun": [
+      "beta.threads.runs.create"
+    ],
+    "createSpeech": [
+      "audio.speech.create"
+    ],
+    "createThread": [
+      "beta.threads.create"
+    ],
+    "createThreadAndRun": [
+      "beta.threads.create_and_run"
+    ],
+    "createTranscription": [
+      "audio.transcriptions.create"
+    ],
+    "createTranslation": [
+      "audio.translations.create"
+    ],
+    "createUpload": [
+      "uploads.create"
+    ],
+    "createVault": [
+      "beta.agents.vaults.create"
+    ],
+    "createVaultCredential": [
+      "beta.agents.vaults.credentials.create"
+    ],
+    "createVectorStore": [
+      "vector_stores.create"
+    ],
+    "createVectorStoreFile": [
+      "vector_stores.files.create"
+    ],
+    "createVectorStoreFileBatch": [
+      "vector_stores.file_batches.create"
+    ],
+    "createVideo": [
+      "videos.create"
+    ],
+    "createVoice": [
+      "audio.voices.create"
+    ],
+    "createVoiceConsent": [
+      "audio.voice_consents.create"
+    ],
+    "deactivateOrganizationCertificates": [
+      "admin.organization.certificates.deactivate"
+    ],
+    "deactivateProjectCertificates": [
+      "admin.organization.projects.certificates.deactivate"
+    ],
+    "delete-group": [
+      "admin.organization.groups.delete"
+    ],
+    "delete-invite": [
+      "admin.organization.invites.delete"
+    ],
+    "delete-organization-spend-alert": [
+      "admin.organization.spend_alerts.delete"
+    ],
+    "delete-project-api-key": [
+      "admin.organization.projects.api_keys.delete"
+    ],
+    "delete-project-model-permissions": [
+      "admin.organization.projects.model_permissions.delete"
+    ],
+    "delete-project-role": [
+      "admin.organization.projects.roles.delete"
+    ],
+    "delete-project-service-account": [
+      "admin.organization.projects.service_accounts.delete"
+    ],
+    "delete-project-spend-alert": [
+      "admin.organization.projects.spend_alerts.delete"
+    ],
+    "delete-project-user": [
+      "admin.organization.projects.users.delete"
+    ],
+    "delete-role": [
+      "admin.organization.roles.delete"
+    ],
+    "delete-user": [
+      "admin.organization.users.delete"
+    ],
+    "deleteAgent": [
+      "beta.agents.delete"
+    ],
+    "deleteAgentAutomation": [
+      "beta.agents.automations.delete"
+    ],
+    "deleteAgentEnvironmentTemplate": [
+      "beta.agents.environments.templates.delete"
+    ],
+    "deleteAgentSession": [
+      "beta.agents.sessions.delete"
+    ],
+    "deleteAgentSessionArtifact": [
+      "beta.agents.sessions.artifacts.delete"
+    ],
+    "deleteAssistant": [
+      "beta.assistants.delete"
+    ],
+    "deleteCertificate": [
+      "admin.organization.certificates.delete"
+    ],
+    "deleteChatCompletion": [
+      "beta.chat.completions.delete",
+      "chat.completions.delete"
+    ],
+    "deleteConversation": [
+      "conversations.delete"
+    ],
+    "deleteConversationItem": [
+      "conversations.items.delete"
+    ],
+    "deleteEval": [
+      "evals.delete"
+    ],
+    "deleteEvalRun": [
+      "evals.runs.delete"
+    ],
+    "deleteFile": [
+      "files.delete"
+    ],
+    "deleteFineTuningCheckpointPermission": [
+      "fine_tuning.checkpoints.permissions.delete"
+    ],
+    "deleteHistoryStore": [
+      "beta.agents.history_stores.delete"
+    ],
+    "deleteMemoryNote": [
+      "beta.agents.memory_stores.notes.delete"
+    ],
+    "deleteMessage": [
+      "beta.threads.messages.delete"
+    ],
+    "deleteModel": [
+      "models.delete"
+    ],
+    "deleteResponse": [
+      "responses.delete"
+    ],
+    "deleteThread": [
+      "beta.threads.delete"
+    ],
+    "deleteVault": [
+      "beta.agents.vaults.delete"
+    ],
+    "deleteVaultCredential": [
+      "beta.agents.vaults.credentials.delete"
+    ],
+    "deleteVectorStore": [
+      "vector_stores.delete"
+    ],
+    "deleteVectorStoreFile": [
+      "vector_stores.files.delete"
+    ],
+    "deleteVoice": [
+      "audio.voices.delete"
+    ],
+    "deleteVoiceConsent": [
+      "audio.voice_consents.delete"
+    ],
+    "download-live-recording": [
+      "live.sessions.download_recording"
+    ],
+    "downloadFile": [
+      "files.content",
+      "files.retrieve_content"
+    ],
+    "fork-live-session": [
+      "live.sessions.fork"
+    ],
+    "getAgentAutomation": [
+      "beta.agents.automations.retrieve"
+    ],
+    "getAgentAutomationInvocation": [
+      "beta.agents.automations.invocations.retrieve"
+    ],
+    "getAgentSessionOutcomeEvaluation": [
+      "beta.agents.sessions.outcome_evaluations.retrieve"
+    ],
+    "getAssistant": [
+      "beta.assistants.retrieve"
+    ],
+    "getCertificate": [
+      "admin.organization.certificates.retrieve"
+    ],
+    "getChatCompletion": [
+      "beta.chat.completions.retrieve",
+      "chat.completions.retrieve"
+    ],
+    "getChatCompletionMessages": [
+      "beta.chat.completions.messages.list",
+      "chat.completions.messages.list"
+    ],
+    "getConversation": [
+      "conversations.retrieve"
+    ],
+    "getConversationItem": [
+      "conversations.items.retrieve"
+    ],
+    "getEval": [
+      "evals.retrieve"
+    ],
+    "getEvalRun": [
+      "evals.runs.retrieve"
+    ],
+    "getEvalRunOutputItem": [
+      "evals.runs.output_items.retrieve"
+    ],
+    "getEvalRunOutputItems": [
+      "evals.runs.output_items.list"
+    ],
+    "getEvalRuns": [
+      "evals.runs.list"
+    ],
+    "getMessage": [
+      "beta.threads.messages.retrieve"
+    ],
+    "getResponse": [
+      "responses.retrieve"
+    ],
+    "getRun": [
+      "beta.threads.runs.retrieve"
+    ],
+    "getRunStep": [
+      "beta.threads.runs.steps.retrieve"
+    ],
+    "getThread": [
+      "beta.threads.retrieve"
+    ],
+    "getVectorStore": [
+      "vector_stores.retrieve"
+    ],
+    "getVectorStoreFile": [
+      "vector_stores.files.retrieve"
+    ],
+    "getVectorStoreFileBatch": [
+      "vector_stores.file_batches.retrieve"
+    ],
+    "getVoiceConsent": [
+      "audio.voice_consents.retrieve"
+    ],
+    "hangup-live-session": [
+      "live.sessions.hangup"
+    ],
+    "hangup-realtime-call": [
+      "realtime.calls.hangup"
+    ],
+    "inviteUser": [
+      "admin.organization.invites.create"
+    ],
+    "list-audit-logs": [
+      "admin.organization.audit_logs.list"
+    ],
+    "list-group-role-assignments": [
+      "admin.organization.groups.roles.list"
+    ],
+    "list-group-users": [
+      "admin.organization.groups.users.list"
+    ],
+    "list-groups": [
+      "admin.organization.groups.list"
+    ],
+    "list-invites": [
+      "admin.organization.invites.list"
+    ],
+    "list-organization-spend-alerts": [
+      "admin.organization.spend_alerts.list"
+    ],
+    "list-project-api-keys": [
+      "admin.organization.projects.api_keys.list"
+    ],
+    "list-project-group-role-assignments": [
+      "admin.organization.projects.groups.roles.list"
+    ],
+    "list-project-groups": [
+      "admin.organization.projects.groups.list"
+    ],
+    "list-project-rate-limits": [
+      "admin.organization.projects.rate_limits.list_rate_limits"
+    ],
+    "list-project-roles": [
+      "admin.organization.projects.roles.list"
+    ],
+    "list-project-service-accounts": [
+      "admin.organization.projects.service_accounts.list"
+    ],
+    "list-project-spend-alerts": [
+      "admin.organization.projects.spend_alerts.list"
+    ],
+    "list-project-user-role-assignments": [
+      "admin.organization.projects.users.roles.list"
+    ],
+    "list-project-users": [
+      "admin.organization.projects.users.list"
+    ],
+    "list-projects": [
+      "admin.organization.projects.list"
+    ],
+    "list-roles": [
+      "admin.organization.roles.list"
+    ],
+    "list-user-role-assignments": [
+      "admin.organization.users.roles.list"
+    ],
+    "list-users": [
+      "admin.organization.users.list"
+    ],
+    "listAgentAutomationInvocations": [
+      "beta.agents.automations.invocations.list"
+    ],
+    "listAgentAutomations": [
+      "beta.agents.automations.list"
+    ],
+    "listAgentEnvironmentFiles": [
+      "beta.agents.environments.files.list"
+    ],
+    "listAgentEnvironmentTemplates": [
+      "beta.agents.environments.templates.list"
+    ],
+    "listAgentEnvironments": [
+      "beta.agents.environments.list"
+    ],
+    "listAgentSessionArtifacts": [
+      "beta.agents.sessions.artifacts.list"
+    ],
+    "listAgentSessionEvents": [
+      "beta.agents.sessions.events.stream"
+    ],
+    "listAgentSessionItems": [
+      "beta.agents.sessions.items.list"
+    ],
+    "listAgentSessionOutcomeEvaluations": [
+      "beta.agents.sessions.outcome_evaluations.list"
+    ],
+    "listAgentSessionSubagentItems": [
+      "beta.agents.sessions.subagents.items.list"
+    ],
+    "listAgentSessionSubagentTurnItems": [
+      "beta.agents.sessions.subagents.turns.items.list"
+    ],
+    "listAgentSessionSubagentTurns": [
+      "beta.agents.sessions.subagents.turns.list"
+    ],
+    "listAgentSessionSubagents": [
+      "beta.agents.sessions.subagents.list"
+    ],
+    "listAgentSessionTraces": [
+      "beta.agents.sessions.traces.list"
+    ],
+    "listAgentSessionTurnItems": [
+      "beta.agents.sessions.turns.items.list"
+    ],
+    "listAgentSessionTurns": [
+      "beta.agents.sessions.turns.list"
+    ],
+    "listAgentSessions": [
+      "beta.agents.sessions.list"
+    ],
+    "listAgents": [
+      "beta.agents.list"
+    ],
+    "listAssistants": [
+      "beta.assistants.list"
+    ],
+    "listBatches": [
+      "batches.list"
+    ],
+    "listChatCompletions": [
+      "beta.chat.completions.list",
+      "chat.completions.list"
+    ],
+    "listConversationItems": [
+      "conversations.items.list"
+    ],
+    "listEvals": [
+      "evals.list"
+    ],
+    "listFiles": [
+      "files.list"
+    ],
+    "listFilesInVectorStoreBatch": [
+      "vector_stores.file_batches.list_files"
+    ],
+    "listFineTuningCheckpointPermissions": [
+      "fine_tuning.checkpoints.permissions.list",
+      "fine_tuning.checkpoints.permissions.retrieve"
+    ],
+    "listFineTuningEvents": [
+      "fine_tuning.jobs.list_events"
+    ],
+    "listFineTuningJobCheckpoints": [
+      "fine_tuning.jobs.checkpoints.list"
+    ],
+    "listHistoryStoreSessions": [
+      "beta.agents.history_stores.sessions.list"
+    ],
+    "listHistoryStores": [
+      "beta.agents.history_stores.list"
+    ],
+    "listInputItems": [
+      "responses.input_items.list"
+    ],
+    "listMemoryNotes": [
+      "beta.agents.memory_stores.notes.list"
+    ],
+    "listMemoryStores": [
+      "beta.agents.memory_stores.list"
+    ],
+    "listMessages": [
+      "beta.threads.messages.list"
+    ],
+    "listModels": [
+      "models.list"
+    ],
+    "listOrganizationCertificates": [
+      "admin.organization.certificates.list"
+    ],
+    "listPaginatedFineTuningJobs": [
+      "fine_tuning.jobs.list"
+    ],
+    "listProjectCertificates": [
+      "admin.organization.projects.certificates.list"
+    ],
+    "listRunSteps": [
+      "beta.threads.runs.steps.list"
+    ],
+    "listRuns": [
+      "beta.threads.runs.list"
+    ],
+    "listVaultCredentials": [
+      "beta.agents.vaults.credentials.list"
+    ],
+    "listVaults": [
+      "beta.agents.vaults.list"
+    ],
+    "listVectorStoreFiles": [
+      "vector_stores.files.list"
+    ],
+    "listVectorStores": [
+      "vector_stores.list"
+    ],
+    "listVoiceConsents": [
+      "audio.voice_consents.list"
+    ],
+    "modify-project": [
+      "admin.organization.projects.update"
+    ],
+    "modify-project-user": [
+      "admin.organization.projects.users.update"
+    ],
+    "modify-user": [
+      "admin.organization.users.update"
+    ],
+    "modifyAssistant": [
+      "beta.assistants.update"
+    ],
+    "modifyCertificate": [
+      "admin.organization.certificates.update"
+    ],
+    "modifyMessage": [
+      "beta.threads.messages.update"
+    ],
+    "modifyRun": [
+      "beta.threads.runs.update"
+    ],
+    "modifyThread": [
+      "beta.threads.update"
+    ],
+    "modifyVectorStore": [
+      "vector_stores.update"
+    ],
+    "pauseAgentAutomation": [
+      "beta.agents.automations.pause"
+    ],
+    "pauseFineTuningJob": [
+      "fine_tuning.jobs.pause"
+    ],
+    "refer-live-session": [
+      "live.sessions.refer"
+    ],
+    "refer-realtime-call": [
+      "realtime.calls.refer"
+    ],
+    "reject-live-session": [
+      "live.sessions.reject"
+    ],
+    "reject-realtime-call": [
+      "realtime.calls.reject"
+    ],
+    "remove-group-user": [
+      "admin.organization.groups.users.delete"
+    ],
+    "remove-project-group": [
+      "admin.organization.projects.groups.delete"
+    ],
+    "resumeAgentAutomation": [
+      "beta.agents.automations.resume"
+    ],
+    "resumeFineTuningJob": [
+      "fine_tuning.jobs.resume"
+    ],
+    "retrieve-group": [
+      "admin.organization.groups.retrieve"
+    ],
+    "retrieve-group-role": [
+      "admin.organization.groups.roles.retrieve"
+    ],
+    "retrieve-group-user": [
+      "admin.organization.groups.users.retrieve"
+    ],
+    "retrieve-invite": [
+      "admin.organization.invites.retrieve"
+    ],
+    "retrieve-organization-data-retention": [
+      "admin.organization.data_retention.retrieve"
+    ],
+    "retrieve-organization-spend-alert": [
+      "admin.organization.spend_alerts.retrieve"
+    ],
+    "retrieve-project": [
+      "admin.organization.projects.retrieve"
+    ],
+    "retrieve-project-api-key": [
+      "admin.organization.projects.api_keys.retrieve"
+    ],
+    "retrieve-project-data-retention": [
+      "admin.organization.projects.data_retention.retrieve"
+    ],
+    "retrieve-project-group": [
+      "admin.organization.projects.groups.retrieve"
+    ],
+    "retrieve-project-group-role": [
+      "admin.organization.projects.groups.roles.retrieve"
+    ],
+    "retrieve-project-hosted-tool-permissions": [
+      "admin.organization.projects.hosted_tool_permissions.retrieve"
+    ],
+    "retrieve-project-model-permissions": [
+      "admin.organization.projects.model_permissions.retrieve"
+    ],
+    "retrieve-project-role": [
+      "admin.organization.projects.roles.retrieve"
+    ],
+    "retrieve-project-service-account": [
+      "admin.organization.projects.service_accounts.retrieve"
+    ],
+    "retrieve-project-spend-alert": [
+      "admin.organization.projects.spend_alerts.retrieve"
+    ],
+    "retrieve-project-user": [
+      "admin.organization.projects.users.retrieve"
+    ],
+    "retrieve-project-user-role": [
+      "admin.organization.projects.users.roles.retrieve"
+    ],
+    "retrieve-role": [
+      "admin.organization.roles.retrieve"
+    ],
+    "retrieve-user": [
+      "admin.organization.users.retrieve"
+    ],
+    "retrieve-user-role": [
+      "admin.organization.users.roles.retrieve"
+    ],
+    "retrieveAgent": [
+      "beta.agents.retrieve"
+    ],
+    "retrieveAgentEnvironment": [
+      "beta.agents.environments.retrieve"
+    ],
+    "retrieveAgentEnvironmentTemplate": [
+      "beta.agents.environments.templates.retrieve"
+    ],
+    "retrieveAgentSession": [
+      "beta.agents.sessions.retrieve"
+    ],
+    "retrieveAgentSessionArtifact": [
+      "beta.agents.sessions.artifacts.retrieve"
+    ],
+    "retrieveAgentSessionArtifactContent": [
+      "beta.agents.sessions.artifacts.content"
+    ],
+    "retrieveAgentSessionSubagent": [
+      "beta.agents.sessions.subagents.retrieve"
+    ],
+    "retrieveAgentSessionSubagentTurn": [
+      "beta.agents.sessions.subagents.turns.retrieve"
+    ],
+    "retrieveAgentSessionTurn": [
+      "beta.agents.sessions.turns.retrieve"
+    ],
+    "retrieveBatch": [
+      "batches.retrieve"
+    ],
+    "retrieveFile": [
+      "files.retrieve"
+    ],
+    "retrieveFineTuningJob": [
+      "fine_tuning.jobs.retrieve"
+    ],
+    "retrieveHistoryStore": [
+      "beta.agents.history_stores.retrieve"
+    ],
+    "retrieveMemoryNote": [
+      "beta.agents.memory_stores.notes.retrieve"
+    ],
+    "retrieveMemoryStore": [
+      "beta.agents.memory_stores.retrieve"
+    ],
+    "retrieveModel": [
+      "models.retrieve"
+    ],
+    "retrieveVault": [
+      "beta.agents.vaults.retrieve"
+    ],
+    "retrieveVaultCredential": [
+      "beta.agents.vaults.credentials.retrieve"
+    ],
+    "retrieveVectorStoreFileContent": [
+      "vector_stores.files.content"
+    ],
+    "rotateVaultCredential": [
+      "beta.agents.vaults.credentials.update"
+    ],
+    "runGrader": [
+      "fine_tuning.alpha.graders.run"
+    ],
+    "searchVectorStore": [
+      "vector_stores.search"
+    ],
+    "submitToolOuputsToRun": [
+      "beta.threads.runs.submit_tool_outputs"
+    ],
+    "unassign-group-role": [
+      "admin.organization.groups.roles.delete"
+    ],
+    "unassign-project-group-role": [
+      "admin.organization.projects.groups.roles.delete"
+    ],
+    "unassign-project-user-role": [
+      "admin.organization.projects.users.roles.delete"
+    ],
+    "unassign-user-role": [
+      "admin.organization.users.roles.delete"
+    ],
+    "update-group": [
+      "admin.organization.groups.update"
+    ],
+    "update-organization-data-retention": [
+      "admin.organization.data_retention.update"
+    ],
+    "update-organization-spend-alert": [
+      "admin.organization.spend_alerts.update"
+    ],
+    "update-project-api-key": [
+      "admin.organization.projects.api_keys.update"
+    ],
+    "update-project-data-retention": [
+      "admin.organization.projects.data_retention.update"
+    ],
+    "update-project-hosted-tool-permissions": [
+      "admin.organization.projects.hosted_tool_permissions.update"
+    ],
+    "update-project-model-permissions": [
+      "admin.organization.projects.model_permissions.update"
+    ],
+    "update-project-rate-limits": [
+      "admin.organization.projects.rate_limits.update_rate_limit"
+    ],
+    "update-project-role": [
+      "admin.organization.projects.roles.update"
+    ],
+    "update-project-service-account": [
+      "admin.organization.projects.service_accounts.update"
+    ],
+    "update-project-spend-alert": [
+      "admin.organization.projects.spend_alerts.update"
+    ],
+    "update-role": [
+      "admin.organization.roles.update"
+    ],
+    "updateAgent": [
+      "beta.agents.update"
+    ],
+    "updateAgentAutomation": [
+      "beta.agents.automations.update"
+    ],
+    "updateAgentEnvironmentTemplate": [
+      "beta.agents.environments.templates.update"
+    ],
+    "updateAgentSession": [
+      "beta.agents.sessions.update"
+    ],
+    "updateChatCompletion": [
+      "beta.chat.completions.update",
+      "chat.completions.update"
+    ],
+    "updateConversation": [
+      "conversations.update"
+    ],
+    "updateEval": [
+      "evals.update"
+    ],
+    "updateHistoryStore": [
+      "beta.agents.history_stores.update"
+    ],
+    "updateMemoryNote": [
+      "beta.agents.memory_stores.notes.update"
+    ],
+    "updateMemoryStore": [
+      "beta.agents.memory_stores.update"
+    ],
+    "updateVault": [
+      "beta.agents.vaults.update"
+    ],
+    "updateVectorStoreFileAttributes": [
+      "vector_stores.files.update"
+    ],
+    "updateVoiceConsent": [
+      "audio.voice_consents.update"
+    ],
+    "uploadCertificate": [
+      "admin.organization.certificates.create"
+    ],
+    "usage-audio-speeches": [
+      "admin.organization.usage.audio_speeches"
+    ],
+    "usage-audio-transcriptions": [
+      "admin.organization.usage.audio_transcriptions"
+    ],
+    "usage-code-interpreter-sessions": [
+      "admin.organization.usage.code_interpreter_sessions"
+    ],
+    "usage-completions": [
+      "admin.organization.usage.completions"
+    ],
+    "usage-costs": [
+      "admin.organization.usage.costs"
+    ],
+    "usage-embeddings": [
+      "admin.organization.usage.embeddings"
+    ],
+    "usage-file-search-calls": [
+      "admin.organization.usage.file_search_calls"
+    ],
+    "usage-images": [
+      "admin.organization.usage.images"
+    ],
+    "usage-moderations": [
+      "admin.organization.usage.moderations"
+    ],
+    "usage-vector-stores": [
+      "admin.organization.usage.vector_stores"
+    ],
+    "usage-web-search-calls": [
+      "admin.organization.usage.web_search_calls"
+    ],
+    "validateGrader": [
+      "fine_tuning.alpha.graders.validate"
+    ]
+  },
+  "parameter_differences": {
+    "Getinputtokencounts": {
+      "sdk_only": [],
+      "spec_only": [
+        "access_programs"
+      ]
+    },
+    "beta_Getinputtokencounts": {
+      "sdk_only": [],
+      "spec_only": [
+        "access_programs"
+      ]
+    },
+    "create-realtime-session": {
+      "sdk_only": [
+        "input_audio_noise_reduction",
+        "model"
+      ],
+      "spec_only": [
+        "prompt",
+        "truncation"
+      ]
+    },
+    "create-realtime-transcription-session": {
+      "sdk_only": [
+        "client_secret",
+        "modalities"
+      ],
+      "spec_only": []
+    },
+    "createAgentSession": {
+      "sdk_only": [
+        "output_type",
+        "tool_handlers"
+      ],
+      "spec_only": []
+    },
+    "createImageEdit": {
+      "sdk_only": [],
+      "spec_only": [
+        "encrypted_edit_state",
+        "images",
+        "previous_request_id",
+        "store"
+      ]
+    },
+    "listAgentSessions": {
+      "sdk_only": [
+        "fleet_id"
+      ],
+      "spec_only": []
+    },
+    "usage-completions": {
+      "sdk_only": [],
+      "spec_only": [
+        "api_source"
+      ]
+    },
+    "usage-costs": {
+      "sdk_only": [],
+      "spec_only": [
+        "api_source",
+        "model_families"
+      ]
+    }
+  },
+  "request_fields": 1631,
+  "spec_only": [
+    "GetOrganizationApiKeyExpiryPolicy",
+    "GetOrganizationProfile",
+    "GetProjectApiKeyExpiryPolicy",
+    "RetrieveorganizationAPIkeysettings",
+    "Retrieveorganizationservicetiersettings",
+    "UpdateOrganizationProfile",
+    "UpdateorganizationAPIkeysettings",
+    "Updateorganizationservicetiersettings"
+  ],
+  "version": "3.74.1"
+}

@@ -56,6 +56,7 @@ Facts to hold before reading further:
 
 ## Guides: providers
 
+- [OpenAI](docs/OpenAI_provider_usage.md) covers chat, media, typed SDK access, REST operations and webhooks.
 - [Command Code](docs/CommandCode_provider_usage.md): 110+ chat models behind one key, routed per model over three wire formats.
 - [FriendliAI](docs/Friendli_provider_usage.md): serverless, dedicated and container endpoints.
 - [gpu.ai](docs/GpuAI_provider_usage.md): chat and embeddings.

@@ -18,7 +18,7 @@ From `PROVIDER_MAP` in `src/llmcore/providers/manager.py`. The name is what goes
 | Name | Aliases | Class | Chat | Key variables | Extra | Default model | Guide |
 |---|---|---|---|---|---|---|---|
 | `ollama` | — | `OllamaProvider` | yes | — | `llmcore[ollama]` | `qwen3.5:4b` | [Local_servers_usage.md](../Local_servers_usage.md) |
-| `openai` | — | `OpenAIProvider` | yes | `OPENAI_API_KEY` | `llmcore[openai]` | `gpt-6-luna` | — |
+| `openai` | — | `OpenAIProvider` | yes | `OPENAI_API_KEY` | `llmcore[openai]` | `gpt-6-luna` | [OpenAI_provider_usage.md](../OpenAI_provider_usage.md) |
 | `anthropic` | — | `AnthropicProvider` | yes | `ANTHROPIC_API_KEY` | `llmcore[anthropic]` | `claude-sonnet-5-5` | — |
 | `deepseek` | — | `DeepSeekProvider` | yes | `DEEPSEEK_API_KEY` | `namandu-llmcore[openai]` | `deepseek-flash` | — |
 | `gemini` | `google` | `GeminiProvider` | yes | `GOOGLE_API_KEY`, `GEMINI_API_KEY` | `llmcore[gemini]` | `gemini-3.5-flash-lite` | — |

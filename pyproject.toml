@@ -87,7 +87,8 @@ dependencies = [
 # `openai`. httpx2 also verifies TLS against the OS trust store rather than
 # certifi; see docs/CONFIG_REFERENCE.md if you deploy into minimal containers
 # or behind a TLS-inspecting proxy.
-openai = ["openai>=3.66,<4"]
+# The OpenAI contract also covers Realtime and OpenAPI 3.1 schema validation.
+openai = ["openai[realtime]>=3.74.1,<4", "jsonschema>=4.23,<5"]
 anthropic = ["anthropic>=2.19,<3"]
 # google-genai 3.x installs httpx2 only; the direct transport needs httpx.
 # google-api-core is no longer needed (google-genai raises its own errors).
@@ -320,6 +321,7 @@ where = ["src"]
 llmcore = [
     "py.typed",
     "config/*.toml",
+    "providers/openai_contract/*",
     "model_cards/default_cards/**/*.json",
     "grimoire_pack/**/*",
 ]

@@ -222,6 +222,7 @@ _MAX_COOLDOWN_EPOCH_MS = 253402300799999
 
 if TYPE_CHECKING:
     from .model_cards import ModelCard, ModelCardSummary
+    from .providers.openai_provider import OpenAIProvider
 
 try:
     from confy.loader import Config as ConfyConfig
@@ -1253,6 +1254,19 @@ class LLMCore:
                 failed to load.
         """
         return self._provider_manager.get_provider(provider_name)
+
+    def get_openai_provider(self, provider_name: str = "openai") -> "OpenAIProvider":
+        """Return a configured native OpenAI provider for typed SDK and OpenAPI calls.
+
+        The returned provider shares this client's lifetime. Its direct APIs bypass
+        chat routing, session storage, spending guards and automatic tool handling.
+        """
+        from .providers.openai_provider import OpenAIProvider
+
+        provider = self.get_provider(provider_name)
+        if type(provider) is not OpenAIProvider or not provider.is_native_openai:
+            raise ConfigError(f"Provider '{provider_name}' does not target the native OpenAI API")
+        return provider
 
     # ==========================================================================
     # Web / Data Search Providers
