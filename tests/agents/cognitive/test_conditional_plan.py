@@ -233,6 +233,35 @@ def _make_cycle(bundled_prompt_registry, tool_manager: Mock, config: AgentsConfi
 
 
 class TestCyclePlanGating:
+    @pytest.mark.asyncio
+    async def test_host_gate_defers_optional_phases_without_replacing_the_decision(self, bundled_prompt_registry):
+        config = _config(PlanMode.ON_FAILURE)
+        config.reflection.mode = "on_failure"
+        tools = _tool_manager(ToolResult(tool_call_id="c1", content="Known refusal", is_error=True))
+        base = _make_cycle(bundled_prompt_registry, tools, config)
+        gate = Mock(return_value="correct a known refusal")
+        cycle = base.with_optional_phase_gate(gate)
+        state = _state(MODERATE_GOAL, plan=["Keep the existing plan"])
+        state.set_working_memory("last_action_failed", True)
+        state.metadata["plan_step_specs"] = [{"tool_name": "calculator", "input": {"expression": "2+2"}}]
+        proposal = ToolCall(id="c1", name="calculator", arguments={"expression": "1/0"})
+        think = AsyncMock(return_value=ThinkOutput(thought="try", proposed_action=proposal))
+        with (
+            patch(f"{CYCLE_MODULE}.perceive_phase", AsyncMock(return_value=PerceiveOutput(retrieved_context=[]))),
+            patch(f"{CYCLE_MODULE}.plan_phase", AsyncMock()) as plan,
+            patch(f"{CYCLE_MODULE}.think_phase", think),
+            patch(f"{CYCLE_MODULE}.reflect_phase", AsyncMock()) as reflect,
+        ):
+            iteration = await cycle.run_iteration(state, "s", skip_validation=True)
+        assert [args.args[0] for args in gate.call_args_list] == ["plan", "reflect"]
+        plan.assert_not_awaited()
+        reflect.assert_not_awaited()
+        tools.execute_tool.assert_awaited_once()
+        assert think.call_args.kwargs["think_input"].current_step_spec is None
+        assert state.plan == ["Keep the existing plan"] and state.get_working_memory("last_action_failed") is True
+        assert "correct a known refusal" in iteration.reflect_output.evaluation
+        assert base._optional_phase_gate is None
+
     def test_deferred_answer_projection_leaves_the_live_iteration_open(self, bundled_prompt_registry):
         tools = _tool_manager(ToolResult(tool_call_id="unused", content="", is_error=False))
         cycle = _make_cycle(bundled_prompt_registry, tools, _config(PlanMode.ON_FAILURE))

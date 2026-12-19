@@ -504,6 +504,23 @@ class CognitiveCycle:
         self._prepare_history_projection: Callable[[EnhancedAgentState, tuple[int, ...]], Awaitable[None]] | None = None
         self._project_observation: Callable[[EnhancedAgentState, CycleIteration, int], Awaitable[str | None]] | None = None
         self._final_answer_gate: Callable[[EnhancedAgentState, ThinkOutput], str | None] | None = None
+        self._optional_phase_gate: Callable[[str, EnhancedAgentState, CycleIteration], str | None] | None = None
+
+    def with_optional_phase_gate(
+        self, gate: Callable[[str, EnhancedAgentState, CycleIteration], str | None],
+    ) -> "CognitiveCycle":
+        """Copy the cycle with a host decision about optional PLAN and REFLECT calls.
+
+        A reason suppresses the corresponding model call. When the host
+        defers PLAN, THINK keeps the plan text and obtains a fresh decision
+        instead of dispatching previously planned tool arguments. Deferred
+        REFLECT uses the ordinary deterministic reflection path.
+        """
+        if not callable(gate):
+            raise TypeError("The optional phase gate must be callable")
+        cycle = copy(self)
+        cycle._optional_phase_gate = gate
+        return cycle
 
     def with_final_answer_gate(
         self, gate: Callable[[EnhancedAgentState, ThinkOutput], str | None],
@@ -601,7 +618,9 @@ class CognitiveCycle:
         # ============================================================
         # Phase 2: PLAN (gated by PlanningConfig.mode, 2.5)
         # ============================================================
-        if _should_plan(agent_state, iteration_number, self.agents_config):
+        plan_deferred = (self._optional_phase_gate is not None
+                         and self._optional_phase_gate("plan", agent_state, iteration) is not None)
+        if not plan_deferred and _should_plan(agent_state, iteration_number, self.agents_config):
             constraints = []
             if getattr(agent_state, "plan_action_budget", False) is True and remaining_iterations is not None:
                 constraints.append(planning_action_constraints(max(0, remaining_iterations - reserved_finalize_iterations)))
@@ -648,7 +667,7 @@ class CognitiveCycle:
             if agent_state.current_plan_step_index < len(agent_state.plan)
             else "Complete the goal"
         )
-        current_step_spec = _current_plan_step_spec(agent_state)
+        current_step_spec = None if plan_deferred else _current_plan_step_spec(agent_state)
         if (
             convergence.require_final_answer
             and agent_state.plan_steps_status
@@ -1025,6 +1044,8 @@ class CognitiveCycle:
                 )
                 if reflect_skip_reason is None and self._reflection_skip_reason is not None:
                     reflect_skip_reason = self._reflection_skip_reason()
+                if reflect_skip_reason is None and self._optional_phase_gate is not None:
+                    reflect_skip_reason = self._optional_phase_gate("reflect", agent_state, iteration)
 
                 if reflect_skip_reason is not None:
                     # No reflection LLM call: synthesize a deterministic
