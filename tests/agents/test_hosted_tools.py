@@ -183,10 +183,12 @@ async def test_tool_limit_report_needs_settled_evidence_and_remaining_model_capa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("narrow", [False, True], ids=["full-catalog", "scoped-correction"])
-async def test_hosted_proposal_repair_reopens_without_resending_rejected_model_request(narrow):
+@pytest.mark.parametrize(("narrow", "status"), [
+    (False, "invalid_tool_arguments"), (True, "invalid_tool_arguments"), (False, "required_edit_pending"),
+], ids=["full-catalog", "scoped-correction", "required-edit"])
+async def test_hosted_proposal_repair_reopens_without_resending_rejected_model_request(narrow, status):
     rejection = HostedProposalRejection(
-        status="invalid_tool_arguments", detail="Call 2 requires the declared path field.",
+        status=status, detail="The host requires a corrected proposal before dispatch.",
         allowed_tools=(READER.name,) if narrow else (),
     )
     tools = (READER, READER.model_copy(update={"name": "another_reader"}))
