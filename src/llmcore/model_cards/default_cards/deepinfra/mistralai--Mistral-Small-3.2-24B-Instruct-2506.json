@@ -69,6 +69,13 @@
     "url": "https://api.deepinfra.com/models/list",
     "matched_key": "deepinfra/mistralai/Mistral-Small-3.2-24B-Instruct-2506",
     "match": "exact key match",
-    "fetched_at": "2026-12-15T03:17:03+00:00"
+    "fetched_at": "2026-12-19T22:01:32+00:00",
+    "capabilities": {
+      "feed": "caps:deepinfra",
+      "method": "api",
+      "url": "https://api.deepinfra.com/models/list",
+      "matched_key": "deepinfra/mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+      "fetched_at": "2026-12-19T22:04:46+00:00"
+    }
   }
 }
