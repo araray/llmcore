@@ -55,6 +55,13 @@ FINISH_WITHOUT_ANSWER_THOUGHT = (
 )
 
 
+def single_native_proposal_options(provider: Any, model: str) -> dict[str, bool]:
+    """Request one native proposal when the selected adapter supports it."""
+    if "parallel_tool_calls" in provider.get_supported_parameters(model):
+        return {"parallel_tool_calls": False}
+    return {}
+
+
 # =============================================================================
 # THINK PHASE FUNCTION
 # =============================================================================
@@ -234,6 +241,10 @@ async def think_phase(
             use_activity_fallback = False
             response = None
             response_content = ""
+            proposal_options = (
+                single_native_proposal_options(provider, target_model)
+                if tools_param and getattr(agent_state, "single_native_proposal", False) is True else {}
+            )
 
             try:
                 if callable(getattr(type(provider_manager), "chat_completion_with_retry", None)):
@@ -246,6 +257,7 @@ async def think_phase(
                         tracer=tracer,
                         operation="cognitive.think",
                         temperature=0.7,
+                        **proposal_options,
                     )
                 else:
                     response = await provider.chat_completion(
@@ -254,6 +266,7 @@ async def think_phase(
                         stream=False,
                         tools=tools_param,
                         temperature=0.7,
+                        **proposal_options,
                     )
                 # Extract response content
                 response_content = provider.extract_response_content(response)

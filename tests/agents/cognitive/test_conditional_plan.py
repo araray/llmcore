@@ -91,15 +91,16 @@ def test_numbered_markdown_policy_round_trips_the_checkpoint():
     assert EnhancedAgentState.from_resume_snapshot(snapshot).markdown_plan_steps is False
 
 
-def test_planning_budget_policy_round_trips_the_checkpoint():
-    state = EnhancedAgentState(goal=MODERATE_GOAL, plan_action_budget=True)
+@pytest.mark.parametrize("option", ["plan_action_budget", "single_native_proposal"])
+def test_admitted_decision_policy_round_trips_the_checkpoint(option):
+    state = EnhancedAgentState(goal=MODERATE_GOAL, **{option: True})
     snapshot = state.to_resume_snapshot()
-    assert snapshot.pop("plan_action_budget") is True
-    assert EnhancedAgentState.from_resume_snapshot(snapshot).plan_action_budget is False
-    snapshot["plan_action_budget"] = True
-    assert EnhancedAgentState.from_resume_snapshot(snapshot).plan_action_budget is True
+    assert snapshot.pop(option) is True
+    assert getattr(EnhancedAgentState.from_resume_snapshot(snapshot), option) is False
+    snapshot[option] = True
+    assert getattr(EnhancedAgentState.from_resume_snapshot(snapshot), option) is True
     with pytest.raises(ValueError):
-        EnhancedAgentState.from_resume_snapshot({**snapshot, "plan_action_budget": "true"})
+        EnhancedAgentState.from_resume_snapshot({**snapshot, option: "true"})
 
 
 def _config(mode: PlanMode, escalation: bool = True) -> AgentsConfig:

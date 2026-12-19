@@ -488,17 +488,22 @@ class TestThinkPhase:
     """Tests for enhanced THINK phase implementation."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("prefer_native", "limit", "expected_native"), [
-        (True, None, True), (False, None, False), (True, 0, False),
+    @pytest.mark.parametrize(("prefer_native", "limit", "single", "supports_width", "expected_native"), [
+        (True, None, True, True, True),
+        (False, None, True, True, False),
+        (True, None, True, False, True),
+        (True, None, False, True, True),
+        (True, 0, True, True, False),
     ])
     async def test_think_prompt_matches_the_attached_schemas(
-        self, bundled_prompt_registry, prefer_native, limit, expected_native,
+        self, bundled_prompt_registry, prefer_native, limit, single, supports_width, expected_native,
     ):
         from llmcore.config.agents_config import AgentsConfig, ToolInventoryConfig
 
         provider = Mock()
         provider.chat_completion = AsyncMock(return_value={})
         provider.extract_response_content.return_value = "Final Answer: Completed."
+        provider.get_supported_parameters.return_value = {"parallel_tool_calls": {}} if supports_width else {}
         provider_manager = Mock()
         provider_manager.get_provider.return_value = provider
         definition = {"name": "read_file_lines", "description": "Read a numbered source range"}
@@ -506,12 +511,13 @@ class TestThinkPhase:
         tool_manager.get_tool_definitions.return_value = [definition]
 
         result = await think_phase(
-            agent_state=EnhancedAgentState(goal="Check the source"),
+            agent_state=EnhancedAgentState(goal="Check the source", single_native_proposal=single),
             think_input=ThinkInput(goal="Check the source", current_step="Read it", available_tools=[definition]),
             provider_manager=provider_manager,
             memory_manager=Mock(),
             tool_manager=tool_manager,
             prompt_registry=bundled_prompt_registry,
+            model_name="selected-model",
             agents_config=AgentsConfig(tool_inventory=ToolInventoryConfig(
                 native_decision_prompt=prefer_native, max_native_tool_schemas=limit,
             )),
@@ -520,6 +526,14 @@ class TestThinkPhase:
         assert result.final_answer == "Completed."
         request = provider.chat_completion.await_args.kwargs
         assert request["tools"] == (None if limit == 0 else [definition])
+        if single and limit != 0:
+            provider.get_supported_parameters.assert_called_once_with("selected-model")
+        else:
+            provider.get_supported_parameters.assert_not_called()
+        if single and supports_width and limit != 0:
+            assert request["parallel_tool_calls"] is False
+        else:
+            assert "parallel_tool_calls" not in request
         prompt = "\n".join(message.content for message in request["context"])
         assert ("send one native function call" in prompt) is expected_native
         assert ("Use the ReAct format" in prompt) is not expected_native
