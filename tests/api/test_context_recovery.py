@@ -962,6 +962,44 @@ async def test_saved_schema_diagnosis_checks_string_constraints(native, monkeypa
     assert value not in (await llm.get_session(pin.session_id)).model_dump_json()
 
 
+@pytest.mark.parametrize(("constraint", "proposed", "verified"), [
+    ({"enum": ["approved-command"]}, "unapproved-command", True),
+    ({"enum": ["approved-command"]}, "approved-command", False),
+    ({}, "unapproved-command", False),
+    ({"enum": [1]}, True, True),
+    ({"enum": [1]}, 1.0, False),
+    ({"enum": [{"operation": "check"}]}, "unapproved-command", False),
+])
+async def test_saved_schema_diagnosis_checks_scalar_choices_without_retaining_values(native, monkeypatch, constraint,
+                                                                                   proposed, verified):
+    llm, _, _ = native
+    adapter = llm.get_provider("kimi")
+    monkeypatch.setattr(adapter, "chat_completion", AsyncMock(return_value={
+        "model": "kimi-fixture", "message": {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "wire_call", "type": "function", "function": {
+                "name": "verify", "arguments": json.dumps({"command": proposed}),
+            },
+        }]},
+    }))
+    pin = await llm.get_session_input_pin("schema-choice")
+    key = "c" * 32
+    violation = ToolSchemaViolation(("command",), "enum")
+    issue = ToolProposalSchemaIssue(ToolProposalIssueCode.ARGUMENT_SCHEMA, 1, "verify", (violation,))
+    await llm.chat_with_usage(
+        "Check the workspace.", target="kimi:kimi-fixture", session_id=pin.session_id,
+        tools=[Tool(name="verify", description="Verify.", parameters={"type": "object", "properties": {"command": constraint}})],
+        retain_tool_requests=True, session_input_pin=pin, completion_key=key, validate_tool_proposal=lambda calls: issue,
+    )
+    saved = await llm.get_saved_chat_completion(pin, key)
+    expected = {"code": "argument_schema", "call": 1}
+    if verified:
+        expected.update(tool="verify", violations=[violation.packet()])
+    assert saved.assistant.metadata["llmcore_tool_proposal_issue"] == expected
+    assert saved.assistant.tool_calls is None
+    retained = (await llm.get_session(pin.session_id)).model_dump_json()
+    assert "approved-command" not in retained and "unapproved-command" not in retained
+
+
 async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, monkeypatch):
     llm, _, _ = native
     adapter = llm.get_provider("kimi")

@@ -31,6 +31,7 @@ _PROPERTY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 _BOUND_RULES = ("minimum", "maximum")
 _LENGTH_RULES = ("minLength", "maxLength")
 _TYPE_RULES = ("type", "additional_type")
+_ENUM_SCALARS = (str, int, float, bool, type(None))
 _FIXED_FORMAT = re.compile(r"\^[A-Za-z0-9_:-]*(?:\[[A-Za-z0-9-]+\]\{[1-9][0-9]{0,2}\})+\$")
 _JSON_TYPES = {
     "array": (list,), "boolean": (bool,), "integer": (int,), "null": (type(None),),
@@ -77,12 +78,19 @@ def _valid_schema_violation(violation: Any) -> bool:
     if rule in _TYPE_RULES:
         return (violation.keys() == {"path", "rule", "expected"} and type(violation["expected"]) is str
                 and violation["expected"] in _JSON_TYPES)
-    return violation.keys() == {"path", "rule"} and (rule == "pattern" or rule == "required" and isinstance(path[-1], str))
+    return violation.keys() == {"path", "rule"} and (
+        rule in ("pattern", "enum") or rule == "required" and isinstance(path[-1], str)
+    )
 
 
 def supports_schema_issue_pattern(pattern: Any) -> bool:
     """Limit independent verification to anchored fixed-width string formats."""
     return isinstance(pattern, str) and len(pattern) <= 128 and _FIXED_FORMAT.fullmatch(pattern) is not None
+
+
+def supports_schema_issue_enum(options: Any) -> bool:
+    """Support only declared scalar choices in a value-free diagnosis."""
+    return isinstance(options, list) and bool(options) and all(type(value) in _ENUM_SCALARS for value in options)
 
 
 def _valid_schema_path(path: Any) -> bool:
@@ -109,7 +117,7 @@ class ToolSchemaViolation:
     """A declared schema constraint at a path in the proposed arguments."""
 
     path: tuple[str | int, ...]
-    rule: Literal["minimum", "maximum", "type", "additional_type", "required", "minLength", "maxLength", "pattern"]
+    rule: Literal["minimum", "maximum", "type", "additional_type", "required", "minLength", "maxLength", "pattern", "enum"]
     bound: int | None = None
     expected: str | None = None
 
@@ -204,6 +212,16 @@ def _matches_type(value: Any, expected: str) -> bool:
     )
 
 
+def _violates_scalar_enum(options: Any, argument: Any) -> bool:
+    if not supports_schema_issue_enum(options):
+        return False
+    # JSON Schema treats booleans separately from numbers and 1 and 1.0 as equal.
+    return not any(
+        argument == value and (type(argument) is type(value) or type(argument) in (int, float) and type(value) in (int, float))
+        for value in options
+    )
+
+
 def _violates_constraint(violation: ToolSchemaViolation, schema: dict, value: Any) -> bool:
     rule, path = violation.rule, violation.path
     subject = _schema_subject(path[:-1] if rule == "required" else path, schema, value)
@@ -218,6 +236,8 @@ def _violates_constraint(violation: ToolSchemaViolation, schema: dict, value: An
     if rule == "type":
         expected = violation.expected
         return expected is not None and declared.get("type") == expected and not _matches_type(argument, expected)
+    if rule == "enum":
+        return _violates_scalar_enum(declared.get("enum"), argument)
     if rule == "additional_type":
         expected = violation.expected
         properties = declared.get("properties", {})

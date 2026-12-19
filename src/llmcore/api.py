@@ -419,6 +419,7 @@ class LLMCore:
     supports_tool_proposal_schema_limits = True
     supports_tool_proposal_schema_fields = True
     supports_tool_proposal_string_constraints = True
+    supports_tool_proposal_enum_constraints = True
     supports_portable_session_imports = True
 
     config: ConfyConfig
