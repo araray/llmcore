@@ -10,6 +10,8 @@ from llmcore.agents.cognitive.models import (
     ConfidenceLevel,
     CycleIteration,
     EnhancedAgentState,
+    NativeBatchItem,
+    NativeBatchResult,
     ObserveOutput,
     PerceiveOutput,
     PlanOutput,
@@ -82,6 +84,44 @@ def test_resume_snapshot_is_json_safe_and_bounded() -> None:
     assert snapshot["iterations"][0]["observation"]["truncated"] is True
     assert len(snapshot["iterations"][0]["observation"]["content"]) <= 40
     assert isinstance(snapshot["working_memory"]["non_json"], str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["native-tool", "native-batch"])
+async def test_typed_history_preserves_argument_values_after_reload(bundled_prompt_registry, batch):
+    state = EnhancedAgentState(goal="Use the original ranges", session_id="typed", typed_history_arguments=True)
+    iteration = _iteration()
+    arguments = {"ranges": [{"path": "src/a.py", "offset": 2, "value": "2", "enabled": False, "hint": None}]}
+    action = iteration.think_output.proposed_action
+    action.arguments = arguments
+    if batch:
+        iteration.act_output.tool_result = NativeBatchResult(
+            tool_call_id=action.id, content="Grouped tool outcomes",
+            calls=tuple(NativeBatchItem(
+                provider_call_id=f"provider-{number}", effect_id=f"effect-{number}", name="inspect",
+                arguments=arguments, status="succeeded",
+            ) for number in range(2)),
+        )
+    state.add_iteration(iteration)
+    snapshot = json.loads(json.dumps(state.to_resume_snapshot()))
+    restored = EnhancedAgentState.from_resume_snapshot(snapshot)
+    cycle = CognitiveCycle(
+        provider_manager=MagicMock(), memory_manager=None, storage_manager=None,
+        tool_manager=MagicMock(), prompt_registry=bundled_prompt_registry,
+    )
+    for current in (state, restored):
+        [row] = json.loads(await cycle._build_history(current))["recent_iterations"]
+        assert row["action"]["arguments"] == arguments
+        if batch:
+            assert [call["arguments"] for call in row["tool_result"]["calls"]] == [arguments, arguments]
+        assert current.to_resume_snapshot()["iterations"] == snapshot["iterations"]
+
+    # A v1 snapshot created with the original projection retains its literal history.
+    state.typed_history_arguments = False
+    original = state.to_resume_snapshot()
+    assert "typed_history_arguments" not in original
+    assert original["iterations"][0]["action"]["arguments"]["ranges"][0]["offset"] == "2"
+    assert EnhancedAgentState.from_resume_snapshot(original).to_resume_snapshot()["iterations"] == original["iterations"]
 
 
 def test_resume_snapshot_rehydrates_core_state() -> None:

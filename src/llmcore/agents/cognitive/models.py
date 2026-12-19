@@ -34,6 +34,9 @@ from ...models import AgentState, ToolCall, ToolResult
 
 STATE_SNAPSHOT_VERSION = "llmcore.enhanced_agent_state.v1"
 _CONTEXT_COMPRESSION_KEY = "_context_compression"
+_JSON_VALUE_DEPTH = 5
+# tool_result → calls → position → arguments surrounds one already bounded argument object.
+_HISTORY_ENVELOPE_DEPTH = 4
 #: Working-memory key holding recorded action signatures (redundancy, 2.4).
 ACTION_SIGNATURES_KEY = "action_signatures"
 
@@ -85,7 +88,7 @@ def _json_safe(
     max_string_chars: int = 2000,
     max_items: int = 50,
     _depth: int = 0,
-    _max_depth: int = 5,
+    _max_depth: int = _JSON_VALUE_DEPTH,
 ) -> Any:
     if _depth >= _max_depth:
         return _truncate_text(value, max_string_chars)[0]
@@ -153,6 +156,7 @@ def _merge_history_summaries(
     max_iterations: int = 5,
     max_string_chars: int = 1000,
     max_items: int = 50,
+    typed_history_arguments: bool = False,
 ) -> list[dict[str, Any]]:
     """Merge bounded iteration summaries without duplicating restored history."""
     max_iterations = max(0, max_iterations)
@@ -171,6 +175,7 @@ def _merge_history_summaries(
                 raw_summary,
                 max_string_chars=max_string_chars,
                 max_items=max_items,
+                _max_depth=_JSON_VALUE_DEPTH + (_HISTORY_ENVELOPE_DEPTH if typed_history_arguments else 0),
             )
             if not isinstance(safe_summary, dict):
                 continue
@@ -982,6 +987,12 @@ class EnhancedAgentState(AgentState):
     current_iteration: CycleIteration | None = Field(
         default=None, description="Currently executing iteration"
     )
+    typed_history_arguments: bool = Field(
+        default=False,
+        strict=True,
+        exclude=True,
+        description="Keep bounded JSON argument types when projecting Darwin iteration history",
+    )
 
     # Working memory (ephemeral within task)
     working_memory: dict[str, Any] = Field(
@@ -1129,6 +1140,7 @@ class EnhancedAgentState(AgentState):
 
         return {
             "schema_version": STATE_SNAPSHOT_VERSION,
+            **({"typed_history_arguments": True} if self.typed_history_arguments else {}),
             "session_id": self.session_id,
             "goal": _truncate_text(self.goal, max_string_chars)[0],
             "context": _truncate_text(self.context, max_string_chars)[0],
@@ -1205,6 +1217,7 @@ class EnhancedAgentState(AgentState):
             goal=str(snapshot.get("goal") or ""),
             session_id=str(snapshot.get("session_id") or ""),
             context=str(snapshot.get("context") or ""),
+            typed_history_arguments=snapshot.get("typed_history_arguments", False),
         )
         state.plan = [str(item) for item in snapshot.get("plan") or []]
         state.plan_steps_status = [str(item) for item in snapshot.get("plan_steps_status") or []]
@@ -1272,6 +1285,7 @@ class EnhancedAgentState(AgentState):
         state.metadata["_resume_snapshot_iterations"] = _merge_history_summaries(
             prior_resume_iterations,
             snapshot.get("iterations"),
+            typed_history_arguments=state.typed_history_arguments,
         )
         state.is_finished = bool(snapshot.get("is_finished", False))
         return state
@@ -1306,6 +1320,7 @@ class EnhancedAgentState(AgentState):
             max_iterations=max_iterations,
             max_string_chars=max(max_observation_chars, max_tool_result_chars, max_argument_chars),
             max_items=max(max_items, native_positions),
+            typed_history_arguments=self.typed_history_arguments,
         )
         return summaries[-max_iterations:]
 
