@@ -17,6 +17,7 @@ import pytest
 
 from llmcore.agents.cognitive.models import (
     EnhancedAgentState,
+    ObserveOutput,
     PerceiveOutput,
     PlanInput,
     PlanOutput,
@@ -92,7 +93,7 @@ def test_numbered_markdown_policy_round_trips_the_checkpoint():
     assert EnhancedAgentState.from_resume_snapshot(snapshot).markdown_plan_steps is False
 
 
-@pytest.mark.parametrize("option", ["plan_action_budget", "plan_tool_guidance", "single_native_proposal"])
+@pytest.mark.parametrize("option", ["plan_action_budget", "plan_tool_guidance", "plan_repair_evidence", "single_native_proposal"])
 def test_admitted_decision_policy_round_trips_the_checkpoint(option):
     state = EnhancedAgentState(goal=MODERATE_GOAL, **{option: True})
     snapshot = state.to_resume_snapshot()
@@ -232,6 +233,50 @@ def _make_cycle(bundled_prompt_registry, tool_manager: Mock, config: AgentsConfi
 
 
 class TestCyclePlanGating:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled, resumed", [(True, True), (False, True), (True, False)])
+    async def test_replan_shares_bounded_projected_history_with_think(self, bundled_prompt_registry, enabled, resumed):
+        mode = PlanMode.ON_FAILURE if resumed else PlanMode.FIRST
+        tools = _tool_manager(ToolResult(tool_call_id="unused", content="", is_error=False))
+        cycle = _make_cycle(bundled_prompt_registry, tools, _config(mode))
+        cycle.max_history_observation_chars = 80
+        state = EnhancedAgentState(
+            goal=MODERATE_GOAL, session_id="s", plan_repair_evidence=enabled, preserve_snapshot_history=True,
+        )
+        if resumed:
+            previous = state.start_iteration(1)
+            previous.observe_output = ObserveOutput(
+                observation="Failed check. " + "x" * 90 + "OUTSIDE_BOUND",
+            )
+            state.complete_iteration(success=False)
+            state.set_working_memory("last_action_failed", True)
+            state = EnhancedAgentState.from_resume_snapshot(state.to_resume_snapshot())
+        plan = AsyncMock(return_value=PlanOutput(plan_steps=["Make the change."]))
+        think = AsyncMock(return_value=ThinkOutput(thought="done", is_final_answer=True, final_answer="done"))
+        prepare = AsyncMock()
+        projection = Mock(side_effect=lambda summary, _: {**summary, "host_projection": "admitted"})
+        cycle._prepare_history_projection = prepare
+        cycle._history_summary_projection = projection
+        with (
+            patch(f"{CYCLE_MODULE}.perceive_phase", AsyncMock(return_value=PerceiveOutput(retrieved_context=["Host context."]))),
+            patch(f"{CYCLE_MODULE}.plan_phase", plan),
+            patch(f"{CYCLE_MODULE}.think_phase", think),
+        ):
+            await cycle.run_iteration(state, "s")
+        request = plan.call_args.kwargs["plan_input"]
+        history = think.call_args.kwargs["think_input"].history
+        if resumed:
+            prepare.assert_awaited_once_with(state, (1,))
+            projection.assert_called_once()
+            assert '"host_projection": "admitted"' in history and "OUTSIDE_BOUND" not in history
+        else:
+            prepare.assert_not_awaited()
+            assert history == "No previous actions"
+        if resumed and enabled:
+            assert request.context == f"Host context.\n\nRecent execution evidence:\n{history}"
+        else:
+            assert request.context == "Host context."
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("enabled, schema_limit", [(True, None), (False, None), (True, 0)])
     async def test_plan_hints_follow_the_admitted_tool_inventory(self, bundled_prompt_registry, enabled, schema_limit):

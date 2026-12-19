@@ -1052,6 +1052,12 @@ class EnhancedAgentState(AgentState):
         exclude=True,
         description="Give PLAN the host's guidance for currently admitted tools",
     )
+    plan_repair_evidence: bool = Field(
+        default=False,
+        strict=True,
+        exclude=True,
+        description="Give later PLAN phases the bounded execution history used by THINK",
+    )
     single_native_proposal: bool = Field(
         default=False,
         strict=True,
@@ -1216,6 +1222,7 @@ class EnhancedAgentState(AgentState):
             **({"markdown_plan_steps": True} if self.markdown_plan_steps else {}),
             **({"plan_action_budget": True} if self.plan_action_budget else {}),
             **({"plan_tool_guidance": True} if self.plan_tool_guidance else {}),
+            **({"plan_repair_evidence": True} if self.plan_repair_evidence else {}),
             **({"single_native_proposal": True} if self.single_native_proposal else {}),
             "session_id": self.session_id,
             "goal": _truncate_text(self.goal, max_string_chars)[0],
@@ -1298,6 +1305,7 @@ class EnhancedAgentState(AgentState):
             markdown_plan_steps=snapshot.get("markdown_plan_steps", False),
             plan_action_budget=snapshot.get("plan_action_budget", False),
             plan_tool_guidance=snapshot.get("plan_tool_guidance", False),
+            plan_repair_evidence=snapshot.get("plan_repair_evidence", False),
             single_native_proposal=snapshot.get("single_native_proposal", False),
         )
         state.plan = [str(item) for item in snapshot.get("plan") or []]
