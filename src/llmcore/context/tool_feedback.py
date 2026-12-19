@@ -29,7 +29,9 @@ _ISSUE_CODES = frozenset(code.value for code in ToolProposalIssueCode)
 _TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 _PROPERTY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 _BOUND_RULES = ("minimum", "maximum")
+_LENGTH_RULES = ("minLength", "maxLength")
 _TYPE_RULES = ("type", "additional_type")
+_FIXED_FORMAT = re.compile(r"\^[A-Za-z0-9_:-]*(?:\[[A-Za-z0-9-]+\]\{[1-9][0-9]{0,2}\})+\$")
 _JSON_TYPES = {
     "array": (list,), "boolean": (bool,), "integer": (int,), "null": (type(None),),
     "number": (int, float), "object": (dict,), "string": (str,),
@@ -69,13 +71,18 @@ def _valid_schema_violation(violation: Any) -> bool:
         return False
     if not _valid_schema_path(path) and not (rule == "additional_type" and path == []):
         return False
-    if rule in _BOUND_RULES:
+    if rule in (*_BOUND_RULES, *_LENGTH_RULES):
         return (violation.keys() == {"path", "rule", "bound"} and type(violation["bound"]) is int
-                and -(2**63) <= violation["bound"] < 2**63)
+                and (0 if rule in _LENGTH_RULES else -(2**63)) <= violation["bound"] < 2**63)
     if rule in _TYPE_RULES:
         return (violation.keys() == {"path", "rule", "expected"} and type(violation["expected"]) is str
                 and violation["expected"] in _JSON_TYPES)
-    return rule == "required" and violation.keys() == {"path", "rule"} and isinstance(path[-1], str)
+    return violation.keys() == {"path", "rule"} and (rule == "pattern" or rule == "required" and isinstance(path[-1], str))
+
+
+def supports_schema_issue_pattern(pattern: Any) -> bool:
+    """Limit independent verification to anchored fixed-width string formats."""
+    return isinstance(pattern, str) and len(pattern) <= 128 and _FIXED_FORMAT.fullmatch(pattern) is not None
 
 
 def _valid_schema_path(path: Any) -> bool:
@@ -102,7 +109,7 @@ class ToolSchemaViolation:
     """A declared schema constraint at a path in the proposed arguments."""
 
     path: tuple[str | int, ...]
-    rule: Literal["minimum", "maximum", "type", "additional_type", "required"]
+    rule: Literal["minimum", "maximum", "type", "additional_type", "required", "minLength", "maxLength", "pattern"]
     bound: int | None = None
     expected: str | None = None
 
@@ -220,9 +227,19 @@ def _violates_constraint(violation: ToolSchemaViolation, schema: dict, value: An
                 and isinstance(argument, dict)
                 and any(key not in properties and not _matches_type(item, expected)
                         for key, item in argument.items()))
+    if rule == "pattern":
+        pattern = declared.get("pattern")
+        if not isinstance(argument, str) or not supports_schema_issue_pattern(pattern):
+            return False
+        try:
+            return re.search(pattern, argument) is None
+        except re.error:
+            return False
     bound = declared.get(rule)
     if type(bound) is not int or bound != violation.bound:
         return False
+    if rule in _LENGTH_RULES:
+        return isinstance(argument, str) and (len(argument) < bound if rule == "minLength" else len(argument) > bound)
     return type(argument) in (int, float) and (argument < bound if rule == "minimum" else argument > bound)
 
 

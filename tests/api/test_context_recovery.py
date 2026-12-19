@@ -927,6 +927,41 @@ async def test_saved_schema_diagnosis_verifies_types_and_required_properties(nat
     assert "private-" not in (await llm.get_session(pin.session_id)).model_dump_json()
 
 
+@pytest.mark.parametrize(("rule", "bound", "value", "verified"), [
+    ("pattern", None, "private-diagnostic-value", True),
+    ("pattern", None, "a" * 32, False),
+    ("maxLength", 32, "private-diagnostic-value" * 2, True),
+    ("maxLength", 30, "private-diagnostic-value" * 2, False),
+    ("minLength", 32, "λ" * 31, True),
+])
+async def test_saved_schema_diagnosis_checks_string_constraints(native, monkeypatch, rule, bound, value, verified):
+    llm, _, _ = native
+    adapter = llm.get_provider("kimi")
+    monkeypatch.setattr(adapter, "chat_completion", AsyncMock(return_value={
+        "model": "kimi-fixture", "message": {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "wire_call", "type": "function", "function": {"name": "read_saved_text", "arguments": json.dumps({"ref": value})},
+        }]},
+    }))
+    schema = {"type": "object", "properties": {"ref": {"type": "string", "pattern": "^[a-f0-9]{32}$",
+                                                        "minLength": 32, "maxLength": 32}}}
+    pin = await llm.get_session_input_pin("schema-string")
+    key = "c" * 32
+    violation = ToolSchemaViolation(("ref",), rule, bound=bound)
+    issue = ToolProposalSchemaIssue(ToolProposalIssueCode.ARGUMENT_SCHEMA, 1, "read_saved_text", (violation,))
+    await llm.chat_with_usage(
+        "Read the saved result.", target="kimi:kimi-fixture", session_id=pin.session_id,
+        tools=[Tool(name="read_saved_text", description="Read the archive.", parameters=schema)],
+        retain_tool_requests=True, session_input_pin=pin, completion_key=key, validate_tool_proposal=lambda calls: issue,
+    )
+    saved = await llm.get_saved_chat_completion(pin, key)
+    expected = {"code": "argument_schema", "call": 1}
+    if verified:
+        expected.update(tool="read_saved_text", violations=[violation.packet()])
+    assert saved.assistant.metadata["llmcore_tool_proposal_issue"] == expected
+    assert saved.assistant.tool_calls is None
+    assert value not in (await llm.get_session(pin.session_id)).model_dump_json()
+
+
 async def test_saved_completion_will_not_claim_an_unretained_tool_group(native, monkeypatch):
     llm, _, _ = native
     adapter = llm.get_provider("kimi")
