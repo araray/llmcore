@@ -422,6 +422,9 @@ class ToolManager:
         self._storage_manager = storage_manager
         self._tool_catalog = tool_catalog
         self._catalog_scope: ContextVar[frozenset[str] | None] = ContextVar("tool_catalog_scope", default=None)
+        self._definition_projections: ContextVar[tuple[Callable[[Tool], Tool], ...]] = ContextVar(
+            "tool_definition_projections", default=(),
+        )
         self.registered_activities_only = False
 
         # These will be populated dynamically per run
@@ -695,6 +698,20 @@ class ToolManager:
     def allows_legacy_activities(self) -> bool:
         return not self.registered_activities_only and self._catalog_scope.get() is None
 
+    @contextmanager
+    def project_tool_definitions(self, project: Callable[[Tool], Tool]) -> Iterator[None]:
+        """Describe admitted tools for the current task while retaining their registered handlers.
+
+        Nested projections compose in entry order. Each receives a copy, and
+        the tool name must match the registry. The host still validates any
+        constraints in the projected descriptions or schemas on dispatch.
+        """
+        token = self._definition_projections.set((*self._definition_projections.get(), project))
+        try:
+            yield
+        finally:
+            self._definition_projections.reset(token)
+
     def get_tool_definitions(self, tool_names: list[str] | None = None) -> list[Tool]:
         """
         Get loaded tool definitions for the current run.
@@ -708,10 +725,22 @@ class ToolManager:
         """
         selected = set(tool_names) if tool_names is not None else None
         scope = self._catalog_scope.get()
-        return [
+        tools = [
             tool for tool in self._tool_definitions
             if (scope is None or tool.name in scope) and (selected is None or tool.name in selected)
         ]
+        projections = self._definition_projections.get()
+        if not projections:
+            return tools
+        projected = []
+        for definition in tools:
+            view = definition.model_copy(deep=True)
+            for project in projections:
+                view = project(view)
+                if view.name != definition.name:
+                    raise ValueError("A tool definition projection must retain the registered tool name.")
+            projected.append(view)
+        return projected
 
     def get_tool_inventory(
         self,

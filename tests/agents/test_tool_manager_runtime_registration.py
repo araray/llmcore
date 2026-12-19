@@ -20,13 +20,20 @@ async def test_catalog_restriction_is_task_local_and_cannot_widen():
     allowed_ready = asyncio.Event()
     empty_checked = asyncio.Event()
 
+    def project(tool):
+        tool.parameters["required"] = ["path"]
+        return tool.model_copy(update={"description": "Scoped read"})
+
     async def use_read_scope():
-        with manager.restrict_tool_catalog(["read"]):
+        with manager.restrict_tool_catalog(["read"]), manager.project_tool_definitions(project):
             assert not manager.allows_legacy_activities
             allowed_ready.set()
             await empty_checked.wait()
             assert manager.get_tool_names() == ["read"]
             assert [tool.name for tool in manager.get_tool_definitions(["edit", "read"])] == ["read"]
+            assert manager.get_tool_definitions()[0].parameters == {"required": ["path"]}
+            with manager.project_tool_definitions(lambda tool: tool.model_copy(update={"description": tool.description + " only"})):
+                assert manager.get_tool_definitions()[0].description == "Scoped read only"
             assert [tool["name"] for tool in manager.get_tool_inventory()] == ["read"]
             assert not manager.is_tool_loaded("edit")
             with pytest.raises(RuntimeError), manager.restrict_tool_catalog(["edit"]):
@@ -40,6 +47,7 @@ async def test_catalog_restriction_is_task_local_and_cannot_widen():
 
     async def use_empty_scope():
         await allowed_ready.wait()
+        assert [tool.parameters for tool in manager.get_tool_definitions()] == [{}, {}]
         with manager.restrict_tool_catalog([]):
             assert manager.get_tool_names() == []
             assert manager.get_tool_inventory() == []
@@ -48,6 +56,7 @@ async def test_catalog_restriction_is_task_local_and_cannot_widen():
     async with asyncio.timeout(5):
         await asyncio.gather(use_read_scope(), use_empty_scope())
     assert manager.get_tool_names() == ["read", "edit"]
+    assert manager.get_tool_definitions()[0].parameters == {}
     assert manager.allows_legacy_activities
     assert ran == ["read"]
 
