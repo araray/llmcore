@@ -63,6 +63,7 @@ from .think import (
     _finish_answer_acceptable,
     _finish_answer_from_arguments,
     _finish_tool_names,
+    _parse_think_response,
     think_phase,
 )
 from .update import update_phase
@@ -518,6 +519,38 @@ class CognitiveCycle:
         cycle._final_answer_gate = gate
         return cycle
 
+    def project_deferred_answer(
+        self, state: EnhancedAgentState, *, response: dict, text: str, provider: str, model: str,
+        gate: Callable[[EnhancedAgentState, ThinkOutput], str | None],
+    ) -> tuple[EnhancedAgentState, str] | None:
+        """Project a complete, deferred THINK reply without advancing live state.
+
+        A host can commit the projected iteration with its provider receipt.
+        Observe and ACT have no tool action in the projected state.
+        """
+        current = state.current_iteration
+        if (current is None or current.think_output is not None or current.act_output is not None
+                or not isinstance(text, str) or response.get("error")):
+            return None
+        incomplete = ("length", "max_tokens", "content_filter", "error")
+        choices = response.get("choices")
+        if response.get("finish_reason") in incomplete or (
+            isinstance(choices, list)
+            and any(isinstance(choice, dict) and choice.get("finish_reason") in incomplete for choice in choices)
+        ):
+            return None
+        decision = _parse_think_response(text, response, self.tool_manager, _resolve_convergence(self.agents_config))
+        if not decision.is_final_answer or (feedback := gate(state, decision)) is None:
+            return None
+        decision.usage = extract_usage(response, provider, model)
+        projected = state.model_copy(update={
+            "iterations": list(state.iterations), "current_iteration": current.model_copy(),
+            "overall_confidence": decision.confidence,
+        })
+        projected.current_iteration.think_output = decision
+        _complete_deferred_answer(projected, projected.current_iteration, feedback)
+        return projected, feedback
+
     def with_history_summary_projection(
         self, project: Callable[[dict[str, Any], int], dict[str, Any]], *,
         prepare: Callable[[EnhancedAgentState, tuple[int, ...]], Awaitable[None]] | None = None,
@@ -776,17 +809,9 @@ class CognitiveCycle:
                     feedback = (self._final_answer_gate(agent_state, iteration.think_output)
                                 if self._final_answer_gate is not None else None)
                     if feedback is not None:
-                        agent_state.is_finished = False
-                        agent_state.final_answer = None
-                        agent_state.termination_reason = None
-                        agent_state.pending_tool_call = None
-                        iteration.think_output = iteration.think_output.model_copy(update={
-                            "is_final_answer": False, "final_answer": None, "final_answer_source": None,
-                            "proposed_action": None,
-                        })
-                        iteration.observe_output = ObserveOutput(observation=feedback, follow_up_needed=True)
-                    else:
-                        logger.info("Final answer provided, completing iteration")
+                        _complete_deferred_answer(agent_state, iteration, feedback)
+                        return iteration
+                    logger.info("Final answer provided, completing iteration")
                     iteration.update_token_totals_from_phases()
                     agent_state.complete_iteration(success=True)
                     return iteration
@@ -2120,6 +2145,19 @@ class CognitiveCycle:
             **({"reflect_output": iteration.reflect_output.model_copy(update={"next_focus": None})}
                if self._prepare_history_results is not None and iteration.reflect_output is not None else {}),
         })
+
+
+def _complete_deferred_answer(state: EnhancedAgentState, iteration: CycleIteration, feedback: str) -> None:
+    state.is_finished = False
+    state.final_answer = None
+    state.termination_reason = None
+    state.pending_tool_call = None
+    iteration.think_output = iteration.think_output.model_copy(update={
+        "is_final_answer": False, "final_answer": None, "final_answer_source": None, "proposed_action": None,
+    })
+    iteration.observe_output = ObserveOutput(observation=feedback, follow_up_needed=True)
+    iteration.update_token_totals_from_phases()
+    state.complete_iteration(success=True)
 
 
 def _compact_history_summary(summary, iteration, bound: int, *, preserve_action_text: bool = False) -> None:

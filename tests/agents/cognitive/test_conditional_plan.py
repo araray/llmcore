@@ -233,6 +233,33 @@ def _make_cycle(bundled_prompt_registry, tool_manager: Mock, config: AgentsConfi
 
 
 class TestCyclePlanGating:
+    def test_deferred_answer_projection_leaves_the_live_iteration_open(self, bundled_prompt_registry):
+        tools = _tool_manager(ToolResult(tool_call_id="unused", content="", is_error=False))
+        cycle = _make_cycle(bundled_prompt_registry, tools, _config(PlanMode.ON_FAILURE))
+        state = EnhancedAgentState(goal=MODERATE_GOAL, session_id="s")
+        live = state.start_iteration(1)
+        reply = {
+            "choices": [{"message": {"role": "assistant", "content": "Final Answer: Need evidence."},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 17, "completion_tokens": 7, "total_tokens": 24},
+        }
+        gate = Mock(return_value="Read the approved policy.")
+        projected, note = cycle.project_deferred_answer(
+            state, response=reply, text="Final Answer: Need evidence.", provider="openai", model="fixture", gate=gate,
+        )
+        assert state.current_iteration is live and live.think_output is None and state.iteration_count == 0
+        restored = EnhancedAgentState.from_resume_snapshot(projected.to_resume_snapshot())
+        [summary] = restored.recent_history_summaries()
+        assert restored.iteration_count == 1 and restored.total_tokens_used == 24 and restored.total_tool_calls == 0
+        assert not restored.is_finished and restored.final_answer is None and restored.current_iteration is None
+        assert summary["observation"]["content"] == note == "Read the approved policy."
+        assert summary["action"] is None and summary["tool_result"] is None
+        reply["choices"][0]["finish_reason"] = "length"
+        assert cycle.project_deferred_answer(
+            state, response=reply, text="Final Answer: Need evidence.", provider="openai", model="fixture", gate=gate,
+        ) is None
+        gate.assert_called_once()
+
     @pytest.mark.asyncio
     async def test_final_answer_gate_records_nonterminal_feedback_without_an_action(self, bundled_prompt_registry):
         config = _config(PlanMode.ON_FAILURE)
