@@ -11,27 +11,35 @@ logging wrapper; keep those in the installed copy.
 
 ## pricewatch.yaml
 
-Refreshes model pricing daily from vendor APIs and vendor pricing pages, and
-writes complete user-override cards into `~/.config/llmcore/model_cards/`,
-which `ModelCardRegistry` already loads on top of the packaged cards. No
-llmcore code change is needed for them to take effect.
+Kairos runs this workflow every four hours at minute 17. `fetch` reads
+vendor APIs and pricing pages. `publish` updates the packaged cards, commits
+changes and pushes them to the configured upstream branch. `gpu-index`
+records compute rates independently.
+
+The template uses the installed package's card tree. For a development
+checkout, configure both card steps to use `pricewatch --card-repo PATH`
+before the subcommand. This reads and publishes in temporary clones of
+origin/main, keeping the developer's branch, index and working tree intact.
+Keep deployment paths and credential loading in the installed workflow.
+
+View the plan and history with the same configuration the daemon uses.
 
 ```bash
-cp tools/kairos/pricewatch.yaml <your-kairos-workflows-dir>/
-kairos workflows show pricewatch
-kairos workflows run pricewatch      # run now instead of waiting for the trigger
+kairos -c "$KAIROS_CONFIG" workflows show pricewatch
+kairos -c "$KAIROS_CONFIG" runs list --workflow pricewatch
 ```
 
-Override cards are written whole, not as a pricing fragment: user cards
-*replace* packaged cards by `model_id` rather than merging into them, so a
-pricing-only card would drop the model's context window and capabilities.
+A manual `kairos -c "$KAIROS_CONFIG" workflows run pricewatch` can push
+changes. To check the candidate first, use `pricewatch --card-repo PATH
+publish --max-age-days 2 --dry-run` after a successful fetch.
 
-### Two things to know before editing it
+### Failure handling
 
-`jobs` is a **mapping** keyed by job name. The list form in kairos's own
-USAGE.md is rejected by the loader.
+Keep `jobs` as a mapping keyed by job name. The `needs: [fetch]` edge
+allows publishing only after the current fetch succeeds. A condition on
+`job("fetch").last_success` would check an earlier run.
 
-Do not add `condition: 'job("fetch").last_success'` to the `apply` job. That
-expression asks about the *previous completed run* of fetch, not the current
-one, so a single held run makes `apply` skip indefinitely even after fetch
-recovers. The `needs:` edge is the correct intra-run gate.
+A mass disappearance of models can signal a changed vendor page. Inspect
+the fetch diagnostics and the held snapshot against the vendor source.
+The last accepted snapshot remains in force until the gate passes. The
+publisher also rejects snapshots older than two days.
