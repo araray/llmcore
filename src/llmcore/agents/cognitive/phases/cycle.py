@@ -502,6 +502,21 @@ class CognitiveCycle:
         self._history_summary_projection: Callable[[dict[str, Any], int], dict[str, Any]] | None = None
         self._prepare_history_projection: Callable[[EnhancedAgentState, tuple[int, ...]], Awaitable[None]] | None = None
         self._project_observation: Callable[[EnhancedAgentState, CycleIteration, int], Awaitable[str | None]] | None = None
+        self._final_answer_gate: Callable[[EnhancedAgentState, ThinkOutput], str | None] | None = None
+
+    def with_final_answer_gate(
+        self, gate: Callable[[EnhancedAgentState, ThinkOutput], str | None],
+    ) -> "CognitiveCycle":
+        """Copy the cycle with a host gate for terminal THINK decisions.
+
+        A feedback string defers the answer and completes the iteration with
+        an observation and no tool action. ``None`` admits the answer.
+        """
+        if not callable(gate):
+            raise TypeError("The final answer gate must be callable")
+        cycle = copy(self)
+        cycle._final_answer_gate = gate
+        return cycle
 
     def with_history_summary_projection(
         self, project: Callable[[dict[str, Any], int], dict[str, Any]], *,
@@ -758,7 +773,20 @@ class CognitiveCycle:
 
                 # If final answer, skip remaining phases
                 if iteration.think_output.is_final_answer:
-                    logger.info("Final answer provided, completing iteration")
+                    feedback = (self._final_answer_gate(agent_state, iteration.think_output)
+                                if self._final_answer_gate is not None else None)
+                    if feedback is not None:
+                        agent_state.is_finished = False
+                        agent_state.final_answer = None
+                        agent_state.termination_reason = None
+                        agent_state.pending_tool_call = None
+                        iteration.think_output = iteration.think_output.model_copy(update={
+                            "is_final_answer": False, "final_answer": None, "final_answer_source": None,
+                            "proposed_action": None,
+                        })
+                        iteration.observe_output = ObserveOutput(observation=feedback, follow_up_needed=True)
+                    else:
+                        logger.info("Final answer provided, completing iteration")
                     iteration.update_token_totals_from_phases()
                     agent_state.complete_iteration(success=True)
                     return iteration

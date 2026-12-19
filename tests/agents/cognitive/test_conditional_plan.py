@@ -234,6 +234,39 @@ def _make_cycle(bundled_prompt_registry, tool_manager: Mock, config: AgentsConfi
 
 class TestCyclePlanGating:
     @pytest.mark.asyncio
+    async def test_final_answer_gate_records_nonterminal_feedback_without_an_action(self, bundled_prompt_registry):
+        config = _config(PlanMode.ON_FAILURE)
+        config.convergence.finalize_when_remaining = 0
+        tools = _tool_manager(ToolResult(tool_call_id="unused", content="", is_error=False))
+        base = _make_cycle(bundled_prompt_registry, tools, config)
+        gate = Mock(side_effect=["The host requires more evidence.", None])
+        cycle = base.with_final_answer_gate(gate)
+        state = EnhancedAgentState(goal=MODERATE_GOAL, session_id="s")
+
+        async def finish(agent_state, think_input, **_kwargs):
+            if agent_state.iteration_count:
+                assert "The host requires more evidence." in think_input.history
+                assert "premature" not in think_input.history
+                assert agent_state.final_answer is None and not agent_state.is_finished
+            answer = "complete" if agent_state.iteration_count else "premature"
+            agent_state.is_finished = True
+            agent_state.final_answer = answer
+            agent_state.termination_reason = "final_answer_text"
+            return ThinkOutput(thought="finish", is_final_answer=True, final_answer=answer, final_answer_source="text")
+
+        with (
+            patch(f"{CYCLE_MODULE}.perceive_phase", AsyncMock(return_value=PerceiveOutput(retrieved_context=[]))),
+            patch(f"{CYCLE_MODULE}.think_phase", AsyncMock(side_effect=finish)),
+        ):
+            updates = [row async for row in cycle.run_streaming(state, "s", max_iterations=2, agents_config=config)]
+        assert [row.is_final for row in updates] == [False, True]
+        assert updates[0].observation_summary == "The host requires more evidence."
+        assert updates[0].stop_reason is None and state.final_answer == "complete"
+        assert state.iteration_count == 2 and gate.call_count == 2
+        tools.execute_tool.assert_not_awaited()
+        assert base._final_answer_gate is None
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("enabled, resumed", [(True, True), (False, True), (True, False)])
     async def test_replan_shares_bounded_projected_history_with_think(self, bundled_prompt_registry, enabled, resumed):
         mode = PlanMode.ON_FAILURE if resumed else PlanMode.FIRST
