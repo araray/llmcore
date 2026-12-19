@@ -56,7 +56,7 @@ from ._prompting import messages_from_registry
 from .act import act_phase
 from .observe import _analyze_result, observe_phase
 from .perceive import perceive_phase
-from .plan import plan_phase, planning_action_constraints
+from .plan import plan_phase, planning_action_constraints, planning_tool_constraints
 from .reflect import _resolve_reflection_config, reflect_phase
 from .think import (
     _extract_native_tool_call,
@@ -553,13 +553,17 @@ class CognitiveCycle:
         # Phase 2: PLAN (gated by PlanningConfig.mode, 2.5)
         # ============================================================
         if _should_plan(agent_state, iteration_number, self.agents_config):
-            constraints = None
+            constraints = []
             if getattr(agent_state, "plan_action_budget", False) is True and remaining_iterations is not None:
-                constraints = planning_action_constraints(max(0, remaining_iterations - reserved_finalize_iterations))
+                constraints.append(planning_action_constraints(max(0, remaining_iterations - reserved_finalize_iterations)))
+            if getattr(agent_state, "plan_tool_guidance", False) is True:
+                guidance = planning_tool_constraints(self.tool_manager, self.agents_config.tool_inventory)
+                if guidance:
+                    constraints.append(guidance)
             plan_input = PlanInput(
                 goal=agent_state.goal,
                 context=decision_context,
-                constraints=constraints,
+                constraints="\n\n".join(constraints) or None,
                 existing_plan=agent_state.plan if len(agent_state.plan) > 0 else None,
             )
 

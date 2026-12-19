@@ -199,6 +199,21 @@ def planning_action_constraints(action_iterations: int) -> str:
     )
 
 
+def planning_tool_constraints(tool_manager: Any, inventory_config: Any) -> str:
+    """Describe admitted tools with host-supplied planning guidance."""
+    inventory = getattr(tool_manager, "get_tool_inventory", None)
+    if not (inventory_config.enabled and inventory_config.max_native_tool_schemas != 0
+            and callable(inventory)):
+        return ""
+    limit = inventory_config.max_description_chars
+    entries = []
+    for row in inventory(max_description_chars=limit, include_parameters=False):
+        hint = row.get("metadata", {}).get("planning_guidance")
+        if isinstance(hint, str) and (visible := " ".join(hint.split())[:limit]):
+            entries.append(f"- {row['name']}: {visible}")
+    return "Admitted tools that can combine work:\n" + "\n".join(entries) if entries else ""
+
+
 def _generate_planning_messages(
     plan_input: PlanInput, prompt_registry: Any
 ) -> list["Message"]:

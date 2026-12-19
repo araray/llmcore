@@ -29,8 +29,9 @@ from llmcore.agents.cognitive.models import (
 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle, _should_plan
 from llmcore.agents.cognitive.phases.plan import _generate_planning_messages, _parse_plan_response
 from llmcore.agents.cognitive.phases.update import update_phase
+from llmcore.agents.tools import ToolManager
 from llmcore.config.agents_config import AgentsConfig, PlanMode, PlanningConfig
-from llmcore.models import ToolCall, ToolResult
+from llmcore.models import Tool, ToolCall, ToolResult
 
 CYCLE_MODULE = "llmcore.agents.cognitive.phases.cycle"
 
@@ -91,7 +92,7 @@ def test_numbered_markdown_policy_round_trips_the_checkpoint():
     assert EnhancedAgentState.from_resume_snapshot(snapshot).markdown_plan_steps is False
 
 
-@pytest.mark.parametrize("option", ["plan_action_budget", "single_native_proposal"])
+@pytest.mark.parametrize("option", ["plan_action_budget", "plan_tool_guidance", "single_native_proposal"])
 def test_admitted_decision_policy_round_trips_the_checkpoint(option):
     state = EnhancedAgentState(goal=MODERATE_GOAL, **{option: True})
     snapshot = state.to_resume_snapshot()
@@ -231,6 +232,35 @@ def _make_cycle(bundled_prompt_registry, tool_manager: Mock, config: AgentsConfi
 
 
 class TestCyclePlanGating:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled, schema_limit", [(True, None), (False, None), (True, 0)])
+    async def test_plan_hints_follow_the_admitted_tool_inventory(self, bundled_prompt_registry, enabled, schema_limit):
+        config = _config(PlanMode.FIRST)
+        config.tool_inventory.max_native_tool_schemas = schema_limit
+        tools = ToolManager(Mock(), Mock())
+        for name in ("batch_read", "blocked_patch", "ordinary_tool"):
+            hint = {} if name == "ordinary_tool" else {"planning_guidance": f"  Group work with {name}.\nOne action.  "}
+            tools.register_runtime_tool(Tool(name=name, description="Available workspace tool", parameters={}),
+                                        f"test.{name}", lambda: None, metadata=hint)
+        cycle = _make_cycle(bundled_prompt_registry, tools, config)
+        state = EnhancedAgentState(goal=MODERATE_GOAL, session_id="s", plan_tool_guidance=enabled)
+        plan = AsyncMock(return_value=PlanOutput(plan_steps=["Make the change."]))
+        think = AsyncMock(return_value=ThinkOutput(thought="done", is_final_answer=True, final_answer="done"))
+        with (
+            tools.restrict_tool_catalog({"batch_read", "ordinary_tool"}),
+            patch(f"{CYCLE_MODULE}.perceive_phase", AsyncMock(return_value=PerceiveOutput(retrieved_context=[]))),
+            patch(f"{CYCLE_MODULE}.plan_phase", plan),
+            patch(f"{CYCLE_MODULE}.think_phase", think),
+        ):
+            await cycle.run_iteration(state, "s")
+        constraints = plan.call_args.kwargs["plan_input"].constraints
+        if enabled and schema_limit is None:
+            assert constraints.splitlines() == [
+                "Admitted tools that can combine work:", "- batch_read: Group work with batch_read. One action.",
+            ]
+        else:
+            assert constraints is None
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streaming", [False, True])
     @pytest.mark.parametrize("enabled, capacity, reserve, forced, expected", [
