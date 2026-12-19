@@ -147,6 +147,50 @@ def test_resume_snapshot_rehydrates_core_state() -> None:
 
 
 @pytest.mark.asyncio
+async def test_resume_snapshot_keeps_the_admitted_history_before_rendering(bundled_prompt_registry) -> None:
+    state = EnhancedAgentState(goal="Finish the grouped repair", preserve_snapshot_history=True)
+    excerpt = "first source\n" + "A" * 1250 + "\nthird source: RESULT = 1"
+    for number in range(1, 7):
+        iteration = _iteration(excerpt)
+        iteration.iteration_number = number
+        iteration.act_output.tool_result.content = excerpt
+        state.add_iteration(iteration)
+    bounds = {"max_iterations": 6, "max_observation_chars": 1800, "max_items": 40}
+    snapshot = json.loads(json.dumps(state.to_resume_snapshot(**bounds)))
+    assert snapshot["history_bounds"] == bounds
+
+    restored = EnhancedAgentState.from_resume_snapshot(snapshot)
+    assert restored.preserve_snapshot_history
+    assert restored.to_resume_snapshot(**bounds)["iterations"] == snapshot["iterations"]
+    cycle = CognitiveCycle(
+        provider_manager=MagicMock(), memory_manager=None, storage_manager=None, tool_manager=MagicMock(),
+        prompt_registry=bundled_prompt_registry, max_history_iterations=6, max_history_observation_chars=1600,
+    )
+    history = json.loads(await cycle._build_history(restored))["recent_iterations"]
+    assert [row["iteration_number"] for row in history] == list(range(1, 7))
+    assert history[0]["tool_result"]["content"] == excerpt
+    small = json.loads(await cycle._build_history(restored, max_iterations=1, max_observation_chars=850))
+    [last] = small["recent_iterations"]
+    for field in ("observation", "tool_result"):
+        assert len(last[field]["content"]) == 850 and last[field]["truncated"] is True
+    assert restored.to_resume_snapshot(**bounds)["iterations"] == snapshot["iterations"]
+
+    state.preserve_snapshot_history = False
+    legacy = EnhancedAgentState.from_resume_snapshot(state.to_resume_snapshot(**bounds))
+    legacy_rows = json.loads(await cycle._build_history(legacy))["recent_iterations"]
+    assert len(legacy_rows) == 5 and len(legacy_rows[0]["tool_result"]["content"]) == 1000
+
+
+@pytest.mark.parametrize("bounds", [None, {}, {"max_iterations": True, "max_observation_chars": 4000, "max_items": 50}])
+def test_resume_snapshot_rejects_invalid_admitted_history_bounds(bounds) -> None:
+    state = EnhancedAgentState(goal="Restore admitted source", preserve_snapshot_history=True)
+    snapshot = state.to_resume_snapshot()
+    snapshot["history_bounds"] = bounds
+    with pytest.raises(ValueError):
+        EnhancedAgentState.from_resume_snapshot(snapshot)
+
+
+@pytest.mark.asyncio
 async def test_resume_snapshot_preserves_compressed_history_across_checkpoints(
     bundled_prompt_registry,
 ) -> None:

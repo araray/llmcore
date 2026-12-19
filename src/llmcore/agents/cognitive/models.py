@@ -35,6 +35,7 @@ from ...models import AgentState, ToolCall, ToolResult
 STATE_SNAPSHOT_VERSION = "llmcore.enhanced_agent_state.v1"
 _CONTEXT_COMPRESSION_KEY = "_context_compression"
 _JSON_VALUE_DEPTH = 5
+_HISTORY_ARGUMENT_CHARS = 1000
 # tool_result → calls → position → arguments surrounds one already bounded argument object.
 _HISTORY_ENVELOPE_DEPTH = 4
 #: Working-memory key holding recorded action signatures (redundancy, 2.4).
@@ -157,6 +158,7 @@ def _merge_history_summaries(
     max_string_chars: int = 1000,
     max_items: int = 50,
     typed_history_arguments: bool = False,
+    content_limits: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge bounded iteration summaries without duplicating restored history."""
     max_iterations = max(0, max_iterations)
@@ -171,6 +173,8 @@ def _merge_history_summaries(
         for raw_summary in raw_summaries[-max_iterations:]:
             if not isinstance(raw_summary, dict):
                 continue
+            if content_limits is not None:
+                raw_summary = _bound_history_content(raw_summary, content_limits)
             safe_summary = _json_safe(
                 raw_summary,
                 max_string_chars=max_string_chars,
@@ -186,6 +190,37 @@ def _merge_history_summaries(
             summaries.append(safe_summary)
 
     return summaries[-max_iterations:]
+
+
+def _bound_history_content(summary: dict[str, Any], limits: dict[str, int]) -> dict[str, Any]:
+    """Trim observation fields separately from tool arguments and retain clipping evidence."""
+    for field, limit in limits.items():
+        row = summary.get(field)
+        if isinstance(row, dict) and isinstance(content := row.get("content"), str):
+            text, clipped = _truncate_text(content, limit)
+            if clipped:
+                summary = {**summary, field: {**row, "content": text[:limit], "truncated": True}}
+    return summary
+
+
+def _history_native_positions(summaries: Any) -> int:
+    if not isinstance(summaries, list):
+        return 0
+    maximum = 0
+    for row in summaries:
+        result = row.get("tool_result") if isinstance(row, dict) else None
+        calls = result.get("calls") if isinstance(result, dict) else None
+        if isinstance(calls, list):
+            maximum = max(maximum, len(calls))
+    return maximum
+
+
+class _SnapshotHistoryBounds(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    max_iterations: int = Field(ge=0)
+    max_observation_chars: int = Field(gt=0)
+    max_items: int = Field(gt=0)
 
 
 # =============================================================================
@@ -993,6 +1028,12 @@ class EnhancedAgentState(AgentState):
         exclude=True,
         description="Keep bounded JSON argument types when projecting Darwin iteration history",
     )
+    preserve_snapshot_history: bool = Field(
+        default=False,
+        strict=True,
+        exclude=True,
+        description="Restore iteration summaries using the checkpoint's recorded history bounds",
+    )
     markdown_plan_steps: bool = Field(
         default=False,
         strict=True,
@@ -1148,6 +1189,11 @@ class EnhancedAgentState(AgentState):
         max_items: int = 50,
     ) -> dict[str, Any]:
         """Return a bounded, JSON-safe snapshot for checkpoint/resume surfaces."""
+        history_bounds = None
+        if self.preserve_snapshot_history:
+            history_bounds = _SnapshotHistoryBounds(
+                max_iterations=max_iterations, max_observation_chars=max_observation_chars, max_items=max_items,
+            )
         plan = [_truncate_text(step, max_string_chars)[0] for step in self.plan[:max_items]]
         statuses = [str(status) for status in self.plan_steps_status[:max_items]]
         current_index = self.current_plan_step_index
@@ -1165,6 +1211,8 @@ class EnhancedAgentState(AgentState):
         return {
             "schema_version": STATE_SNAPSHOT_VERSION,
             **({"typed_history_arguments": True} if self.typed_history_arguments else {}),
+            **({"preserve_snapshot_history": True, "history_bounds": history_bounds.model_dump()}
+               if history_bounds is not None else {}),
             **({"markdown_plan_steps": True} if self.markdown_plan_steps else {}),
             **({"plan_action_budget": True} if self.plan_action_budget else {}),
             **({"plan_tool_guidance": True} if self.plan_tool_guidance else {}),
@@ -1246,6 +1294,7 @@ class EnhancedAgentState(AgentState):
             session_id=str(snapshot.get("session_id") or ""),
             context=str(snapshot.get("context") or ""),
             typed_history_arguments=snapshot.get("typed_history_arguments", False),
+            preserve_snapshot_history=snapshot.get("preserve_snapshot_history", False),
             markdown_plan_steps=snapshot.get("markdown_plan_steps", False),
             plan_action_budget=snapshot.get("plan_action_budget", False),
             plan_tool_guidance=snapshot.get("plan_tool_guidance", False),
@@ -1314,10 +1363,22 @@ class EnhancedAgentState(AgentState):
         state.total_tool_calls = int(metrics.get("total_tool_calls") or 0)
         prior_resume_iterations = state.metadata.get("_resume_snapshot_iterations")
         state.metadata["_resume_snapshot_schema_version"] = snapshot.get("schema_version")
+        saved_iterations = snapshot.get("iterations")
+        history_options: dict[str, Any] = {}
+        if state.preserve_snapshot_history:
+            bounds = _SnapshotHistoryBounds.model_validate(snapshot.get("history_bounds"))
+            prior_resume_iterations = None  # The writer keeps canonical history in the iterations field.
+            history_options = {
+                "max_iterations": bounds.max_iterations,
+                "max_string_chars": max(bounds.max_observation_chars, _HISTORY_ARGUMENT_CHARS),
+                "max_items": max(bounds.max_items, _history_native_positions(saved_iterations)),
+                "content_limits": {"observation": bounds.max_observation_chars, "tool_result": bounds.max_observation_chars},
+            }
         state.metadata["_resume_snapshot_iterations"] = _merge_history_summaries(
             prior_resume_iterations,
-            snapshot.get("iterations"),
+            saved_iterations,
             typed_history_arguments=state.typed_history_arguments,
+            **history_options,
         )
         state.is_finished = bool(snapshot.get("is_finished", False))
         return state
@@ -1328,7 +1389,7 @@ class EnhancedAgentState(AgentState):
         max_iterations: int = 5,
         max_observation_chars: int = 1000,
         max_tool_result_chars: int = 1000,
-        max_argument_chars: int = 1000,
+        max_argument_chars: int = _HISTORY_ARGUMENT_CHARS,
         max_items: int = 50,
     ) -> list[dict[str, Any]]:
         """Return bounded history summaries from restored and in-memory iterations."""
@@ -1346,13 +1407,18 @@ class EnhancedAgentState(AgentState):
         ]
         # Content can be clipped, but every native batch position must
         # remain addressable in the next model request.
-        native_positions = max((len((row["tool_result"] or {}).get("calls", ())) for row in recent), default=0)
+        restored = self.metadata.get("_resume_snapshot_iterations")
+        native_positions = _history_native_positions(recent)
+        if self.preserve_snapshot_history:
+            native_positions = max(native_positions, _history_native_positions(restored))
         summaries = _merge_history_summaries(
-            self.metadata.get("_resume_snapshot_iterations"), recent,
+            restored, recent,
             max_iterations=max_iterations,
             max_string_chars=max(max_observation_chars, max_tool_result_chars, max_argument_chars),
             max_items=max(max_items, native_positions),
             typed_history_arguments=self.typed_history_arguments,
+            content_limits=({"observation": max_observation_chars, "tool_result": max_tool_result_chars}
+                            if self.preserve_snapshot_history else None),
         )
         return summaries[-max_iterations:]
 
