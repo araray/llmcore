@@ -14,7 +14,7 @@
     "streaming": true,
     "function_calling": false,
     "tool_use": false,
-    "json_mode": false,
+    "json_mode": true,
     "structured_output": true,
     "vision": false,
     "audio_input": false,
@@ -70,13 +70,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/meta-llama/llama-3.2-3b-instruct",
     "match": "exact key match",
-    "fetched_at": "2026-12-14T03:17:17+00:00",
+    "fetched_at": "2026-12-19T22:01:31+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/meta-llama/llama-3.2-3b-instruct",
-      "fetched_at": "2026-12-14T03:18:27+00:00"
+      "fetched_at": "2026-12-19T22:04:45+00:00"
     }
   }
 }
