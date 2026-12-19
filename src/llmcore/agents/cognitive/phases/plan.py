@@ -126,7 +126,10 @@ async def plan_phase(
             total_tokens = usage.get("total_tokens") if usage else None
 
             # 3. Parse response
-            output = _parse_plan_response(response_text=response_content, plan_input=plan_input)
+            output = _parse_plan_response(
+                response_text=response_content, plan_input=plan_input,
+                markdown_plan_steps=getattr(agent_state, "markdown_plan_steps", False) is True,
+            )
             output.tokens_used = total_tokens
             output.usage = extract_usage(response, provider.get_name(), target_model)
 
@@ -220,7 +223,50 @@ def _generate_planning_messages(
     )
 
 
-def _parse_plan_response(response_text: str, plan_input: PlanInput) -> PlanOutput:
+_PLAN_HEADING = re.compile(r"^(?:#{1,6}\s+)?[\*_]*PLAN\s*[:\*_]*$", re.IGNORECASE)
+_OTHER_PLAN_SECTION = re.compile(
+    r"^(?:#{1,6}\s+)?(?:\*\*|__)?(?:REASONING|RISKS)(?:\*\*|__)?\s*(?::|$)", re.IGNORECASE,
+)
+_NUMBERED_PLAN_STEP = re.compile(r"[0-9]+[.)]\s+(\S.*)")
+
+
+def _markdown_numbered_plan(response_text: str) -> list[str] | None:
+    """Read one labeled PLAN list while keeping nested prose in its parent."""
+    lines = iter(response_text.splitlines())
+    if not any(_PLAN_HEADING.fullmatch(line.strip()) for line in lines):
+        return None
+    steps: list[list[str]] = []
+    step_indent = 0
+    fence = ""
+    for raw in lines:
+        line = raw.expandtabs()
+        text = line.lstrip()
+        indent = len(line) - len(text)
+        if fence:
+            if text.rstrip().startswith(fence) and not text.rstrip().strip(fence[0]):
+                fence = ""
+            continue
+        if not text:
+            continue
+        if (not steps or indent <= step_indent) and _OTHER_PLAN_SECTION.match(text):
+            break
+        if text.startswith(("```", "~~~")):
+            fence = text[:3]
+            continue
+        marker = _NUMBERED_PLAN_STEP.fullmatch(text.rstrip())
+        if marker and (not steps or indent <= step_indent):
+            step_indent = indent
+            steps.append([marker.group(1)])
+        elif steps and indent > step_indent:
+            steps[-1].append(text.strip())
+        else:
+            break
+    return [" ".join(step) for step in steps]
+
+
+def _parse_plan_response(
+    response_text: str, plan_input: PlanInput, *, markdown_plan_steps: bool = False,
+) -> PlanOutput:
     """
     Parse the LLM response into structured PlanOutput.
 
@@ -231,20 +277,18 @@ def _parse_plan_response(response_text: str, plan_input: PlanInput) -> PlanOutpu
     Returns:
         Parsed PlanOutput
     """
-    plan_steps = []
+    markdown_steps = _markdown_numbered_plan(response_text) if markdown_plan_steps else None
+    plan_steps = markdown_steps or []
     reasoning = ""
     risks = []
 
-    # Extract PLAN section
-    plan_match = re.search(
-        r"PLAN:\s*\n((?:\d+\.\s*.+\n?)+)", response_text, re.MULTILINE | re.IGNORECASE
-    )
-
-    if plan_match:
-        plan_text = plan_match.group(1)
-        # Extract numbered steps
-        step_matches = re.findall(r"\d+\.\s*(.+)", plan_text)
-        plan_steps = [step.strip() for step in step_matches if step.strip()]
+    if markdown_steps is None:
+        plan_match = re.search(
+            r"PLAN:\s*\n((?:\d+\.\s*.+\n?)+)", response_text, re.MULTILINE | re.IGNORECASE
+        )
+        if plan_match:
+            step_matches = re.findall(r"\d+\.\s*(.+)", plan_match.group(1))
+            plan_steps = [step.strip() for step in step_matches if step.strip()]
 
     # Extract REASONING section
     reasoning_match = re.search(
@@ -265,7 +309,9 @@ def _parse_plan_response(response_text: str, plan_input: PlanInput) -> PlanOutpu
         risks = [risk.strip() for risk in risk_matches if risk.strip()]
 
     # Fallback if parsing failed
-    if not plan_steps:
+    if markdown_steps == []:
+        plan_steps = [plan_input.goal]
+    elif not plan_steps:
         logger.warning("Failed to parse plan steps, extracting from full response")
         # Try to extract any numbered list
         step_matches = re.findall(r"^\d+\.\s*(.+)$", response_text, re.MULTILINE)

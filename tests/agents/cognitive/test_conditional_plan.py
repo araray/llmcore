@@ -18,6 +18,7 @@ import pytest
 from llmcore.agents.cognitive.models import (
     EnhancedAgentState,
     PerceiveOutput,
+    PlanInput,
     PlanOutput,
     ReflectInput,
     ReflectOutput,
@@ -26,6 +27,7 @@ from llmcore.agents.cognitive.models import (
     UpdateInput,
 )
 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle, _should_plan
+from llmcore.agents.cognitive.phases.plan import _parse_plan_response
 from llmcore.agents.cognitive.phases.update import update_phase
 from llmcore.config.agents_config import AgentsConfig, PlanMode, PlanningConfig
 from llmcore.models import ToolCall, ToolResult
@@ -39,6 +41,54 @@ MODERATE_GOAL = "Analyze the codebase, refactor the auth module, and add tests"
 COMPLEX_GOAL = (
     "Research the history of Rome and write a comprehensive report with citations"
 )
+
+
+def test_numbered_markdown_retains_plan_after_notes_and_blank_lines():
+    reply = """## **PLAN:**
+1. Inspect both files.
+   Record the approved preimages.
+   1. Read the first file.
+
+2) Patch the two return expressions.
+
+   ```text
+3. Example text inside a fence
+   ```
+
+3. Verify the changes.
+
+**REASONING:**
+1. This numbered reasoning is outside the plan.
+"""
+    request = PlanInput(goal="Repair both files.")
+    result = _parse_plan_response(reply, request, markdown_plan_steps=True)
+    assert result.step_descriptions == [
+        "Inspect both files. Record the approved preimages. 1. Read the first file.",
+        "Patch the two return expressions.",
+        "Verify the changes.",
+    ]
+    assert [item.index for item in result.plan_steps] == [0, 1, 2]
+    assert all(item.tool_name is None and item.input is None for item in result.plan_steps)
+
+
+def test_legacy_and_numbered_markdown_decoding_are_independent():
+    request = PlanInput(goal="Repair both files.")
+    reply = "PLAN:\n1. Inspect both files.\n\n2. Patch both files.\n"
+    assert _parse_plan_response(reply, request).step_descriptions == ["Inspect both files."]
+    assert _parse_plan_response(reply, request, markdown_plan_steps=True).step_descriptions == [
+        "Inspect both files.", "Patch both files.",
+    ]
+    invalid = "PLAN:\n\nREASONING:\n1. A numbered note is not an action plan."
+    assert _parse_plan_response(invalid, request, markdown_plan_steps=True).step_descriptions == [request.goal]
+
+
+def test_numbered_markdown_policy_round_trips_the_checkpoint():
+    state = EnhancedAgentState(goal=MODERATE_GOAL, session_id="parsed", markdown_plan_steps=True)
+    snapshot = state.to_resume_snapshot()
+    assert snapshot["markdown_plan_steps"] is True
+    assert EnhancedAgentState.from_resume_snapshot(snapshot).markdown_plan_steps is True
+    snapshot.pop("markdown_plan_steps")
+    assert EnhancedAgentState.from_resume_snapshot(snapshot).markdown_plan_steps is False
 
 
 def _config(mode: PlanMode, escalation: bool = True) -> AgentsConfig:

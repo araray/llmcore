@@ -993,6 +993,12 @@ class EnhancedAgentState(AgentState):
         exclude=True,
         description="Keep bounded JSON argument types when projecting Darwin iteration history",
     )
+    markdown_plan_steps: bool = Field(
+        default=False,
+        strict=True,
+        exclude=True,
+        description="Keep blank-separated numbered PLAN steps and their indented notes",
+    )
 
     # Working memory (ephemeral within task)
     working_memory: dict[str, Any] = Field(
@@ -1141,6 +1147,7 @@ class EnhancedAgentState(AgentState):
         return {
             "schema_version": STATE_SNAPSHOT_VERSION,
             **({"typed_history_arguments": True} if self.typed_history_arguments else {}),
+            **({"markdown_plan_steps": True} if self.markdown_plan_steps else {}),
             "session_id": self.session_id,
             "goal": _truncate_text(self.goal, max_string_chars)[0],
             "context": _truncate_text(self.context, max_string_chars)[0],
@@ -1218,6 +1225,7 @@ class EnhancedAgentState(AgentState):
             session_id=str(snapshot.get("session_id") or ""),
             context=str(snapshot.get("context") or ""),
             typed_history_arguments=snapshot.get("typed_history_arguments", False),
+            markdown_plan_steps=snapshot.get("markdown_plan_steps", False),
         )
         state.plan = [str(item) for item in snapshot.get("plan") or []]
         state.plan_steps_status = [str(item) for item in snapshot.get("plan_steps_status") or []]
