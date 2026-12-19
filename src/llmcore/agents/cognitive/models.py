@@ -999,6 +999,12 @@ class EnhancedAgentState(AgentState):
         exclude=True,
         description="Keep blank-separated numbered PLAN steps and their indented notes",
     )
+    plan_action_budget: bool = Field(
+        default=False,
+        strict=True,
+        exclude=True,
+        description="Tell PLAN how many ordinary action iterations are available",
+    )
 
     # Working memory (ephemeral within task)
     working_memory: dict[str, Any] = Field(
@@ -1148,6 +1154,7 @@ class EnhancedAgentState(AgentState):
             "schema_version": STATE_SNAPSHOT_VERSION,
             **({"typed_history_arguments": True} if self.typed_history_arguments else {}),
             **({"markdown_plan_steps": True} if self.markdown_plan_steps else {}),
+            **({"plan_action_budget": True} if self.plan_action_budget else {}),
             "session_id": self.session_id,
             "goal": _truncate_text(self.goal, max_string_chars)[0],
             "context": _truncate_text(self.context, max_string_chars)[0],
@@ -1226,6 +1233,7 @@ class EnhancedAgentState(AgentState):
             context=str(snapshot.get("context") or ""),
             typed_history_arguments=snapshot.get("typed_history_arguments", False),
             markdown_plan_steps=snapshot.get("markdown_plan_steps", False),
+            plan_action_budget=snapshot.get("plan_action_budget", False),
         )
         state.plan = [str(item) for item in snapshot.get("plan") or []]
         state.plan_steps_status = [str(item) for item in snapshot.get("plan_steps_status") or []]

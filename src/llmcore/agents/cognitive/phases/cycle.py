@@ -56,7 +56,7 @@ from ._prompting import messages_from_registry
 from .act import act_phase
 from .observe import _analyze_result, observe_phase
 from .perceive import perceive_phase
-from .plan import plan_phase
+from .plan import plan_phase, planning_action_constraints
 from .reflect import _resolve_reflection_config, reflect_phase
 from .think import (
     _extract_native_tool_call,
@@ -524,7 +524,8 @@ class CognitiveCycle:
         return cycle
 
     async def _prepare_iteration(
-        self, agent_state, iteration, *, sandbox, provider_name, model_name, remaining_iterations, convergence,
+        self, agent_state, iteration, *, sandbox, provider_name, model_name, remaining_iterations,
+        reserved_finalize_iterations, convergence,
     ):
         """Populate PERCEIVE, PLAN and THINK for a fresh iteration."""
         iteration_number = iteration.iteration_number
@@ -552,9 +553,13 @@ class CognitiveCycle:
         # Phase 2: PLAN (gated by PlanningConfig.mode, 2.5)
         # ============================================================
         if _should_plan(agent_state, iteration_number, self.agents_config):
+            constraints = None
+            if getattr(agent_state, "plan_action_budget", False) is True and remaining_iterations is not None:
+                constraints = planning_action_constraints(max(0, remaining_iterations - reserved_finalize_iterations))
             plan_input = PlanInput(
                 goal=agent_state.goal,
                 context=decision_context,
+                constraints=constraints,
                 existing_plan=agent_state.plan if len(agent_state.plan) > 0 else None,
             )
 
@@ -658,6 +663,7 @@ class CognitiveCycle:
         observe_resume: ObserveResumeCheckpoint | None = None,
         *,
         reflect_initial_context: bool = False,
+        reserved_finalize_iterations: int = 0,
     ) -> CycleIteration:
         """
         Run a single complete cognitive iteration.
@@ -684,6 +690,8 @@ class CognitiveCycle:
             decision_resume: Saved buffered native decision requiring normal validation.
             observe_resume: Saved native result for OBSERVE in the original iteration.
             reflect_initial_context: Include the state's admitted context in REFLECT.
+            reserved_finalize_iterations: Slots held back from the action
+                allowance, for hosts using the state's PLAN budget option.
 
         Returns:
             Completed CycleIteration with all phase outputs
@@ -725,7 +733,8 @@ class CognitiveCycle:
                 if saved is None:
                     await self._prepare_iteration(
                         agent_state, iteration, sandbox=sandbox, provider_name=provider_name,
-                        model_name=model_name, remaining_iterations=remaining_iterations, convergence=convergence,
+                        model_name=model_name, remaining_iterations=remaining_iterations,
+                        reserved_finalize_iterations=reserved_finalize_iterations, convergence=convergence,
                     )
                 else:
                     agent_state.pending_tool_call = saved.action
@@ -1117,6 +1126,9 @@ class CognitiveCycle:
         # ``run(max_iterations=1)`` outer-loop driving pattern) keep legacy
         # semantics — the outer driver owns convergence there.
         convergence_active = max_iterations > max(1, convergence.finalize_when_remaining)
+        finalize_reserve = (
+            convergence.finalize_when_remaining if convergence_active and convergence.forced_finalize_enabled else 0
+        )
         finalize_attempted = False
 
         actual_iterations = 0
@@ -1134,13 +1146,7 @@ class CognitiveCycle:
             # Convergence (2.2): spend the last budgeted iteration on a
             # finalize synthesis pass instead of a normal iteration.
             remaining_iterations = max_iterations - iteration_num
-            if (
-                convergence_active
-                and convergence.forced_finalize_enabled
-                and not finalize_attempted
-                and convergence.finalize_when_remaining > 0
-                and remaining_iterations <= convergence.finalize_when_remaining
-            ):
+            if not finalize_attempted and 0 < remaining_iterations <= finalize_reserve:
                 finalize_attempted = True
                 logger.info(
                     "Iteration budget nearly exhausted (%d remaining) — forcing finalization",
@@ -1166,6 +1172,8 @@ class CognitiveCycle:
                     skip_validation=skip_validation,
                     approval_callback=approval_callback,
                     remaining_iterations=remaining_iterations,
+                    **({"reserved_finalize_iterations": finalize_reserve}
+                       if finalize_reserve and getattr(agent_state, "plan_action_budget", False) is True else {}),
                     **({"reflect_initial_context": True} if reflect_initial_context else {}),
                 )
                 actual_iterations = iteration_num + 1
@@ -1432,6 +1440,9 @@ class CognitiveCycle:
         # See run_until_complete: single-iteration budgets (wairu's bounded
         # outer-loop driving pattern) keep legacy semantics.
         convergence_active = max_iterations > max(1, convergence.finalize_when_remaining)
+        finalize_reserve = (
+            convergence.finalize_when_remaining if convergence_active and convergence.forced_finalize_enabled else 0
+        )
         finalize_attempted = False
 
         accumulated_cost = 0.0
@@ -1462,14 +1473,7 @@ class CognitiveCycle:
             # Convergence (2.2): spend the last budgeted iteration on a
             # finalize synthesis pass instead of a normal iteration.
             remaining_iterations = max_iterations - iteration_num
-            if (
-                convergence_active
-                and convergence.forced_finalize_enabled
-                and not finalize_attempted
-                and not saved_boundary
-                and convergence.finalize_when_remaining > 0
-                and remaining_iterations <= convergence.finalize_when_remaining
-            ):
+            if not finalize_attempted and not saved_boundary and 0 < remaining_iterations <= finalize_reserve:
                 finalize_attempted = True
                 logger.info(
                     "Iteration budget nearly exhausted (%d remaining) — forcing finalization",
@@ -1512,6 +1516,8 @@ class CognitiveCycle:
                     skip_validation=skip_validation,
                     approval_callback=approval_callback,
                     remaining_iterations=remaining_iterations,
+                    **({"reserved_finalize_iterations": finalize_reserve}
+                       if finalize_reserve and getattr(agent_state, "plan_action_budget", False) is True else {}),
                     **({"reflect_initial_context": True} if reflect_initial_context else {}),
                     **saved_boundary,
                 )

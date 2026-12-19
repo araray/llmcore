@@ -27,7 +27,7 @@ from llmcore.agents.cognitive.models import (
     UpdateInput,
 )
 from llmcore.agents.cognitive.phases.cycle import CognitiveCycle, _should_plan
-from llmcore.agents.cognitive.phases.plan import _parse_plan_response
+from llmcore.agents.cognitive.phases.plan import _generate_planning_messages, _parse_plan_response
 from llmcore.agents.cognitive.phases.update import update_phase
 from llmcore.config.agents_config import AgentsConfig, PlanMode, PlanningConfig
 from llmcore.models import ToolCall, ToolResult
@@ -89,6 +89,17 @@ def test_numbered_markdown_policy_round_trips_the_checkpoint():
     assert EnhancedAgentState.from_resume_snapshot(snapshot).markdown_plan_steps is True
     snapshot.pop("markdown_plan_steps")
     assert EnhancedAgentState.from_resume_snapshot(snapshot).markdown_plan_steps is False
+
+
+def test_planning_budget_policy_round_trips_the_checkpoint():
+    state = EnhancedAgentState(goal=MODERATE_GOAL, plan_action_budget=True)
+    snapshot = state.to_resume_snapshot()
+    assert snapshot.pop("plan_action_budget") is True
+    assert EnhancedAgentState.from_resume_snapshot(snapshot).plan_action_budget is False
+    snapshot["plan_action_budget"] = True
+    assert EnhancedAgentState.from_resume_snapshot(snapshot).plan_action_budget is True
+    with pytest.raises(ValueError):
+        EnhancedAgentState.from_resume_snapshot({**snapshot, "plan_action_budget": "true"})
 
 
 def _config(mode: PlanMode, escalation: bool = True) -> AgentsConfig:
@@ -219,6 +230,51 @@ def _make_cycle(bundled_prompt_registry, tool_manager: Mock, config: AgentsConfi
 
 
 class TestCyclePlanGating:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("enabled, capacity, reserve, forced, expected", [
+        (True, 6, 2, True, 4),
+        (True, 6, 2, False, 6),
+        (True, 1, 2, True, 1),
+        (False, 6, 2, True, None),
+    ])
+    async def test_plan_uses_the_action_allowance(
+        self, bundled_prompt_registry, streaming, enabled, capacity, reserve, forced, expected,
+    ):
+        config = _config(PlanMode.FIRST)
+        config.convergence.finalize_when_remaining = reserve
+        config.convergence.forced_finalize_enabled = forced
+        config.convergence.require_final_answer = True
+        tools = _tool_manager(ToolResult(tool_call_id="unused", content="", is_error=False))
+        cycle = _make_cycle(bundled_prompt_registry, tools, config)
+        state = EnhancedAgentState(goal=MODERATE_GOAL, session_id="s", plan_action_budget=enabled)
+        plan = AsyncMock(return_value=PlanOutput(plan_steps=["Make the change."]))
+
+        async def finish(agent_state, **_kwargs):
+            agent_state.final_answer = "done"
+            return ThinkOutput(thought="done", is_final_answer=True, final_answer="done")
+
+        think = AsyncMock(side_effect=finish)
+        with (
+            patch(f"{CYCLE_MODULE}.perceive_phase", AsyncMock(return_value=PerceiveOutput(retrieved_context=[]))),
+            patch(f"{CYCLE_MODULE}.plan_phase", plan),
+            patch(f"{CYCLE_MODULE}.think_phase", think),
+        ):
+            if streaming:
+                async for _ in cycle.run_streaming(state, "s", max_iterations=capacity, agents_config=config):
+                    pass
+            else:
+                await cycle.run_until_complete(state, "s", max_iterations=capacity, agents_config=config)
+        plan.assert_called_once()
+        request = plan.call_args.kwargs["plan_input"]
+        if expected is None:
+            assert request.constraints is None
+        else:
+            messages = _generate_planning_messages(request, bundled_prompt_registry)
+            assert f"remaining execution allowance is {expected} action" in messages[-1].content
+            assert "leave that check to the host" in messages[-1].content
+        assert think.call_args.kwargs["think_input"].remaining_steps == capacity
+
     async def _run(self, goal, think_outputs, bundled_prompt_registry, config, tool_result=None):
         tool_manager = _tool_manager(
             tool_result or ToolResult(tool_call_id="c1", content="4", is_error=False)

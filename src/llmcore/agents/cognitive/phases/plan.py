@@ -187,6 +187,18 @@ async def plan_phase(
 # =============================================================================
 
 
+def planning_action_constraints(action_iterations: int) -> str:
+    """Describe the action allowance through the planning spell's constraints slot."""
+    return (
+        f"The remaining execution allowance is {action_iterations} action iteration(s). "
+        "One iteration can execute at most one action. Choose the fewest concrete steps "
+        "that can deliver the requested result within this allowance. Use existing observations "
+        "and combine work when an available tool supports it. Prioritize the next missing "
+        "deliverable when the full task is too large. If the context assigns verification "
+        "to the host, leave that check to the host and plan the work that makes it ready."
+    )
+
+
 def _generate_planning_messages(
     plan_input: PlanInput, prompt_registry: Any
 ) -> list["Message"]:
