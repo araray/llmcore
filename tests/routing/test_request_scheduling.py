@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 import pytest
 
 from llmcore.exceptions import ProviderError
-from llmcore.routing.observations import ObservationRequest, TransportFailure
+from llmcore.routing.observations import ObservationRequest
 from llmcore.routing.scheduling import RequestScheduleError, call_provider
 
 
@@ -107,14 +107,20 @@ async def test_buffered_schedule_observes_release_boundary(release_fails):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("client", ["httpx", "httpx2"])
-@pytest.mark.parametrize(("stream", "exception", "diagnosis"), [
-    (False, "ConnectError", TransportFailure("connection")),
-    (True, "ReadTimeout", TransportFailure("timeout", "read")),
-    (False, "PoolTimeout", TransportFailure("timeout", "pool")),
-    (False, "WriteTimeout", TransportFailure("timeout", "write")),
-    (False, "ConnectTimeout", TransportFailure("timeout", "connect")),
+@pytest.mark.parametrize(("stream", "exception", "kind", "timeout_scope", "connection_scope"), [
+    (False, "ConnectError", "connection", None, "connect"),
+    (False, "ReadError", "connection", None, "read"),
+    (False, "WriteError", "connection", None, "write"),
+    (False, "CloseError", "connection", None, "close"),
+    (True, "RemoteProtocolError", "connection", None, "protocol"),
+    (False, "ProxyError", "connection", None, "proxy"),
+    (True, "ReadTimeout", "timeout", "read", None),
+    (False, "PoolTimeout", "timeout", "pool", None),
+    (False, "WriteTimeout", "timeout", "write", None),
+    (False, "ConnectTimeout", "timeout", "connect", None),
 ])
-async def test_failure_diagnosis_stays_on_the_first_route_after_retry(client, stream, exception, diagnosis):
+async def test_failure_diagnosis_stays_on_the_first_route_after_retry(client, stream, exception, kind,
+                                                                     timeout_scope, connection_scope):
     http = pytest.importorskip(client)
     observations, calls = [], []
     active = ObservationRequest(observations.append, None)
@@ -153,7 +159,9 @@ async def test_failure_diagnosis_stays_on_the_first_route_after_retry(client, st
     assert calls == ["primary", "fallback"]
     first, second = (event for event in observations if event.phase == "finished")
     assert first.request_id == second.request_id and first.attempt_id != second.attempt_id
-    assert (first.ordinal, first.outcome, first.transport_failure) == (1, "failed", diagnosis)
+    assert (first.ordinal, first.outcome) == (1, "failed")
+    assert first.transport_failure.kind == kind and first.transport_failure.timeout_scope == timeout_scope
+    assert getattr(first.transport_failure, "connection_scope", None) == connection_scope
     assert (second.ordinal, second.outcome, second.transport_failure) == (2, "returned", None)
     assert "private" not in repr(first)
 

@@ -35,6 +35,7 @@ Outcome = Literal[
     "budget_denied", "unconfirmed",
 ]
 _TimeoutScope = Literal["connect", "pool", "write", "read"]
+_ConnectionScope = Literal["connect", "read", "write", "close", "protocol", "proxy"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +44,7 @@ class TransportFailure:
 
     kind: Literal["connection", "timeout"]
     timeout_scope: _TimeoutScope | None = None
+    connection_scope: _ConnectionScope | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,16 +131,23 @@ def _transport_failure(error: BaseException | None) -> TransportFailure | None:
         ("ConnectTimeout", "connect"), ("PoolTimeout", "pool"),
         ("WriteTimeout", "write"), ("ReadTimeout", "read"),
     )
+    connection_scopes: tuple[tuple[str, _ConnectionScope], ...] = (
+        ("ConnectError", "connect"), ("ReadError", "read"), ("WriteError", "write"),
+        ("CloseError", "close"), ("ProtocolError", "protocol"), ("ProxyError", "proxy"),
+    )
     for _ in range(6):
         if error is None:
             break
-        for name, scope in timeout_scopes:
+        for name, timeout_scope in timeout_scopes:
             if any(isinstance(error, getattr(client, name, ())) for client in clients):
-                return TransportFailure("timeout", scope)
+                return TransportFailure("timeout", timeout_scope)
         if isinstance(error, TimeoutError) or any(
             isinstance(error, getattr(client, "TimeoutException", ())) for client in clients
         ):
             return TransportFailure("timeout")
+        for name, connection_scope in connection_scopes:
+            if any(isinstance(error, getattr(client, name, ())) for client in clients):
+                return TransportFailure("connection", connection_scope=connection_scope)
         if isinstance(error, ConnectionError) or any(
             isinstance(error, getattr(client, "TransportError", ())) for client in clients
         ):
