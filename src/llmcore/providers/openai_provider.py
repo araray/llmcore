@@ -492,6 +492,26 @@ def _compatible_replay_metadata(response: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+
+
+def _host_http_transport(config: Mapping[str, Any], transport: str) -> Any:
+    """Read ``http_transport``: an ``httpx.AsyncBaseTransport`` the direct client sends through.
+
+    A host gives one to answer requests with a mock transport in its tests, or to
+    see each exchange on the wire (a gateway's headers, the raw event stream).
+    It needs ``transport = "httpx"``: the SDK transport builds its own client, and
+    accepting one there would drop it without a word.
+    """
+    host_transport = config.get("http_transport")
+    if host_transport is None:
+        return None
+    if transport != "httpx":
+        raise ConfigError('http_transport needs transport = "httpx"')
+    if not isinstance(host_transport, httpx.AsyncBaseTransport):
+        raise ConfigError("http_transport must be an httpx.AsyncBaseTransport")
+    return host_transport
+
+
 class OpenAIProvider(BaseProvider):
     """LLMCore provider for the OpenAI API.
 
@@ -706,6 +726,15 @@ class OpenAIProvider(BaseProvider):
         # leak one provider's headers into every other instance.
         self._direct_headers = dict(config.get("default_headers") or {})
         self._http = None
+        self._host_http_transport = _host_http_transport(config, self._transport)
+        trust_env = config.get("http_trust_env", True)
+        if type(trust_env) is not bool:
+            raise ConfigError("http_trust_env must be a boolean")
+        if not trust_env and self._transport != "httpx":
+            raise ConfigError('http_trust_env needs transport = "httpx"')
+        #: False: the direct client ignores proxy variables and .netrc of the
+        #: environment, for a host that confines where its requests may go.
+        self._http_trust_env = trust_env
 
         # --- Responses API and per-model parameter rules -------------------
         #
@@ -780,13 +809,16 @@ class OpenAIProvider(BaseProvider):
         """Return the lazily-built direct HTTP client."""
         if self._http is None:
             headers = self._openai_headers()
-            options = {}
+            options: dict[str, Any] = {}
             if self.supports_chat_http_observation:
                 options["event_hooks"] = chat_http_hooks(httpx, observe_responses=True)
+            if self._host_http_transport is not None:
+                options["transport"] = self._host_http_transport
             self._http = httpx.AsyncClient(
                 base_url=self._direct_base_url(),
                 headers=headers,
                 timeout=self.timeout,
+                trust_env=self._http_trust_env,
                 **options,
             )
         return self._http
