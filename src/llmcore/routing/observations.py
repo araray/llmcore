@@ -82,6 +82,7 @@ class AttemptObservation:
     transport_failure: TransportFailure | None = None
     reasoning_tokens: int | None = None
     status_source: Literal["stream"] | None = None
+    budget_admission_ns: int | None = None
 
 
 AttemptObserver = Callable[[AttemptObservation], bool | None]
@@ -274,12 +275,13 @@ class ResolvedObservation:
     def _observe_native_input(self, estimate: PreparedNativeInput):
         self.emit("native_input_prepared", native_input=estimate)
 
-    def reserve(self, reservation_id, *, denied=False):
+    def reserve(self, reservation_id, *, admission_ns, denied=False):
         self.reservation_id = reservation_id
         self.denied = denied
         if self.http_capture is not None and not denied:
             self.http_capture.reservation_id = reservation_id
-        self.emit("budget_denied" if denied else "sdk_entered", reservation_id=reservation_id)
+        self.emit("budget_denied" if denied else "sdk_entered",
+                  reservation_id=reservation_id, budget_admission_ns=admission_ns)
 
     def received(self, response, *, sdk=False):
         if isinstance(response, dict):

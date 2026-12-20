@@ -330,8 +330,10 @@ def test_quotes_use_upper_tariff_and_pin_card_contents():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "timeout", "incomplete", "wrong-model", "denied"])
-async def test_admission_and_usage_around_wire_send(outcome):
+async def test_admission_and_usage_around_wire_send(outcome, monkeypatch):
     pytest.importorskip("openai")
+    admission_clock = iter((10, 23))
+    monkeypatch.setattr("llmcore.routing.reservations.monotonic_ns", lambda: next(admission_clock))
     guard, sdk, response = AsyncMock(), MagicMock(), MagicMock()
     send = sdk.with_options.return_value.post = AsyncMock(return_value=response)
     counts = {"prompt_tokens": 2, "completion_tokens": 1}
@@ -363,6 +365,7 @@ async def test_admission_and_usage_around_wire_send(outcome):
         send.assert_not_awaited()
         guard.finish.assert_not_awaited()
         assert [event.phase for event in observations] == ["resolved", "adapter_entered", "budget_denied", "finished"]
+        assert [event.budget_admission_ns for event in observations] == [None, None, 13, None]
         assert observations[-1].outcome == "budget_denied"
         assert observations[-1].reservation_id == guard.admit.await_args.args[0]
         return
@@ -386,6 +389,7 @@ async def test_admission_and_usage_around_wire_send(outcome):
         model=None if outcome == "timeout" else response.model_dump.return_value["model"],
     )
     assert observations[2].phase == "sdk_entered" and observations[2].reservation_id == attempt
+    assert [event.budget_admission_ns for event in observations if event.budget_admission_ns is not None] == [13]
     assert observations[-1].configured_instance == "review-seat" and observations[-1].provider == "deepseek"
     assert observations[-1].outcome == ("unconfirmed" if outcome in {"timeout", "wrong-model"} else "returned")
     assert observations[-1].transport_failure == (TransportFailure("timeout") if outcome == "timeout" else None)

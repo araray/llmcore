@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, Decimal
+from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Protocol
 
 from llmcore.context.native_input import CHAT_COMPLETIONS_API, RESPONSES_API
@@ -307,17 +308,19 @@ class GuardedAttempt:
 
     async def _admit(self) -> str:
         attempt = self.completion_key or uuid.uuid4().hex
+        observation = self.observation
+        started = monotonic_ns() if observation is not None else 0
         try:
             await self.guard.admit(attempt, self.quote)
         except SpendAdmissionUnavailable:
             # No confirmed admission or spending refusal to attach to the attempt.
             raise
         except Exception as exc:
-            if self.observation is not None:
-                self.observation.reserve(attempt, denied=True)
+            if observation is not None:
+                observation.reserve(attempt, admission_ns=monotonic_ns() - started, denied=True)
             raise SpendError(f"Shared budget admission failed: {exc}") from exc
-        if self.observation is not None:
-            self.observation.reserve(attempt)
+        if observation is not None:
+            observation.reserve(attempt, admission_ns=monotonic_ns() - started)
         return attempt
 
     async def _finish(self, attempt: str, *, usage: dict[str, int] | None, model: str | None) -> None:
