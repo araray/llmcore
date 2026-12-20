@@ -3486,7 +3486,7 @@ class LLMCore:
         if type(provider) is not OpenAIProvider or not instance or not model:
             return None
         try:
-            revision, _ = provider._stored_response_binding(model, provider.sdk)
+            revision, _ = provider._stored_response_binding(model)
         except ConfigError:
             return None
         return ChatDestination("openai", instance, model, "resolved", revision)

@@ -594,7 +594,9 @@ class OpenAIProvider(BaseProvider):
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True}
 
-    def _stored_response_binding(self, model: str, client: Any) -> tuple[str, str]:
+    def _stored_response_binding(self, model: str, client: Any = None) -> tuple[str, str]:
+        if client is None:
+            client = self._client
         destination = self.chat_destination_for_model(model)
         if (type(self) is not OpenAIProvider or not destination
                 or str(client.base_url).rstrip("/") != OPENAI_API_BASE_URL or self._direct_headers):
