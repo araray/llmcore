@@ -287,6 +287,10 @@ class ProviderError(LLMCoreError):
         }
 
 
+class ProviderRequestNotSent(ProviderError):
+    """One native adapter invocation failed before sending its model request."""
+
+
 class StreamCompletionUnconfirmed(LLMCoreError):
     """A streamed chat ended without proof of one complete text response."""
 

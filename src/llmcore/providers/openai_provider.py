@@ -80,7 +80,7 @@ from ..context.recovery import (
     is_native_context_rejection,
     send_pinned_responses,
 )
-from ..exceptions import ConfigError, ContextLengthError, ProviderDependencyError, ProviderError
+from ..exceptions import ConfigError, ContextLengthError, ProviderDependencyError, ProviderError, ProviderRequestNotSent
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
@@ -791,6 +791,11 @@ class OpenAIProvider(BaseProvider):
             )
         return self._http
 
+    @property
+    def supports_buffered_request_not_sent(self) -> bool:
+        """The direct buffered Chat Completions path can certify a connect or pool failure."""
+        return self._transport == "httpx" and (self._responses_policy == "never" or not self.is_native_openai)
+
     def _is_context_overflow(self, status: int | None, text: str, code: str | None) -> bool:
         """OpenAI's prompt-too-long error, by code first and wording second.
 
@@ -902,6 +907,16 @@ class OpenAIProvider(BaseProvider):
         if not stream:
             try:
                 resp = await client.post("/chat/completions", json=body, **transport_options)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
+                # A redirect or multi-request authentication flow could have
+                # already sent a request before this connection failed.
+                label = "Timeout" if isinstance(e, httpx.TimeoutException) else "Connection error"
+                if transport_options.get("follow_redirects", client.follow_redirects) is False and client.auth is None:
+                    raise ProviderRequestNotSent(
+                        self.get_name(), f"{label}: transport unavailable before send", model_name=model_name,
+                        original_exception=e, retryable=True,
+                    ) from e
+                raise ProviderError(self.get_name(), f"{label}: {e}") from e
             except httpx.TimeoutException as e:
                 raise ProviderError(self.get_name(), f"Timeout: {e}") from e
             except httpx.HTTPError as e:

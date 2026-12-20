@@ -28,7 +28,7 @@ import httpx
 import pytest
 import respx
 
-from llmcore.exceptions import ContextLengthError, ProviderError
+from llmcore.exceptions import ContextLengthError, ProviderError, ProviderRequestNotSent
 from llmcore.models import Message, Role, Tool
 from llmcore.providers.openai_provider import OpenAIProvider
 
@@ -427,6 +427,29 @@ class TestErrorParity:
         with pytest.raises(ProviderError, match="Connection error"):
             await p.chat_completion(CTX, model="gpt-4o-mini")
         await p.close()
+
+    @respx.mock
+    @pytest.mark.parametrize(("error_type", "redirects", "unsent"), [
+        (httpx.ConnectError, False, True),
+        (httpx.ConnectTimeout, False, True),
+        (httpx.PoolTimeout, False, True),
+        (httpx.ReadTimeout, False, False),
+        (httpx.WriteError, False, False),
+        (httpx.RemoteProtocolError, False, False),
+        (httpx.ConnectError, True, False),
+    ])
+    async def test_only_preconnection_failures_can_certify_an_unsent_request(self, error_type, redirects, unsent):
+        error = error_type("fixture")
+        route = respx.post(f"{BASE_URL}/chat/completions").mock(side_effect=error)
+        p = _direct()
+        p._get_http().follow_redirects = redirects
+        try:
+            with pytest.raises(ProviderError) as caught:
+                await p.chat_completion(CTX, model="gpt-4o-mini")
+            assert isinstance(caught.value, ProviderRequestNotSent) is unsent
+            assert route.call_count == 1 and caught.value.__cause__ is error
+        finally:
+            await p.close()
 
 
 # ---------------------------------------------------------------------------
