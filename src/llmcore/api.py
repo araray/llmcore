@@ -140,6 +140,7 @@ from .sessions.completion import (
 )
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
+from .sessions.openai_pending import admit_stored_response, restore_stored_response, stored_response_options
 from .sessions.openrouter_pending import OpenRouterStreamTerminal, restore_payload, stage_payload
 from .sessions.pending_reply import restore_session, session_delta, snapshot_reply_input
 from .sessions.usage_observation import (
@@ -1649,6 +1650,7 @@ class LLMCore:
         observe_tool_results: tuple[str, ...] = (),
         expected_destinations: Mapping[str, str] | None = None,
         http_read_timeout: int | None = None,
+        record_openai_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         _guarded_pool_member: _GuardedPoolMember | None = None,
         **provider_kwargs,
     ) -> str | AsyncGenerator[str, None]:
@@ -1937,6 +1939,10 @@ class LLMCore:
             http_read_timeout: Per-request HTTP read timeout in seconds for a supported
                 direct unguarded route. The provider instance and model must be explicit.
                 The call dispatches once and leaves automatic retries to the caller.
+            record_openai_response: Opt into upstream storage and background execution on a saved,
+                direct OpenAI Responses stream with an input pin and expected destination. Persist
+                the private checkpoint before this async callback returns. It includes the local
+                prepared session delta and provider operation identity required by recover_openai_completion.
             **provider_kwargs: Additional provider-specific parameters (e.g., temperature=0.7,
                 max_tokens=1000). These vary by provider - see provider documentation.
 
@@ -1984,6 +1990,13 @@ class LLMCore:
         # chain configured, `routing_plan` is None and resolution below is
         # byte-for-byte what it was before routing existed.
         routing_overrides = (pool, lane, profile, complexity, routing)
+        stored_response = admit_stored_response(
+            record_openai_response, target=target, stream=stream, save_session=save_session,
+            completion_key=completion_key, session_input_pin=session_input_pin,
+            expected_destinations=expected_destinations,
+            incompatible=(*routing_overrides, spend_guard, request_schedule, context_recovery, http_read_timeout,
+                          enable_rag or native_search or None),
+        )
         if type(require_guarded_context) is not bool or (require_guarded_context and spend_guard is None):
             raise ValueError("require_guarded_context must be boolean and requires a spend guard when enabled")
         admission = self._admit_chat_input(
@@ -1998,6 +2011,7 @@ class LLMCore:
             http_read_timeout=http_read_timeout, require_inline_images=require_inline_images, extra_messages=extra_messages,
             accept_truncated_tool_stream=accept_truncated_tool_stream,
             accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
+            stored_response=stored_response,
         )
         expected_destinations = admission.expected_destinations
         image_ids = admission.image_ids
@@ -2092,7 +2106,7 @@ class LLMCore:
                 session_id, system_message, input_pin=session_input_pin,
             )
             reply_input = snapshot_reply_input(
-                chat_session, session_input_pin, retain=stage_native_card or stage_native_openrouter,
+                chat_session, session_input_pin, retain=any((stage_native_card, stage_native_openrouter, stored_response)),
             )
         target, model_name, bound_recovery, recorded_context_stream = self._authorize_chat_recovery(
             target, provider_name, model_name, context_recovery,
@@ -2160,6 +2174,7 @@ class LLMCore:
         )
         active_instance = bound_route.instance
         destination_revision = bound_route.destination_revision
+        self._require_stored_openai_route(stored_response, active_provider, active_instance, actual_model)
         rendered_context_limit = bound_route.rendered_context_limit
         stream_receipt = bound_route.stream_receipt
         native_scheduled_request = bound_route.native_scheduled_request
@@ -2343,6 +2358,12 @@ class LLMCore:
                 tool_choice=tool_choice,
                 **({"guarded_attempt": guarded_attempt} if guarded_attempt else {}),
                 **native_search_call_kwargs,
+                **stored_response_options(
+                    record_openai_response, session=chat_session, prior=reply_input, pin=session_input_pin,
+                    key=completion_key, target=target, destination=destination_revision, context=context_details,
+                    tools=proposal_tools, retain=retain_tool_requests, accept_truncated=accept_truncated_tool_stream,
+                    accept_disabled=accept_tools_disabled_stream_rejection,
+                ),
                 **{**provider_kwargs, **admission.buffered_dispatch_options(destination_revision)},
             )
 
@@ -2373,6 +2394,7 @@ class LLMCore:
                 actual_model,
                 observation=observations.latest if observations else None,
                 guarded=guarded_stream,
+                pinned_publication=stored_response,
                 **({"managed_openrouter": True} if openrouter_quote is not None else {}),
                 **({"native_openrouter_attempt": guarded_attempt}
                    if guarded_attempt and guarded_attempt.stage_native_openrouter else {}),
@@ -2436,6 +2458,7 @@ class LLMCore:
         extra_messages: list[Message] | None,
         accept_truncated_tool_stream: bool,
         accept_tools_disabled_stream_rejection: bool,
+        stored_response: bool = False,
     ) -> _ChatInputAdmission:
         """Validate call-level constraints before loading a session or selecting a route."""
         validate_request_guidance(request_guidance)
@@ -2510,7 +2533,8 @@ class LLMCore:
                 and self._pinned_chat_provider(target, provider_name, model_name)
             )
             if (
-                (spend_guard is None and not (scheduled_destination or buffered_destination)) or bool(target) == bool(pool)
+                (spend_guard is None and not (scheduled_destination or buffered_destination or stored_response))
+                or bool(target) == bool(pool)
                 or not isinstance(expected_destinations, Mapping) or not expected_destinations
                 or any(not isinstance(key, str) or not isinstance(revision, str)
                        or not re.fullmatch(r"[0-9a-f]{64}", revision)
@@ -3435,6 +3459,38 @@ class LLMCore:
             status="resolved" if revision is not None else "unsupported", revision=revision,
         )
 
+    @staticmethod
+    def _require_stored_openai_route(enabled, provider, instance, model):
+        if enabled:
+            from .providers.openai_provider import OpenAIProvider
+
+            if type(provider) is not OpenAIProvider or not instance or not provider.chat_destination_for_model(model):
+                raise ConfigError("Stored response recovery requires a configured official OpenAI Responses route")
+
+    def preview_stored_response_destination(
+        self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,
+    ) -> ChatDestination | None:
+        """Assess a direct background Responses route without contacting a provider."""
+        from .providers.openai_provider import OpenAIProvider
+
+        if target is not None:
+            provider = self._pinned_chat_provider(target, provider_name, model_name)
+            selected = Target.parse(target)
+            instance, model = selected.instance, selected.model
+        else:
+            if self._uses_default_routing(self._routing_manager.settings):
+                return None
+            provider = self._provider_manager.get_provider(provider_name)
+            instance = self._provider_manager.configured_name(provider, provider_name)
+            model = model_name or provider.default_model
+        if type(provider) is not OpenAIProvider or not instance or not model:
+            return None
+        try:
+            revision, _ = provider._stored_response_binding(model, provider.sdk)
+        except ConfigError:
+            return None
+        return ChatDestination("openai", instance, model, "resolved", revision)
+
     def preview_buffered_retry_destination(
         self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,
     ) -> ChatDestination | None:
@@ -4279,6 +4335,7 @@ class LLMCore:
         tool_result_capture: NativeToolResultCapture | None = None,
         pool_member: _GuardedPoolMember | None = None,
         deferred_open: bool = False,
+        pinned_publication: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -4472,7 +4529,10 @@ class LLMCore:
                         seal_assistant()
                 self._transient_last_interaction_info_cache[session.id] = context_details
                 if do_save:
-                    await self._save_stream_session(session, completion[0] if guarded and completion is not None else None)
+                    await self._save_stream_session(
+                        session, completion[0] if (guarded or pinned_publication) and completion is not None else None,
+                        guarded=guarded,
+                    )
                     if discard_staged_reply is not None:
                         await discard_staged_reply()
                 if guarded:
@@ -4490,13 +4550,15 @@ class LLMCore:
                             receipt.pool = pool_member.pool
                             receipt.spend_attempt_id = pool_member.spend_attempt_id
 
-    async def _save_stream_session(self, session: ChatSession, pin: SessionInputPin | None) -> None:
+    async def _save_stream_session(self, session: ChatSession, pin: SessionInputPin | None, *, guarded: bool = True) -> None:
         if pin is None:
             await self._session_manager.save_session(session)
             return
         try:
             await self._session_manager.save_session_if_input(session, pin)
         except SessionInputChanged as exc:
+            if not guarded:
+                raise
             raise SpendUnconfirmed("The saved session changed before the guarded reply could publish") from exc
 
     @staticmethod
@@ -5547,6 +5609,47 @@ class LLMCore:
                 return saved
             raise
         return None
+
+    async def recover_openai_completion(
+        self, input_pin: SessionInputPin, completion_key: str, *, target: str, checkpoint: Mapping[str, Any],
+        validate_tool_proposal: ToolProposalValidator | None = None,
+    ) -> SavedChatCompletion:
+        """Read a saved completion or recover the original OpenAI response with a single GET.
+
+        The private checkpoint comes from chat's record_openai_response callback. An unavailable or
+        incomplete operation leaves the input unchanged. A completed operation uses the ordinary
+        native tool verifier and publishes only if the input still matches.
+        """
+        prior = await self._session_manager.get_session_if_exists(input_pin.session_id)
+        if saved := read_completion(prior, input_pin, completion_key):
+            return saved
+        selected = self.preview_chat_target(target)
+        provider = self._provider_manager.resolve_target(selected, autoprovision=False)
+        self._require_stored_openai_route(True, provider, selected.instance, selected.model)
+        destination = provider.chat_destination_for_model(selected.model)
+        operation, session, context, tools = restore_stored_response(
+            checkpoint, prior=prior, pin=input_pin, key=completion_key, target=target,
+            destination=destination, model=selected.model,
+        )
+        stream = await provider.retrieve_stored_response(operation, accept_truncated_tools=checkpoint["accept_truncated"])
+        try:
+            async for _ in self._stream_response_wrapper_with_introspection(
+                stream, provider, session, True, context, selected.model,
+                completion=(input_pin, completion_key), instance=selected.instance, destination_revision=destination,
+                retain_stream_replay=checkpoint["retain"], allow_stream_tools=bool(tools),
+                validate_tool_proposal=validate_tool_proposal, proposal_tools=tools or None,
+                accept_truncated_tool_stream=checkpoint["accept_truncated"],
+                accept_tools_disabled_stream_rejection=checkpoint["accept_disabled"], pinned_publication=True,
+            ):
+                pass
+        except SessionInputChanged:
+            # Another recovery can settle the same receipt while GET is open.
+            if saved := await self.get_saved_chat_completion(input_pin, completion_key):
+                return saved
+            raise
+        if saved := await self.get_saved_chat_completion(input_pin, completion_key):
+            return saved
+        raise StreamCompletionUnconfirmed("The recovered OpenAI response has no verified local completion")
 
     async def recover_card_native_completion(
         self, input_pin: SessionInputPin, completion_key: str, *, spend_guard,

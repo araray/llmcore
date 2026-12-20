@@ -143,6 +143,7 @@ async chat(
     observe_tool_results: tuple[str, ...] = (),
     expected_destinations: Mapping[str, str] | None = None,
     http_read_timeout: int | None = None,
+    record_openai_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     _guarded_pool_member: _GuardedPoolMember | None = None,
     **provider_kwargs,
 ) -> str | AsyncGenerator[str, None]
@@ -493,6 +494,8 @@ Inspect a configured route, pin the stored session input, and reopen a verified 
 | `can_observe_scheduled_stream_results` | sync | Check for terminal receipts and a pinned native request boundary. |
 | `get_session_input_pin` | async | Inspect the stored input without creating a session or sending a model request. |
 | `get_saved_chat_completion` | async | Read the matching session head, or return None for the unchanged input. |
+| `recover_openai_completion` | async | Read a saved completion or recover the original OpenAI response with a single GET. |
+| `preview_stored_response_destination` | sync | Assess a direct background Responses route without contacting a provider. |
 | `recover_card_native_completion` | async | Settle and publish a verified card-priced stream from the host's private store. |
 | `recover_openrouter_native_completion` | async | Publish a staged reply after verifying its charge. |
 
@@ -536,6 +539,20 @@ async get_saved_chat_completion(
     input_pin: SessionInputPin,
     completion_key: str,
 ) -> SavedChatCompletion | None
+async recover_openai_completion(
+    input_pin: SessionInputPin,
+    completion_key: str,
+    *,
+    target: str,
+    checkpoint: Mapping[str, Any],
+    validate_tool_proposal: ToolProposalValidator | None = None,
+) -> SavedChatCompletion
+preview_stored_response_destination(
+    provider_name: str | None = None,
+    *,
+    target: str | None = None,
+    model_name: str | None = None,
+) -> ChatDestination | None
 async recover_card_native_completion(
     input_pin: SessionInputPin,
     completion_key: str,

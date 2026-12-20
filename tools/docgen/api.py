@@ -148,6 +148,8 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
             "can_observe_scheduled_stream_results",
             "get_session_input_pin",
             "get_saved_chat_completion",
+            "recover_openai_completion",
+            "preview_stored_response_destination",
             "recover_card_native_completion",
             "recover_openrouter_native_completion",
         ],

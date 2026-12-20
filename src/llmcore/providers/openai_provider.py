@@ -80,7 +80,10 @@ from ..context.recovery import (
     is_native_context_rejection,
     send_pinned_responses,
 )
-from ..exceptions import ConfigError, ContextLengthError, ProviderDependencyError, ProviderError, ProviderRequestNotSent
+from ..exceptions import (
+    ConfigError, ContextLengthError, ProviderDependencyError, ProviderError, ProviderRequestNotSent,
+    StreamCompletionUnconfirmed,
+)
 from ..model_cards.registry import get_model_card_registry
 from ..models import Message, ModelDetails, Tool, ToolCall
 from ..models import Role as LLMCoreRole
@@ -95,6 +98,7 @@ from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail, is_openai_api_endpoint
 from .openai_sdk import OPENAI_API_BASE_URL, openai_status_error, resolve_openai_sdk_url, route_bound_openai
+from .openai_stored_response import StoredOpenAIResponse, StoredResponseRecorder, credential_scope
 from .retry_scope import retry_aware
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -589,6 +593,39 @@ class OpenAIProvider(BaseProvider):
 
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True}
+
+    def _stored_response_binding(self, model: str, client: Any) -> tuple[str, str]:
+        destination = self.chat_destination_for_model(model)
+        if (type(self) is not OpenAIProvider or not destination
+                or str(client.base_url).rstrip("/") != OPENAI_API_BASE_URL or self._direct_headers):
+            raise ConfigError("Stored response recovery requires an official OpenAI SDK route without custom headers")
+        headers = {name.lower(): value for mapping in (client.auth_headers, client.default_headers)
+                   for name, value in mapping.items()}
+        if "host" in headers:
+            raise ConfigError("Stored response recovery does not accept an overridden HTTP host")
+        scope = credential_scope({name: value for name, value in headers.items() if not isinstance(value, openai.Omit)})
+        if scope is None:
+            raise ConfigError("Stored response recovery requires an OpenAI bearer credential")
+        return destination, scope
+
+    async def retrieve_stored_response(
+        self, receipt: StoredOpenAIResponse, *, accept_truncated_tools: bool = False,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Replay the original OpenAI stream using GET after its recorded creation event."""
+        client = self._client.with_options(max_retries=0)
+        if self._stored_response_binding(receipt.requested_model, client) != (receipt.destination, receipt.credential_scope):
+            raise StreamCompletionUnconfirmed("The stored OpenAI response belongs to a different route or credential")
+        try:
+            events = await client.responses.retrieve(receipt.response_id, stream=True, starting_after=receipt.sequence)
+        except OpenAIAPIStatusError as exc:
+            raise ProviderError(self.get_name(), "The original OpenAI response could not be retrieved",
+                                status_code=exc.status_code, retryable=False) from None
+        except OpenAIError:
+            raise StreamCompletionUnconfirmed("The original OpenAI response lookup did not complete") from None
+        normalizer = rsp.ResponsesStreamNormalizer(verify_terminal=True, require_reported_usage=True,
+                                                   accept_truncated_tools=accept_truncated_tools)
+        normalizer.feed({"type": "response.created", "response": {"id": receipt.response_id, "model": receipt.reported_model}})
+        return self._responses_stream_sdk(events, receipt.requested_model, normalizer, resume_after=receipt.sequence)
 
     @property
     def supports_native_tool_cutoff_receipts(self) -> bool:
@@ -1335,6 +1372,7 @@ class OpenAIProvider(BaseProvider):
         guarded_attempt: GuardedAttempt | None = None,
         _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
         _buffered_destination: str | None = None,
+        _record_stored_response: StoredResponseRecorder | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request over Chat Completions or the Responses API.
@@ -1384,20 +1422,29 @@ class OpenAIProvider(BaseProvider):
         if self._native_openai:
             self._check_native_options(kwargs, stream)
         if guarded_attempt is not None:
+            if _record_stored_response is not None:
+                raise ConfigError("Guarded OpenAI requests use stateless Responses")
             return await self._guarded_responses(
                 context, model_name, stream, tools, tool_choice, native_search, prefer, kwargs, guarded_attempt,
                 context_recovery=context_recovery, read_override=http_read_timeout or _http_dispatch,
             )
-        verify_stream_terminal = verify_stream_terminal or (stream and _http_dispatch is not None)
+        if _record_stored_response is not None:
+            self._admit_stored_response(
+                model_name, stream, native_search, prefer, kwargs,
+                other_dispatch=any(value is not None for value in (
+                    _http_dispatch, _buffered_destination, context_recovery, http_read_timeout,
+                )) or scheduled_responses,
+            )
+        verify_stream_terminal = verify_stream_terminal or (stream and _http_dispatch is not None) or _record_stored_response is not None
         stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
-        if disable_sdk_retries:
+        if disable_sdk_retries or _record_stored_response is not None:
             stream_options["disable_sdk_retries"] = True
         reasoning = kwargs.get("reasoning")
         exact_effort = verify_stream_terminal and (
             kwargs.get("effort") is not None or kwargs.get("reasoning_effort") is not None
             or (isinstance(reasoning, Mapping) and reasoning.get("effort") is not None)
         )
-        attempts = 3 if self._adaptive_params and not (exact_effort or scheduled_responses) else 1
+        attempts = 3 if self._adaptive_params and not (exact_effort or scheduled_responses or _record_stored_response) else 1
         if _buffered_destination is not None:
             if stream or self.buffered_chat_destination_revision() != _buffered_destination:
                 raise DestinationChanged()
@@ -1441,6 +1488,8 @@ class OpenAIProvider(BaseProvider):
                 self._check_route_options(call_kwargs, use_responses)
             if scheduled_responses and not use_responses:
                 raise ConfigError("The scheduled OpenAI worker requires its pinned Responses route")
+            if _record_stored_response is not None and not use_responses:
+                raise ConfigError("Stored response recovery requires the native Responses route")
             if _http_dispatch is not None and use_responses:
                 raise ValueError("This dispatch requires Chat Completions")
             if _buffered_destination is not None and use_responses:
@@ -1455,6 +1504,7 @@ class OpenAIProvider(BaseProvider):
                             context, model_name, stream, tools, tool_choice, native_search,
                             **({"accept_truncated_tools": True}
                                if verify_stream_terminal and accept_truncated_native_tools else {}),
+                            **({"record_stored_response": _record_stored_response} if _record_stored_response else {}),
                             **stream_options, **call_kwargs,
                         )
                     else:
@@ -1481,11 +1531,20 @@ class OpenAIProvider(BaseProvider):
                 last_error = exc
                 if (
                     _http_dispatch is not None or native_recovery is not None or exact_effort or scheduled_responses
+                    or _record_stored_response is not None
                     or not self._learn_from_error(model_name, exc, call_kwargs, use_responses)
                 ):
                     raise
         assert last_error is not None
         raise last_error
+
+    def _admit_stored_response(self, model, stream, native_search, prefer, params, *, other_dispatch):
+        if (not stream or native_search or prefer is False or other_dispatch or params.get("store") is False
+                or any(params.get(name) is not None for name in (
+                    "extra_body", "extra_tools", "conversation", "previous_response_id", "background_options",
+                ))):
+            raise ConfigError("Stored response recovery requires a direct stream with local tools and explicit storage consent")
+        self._stored_response_binding(model, self._client)
 
     # ------------------------------------------------------------------
     # Routing and learned parameter rules
@@ -1828,6 +1887,7 @@ class OpenAIProvider(BaseProvider):
         disable_sdk_retries: bool = False,
         accept_truncated_tools: bool = False,
         guarded_attempt: GuardedAttempt | None = None,
+        record_stored_response: StoredResponseRecorder | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One call to ``POST /responses``, normalized to the Chat shape."""
@@ -1853,9 +1913,11 @@ class OpenAIProvider(BaseProvider):
             input_indices=input_indices,
             **kwargs,
         )
+        if record_stored_response is not None:
+            body.update(background=True, store=True)
         if not body["input"]:
             raise ProviderError(self.get_name(), "No valid messages.")
-        if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
+        if record_stored_response is None and self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "RAW LLM REQUEST (%s, responses): %s",
                 self.get_name(),
@@ -1863,7 +1925,7 @@ class OpenAIProvider(BaseProvider):
             )
         normalizer = rsp.ResponsesStreamNormalizer(
             verify_terminal=verify_stream_terminal, accept_truncated_tools=accept_truncated_tools,
-            require_reported_usage=guarded_attempt is not None,
+            require_reported_usage=guarded_attempt is not None or record_stored_response is not None,
         ) if stream else None
         if guarded_attempt is not None:
             return guarded_attempt.stream_responses(
@@ -1879,6 +1941,7 @@ class OpenAIProvider(BaseProvider):
             body, model_name, normalizer,
             disable_sdk_retries=disable_sdk_retries, context_recovery=native_recovery,
             input_indices=tuple(input_indices or ()),
+            **({"record_stored_response": record_stored_response} if record_stored_response is not None else {}),
         )
 
     async def _responses_httpx(self, body: dict[str, Any], model_name: str) -> dict[str, Any]:
@@ -1940,8 +2003,10 @@ class OpenAIProvider(BaseProvider):
         disable_sdk_retries: bool = False,
         context_recovery: ContextRecoveryDispatch | None = None,
         input_indices: tuple[int, ...] = (),
+        record_stored_response: StoredResponseRecorder | None = None,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         stream = normalizer is not None
+        checkpoint = None
         try:
             if context_recovery is not None:
                 result = await context_recovery.send_responses(
@@ -1951,6 +2016,10 @@ class OpenAIProvider(BaseProvider):
                 result = await send_pinned_responses(self._client, body, stream=stream)
             else:
                 client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+                if record_stored_response is not None:
+                    destination, scope = self._stored_response_binding(model_name, client)
+                    async def checkpoint(event):
+                        await self._record_response_created(event, model_name, destination, scope, record_stored_response)
                 result = await client.responses.create(**rsp.sdk_kwargs(body))  # type: ignore[union-attr]
         except OpenAIAPIStatusError as e:
             if e.status_code == 429 and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None:
@@ -1974,17 +2043,46 @@ class OpenAIProvider(BaseProvider):
                 return rsp.normalize_response(result.model_dump(exclude_none=True))
             except rsp.ResponsesFailed as exc:
                 raise self._responses_failed(exc, model_name) from None
-        return self._responses_stream_sdk(result, model_name, normalizer)
+        return self._responses_stream_sdk(result, model_name, normalizer, **({"checkpoint": checkpoint} if checkpoint else {}))
+
+    @staticmethod
+    async def _record_response_created(event, model, destination, scope, record):
+        response = event.get("response") or {}
+        if (event.get("type") != "response.created" or response.get("output") != []
+                or response.get("status") not in {"queued", "in_progress"} or response.get("store") is False
+                or response.get("background") is False):
+            raise StreamCompletionUnconfirmed("The OpenAI stream did not begin with a stored response checkpoint")
+        try:
+            receipt = StoredOpenAIResponse(destination, scope, model, response.get("model"), response.get("id"),
+                                           event.get("sequence_number"))
+        except ValueError as exc:
+            raise StreamCompletionUnconfirmed(str(exc)) from None
+        await record(receipt)
 
     async def _responses_stream_sdk(
         self, events: Any, model_name: str, normalizer: rsp.ResponsesStreamNormalizer,
+        *, checkpoint=None, resume_after: int | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
+        require_finish = checkpoint is not None or resume_after is not None
         try:
             async with events if hasattr(events, "__aenter__") else nullcontext():
                 async for event in events:
-                    chunks = normalizer.feed(event.model_dump(exclude_none=True))
+                    data = event.model_dump(exclude_none=True)
+                    if data.get("type") == "keepalive":
+                        continue
+                    if resume_after is not None:
+                        sequence = data.get("sequence_number")
+                        if type(sequence) is not int or sequence <= resume_after:
+                            raise StreamCompletionUnconfirmed("The resumed OpenAI stream returned an invalid event cursor")
+                        resume_after = sequence
+                    chunks = normalizer.feed(data)
+                    if checkpoint is not None:
+                        await checkpoint(data)
+                        checkpoint = None
                     for chunk in chunks:
                         yield chunk
+                if require_finish and not normalizer.finished:
+                    raise StreamCompletionUnconfirmed("The stored OpenAI stream ended before its expected checkpoint or reply")
         except rsp.ResponsesFailed as exc:
             raise self._responses_failed(exc, model_name) from None
         except OpenAIAPIStatusError as exc:

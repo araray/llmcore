@@ -584,6 +584,11 @@ class ResponsesStreamNormalizer:
     def _unconfirmed(self, message: str) -> ResponsesFailed:
         return ResponsesFailed({"message": message}, partial="".join(self._text) or None)
 
+    @property
+    def finished(self) -> bool:
+        """Whether terminal verification confirmed a complete stream snapshot."""
+        return self._finished
+
     def _verify_identity(self, response: Mapping[str, Any]) -> None:
         for key, previous in (("id", self.response_id), ("model", self.model)):
             value = response.get(key)
