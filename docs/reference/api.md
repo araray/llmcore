@@ -485,6 +485,7 @@ Inspect a configured route, pin the stored session input, and reopen a verified 
 |---|---|---|
 | `preview_chat_target` | sync | Resolve a configured, exact text route locally. An optional cap validates its tariff. |
 | `preview_chat_destination` | sync | Resolve the configured native chat destination without transport or ledger use. |
+| `preview_buffered_retry_destination` | sync | Find a configured direct buffered route that can certify an unsent request. |
 | `preview_context_retry_target` | sync | Resolve an already configured target that supports native context recovery. |
 | `preview_guarded_pool` | sync | Resolve and quote every explicit member of a guarded pool locally. |
 | `can_record_tool_stream` | sync | Check direct stream receipts without planning, dispatching or provisioning a target. |
@@ -503,6 +504,12 @@ preview_chat_target(
     guarded_stream: bool = False,
 ) -> Target
 preview_chat_destination(target: str) -> ChatDestination
+preview_buffered_retry_destination(
+    provider_name: str | None = None,
+    *,
+    target: str | None = None,
+    model_name: str | None = None,
+) -> ChatDestination | None
 preview_context_retry_target(target: str, *, guarded: bool = False) -> Target
 preview_guarded_pool(
     pool: str,
@@ -1638,6 +1645,7 @@ All in `src/llmcore/exceptions.py`; every one derives from `LLMCoreError`. Catch
     - `InitializationError`: A component failed to start. Hosts can report the stage and field names.
     - `ProviderDependencyError`: An adapter requires a missing library. Also catchable by either legacy base.
   - `ProviderError`: Raised for errors originating from an LLM provider.
+    - `ProviderRequestNotSent`: One native adapter invocation failed before sending its model request.
   - `StreamCompletionUnconfirmed`: A streamed chat ended without proof of one complete text response.
   - `SearchProviderError`: Raised for errors originating from a web/data **search** provider.
   - `ToolExecutionError`: Raised by an agent tool that could not do what it was asked.

@@ -180,8 +180,12 @@ class _ChatInputAdmission:
     image_ids: tuple[str, ...]
     expected_destinations: Mapping[str, str] | None
     scheduled_destination: bool
+    buffered_destination: bool
     timeout_target: "Target | None"
     provider_for_timeout: BaseProvider | None
+
+    def buffered_dispatch_options(self, revision: str | None) -> dict[str, str | None]:
+        return {"_buffered_destination": revision} if self.buffered_destination else {}
 
 
 @dataclass(frozen=True)
@@ -1921,6 +1925,8 @@ class LLMCore:
             expected_destinations: Optional map from canonical resolved target specs to the
                 approved revisions returned by preview_chat_destination. A guarded pool must
                 supply the complete map. Native dispatch rechecks the selected SDK destination.
+                A saved direct buffered request uses preview_buffered_retry_destination and
+                supplies one exact target, a completion key and a session input pin.
             guarded_pool_input_recovery: For an initial saved guarded pool stream with a native
                 input limit, commit each unsent local refusal before selecting another member. Supply only
                 verified previous refusals for the same input on recovery. Opt into
@@ -2142,6 +2148,7 @@ class LLMCore:
             stream=stream, completion_key=completion_key, guarded_stream=guarded_stream,
             scheduled_recorded_stream=scheduled_recorded_stream, scheduled_result_proof=stream_admission.scheduled_result_proof,
             scheduled_destination=admission.scheduled_destination, expected_destinations=expected_destinations,
+            buffered_destination=admission.buffered_destination,
             effort_provider=stream_admission.effort_provider, keyed_tool_stream=stream_admission.keyed_tool_stream,
             accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
             accept_truncated_tool_stream=accept_truncated_tool_stream,
@@ -2336,7 +2343,7 @@ class LLMCore:
                 tool_choice=tool_choice,
                 **({"guarded_attempt": guarded_attempt} if guarded_attempt else {}),
                 **native_search_call_kwargs,
-                **provider_kwargs,
+                **{**provider_kwargs, **admission.buffered_dispatch_options(destination_revision)},
             )
 
             if all(owner is None for owner in (
@@ -2495,15 +2502,23 @@ class LLMCore:
             spend_guard is None and stream and request_schedule is not None and completion_key and target
             and all(value is None for value in routing_overrides)
         )
+        buffered_destination = False
         if expected_destinations is not None:
+            buffered_destination = bool(
+                not stream and spend_guard is None and save_session and completion_key and session_input_pin
+                and not (enable_rag or native_search) and all(value is None for value in routing_overrides)
+                and self._pinned_chat_provider(target, provider_name, model_name)
+            )
             if (
-                (spend_guard is None and not scheduled_destination) or bool(target) == bool(pool)
+                (spend_guard is None and not (scheduled_destination or buffered_destination)) or bool(target) == bool(pool)
                 or not isinstance(expected_destinations, Mapping) or not expected_destinations
                 or any(not isinstance(key, str) or not isinstance(revision, str)
                        or not re.fullmatch(r"[0-9a-f]{64}", revision)
                        for key, revision in expected_destinations.items())
             ):
-                raise SpendError("Destination binding requires a guarded target or pool, or a saved scheduled target")
+                raise SpendError(
+                    "Destination binding requires a guarded target or pool, a saved scheduled stream or a saved direct buffered target"
+                )
             expected_destinations = dict(expected_destinations)
         if type(accept_truncated_tool_stream) is not bool or (accept_truncated_tool_stream and not (
             stream and tools and completion_key and session_input_pin is not None and (spend_guard is None or target)
@@ -2519,7 +2534,7 @@ class LLMCore:
                 "Tools-disabled stream rejection requires an unguarded, pinned recorded native stream with tool use disabled"
             )
         return _ChatInputAdmission(
-            image_ids, expected_destinations, scheduled_destination, timeout_target, provider_for_timeout,
+            image_ids, expected_destinations, scheduled_destination, buffered_destination, timeout_target, provider_for_timeout,
         )
 
     def _admit_chat_recording(
@@ -2666,6 +2681,7 @@ class LLMCore:
         scheduled_result_proof: bool,
         scheduled_destination: bool,
         expected_destinations: Mapping[str, str] | None,
+        buffered_destination: bool,
         effort_provider: BaseProvider | None,
         keyed_tool_stream: bool,
         accept_tools_disabled_stream_rejection: bool,
@@ -2735,7 +2751,11 @@ class LLMCore:
         destination_revision = None
         if expected_destinations is not None or native_scheduled_request:
             resolved = Target(provider=adapter_name(active_provider), instance=active_instance, model=actual_model)
-            destination_revision = active_provider.chat_destination_for_model(actual_model)
+            if buffered_destination:
+                preview = getattr(active_provider, "buffered_chat_destination_revision", None)
+                destination_revision = preview() if callable(preview) else None
+            else:
+                destination_revision = active_provider.chat_destination_for_model(actual_model)
             if not destination_revision or (
                 expected_destinations is not None and expected_destinations != {resolved.spec(): destination_revision}
             ):
@@ -3414,6 +3434,27 @@ class LLMCore:
             provider=selected.provider, instance=selected.instance, model=selected.model,
             status="resolved" if revision is not None else "unsupported", revision=revision,
         )
+
+    def preview_buffered_retry_destination(
+        self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,
+    ) -> ChatDestination | None:
+        """Find a configured direct buffered route that can certify an unsent request."""
+        if target is not None:
+            provider = self._pinned_chat_provider(target, provider_name, model_name)
+            if provider is None:
+                return None
+            selected = Target.parse(target)
+            instance, model = selected.instance, selected.model
+        else:
+            if self._uses_default_routing(self._routing_manager.settings):
+                return None
+            provider = self._provider_manager.get_provider(provider_name)
+            instance = self._provider_manager.configured_name(provider, provider_name)
+            model = model_name or provider.default_model
+        preview = getattr(provider, "buffered_chat_destination_revision", None)
+        if instance and model and callable(preview) and (revision := preview()):
+            return ChatDestination(adapter_name(provider), instance, model, "resolved", revision)
+        return None
 
     def preview_context_retry_target(self, target: str, *, guarded: bool = False) -> Target:
         """Resolve an already configured target that supports native context recovery."""
@@ -4149,6 +4190,8 @@ class LLMCore:
                     details, reported_model=reported, configured_instance=receipt.configured_instance,
                     assistant_message_id=receipt.assistant_message_id, adapter_provider=receipt.adapter_provider,
                 )
+                if not stream and receipt.destination_revision is not None:
+                    usage = replace(usage, destination_revision=receipt.destination_revision)
             if not stream and openrouter_quote is None and (finish := buffered_finish_reason(raw)):
                 usage = replace(usage, finish_reason=finish)
             if receipt.provider_usage is not None:

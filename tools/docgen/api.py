@@ -140,6 +140,7 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
         [
             "preview_chat_target",
             "preview_chat_destination",
+            "preview_buffered_retry_destination",
             "preview_context_retry_target",
             "preview_guarded_pool",
             "can_record_tool_stream",

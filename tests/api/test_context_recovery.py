@@ -3355,6 +3355,59 @@ async def test_saved_guarded_completion_preserves_its_destination_revision(nativ
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("change", ["none", "before_prepare", "after_prepare", "in_adapter", "missing_pin"])
+async def test_direct_buffered_recording_requires_its_original_destination(native, monkeypatch, change):
+    from llmcore.providers.vllm_provider import VLLMProvider
+
+    llm, sent, _ = native
+    adapter = llm._provider_manager._providers["vllm"] = VLLMProvider({
+        "base_url": "https://offline.invalid/v1", "transport": "httpx", "default_model": "vllm-fixture",
+    })
+    route = "vllm:vllm-fixture#vllm"
+    destination = llm.preview_buffered_retry_destination(target=route)
+    assert destination.revision == adapter.buffered_chat_destination_revision()
+    assert llm.preview_buffered_retry_destination(target="kimi:kimi-fixture#kimi") is None
+    pin = await llm.get_session_input_pin("buffered-destination")
+    options = {"target": route, "session_id": pin.session_id, "session_input_pin": pin,
+               "completion_key": "7" * 32, "expected_destinations": {route: destination.revision}}
+
+    def change_endpoint():
+        adapter._get_http().base_url = "https://offline.invalid/other"
+
+    if change == "before_prepare":
+        change_endpoint()
+    elif change == "after_prepare":
+        prepare = llm._prepare_chat_dispatch
+
+        async def prepare_then_change(*args, **kwargs):
+            prepared = await prepare(*args, **kwargs)
+            change_endpoint()
+            return prepared
+
+        monkeypatch.setattr(llm, "_prepare_chat_dispatch", prepare_then_change)
+    elif change == "in_adapter":
+        dispatch = adapter._chat_via_httpx
+
+        async def change_then_send(*args, **kwargs):
+            change_endpoint()
+            return await dispatch(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, "_chat_via_httpx", change_then_send)
+    elif change == "missing_pin":
+        options.pop("session_input_pin")
+
+    if change != "none":
+        with pytest.raises(SpendError if change == "missing_pin" else DestinationChanged):
+            await llm.chat_with_usage("Inspect the candidate.", **options)
+        assert not sent
+        assert await llm.get_saved_chat_completion(pin, options["completion_key"]) is None
+    else:
+        _, usage = await llm.chat_with_usage("Inspect the candidate.", **options)
+        saved = await llm.get_saved_chat_completion(pin, options["completion_key"])
+        assert saved.usage == usage and usage.destination_revision == destination.revision
+        assert len(sent) == 1
+
+
 async def test_guarded_input_limit_refuses_before_transport_and_spend(native, priced_guard):
     from llmcore.context.recovery import LocalInputLimitRejection
 

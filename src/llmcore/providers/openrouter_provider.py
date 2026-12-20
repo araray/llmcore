@@ -191,6 +191,11 @@ class OpenRouterProvider(OpenAIProvider):
     def supports_chat_http_observation(self) -> bool:
         return type(self) is OpenRouterProvider
 
+    def buffered_chat_destination_revision(self) -> str | None:
+        if self._backend != "sdk":
+            return super().buffered_chat_destination_revision()
+        return None
+
     @property
     def supports_stream_completion_receipts(self) -> bool:
         return not self._native_openai and self._responses_policy == "never"

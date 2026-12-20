@@ -88,7 +88,7 @@ from ..routing.destination import native_chat_revision
 from ..routing.http_observation import (
     HttpCapture, chat_http_hooks, has_scheduled_chat_request, http_scope, native_chat_http_client,
 )
-from ..routing.reservations import CardStreamTerminal, GuardedAttempt, SpendError
+from ..routing.reservations import CardStreamTerminal, DestinationChanged, GuardedAttempt, SpendError
 from ..tokens import cached_model_encoding
 from ..tokens import count_tokens as _count_tokens
 from ..tokens import get_counter as _get_token_counter
@@ -796,6 +796,14 @@ class OpenAIProvider(BaseProvider):
         """The direct buffered Chat Completions path can certify a connect or pool failure."""
         return self._transport == "httpx" and (self._responses_policy == "never" or not self.is_native_openai)
 
+    def buffered_chat_destination_revision(self) -> str | None:
+        """Identify the direct buffered endpoint when one request can be certified."""
+        if self.supports_buffered_request_not_sent:
+            client = self._get_http()
+            if client.follow_redirects is False and client.auth is None:
+                return native_chat_revision(client)
+        return None
+
     def _is_context_overflow(self, status: int | None, text: str, code: str | None) -> bool:
         """OpenAI's prompt-too-long error, by code first and wording second.
 
@@ -873,6 +881,7 @@ class OpenAIProvider(BaseProvider):
         verify_stream_terminal: bool = False,
         context_recovery: ContextRecoveryDispatch | None = None,
         http_read_timeout: int | None = None,
+        expected_buffered_destination: str | None = None,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Run a chat completion over the direct transport.
 
@@ -884,6 +893,8 @@ class OpenAIProvider(BaseProvider):
         api_kwargs = dict(api_kwargs)
         extra_body = api_kwargs.pop("extra_body", None) or {}
         api_kwargs.pop("extra_headers", None)
+        if expected_buffered_destination is not None and {"model", "stream"} & extra_body.keys():
+            raise ValueError("A pinned buffered request requires its admitted model and transport")
         if context_recovery is not None and {"model", "messages", "stream", "tools", "tool_choice"} & extra_body.keys():
             context_recovery.refuse_configuration("Native context recovery requires the prepared chat request fields")
         body: dict[str, Any] = {
@@ -897,6 +908,11 @@ class OpenAIProvider(BaseProvider):
             **dict(extra_body),
         }
         client = self._get_http()
+        if expected_buffered_destination is not None and (
+            stream or client.follow_redirects or client.auth is not None
+            or native_chat_revision(client) != expected_buffered_destination
+        ):
+            raise DestinationChanged()
         context_evidence = context_recovery.check(body) if context_recovery is not None else None
         transport_options = {"follow_redirects": False} if context_evidence is not None else {}
         timeout = None
@@ -1318,6 +1334,7 @@ class OpenAIProvider(BaseProvider):
         context_recovery: ContextRecoveryDispatch | None = None,
         guarded_attempt: GuardedAttempt | None = None,
         _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
+        _buffered_destination: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Send a chat request over Chat Completions or the Responses API.
@@ -1381,6 +1398,11 @@ class OpenAIProvider(BaseProvider):
             or (isinstance(reasoning, Mapping) and reasoning.get("effort") is not None)
         )
         attempts = 3 if self._adaptive_params and not (exact_effort or scheduled_responses) else 1
+        if _buffered_destination is not None:
+            if stream or self.buffered_chat_destination_revision() != _buffered_destination:
+                raise DestinationChanged()
+            stream_options["expected_buffered_destination"] = _buffered_destination
+            attempts = 1
         if http_read_timeout is not None:
             if (getattr(self, "supports_chat_read_timeout", False) is not True or _http_dispatch is not None
                     or type(http_read_timeout) is not int or not 0 < http_read_timeout <= 2**31 - 1):
@@ -1421,6 +1443,8 @@ class OpenAIProvider(BaseProvider):
                 raise ConfigError("The scheduled OpenAI worker requires its pinned Responses route")
             if _http_dispatch is not None and use_responses:
                 raise ValueError("This dispatch requires Chat Completions")
+            if _buffered_destination is not None and use_responses:
+                raise DestinationChanged()
             if http_read_timeout is not None and use_responses:
                 raise ValueError("A read-timeout override requires Chat Completions")
             try:
@@ -1985,6 +2009,7 @@ class OpenAIProvider(BaseProvider):
         disable_sdk_retries: bool = False,
         http_read_timeout: int | None = None,
         _http_dispatch: Callable[[list[dict], dict], Awaitable[dict | AsyncGenerator[dict[str, Any], None]]] | None = None,
+        expected_buffered_destination: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """One Chat Completions call (no routing, no adaptation)."""
@@ -2064,6 +2089,8 @@ class OpenAIProvider(BaseProvider):
                 model_name, messages_payload, stream, api_kwargs, verify_stream_terminal=verify_stream_terminal,
                 **({"context_recovery": native_recovery} if native_recovery is not None else {}),
                 **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
+                **({"expected_buffered_destination": expected_buffered_destination}
+                   if expected_buffered_destination is not None else {}),
             )
 
         if self._vendor is not None and self._vendor.extra_params:
