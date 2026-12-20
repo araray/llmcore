@@ -8,7 +8,7 @@ from contextlib import aclosing
 
 import pytest
 
-from llmcore.exceptions import ProviderError
+from llmcore.exceptions import ProviderError, ProviderRequestNotSent
 from llmcore.models import Message
 from llmcore.routing.context_manifest import AttemptContextPolicy
 from llmcore.routing.observations import ObservationRequest
@@ -137,6 +137,24 @@ async def test_close_http_observations_when_no_response_headers_arrive(monkeypat
         later = [event for event in events if event.exchange == 2]
         assert later[0].phase == "request" and later[0].sequence == 3
         assert later[-1].phase == "end" and later[-1].outcome == "eof"
+
+
+def test_certified_no_send_keeps_its_request_only_http_evidence():
+    from llmcore.routing.http_observation import HttpCapture, http_scope
+
+    events = []
+    capture = HttpCapture("request", "attempt", 0, KEY, events.append)
+    with pytest.raises(ProviderRequestNotSent):
+        with http_scope(capture):
+            capture.begin(b"request")
+            raise ProviderRequestNotSent("fixture", "The connection was refused before send.")
+    [request] = events
+    assert request.phase == "request" and capture.awaiting_headers is None
+    with http_scope(capture):
+        capture.begin(b"next")
+    assert [(event.exchange, event.phase, event.outcome) for event in events[1:]] == [
+        (2, "request", None), (2, "end", "unavailable"),
+    ]
 
 
 @pytest.mark.asyncio

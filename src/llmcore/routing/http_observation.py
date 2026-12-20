@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal
 from llmcore.context.native_input import (
     ANTHROPIC_MESSAGES_API, CHAT_COMPLETIONS_API, RESPONSES_API, PreparedNativeInput, measure_native_input,
 )
-from llmcore.exceptions import StreamCompletionUnconfirmed
+from llmcore.exceptions import ProviderRequestNotSent, StreamCompletionUnconfirmed
 from llmcore.routing.destination import native_chat_request_revision
 
 if TYPE_CHECKING:
@@ -145,8 +145,8 @@ class HttpCapture:
         return self.awaiting_headers
 
     def end_unanswered(self, outcome):
-        if (body := self.awaiting_headers) is not None:
-            self.awaiting_headers = None
+        body, self.awaiting_headers = self.awaiting_headers, None
+        if body is not None and outcome is not None:
             body.end(outcome)
 
     def accept_headers(self, body):
@@ -237,6 +237,11 @@ def http_scope(capture):
     unanswered = "unavailable"
     try:
         yield
+    except ProviderRequestNotSent:
+        # Consumers certify a pre-send failure from the typed exception
+        # and the original request-only exchange.
+        unanswered = None
+        raise
     except asyncio.CancelledError:
         unanswered = "cancelled"
         raise
