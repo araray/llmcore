@@ -20,6 +20,28 @@ def admit_stored_response(record, *, target, stream, save_session, completion_ke
     return True
 
 
+def admit_stored_openai_text(record, *, target, stream, save_session, session_id, expected_destinations,
+                            incompatible, has_tools):
+    if record is None:
+        return
+    if (not callable(record) or not stream or save_session or session_id is not None or has_tools
+            or not target or not expected_destinations or any(value is not None for value in incompatible)):
+        raise ConfigError("Stored OpenAI text requires a fresh ephemeral stream at a pinned direct Responses destination")
+
+
+def openai_text_checkpoint_options(record, *, target, destination, scheduled):
+    if record is None:
+        return {}
+
+    async def checkpoint(operation):
+        if operation.destination != destination:
+            raise StreamCompletionUnconfirmed("OpenAI accepted the request at a different destination")
+        await record({"version": 1, "target": Target.parse(target).spec(), "operation": asdict(operation),
+                      "scheduled": scheduled})
+
+    return {"_record_stored_response": checkpoint}
+
+
 def stored_response_options(record, *, session, prior, pin, key, target, destination, context,
                             tools, retain, accept_truncated, accept_disabled, scheduled, tool_result_capture):
     if record is None:

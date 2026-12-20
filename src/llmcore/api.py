@@ -140,7 +140,10 @@ from .sessions.completion import (
 )
 from .sessions.input_pin import SessionInputPin
 from .sessions.manager import SessionManager
-from .sessions.openai_pending import admit_stored_response, restore_stored_response, stored_response_options
+from .sessions.openai_pending import (
+    admit_stored_openai_text, admit_stored_response, openai_text_checkpoint_options, restore_stored_response,
+    stored_response_options,
+)
 from .sessions.openrouter_pending import OpenRouterStreamTerminal, restore_payload, stage_payload
 from .sessions.pending_reply import restore_session, session_delta, snapshot_reply_input
 from .sessions.usage_observation import (
@@ -164,6 +167,8 @@ class _CompletionReceipt:
     pool: str | None = None
     spend_attempt_id: str | None = None
     destination_revision: str | None = None
+    record_openai_text_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    stream_finish_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1997,6 +2002,8 @@ class LLMCore:
             incompatible=(*routing_overrides, spend_guard, context_recovery, http_read_timeout,
                           enable_rag or native_search or None),
         )
+        text_recorder = self._openai_text_recorder(session_id)
+        stored_text = text_recorder is not None
         if type(require_guarded_context) is not bool or (require_guarded_context and spend_guard is None):
             raise ValueError("require_guarded_context must be boolean and requires a spend guard when enabled")
         admission = self._admit_chat_input(
@@ -2011,7 +2018,7 @@ class LLMCore:
             http_read_timeout=http_read_timeout, require_inline_images=require_inline_images, extra_messages=extra_messages,
             accept_truncated_tool_stream=accept_truncated_tool_stream,
             accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
-            stored_response=stored_response,
+            stored_response=stored_response or stored_text,
         )
         expected_destinations = admission.expected_destinations
         image_ids = admission.image_ids
@@ -2114,7 +2121,7 @@ class LLMCore:
             scheduled_recorded_stream=scheduled_recorded_stream, spend_guard=spend_guard,
             completion_key=completion_key, session_input_pin=session_input_pin,
             expected_destinations=expected_destinations, enable_rag=enable_rag, native_search=native_search,
-            tools=tools, tool_choice=tool_choice,
+            tools=tools, tool_choice=tool_choice, stored_text=stored_text,
         )
 
         if spend_guard is not None and target is None:
@@ -2171,10 +2178,11 @@ class LLMCore:
             bound_recovery=bound_recovery, openrouter_quote=openrouter_quote,
             rendered_context_window=rendered_context_window, timeout_target=admission.timeout_target,
             provider_for_timeout=admission.provider_for_timeout, stage_native_card=stage_native_card,
+            stored_text=stored_text,
         )
         active_instance = bound_route.instance
         destination_revision = bound_route.destination_revision
-        self._require_stored_openai_route(stored_response, active_provider, active_instance, actual_model)
+        self._require_stored_openai_route(stored_response or stored_text, active_provider, active_instance, actual_model)
         rendered_context_limit = bound_route.rendered_context_limit
         stream_receipt = bound_route.stream_receipt
         native_scheduled_request = bound_route.native_scheduled_request
@@ -2348,7 +2356,7 @@ class LLMCore:
                 **({"before_dispatch": verify_rendered_context} if rendered_context_window is not None else {}),
                 **({"deferred_stream_open": True} if scheduled_recorded_stream else {}),
                 **({"scheduled_request": ScheduledChatRequest(
-                    destination_revision, tool_result_capture, stored_openai_response=stored_response,
+                    destination_revision, tool_result_capture, stored_openai_response=stored_response or stored_text,
                 )}
                    if native_scheduled_request else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
@@ -2367,12 +2375,14 @@ class LLMCore:
                     accept_disabled=accept_tools_disabled_stream_rejection, scheduled=native_scheduled_request,
                     tool_result_capture=tool_result_capture,
                 ),
+                **openai_text_checkpoint_options(text_recorder, target=target, destination=destination_revision,
+                                                scheduled=scheduled_recorded_stream),
                 **{**provider_kwargs, **admission.buffered_dispatch_options(destination_revision)},
             )
 
             if all(owner is None for owner in (
                 request_schedule, completion_key, context_recovery, guarded_attempt, rendered_context_window,
-                http_read_timeout,
+                http_read_timeout, text_recorder,
             )):
                 response_data = await self._provider_manager._run_chat_attempts(
                     active_provider, actual_model, stream, dispatch, raise_unexpected=True,
@@ -2398,6 +2408,7 @@ class LLMCore:
                 observation=observations.latest if observations else None,
                 guarded=guarded_stream,
                 pinned_publication=stored_response,
+                stored_text=stored_text,
                 **({"managed_openrouter": True} if openrouter_quote is not None else {}),
                 **({"native_openrouter_attempt": guarded_attempt}
                    if guarded_attempt and guarded_attempt.stage_native_openrouter else {}),
@@ -2646,6 +2657,7 @@ class LLMCore:
         native_search: bool,
         tools: list[Tool] | None,
         tool_choice: str | None,
+        stored_text: bool = False,
     ) -> tuple[str | None, str | None, str | None, bool]:
         """Check the retry authorization and guarded route after input-pin verification."""
         recorded_context_stream = stream and not guarded_stream and context_recovery is not None
@@ -2678,7 +2690,7 @@ class LLMCore:
                     raise ValueError("Recorded stream context recovery requires a saved stream on one direct text route")
                 if not self.can_record_context_stream(provider_name, target=target, model_name=model_name):
                     raise ConfigError("The selected adapter cannot recover a recorded stream's context")
-        if scheduled_recorded_stream and completion_key is None:
+        if scheduled_recorded_stream and completion_key is None and not stored_text:
             raise ValueError("Scheduled streaming requires a guarded or saved native completion")
         if spend_guard is not None:
             if native_search or enable_rag or any(routing_overrides):
@@ -2722,12 +2734,13 @@ class LLMCore:
         timeout_target: Target | None,
         provider_for_timeout: BaseProvider | None,
         stage_native_card: bool = False,
+        stored_text: bool = False,
     ) -> _ChatRouteBinding:
         """Bind the selected provider's native capabilities and destination to this request."""
-        stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider, actual_model)
+        stream_receipt = stream and (completion_key is not None or stored_text) and self._can_seal_native_stream(active_provider, actual_model)
         if scheduled_recorded_stream and not stream_receipt:
             raise ValueError("Scheduled recorded streaming requires an adapter with terminal stream receipts")
-        native_scheduled_request = scheduled_result_proof or (
+        native_scheduled_request = scheduled_result_proof or (stored_text and scheduled_recorded_stream) or (
             scheduled_destination and expected_destinations is not None
         )
         if native_scheduled_request and not self._can_observe_scheduled_stream_results(active_provider, actual_model):
@@ -4013,6 +4026,7 @@ class LLMCore:
         observe_tool_results: tuple[str, ...] = (),
         expected_destinations: Mapping[str, str] | None = None,
         http_read_timeout: int | None = None,
+        record_openai_text_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         **provider_kwargs,
     ) -> tuple[str, ChatUsage]:
         """Send a message and return both the response text and its usage.
@@ -4111,9 +4125,13 @@ class LLMCore:
             spend_guard: The admission and settlement contract used by :meth:`chat`.
             expected_destinations: Require the specified native SDK destinations, as in :meth:`chat`.
             http_read_timeout: Per-request HTTP read timeout for one direct attempt, as in :meth:`chat`.
-            stream: Drain a guarded native text stream into one result. This
-                requires an exact target or explicit pool, and a spending guard.
-                Text remains local until the stream has drained and usage is settled.
+            stream: Drain a verified native text stream into one result. Use an exact
+                target or explicit pool and a spending guard, or opt into ephemeral
+                OpenAI text recovery. The method returns after terminal usage is verified.
+            record_openai_text_response: Opt a fresh unguarded, tool-free OpenAI stream into upstream
+                background storage. Supply a target, expected destination, stream=True and save_session=False.
+                The callback retains only the private operation identity and its cursor. It enables recovery
+                through recover_openai_text_response without a saved llmcore session.
             **provider_kwargs: Additional provider-specific parameters
                 (e.g. ``temperature``).
 
@@ -4124,8 +4142,8 @@ class LLMCore:
             :class:`ChatUsage` so downstream metering degrades to a no-op.
 
         Raises:
-            ValueError: If streaming is requested without a guard, stream observations
-                lack a saved completion binding, or a provider argument is unsupported.
+            ValueError: If streaming lacks a guard or an ephemeral OpenAI recovery binding,
+                stream observations lack a saved completion binding, or a provider argument is unsupported.
             SpendUnconfirmed: If a guarded stream cannot confirm usage or route.
             ProviderError, ContextLengthError, SessionStorageError: As
                 raised by :meth:`chat`; these are *not* swallowed — only
@@ -4141,7 +4159,16 @@ class LLMCore:
             (1200, 400)
         """
         requested_results = tool_result_ids(observe_tool_results)
-        if stream and spend_guard is None:
+        admit_stored_openai_text(
+            record_openai_text_response, target=target, stream=stream, save_session=save_session,
+            session_id=session_id, expected_destinations=expected_destinations,
+            incompatible=(spend_guard, pool, lane, profile, complexity, routing, context_recovery, http_read_timeout,
+                          completion_key, session_input_pin, openrouter_quote, extra_messages, history_handoff,
+                          active_history_handoff, active_context_item_ids, explicitly_staged_items,
+                          enable_rag or native_search or None),
+            has_tools=bool(tools or tool_choice or requested_results),
+        )
+        if stream and spend_guard is None and record_openai_text_response is None:
             raise ValueError(
                 "chat_with_usage() does not support streaming without a spend guard; use "
                 "chat(stream=True) and get_session_usage_stats() instead."
@@ -4151,6 +4178,7 @@ class LLMCore:
         effective_session_id = session_id or f"_usage_{uuid.uuid4().hex}"
         receipt = _CompletionReceipt(
             effective_session_id, requested_buffered_results=requested_results if not stream else frozenset(),
+            record_openai_text_response=record_openai_text_response,
         )
         receipt_token = _completion_receipt.set(receipt)
         try:
@@ -4249,14 +4277,18 @@ class LLMCore:
                     details, reported_model=reported, configured_instance=receipt.configured_instance,
                     assistant_message_id=receipt.assistant_message_id, adapter_provider=receipt.adapter_provider,
                 )
-                if not stream and receipt.destination_revision is not None:
+                if receipt.destination_revision is not None:
                     usage = replace(usage, destination_revision=receipt.destination_revision)
+                if receipt.stream_finish_reason is not None:
+                    usage = replace(usage, finish_reason=receipt.stream_finish_reason)
             if not stream and openrouter_quote is None and (finish := buffered_finish_reason(raw)):
                 usage = replace(usage, finish_reason=finish)
             if receipt.provider_usage is not None:
                 usage = replace(usage, provider_usage=dict(receipt.provider_usage))
             if requested_results:
                 usage = replace(usage, tool_results=receipt.tool_results)
+            if record_openai_text_response is not None:
+                usage = self._verified_openai_text_usage(receipt)
             return text, usage
         finally:
             _completion_receipt.reset(receipt_token)
@@ -4273,6 +4305,11 @@ class LLMCore:
                     effective_session_id, None
                 )
                 self._transient_sessions_cache.pop(effective_session_id, None)
+
+    @staticmethod
+    def _openai_text_recorder(session_id):
+        receipt = _completion_receipt.get()
+        return receipt.record_openai_text_response if receipt is not None and receipt.session_id == session_id else None
 
     async def _stream_response_wrapper(
         self,
@@ -4340,6 +4377,7 @@ class LLMCore:
         pool_member: _GuardedPoolMember | None = None,
         deferred_open: bool = False,
         pinned_publication: bool = False,
+        stored_text: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Wraps provider's stream, yields text, handles session saving,
@@ -4362,7 +4400,7 @@ class LLMCore:
             allow_usage_trailer=getattr(provider, "supports_usage_trailer_replay", False) is True,
             accept_tools_disabled_stream_rejection=accept_tools_disabled_stream_rejection,
             named_tool_stop=named_tool_stop,
-        ) if completion else None
+        ) if completion or stored_text else None
         finish_reason = None
         tool_calls = None
         replay_metadata = {}
@@ -4540,12 +4578,13 @@ class LLMCore:
                     )
                     if discard_staged_reply is not None:
                         await discard_staged_reply()
-                if guarded:
+                if guarded or stored_text:
                     receipt = _completion_receipt.get()
                     if receipt is not None and receipt.session_id == session.id:
                         receipt.details = context_details
-                        receipt.raw = managed_receipt or {"model": model, "usage": stream_usage}
+                        receipt.raw = managed_receipt or self._stream_usage_payload(model, evidence, stream_usage, stored_text)
                         receipt.provider_usage = usage_observation.latest if drained else None
+                        receipt.stream_finish_reason = finish_reason
                         receipt.configured_instance = instance
                         receipt.destination_revision = destination_revision
                         receipt.adapter_provider = adapter_name(provider)
@@ -4554,6 +4593,23 @@ class LLMCore:
                         if pool_member:
                             receipt.pool = pool_member.pool
                             receipt.spend_attempt_id = pool_member.spend_attempt_id
+
+    @staticmethod
+    def _stream_usage_payload(model, evidence, usage, stored_text):
+        return {"model": evidence.reported_model if stored_text else model, "usage": usage}
+
+    @staticmethod
+    def _verified_openai_text_usage(receipt):
+        if (receipt.details is None or not receipt.provider_usage or not receipt.destination_revision
+                or not receipt.configured_instance or not receipt.raw or not receipt.raw.get("model")
+                or not receipt.raw.get("usage") or receipt.stream_finish_reason not in {"stop", "length"}):
+            raise StreamCompletionUnconfirmed("Stored OpenAI text returned no confirmed usage and route receipt")
+        usage = ChatUsage.from_context_details(
+            receipt.details, reported_model=receipt.raw["model"], configured_instance=receipt.configured_instance,
+            adapter_provider=receipt.adapter_provider,
+        )
+        return replace(usage, finish_reason=receipt.stream_finish_reason, destination_revision=receipt.destination_revision,
+                       provider_usage=dict(receipt.provider_usage))
 
     async def _save_stream_session(self, session: ChatSession, pin: SessionInputPin | None, *, guarded: bool = True) -> None:
         if pin is None:
@@ -5663,6 +5719,39 @@ class LLMCore:
         if saved := await self.get_saved_chat_completion(input_pin, completion_key):
             return saved
         raise StreamCompletionUnconfirmed("The recovered OpenAI response has no verified local completion")
+
+    async def recover_openai_text_response(
+        self, target: str, checkpoint: Mapping[str, Any], *, request_schedule: RequestSchedule | None = None,
+    ) -> tuple[str, ChatUsage]:
+        """Retrieve a tool-free stored OpenAI reply and its usage without creating a conversation."""
+        from .providers.openai_stored_response import StoredOpenAIResponse
+
+        if checkpoint.get("version") != 1 or checkpoint.get("target") != Target.parse(target).spec():
+            raise StreamCompletionUnconfirmed("The stored text response differs from its approved target")
+        if checkpoint.get("scheduled") is True and request_schedule is None:
+            raise RequestScheduleError("Recovering scheduled OpenAI text requires a provider slot")
+        selected = self.preview_chat_target(replace(Target.parse(target), params={}).spec())
+        provider = self._provider_manager.resolve_target(selected, autoprovision=False)
+        self._require_stored_openai_route(True, provider, selected.instance, selected.model)
+        operation = StoredOpenAIResponse(**checkpoint["operation"])
+        destination = provider.chat_destination_for_model(selected.model)
+        if (operation.destination, operation.requested_model) != (destination, selected.model):
+            raise StreamCompletionUnconfirmed("The stored text response differs from its approved destination")
+        session = ChatSession()
+        details = ContextPreparationDetails(provider=provider.get_name(), model=selected.model)
+        receipt = _CompletionReceipt(session.id)
+        token = _completion_receipt.set(receipt)
+        try:
+            async with _resolved_slot(request_schedule, selected.instance, selected.model) if request_schedule else nullcontext():
+                response = await provider.retrieve_stored_response(operation)
+                text = "".join([part async for part in self._stream_response_wrapper_with_introspection(
+                    response, provider, session, False, details, selected.model, stored_text=True,
+                    instance=selected.instance, destination_revision=destination,
+                )])
+            return text, self._verified_openai_text_usage(receipt)
+        finally:
+            _completion_receipt.reset(token)
+            self._transient_last_interaction_info_cache.pop(session.id, None)
 
     async def recover_card_native_completion(
         self, input_pin: SessionInputPin, completion_key: str, *, spend_guard,

@@ -198,6 +198,7 @@ async chat_with_usage(
     observe_tool_results: tuple[str, ...] = (),
     expected_destinations: Mapping[str, str] | None = None,
     http_read_timeout: int | None = None,
+    record_openai_text_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     **provider_kwargs,
 ) -> tuple[str, ChatUsage]
 async preview_context_for_chat(
@@ -495,6 +496,7 @@ Inspect a configured route, pin the stored session input, and reopen a verified 
 | `get_session_input_pin` | async | Inspect the stored input without creating a session or sending a model request. |
 | `get_saved_chat_completion` | async | Read the matching session head, or return None for the unchanged input. |
 | `recover_openai_completion` | async | Read a saved completion or recover the original OpenAI response with a single GET. |
+| `recover_openai_text_response` | async | Retrieve a tool-free stored OpenAI reply and its usage without creating a conversation. |
 | `preview_stored_response_destination` | sync | Assess a direct background Responses route without contacting a provider. |
 | `recover_card_native_completion` | async | Settle and publish a verified card-priced stream from the host's private store. |
 | `recover_openrouter_native_completion` | async | Publish a staged reply after verifying its charge. |
@@ -548,6 +550,12 @@ async recover_openai_completion(
     validate_tool_proposal: ToolProposalValidator | None = None,
     request_schedule: RequestSchedule | None = None,
 ) -> SavedChatCompletion
+async recover_openai_text_response(
+    target: str,
+    checkpoint: Mapping[str, Any],
+    *,
+    request_schedule: RequestSchedule | None = None,
+) -> tuple[str, ChatUsage]
 preview_stored_response_destination(
     provider_name: str | None = None,
     *,

@@ -43,6 +43,18 @@ def stored_responses(monkeypatch):
     ]
     options = {"get_status": 200, "get_events": remaining}
 
+    ballot = "The original Council ballot."
+    message = {"type": "message", "id": "msg_ballot", "role": "assistant", "status": "completed",
+               "content": [{"type": "output_text", "text": ballot, "annotations": []}]}
+    text_events = [
+        {"type": "response.output_text.delta", "sequence_number": 1, "output_index": 0,
+         "content_index": 0, "item_id": message["id"], "delta": ballot},
+        {"type": "response.output_text.done", "sequence_number": 2, "output_index": 0,
+         "content_index": 0, "item_id": message["id"], "text": ballot},
+        {"type": "response.output_item.done", "sequence_number": 3, "output_index": 0, "item": message},
+        {"type": "response.completed", "sequence_number": 4, "response": {**terminal, "output": [message]}},
+    ]
+
     async def transport(_transport, request):
         assert request.url.host == "api.openai.com"
         if request.url.path == "/v1/models":
@@ -51,14 +63,16 @@ def stored_responses(monkeypatch):
         assert request.headers.get("authorization") == f"Bearer {config['api_key']}"
         if options.get("require_slot"):
             assert options.get("slot_active") is True
+        events = text_events if options.get("text") else options["get_events"]
         if request.method == "POST":
-            return http.Response(200, headers={"content-type": "text/event-stream"}, text=_sse([created]))
+            opening = [created, *events] if options.get("complete_post") else [created]
+            return http.Response(200, headers={"content-type": "text/event-stream"}, text=_sse(opening))
         assert request.method == "GET"
         assert request.url.path == f"/v1/responses/{response_id}"
         assert dict(request.url.params) == {"starting_after": "0", "stream": "true"}
         if options["get_status"] != 200:
             return http.Response(options["get_status"], json={"error": {"message": "Unavailable"}})
-        return http.Response(200, headers={"content-type": "text/event-stream"}, text=_sse(options["get_events"]))
+        return http.Response(200, headers={"content-type": "text/event-stream"}, text=_sse(events))
 
     monkeypatch.setattr(http.AsyncHTTPTransport, "handle_async_request", transport)
     config = {"api_key": secrets.token_urlsafe(32), "default_model": "gpt-5-fixture", "responses_api": "always",
@@ -230,6 +244,7 @@ async def test_llmcore_reopens_the_same_pinned_session(monkeypatch, tmp_path, st
     finally:
         await core.close()
 
+
     core = await LLMCore.create(config_overrides=settings)
     try:
         if scheduled:
@@ -248,5 +263,71 @@ async def test_llmcore_reopens_the_same_pinned_session(monkeypatch, tmp_path, st
         assert (await core.get_session(session_id)).messages[-2].content == "Read notes.txt."
         assert (await core.recover_openai_completion(pin, key, target=target, checkpoint=checkpoints[0])) == saved
         assert [method for method, _, _ in requests] == ["POST", "GET"]
+    finally:
+        await core.close()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheduled", [False, True])
+async def test_llmcore_recovers_private_text_without_creating_a_session(monkeypatch, tmp_path, stored_responses, scheduled):
+    config, requests, options = stored_responses
+    options.update(text=True, require_slot=scheduled)
+    checkpoints, slots = [], []
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, instance, model):
+            slots.append((instance, model))
+            options["slot_active"] = True
+            try:
+                yield
+            finally:
+                options["slot_active"] = False
+
+    def configure(manager):
+        manager._providers["openai"] = OpenAIProvider(config)
+        manager._default_provider_name = "openai"
+
+    async def record(checkpoint):
+        checkpoints.append(checkpoint)
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", configure)
+    settings = {"storage": {"session": {"type": "json", "path": str(tmp_path / "sessions")},
+                             "vector": {"type": ""}}, "embedding": {"enabled": False}}
+    schedule = Schedule() if scheduled else None
+    core = await LLMCore.create(config_overrides=settings)
+    try:
+        target = core.preview_chat_target("openai:gpt-5-fixture").spec()
+        destination = core.preview_chat_destination(target).revision
+        request = dict(target=target, stream=True, save_session=False, enable_rag=False, native_search=False,
+                       expected_destinations={target: destination}, record_openai_text_response=record,
+                       request_schedule=schedule)
+        with pytest.raises(ConfigError, match="fresh ephemeral"):
+            await core.chat_with_usage("Never sent.", session_id="must-not-exist", **request)
+        with pytest.raises(StreamCompletionUnconfirmed):
+            await core.chat_with_usage("Private Council prompt.", **request)
+        [checkpoint] = checkpoints
+        assert checkpoint.keys() == {"version", "target", "operation", "scheduled"}
+        assert checkpoint["scheduled"] is scheduled
+        assert "Private Council prompt" not in repr(checkpoint) and config["api_key"] not in repr(checkpoint)
+        assert [method for method, _, _ in requests] == ["POST"]
+        assert requests[0][2]["background"] is requests[0][2]["store"] is True
+    finally:
+        await core.close()
+
+    core = await LLMCore.create(config_overrides=settings)
+    try:
+        if scheduled:
+            with pytest.raises(RequestScheduleError, match="requires a provider slot"):
+                await core.recover_openai_text_response(target, checkpoint)
+        recovered, usage = await core.recover_openai_text_response(target, checkpoint, request_schedule=schedule)
+        assert recovered == "The original Council ballot."
+        assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (20, 7, 27)
+        assert usage.configured_instance == "openai" and usage.reported_model == "gpt-5-fixture-revision"
+        assert usage.destination_revision == destination and usage.finish_reason == "stop"
+        options["complete_post"] = True
+        assert await core.chat_with_usage("Private Council prompt.", **request) == (recovered, usage)
+        assert [method for method, _, _ in requests] == ["POST", "GET", "POST"]
+        assert slots == [("openai", "gpt-5-fixture")] * (3 if scheduled else 0)
+        assert not list((tmp_path / "sessions").rglob("*.json"))
     finally:
         await core.close()
