@@ -28,15 +28,17 @@ def stored_responses(monkeypatch):
                 "usage": {"input_tokens": 20, "output_tokens": 7, "total_tokens": 27}}
     created = {"type": "response.created", "sequence_number": 0,
                "response": {**terminal, "status": "queued", "output": [], "usage": None}}
+    queued = {**created, "type": "response.queued", "sequence_number": 1}
     remaining = [
-        {"type": "response.output_item.added", "sequence_number": 1, "output_index": 0,
+        queued, queued,
+        {"type": "response.output_item.added", "sequence_number": 2, "output_index": 0,
          "item": {**tool, "arguments": "", "status": "in_progress"}},
-        {"type": "response.function_call_arguments.delta", "sequence_number": 2, "output_index": 0,
+        {"type": "response.function_call_arguments.delta", "sequence_number": 3, "output_index": 0,
          "item_id": tool["id"], "delta": tool["arguments"]},
-        {"type": "response.function_call_arguments.done", "sequence_number": 3, "output_index": 0,
+        {"type": "response.function_call_arguments.done", "sequence_number": 4, "output_index": 0,
          "item_id": tool["id"], "arguments": tool["arguments"], "name": tool["name"]},
-        {"type": "response.output_item.done", "sequence_number": 4, "output_index": 0, "item": tool},
-        {"type": "response.completed", "sequence_number": 5, "response": terminal},
+        {"type": "response.output_item.done", "sequence_number": 5, "output_index": 0, "item": tool},
+        {"type": "response.completed", "sequence_number": 6, "response": terminal},
     ]
     options = {"get_status": 200, "get_events": remaining}
 
@@ -134,6 +136,26 @@ async def test_reject_interrupted_lookup_and_unapproved_storage(stored_responses
         await provider.chat_completion([Message(role=Role.USER, content="Check.")], stream=True)
         assert [method for method, _, _ in requests] == ["POST", "GET", "POST"]
         assert requests[-1][2]["store"] is False and "background" not in requests[-1][2]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["identity", "function_chunk"])
+async def test_reject_conflicting_repeated_event_cursor(stored_responses, conflict):
+    config, requests, options = stored_responses
+    provider = OpenAIProvider(config)
+    try:
+        receipt = await _record_interrupted(provider)
+        events = options["get_events"]
+        if conflict == "identity":
+            events[1] = {**events[1], "response": {**events[1]["response"], "id": "resp_changed"}}
+        else:
+            events.insert(4, events[3])
+        with pytest.raises(StreamCompletionUnconfirmed, match="invalid event cursor"):
+            async for _ in await provider.retrieve_stored_response(receipt):
+                pass
+        assert [method for method, _, _ in requests] == ["POST", "GET"]
     finally:
         await provider.close()
 

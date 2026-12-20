@@ -98,7 +98,7 @@ from ..tokens import get_counter as _get_token_counter
 from . import openai_responses as rsp
 from .base import BaseProvider, ContextPayload, carry_replay_to_tail, is_openai_api_endpoint
 from .openai_sdk import OPENAI_API_BASE_URL, openai_status_error, resolve_openai_sdk_url, route_bound_openai
-from .openai_stored_response import StoredOpenAIResponse, StoredResponseRecorder, credential_scope
+from .openai_stored_response import StoredOpenAIResponse, StoredResponseRecorder, confirms_queued_response, credential_scope
 from .retry_scope import retry_aware
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -2066,6 +2066,7 @@ class OpenAIProvider(BaseProvider):
         *, checkpoint=None, resume_after: int | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         require_finish = checkpoint is not None or resume_after is not None
+        last_event_queued = False
         try:
             async with events if hasattr(events, "__aenter__") else nullcontext():
                 async for event in events:
@@ -2074,8 +2075,13 @@ class OpenAIProvider(BaseProvider):
                         continue
                     if resume_after is not None:
                         sequence = data.get("sequence_number")
-                        if type(sequence) is not int or sequence <= resume_after:
+                        queued = confirms_queued_response(data, normalizer)
+                        if type(sequence) is int and sequence == resume_after and queued and last_event_queued:
+                            continue
+                        if (type(sequence) is not int or sequence <= resume_after
+                                or (data.get("type") == "response.queued" and not queued)):
                             raise StreamCompletionUnconfirmed("The resumed OpenAI stream returned an invalid event cursor")
+                        last_event_queued = queued
                         resume_after = sequence
                     chunks = normalizer.feed(data)
                     if checkpoint is not None:

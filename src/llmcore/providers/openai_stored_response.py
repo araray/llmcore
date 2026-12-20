@@ -44,3 +44,13 @@ def credential_scope(headers: Mapping) -> str | None:
         return None
     material = json.dumps(["openai-stored-response-v1", auth, *account], separators=(",", ":"))
     return hashlib.sha256(material.encode()).hexdigest()
+
+
+def confirms_queued_response(event: Mapping, normalizer) -> bool:
+    """Allow a repeated queue notification only for the same empty operation."""
+    response = event.get("response")
+    return (
+        event.get("type") == "response.queued" and isinstance(response, Mapping)
+        and response.get("status") == "queued" and response.get("output") == [] and response.get("usage") is None
+        and (response.get("id"), response.get("model")) == (normalizer.response_id, normalizer.model)
+    )
