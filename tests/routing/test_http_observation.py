@@ -69,6 +69,77 @@ def _call(provider, *, stream=False, observations=None, **params):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "scenario"), [
+    ("vllm", "disconnect"), ("deepseek", "disconnect"),
+    ("deepseek", "retry"), ("vllm", "cancel"),
+])
+async def test_close_http_observations_when_no_response_headers_arrive(monkeypatch, name, scenario):
+    entered, release, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen, events, bodies = [], [], []
+
+    async def peer(reader, writer):
+        try:
+            seen.append(await _request(reader))
+            entered.set()
+            if scenario == "cancel":
+                await release.wait()
+            if len(seen) == 2:
+                payload = {"id": "retried", "model": MODELS[name], "object": "chat.completion", "created": 1,
+                           "choices": [{"index": 0, "message": {"role": "assistant", "content": "Recovered."},
+                                        "finish_reason": "stop"}]}
+                writer.write(_response(b"200 OK", json.dumps(payload).encode()))
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            exited.set()
+
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    async with server:
+        provider = _provider(server, monkeypatch, name, max_retries=int(scenario == "retry"))
+        if name == "deepseek":
+            monkeypatch.setattr(provider._client, "max_retries", int(scenario == "retry"))
+        try:
+            observations = ObservationRequest(lambda _: None, None, AttemptContextPolicy(
+                KEY, http_observer=events.append, http_body_observer=bodies.append,
+            ))
+            if scenario == "cancel":
+                task = asyncio.create_task(_call(provider, observations=observations))
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                finally:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                outcome = "cancelled"
+            elif scenario == "retry":
+                result = await _call(provider, observations=observations)
+                assert result["choices"][0]["message"]["content"] == "Recovered."
+                outcome = "unavailable"
+            else:
+                with pytest.raises(ProviderError):
+                    await _call(provider, observations=observations)
+                outcome = "failed"
+        finally:
+            release.set()
+            await provider.close()
+            await asyncio.wait_for(exited.wait(), 5)
+
+    assert len(seen) == (2 if scenario == "retry" else 1)
+    [start, end] = [event for event in events if event.exchange == 1]
+    assert start.phase == "request" and start.fingerprint == _digest(b"request", seen[0])
+    assert end.phase == "end" and end.outcome == outcome and end.status_code is None
+    assert start.sequence == 1 and end.sequence == 2
+    assert (end.byte_count, end.fragments) == ((None, None) if outcome == "unavailable" else (0, 0))
+    [terminal] = [row for row in bodies if row.exchange == 1 and row.direction == "response"]
+    assert terminal.data is None and terminal.outcome == outcome and terminal.offset == 0
+    if scenario == "retry":
+        later = [event for event in events if event.exchange == 2]
+        assert later[0].phase == "request" and later[0].sequence == 3
+        assert later[-1].phase == "end" and later[-1].outcome == "eof"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("name", "transport"), [
     ("deepseek", "sdk"), ("kimi", "sdk"), ("vllm", "httpx"), ("gpuai", "sdk"), ("gpuai", "httpx"),
     ("poe", "sdk"), ("poe", "httpx"),

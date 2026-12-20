@@ -99,6 +99,7 @@ class HttpCapture:
         self.native_input_observer = native_input_observer
         self.sequence = self.dropped = self.exchanges = 0
         self.reservation_id: str | None = None
+        self.awaiting_headers: _Body | None = None
 
     def emit(self, exchange, phase, **fields):
         if self.observer is None:
@@ -119,6 +120,9 @@ class HttpCapture:
             self.dropped += 1
 
     def begin(self, data, *, endpoint: HttpEndpoint | None = None):
+        # An SDK can start another exchange without exposing the previous
+        # exception to the adapter. Close that observation before the retry.
+        self.end_unanswered("unavailable")
         self.exchanges += 1
         number = self.exchanges
         if number == MAX_EXCHANGES + 1:
@@ -137,7 +141,19 @@ class HttpCapture:
             body.add(data)
         self.emit(number, "request", endpoint=endpoint, **body.summary() if isinstance(data, bytes) else {})
         body.deliver(body.byte_count, None, "buffered" if isinstance(data, bytes) else "unavailable")
-        return _Body(self, number, "response")
+        self.awaiting_headers = _Body(self, number, "response")
+        return self.awaiting_headers
+
+    def end_unanswered(self, outcome):
+        if (body := self.awaiting_headers) is not None:
+            self.awaiting_headers = None
+            body.end(outcome)
+
+    def accept_headers(self, body):
+        if body is not self.awaiting_headers:
+            return False
+        self.awaiting_headers = None
+        return True
 
     def _measure_native_input(self, data, number, api):
         try:
@@ -218,10 +234,19 @@ class _Body:
 @contextmanager
 def http_scope(capture):
     token = _active.set(capture)
+    unanswered = "unavailable"
     try:
         yield
+    except asyncio.CancelledError:
+        unanswered = "cancelled"
+        raise
+    except BaseException:
+        unanswered = "failed"
+        raise
     finally:
         _active.reset(token)
+        if capture is not None:
+            capture.end_unanswered(unanswered)
 
 
 @dataclass(slots=True)
@@ -336,7 +361,7 @@ async def _request(request, http_module, endpoints):
 
 async def _response(response, http_module):
     body = response.request.extensions.pop(_EXTENSION, None)
-    if body is None:
+    if body is None or not body.capture.accept_headers(body):
         return
 
     if response.is_stream_consumed:
