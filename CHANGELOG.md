@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- `OpenAIProvider` and the providers built on it accept `http_transport` on
+  the direct (`transport = "httpx"`) transport, so a host can send through its
+  own transport: a mock in its tests, or one that sees each exchange, such as a
+  gateway's headers or the raw event stream. `http_trust_env = false` keeps the
+  environment's proxy variables from redirecting the direct client.
 - The OpenAI extra now requires SDK 3.74.1 or later in the 3.x series,
   Realtime support and JSON Schema validation. `get_openai_provider()`
   exposes the typed async SDK and the packaged OpenAPI contract.
