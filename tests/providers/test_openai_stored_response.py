@@ -1,10 +1,11 @@
 import importlib.util
 import json
 import secrets
+from contextlib import asynccontextmanager
 
 import pytest
 
-from llmcore.exceptions import ConfigError, ProviderError, StreamCompletionUnconfirmed
+from llmcore.exceptions import ConfigError, ProviderError, RequestScheduleError, StreamCompletionUnconfirmed
 from llmcore.api import LLMCore
 from llmcore.models import Message, Role, Tool
 from llmcore.providers.openai_provider import OpenAIProvider
@@ -47,6 +48,9 @@ def stored_responses(monkeypatch):
         if request.url.path == "/v1/models":
             return http.Response(200, json={"object": "list", "data": []})
         requests.append((request.method, str(request.url), json.loads(request.content) if request.content else None))
+        assert request.headers.get("authorization") == f"Bearer {config['api_key']}"
+        if options.get("require_slot"):
+            assert options.get("slot_active") is True
         if request.method == "POST":
             return http.Response(200, headers={"content-type": "text/event-stream"}, text=_sse([created]))
         assert request.method == "GET"
@@ -161,9 +165,25 @@ async def test_reject_conflicting_repeated_event_cursor(stored_responses, confli
 
 
 @pytest.mark.asyncio
-async def test_llmcore_reopens_the_same_pinned_session(monkeypatch, tmp_path, stored_responses):
-    config, requests, _ = stored_responses
+@pytest.mark.parametrize("scheduled", [False, True])
+async def test_llmcore_reopens_the_same_pinned_session(monkeypatch, tmp_path, stored_responses, scheduled):
+    config, requests, options = stored_responses
     checkpoints = []
+    slots = []
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, instance, model):
+            slots.append((instance, model))
+            assert not options.get("slot_active")
+            options["slot_active"] = True
+            try:
+                yield
+            finally:
+                options["slot_active"] = False
+
+    schedule = {"request_schedule": Schedule()} if scheduled else {}
+    options["require_slot"] = scheduled
 
     def configure(manager):
         manager._providers["openai"] = OpenAIProvider(config)
@@ -178,6 +198,18 @@ async def test_llmcore_reopens_the_same_pinned_session(monkeypatch, tmp_path, st
     core = await LLMCore.create(config_overrides=settings)
     session_id, key = "stored-response-fixture", secrets.token_hex(16)
     try:
+        feedback = {}
+        if scheduled:
+            session = await core._session_manager.load_or_create_session(session_id)
+            session.add_message("Read the earlier file.", Role.USER)
+            assistant = session.add_message("", Role.ASSISTANT)
+            assistant.tool_calls = [{"id": "call_earlier", "type": "function", "function": {
+                "name": "read_file", "arguments": '{"path":"earlier.txt"}',
+            }}]
+            await core._session_manager.save_session(session)
+            result = Message(role=Role.TOOL, content="Earlier file content", tool_call_id="call_earlier")
+            feedback = {"extra_messages": [result], "required_tool_result_ids": (result.id,),
+                        "observe_tool_results": (result.id,)}
         pin = await core.get_session_input_pin(session_id)
         target = core.preview_chat_target("openai:gpt-5-fixture").spec()
         destination = core.preview_chat_destination(target).revision
@@ -185,23 +217,34 @@ async def test_llmcore_reopens_the_same_pinned_session(monkeypatch, tmp_path, st
                                  session_input_pin=pin, completion_key=key, retain_tool_requests=True,
                                  tools=[Tool(name="read_file", description="Read a local file", parameters={
                                      "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"],
-                                 })], expected_destinations={target: destination}, record_openai_response=record)
+                                 })], expected_destinations={target: destination}, record_openai_response=record,
+                                 **schedule, **feedback)
         with pytest.raises(StreamCompletionUnconfirmed):
             async for _ in stream:
                 pass
         assert len(checkpoints) == 1
         assert await core.get_saved_chat_completion(pin, key) is None
+        if scheduled:
+            assert slots == [("openai", "gpt-5-fixture")]
+            assert checkpoints[0]["tool_results"][0]["message_id"] == result.id
     finally:
         await core.close()
 
     core = await LLMCore.create(config_overrides=settings)
     try:
-        saved = await core.recover_openai_completion(pin, key, target=target, checkpoint=checkpoints[0])
+        if scheduled:
+            with pytest.raises(RequestScheduleError, match="requires a provider slot"):
+                await core.recover_openai_completion(pin, key, target=target, checkpoint=checkpoints[0])
+            assert [method for method, _, _ in requests] == ["POST"]
+        saved = await core.recover_openai_completion(pin, key, target=target, checkpoint=checkpoints[0], **schedule)
         assert saved.stream_finish_reason == "tool_calls"
         assert saved.assistant.tool_calls[0]["id"] == "call_fixture"
         assert saved.usage.reported_model == "gpt-5-fixture-revision"
         assert saved.usage.prompt_tokens == 20 and saved.usage.completion_tokens == 7
         assert saved.usage.destination_revision == destination
+        if scheduled:
+            assert slots == [("openai", "gpt-5-fixture")] * 2 and options["slot_active"] is False
+            assert saved.usage.tool_results[0].message_id == result.id and saved.usage.tool_results[0].call_id == "call_earlier"
         assert (await core.get_session(session_id)).messages[-2].content == "Read notes.txt."
         assert (await core.recover_openai_completion(pin, key, target=target, checkpoint=checkpoints[0])) == saved
         assert [method for method, _, _ in requests] == ["POST", "GET"]

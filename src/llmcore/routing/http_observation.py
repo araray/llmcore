@@ -229,6 +229,7 @@ class ScheduledChatRequest:
     revision: str
     tool_results: NativeToolResultCapture | None = None
     seen: bool = False
+    stored_openai_response: bool = False
 
     @contextmanager
     def scope(self):
@@ -259,10 +260,10 @@ class ScheduledChatRequest:
                 or body.get("stream") is not True):
             raise StreamCompletionUnconfirmed("Tool-result evidence requires a native streaming message list")
         if api == RESPONSES_API:
-            if (body.get("store") is not False or body.get("truncation") not in (None, "disabled")
+            if (body.get("store") is not self.stored_openai_response or body.get("truncation") not in (None, "disabled")
                     or any(body.get(field) is not None for field in ("previous_response_id", "conversation", "prompt"))
-                    or body.get("background")):
-                raise StreamCompletionUnconfirmed("Scheduled Responses requires stateless, untruncated input")
+                    or (body.get("background") is not True if self.stored_openai_response else body.get("background"))):
+                raise StreamCompletionUnconfirmed("Scheduled Responses requires untruncated input and its admitted storage policy")
             if self.tool_results is not None:
                 self.tool_results.observe_openai_responses(body)
         elif api == ANTHROPIC_MESSAGES_API:

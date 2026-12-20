@@ -1435,7 +1435,7 @@ class OpenAIProvider(BaseProvider):
                 model_name, stream, native_search, prefer, kwargs,
                 other_dispatch=any(value is not None for value in (
                     _http_dispatch, _buffered_destination, context_recovery, http_read_timeout,
-                )) or scheduled_responses,
+                )),
             )
         verify_stream_terminal = verify_stream_terminal or (stream and _http_dispatch is not None) or _record_stored_response is not None
         stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
@@ -1543,7 +1543,7 @@ class OpenAIProvider(BaseProvider):
     def _admit_stored_response(self, model, stream, native_search, prefer, params, *, other_dispatch):
         if (not stream or native_search or prefer is False or other_dispatch or params.get("store") is False
                 or any(params.get(name) is not None for name in (
-                    "extra_body", "extra_tools", "conversation", "previous_response_id", "background_options",
+                    "extra_body", "extra_tools", "conversation", "previous_response_id", "background_options", "prompt",
                 ))):
             raise ConfigError("Stored response recovery requires a direct stream with local tools and explicit storage consent")
         self._stored_response_binding(model, self._client)
@@ -2014,14 +2014,21 @@ class OpenAIProvider(BaseProvider):
                 result = await context_recovery.send_responses(
                     self._client, body, stream=stream, input_indices=input_indices,
                 )
+            elif record_stored_response is not None:
+                client = self._client.with_options(max_retries=0)
+                destination, scope = self._stored_response_binding(model_name, client)
+
+                async def checkpoint(event):
+                    await self._record_response_created(event, model_name, destination, scope, record_stored_response)
+
+                if has_scheduled_chat_request():
+                    result = await send_pinned_responses(client, body, stream=True)
+                else:
+                    result = await client.responses.create(**rsp.sdk_kwargs(body))
             elif type(self) is OpenAIProvider and has_scheduled_chat_request():
                 result = await send_pinned_responses(self._client, body, stream=stream)
             else:
                 client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
-                if record_stored_response is not None:
-                    destination, scope = self._stored_response_binding(model_name, client)
-                    async def checkpoint(event):
-                        await self._record_response_created(event, model_name, destination, scope, record_stored_response)
                 result = await client.responses.create(**rsp.sdk_kwargs(body))  # type: ignore[union-attr]
         except OpenAIAPIStatusError as e:
             if e.status_code == 429 and (throttle := self._sdk_rate_limit_error(e, model_name)) is not None:

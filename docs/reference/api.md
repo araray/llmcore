@@ -546,6 +546,7 @@ async recover_openai_completion(
     target: str,
     checkpoint: Mapping[str, Any],
     validate_tool_proposal: ToolProposalValidator | None = None,
+    request_schedule: RequestSchedule | None = None,
 ) -> SavedChatCompletion
 preview_stored_response_destination(
     provider_name: str | None = None,

@@ -247,7 +247,7 @@ from llmcore.routing.reservations import (
     CardStreamTerminal, GuardedAttempt, GuardedPoolCooldownRecovery, SpendError, SpendGuard, SpendQuote, SpendUnconfirmed,
     pooled_fallback_error, reported_token_counts,
 )
-from llmcore.routing.scheduling import RequestSchedule, call_provider
+from llmcore.routing.scheduling import RequestSchedule, _resolved_slot, call_provider
 from llmcore.tokens import EstimateCounter, estimate_generated_tool_tokens
 
 try:
@@ -1994,7 +1994,7 @@ class LLMCore:
             record_openai_response, target=target, stream=stream, save_session=save_session,
             completion_key=completion_key, session_input_pin=session_input_pin,
             expected_destinations=expected_destinations,
-            incompatible=(*routing_overrides, spend_guard, request_schedule, context_recovery, http_read_timeout,
+            incompatible=(*routing_overrides, spend_guard, context_recovery, http_read_timeout,
                           enable_rag or native_search or None),
         )
         if type(require_guarded_context) is not bool or (require_guarded_context and spend_guard is None):
@@ -2347,7 +2347,9 @@ class LLMCore:
                 observations=observations, observed_context=context_details,
                 **({"before_dispatch": verify_rendered_context} if rendered_context_window is not None else {}),
                 **({"deferred_stream_open": True} if scheduled_recorded_stream else {}),
-                **({"scheduled_request": ScheduledChatRequest(destination_revision, tool_result_capture)}
+                **({"scheduled_request": ScheduledChatRequest(
+                    destination_revision, tool_result_capture, stored_openai_response=stored_response,
+                )}
                    if native_scheduled_request else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"http_read_timeout": http_read_timeout} if http_read_timeout is not None else {}),
@@ -2362,7 +2364,8 @@ class LLMCore:
                     record_openai_response, session=chat_session, prior=reply_input, pin=session_input_pin,
                     key=completion_key, target=target, destination=destination_revision, context=context_details,
                     tools=proposal_tools, retain=retain_tool_requests, accept_truncated=accept_truncated_tool_stream,
-                    accept_disabled=accept_tools_disabled_stream_rejection,
+                    accept_disabled=accept_tools_disabled_stream_rejection, scheduled=native_scheduled_request,
+                    tool_result_capture=tool_result_capture,
                 ),
                 **{**provider_kwargs, **admission.buffered_dispatch_options(destination_revision)},
             )
@@ -4333,6 +4336,7 @@ class LLMCore:
         accept_tools_disabled_stream_rejection: bool = False,
         destination_revision: str | None = None,
         tool_result_capture: NativeToolResultCapture | None = None,
+        recovered_tool_results: tuple[ObservedToolResult, ...] | None = None,
         pool_member: _GuardedPoolMember | None = None,
         deferred_open: bool = False,
         pinned_publication: bool = False,
@@ -4367,7 +4371,7 @@ class LLMCore:
         usage_observation = StreamUsageObservation(
             adapter_name(provider), default_currency=getattr(provider, "usage_cost_currency", None),
         )
-        tool_results = None
+        tool_results = recovered_tool_results
         drained = False
         observed_http = observation is not None and observation.http_capture is not None
         assistant = None
@@ -4507,7 +4511,8 @@ class LLMCore:
                     raise SpendUnconfirmed("Guarded stream returned without confirmed provider usage")
                 if managed_openrouter and managed_receipt is None:
                     raise SpendUnconfirmed("OpenRouter stream returned without a managed charge receipt")
-                tool_results = self._require_stream_tool_feedback(tool_result_capture, guarded=guarded)
+                if tool_result_capture is not None:
+                    tool_results = self._require_stream_tool_feedback(tool_result_capture, guarded=guarded)
                 drained = True
                 if observation is not None:
                     observation.mark_stream_drained()
@@ -5613,12 +5618,14 @@ class LLMCore:
     async def recover_openai_completion(
         self, input_pin: SessionInputPin, completion_key: str, *, target: str, checkpoint: Mapping[str, Any],
         validate_tool_proposal: ToolProposalValidator | None = None,
+        request_schedule: RequestSchedule | None = None,
     ) -> SavedChatCompletion:
         """Read a saved completion or recover the original OpenAI response with a single GET.
 
         The private checkpoint comes from chat's record_openai_response callback. An unavailable or
         incomplete operation leaves the input unchanged. A completed operation uses the ordinary
         native tool verifier and publishes only if the input still matches.
+        An originally scheduled operation requires a caller-owned slot for the lookup.
         """
         prior = await self._session_manager.get_session_if_exists(input_pin.session_id)
         if saved := read_completion(prior, input_pin, completion_key):
@@ -5627,21 +5634,27 @@ class LLMCore:
         provider = self._provider_manager.resolve_target(selected, autoprovision=False)
         self._require_stored_openai_route(True, provider, selected.instance, selected.model)
         destination = provider.chat_destination_for_model(selected.model)
-        operation, session, context, tools = restore_stored_response(
+        operation, session, context, tools, tool_results = restore_stored_response(
             checkpoint, prior=prior, pin=input_pin, key=completion_key, target=target,
             destination=destination, model=selected.model,
         )
-        stream = await provider.retrieve_stored_response(operation, accept_truncated_tools=checkpoint["accept_truncated"])
+        if checkpoint.get("scheduled") is True and request_schedule is None:
+            raise RequestScheduleError("Recovering a scheduled OpenAI operation requires a provider slot")
         try:
-            async for _ in self._stream_response_wrapper_with_introspection(
-                stream, provider, session, True, context, selected.model,
-                completion=(input_pin, completion_key), instance=selected.instance, destination_revision=destination,
-                retain_stream_replay=checkpoint["retain"], allow_stream_tools=bool(tools),
-                validate_tool_proposal=validate_tool_proposal, proposal_tools=tools or None,
-                accept_truncated_tool_stream=checkpoint["accept_truncated"],
-                accept_tools_disabled_stream_rejection=checkpoint["accept_disabled"], pinned_publication=True,
-            ):
-                pass
+            async with _resolved_slot(request_schedule, selected.instance, selected.model) if request_schedule else nullcontext():
+                stream = await provider.retrieve_stored_response(
+                    operation, accept_truncated_tools=checkpoint["accept_truncated"],
+                )
+                async for _ in self._stream_response_wrapper_with_introspection(
+                    stream, provider, session, True, context, selected.model,
+                    completion=(input_pin, completion_key), instance=selected.instance, destination_revision=destination,
+                    retain_stream_replay=checkpoint["retain"], allow_stream_tools=bool(tools),
+                    validate_tool_proposal=validate_tool_proposal, proposal_tools=tools or None,
+                    accept_truncated_tool_stream=checkpoint["accept_truncated"],
+                    accept_tools_disabled_stream_rejection=checkpoint["accept_disabled"], pinned_publication=True,
+                    recovered_tool_results=tool_results,
+                ):
+                    pass
         except SessionInputChanged:
             # Another recovery can settle the same receipt while GET is open.
             if saved := await self.get_saved_chat_completion(input_pin, completion_key):

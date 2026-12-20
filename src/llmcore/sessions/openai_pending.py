@@ -1,10 +1,12 @@
 """Prepared local input for a privately retained OpenAI operation identity."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from ..exceptions import ConfigError, StreamCompletionUnconfirmed
 from ..models import ContextPreparationDetails, Tool
 from ..providers.openai_stored_response import StoredOpenAIResponse
+from ..routing.models import Target
+from ..usage import ObservedToolResult
 from .pending_reply import restore_session, session_delta
 
 
@@ -19,16 +21,18 @@ def admit_stored_response(record, *, target, stream, save_session, completion_ke
 
 
 def stored_response_options(record, *, session, prior, pin, key, target, destination, context,
-                            tools, retain, accept_truncated, accept_disabled):
+                            tools, retain, accept_truncated, accept_disabled, scheduled, tool_result_capture):
     if record is None:
         return {}
 
     async def retain_checkpoint(receipt):
         if receipt.destination != destination:
             raise StreamCompletionUnconfirmed("OpenAI accepted the request at a different destination")
+        if tool_result_capture is not None and tool_result_capture.results is None:
+            raise StreamCompletionUnconfirmed("The stored OpenAI response has no native request evidence")
         checkpoint = {
             "version": 1,
-            "target": target,
+            "target": replace(Target.parse(target), params={}).spec(),
             "pin": asdict(pin),
             "key": key,
             "operation": asdict(receipt),
@@ -38,6 +42,9 @@ def stored_response_options(record, *, session, prior, pin, key, target, destina
             "retain": retain,
             "accept_truncated": accept_truncated,
             "accept_disabled": accept_disabled,
+            **({"scheduled": True} if scheduled else {}),
+            **({"tool_results": [asdict(item) for item in tool_result_capture.results]}
+               if tool_result_capture is not None else {}),
         }
         await record(checkpoint)
 
@@ -56,4 +63,6 @@ def restore_stored_response(checkpoint, *, prior, pin, key, target, destination,
         raise StreamCompletionUnconfirmed("The stored OpenAI response belongs to a different session")
     context = ContextPreparationDetails.model_validate(checkpoint["context"])
     tools = [Tool.model_validate(tool) for tool in checkpoint["tools"]]
-    return operation, session, context, tools
+    tool_results = checkpoint.get("tool_results")
+    observed = tuple(ObservedToolResult(**item) for item in tool_results) if tool_results is not None else None
+    return operation, session, context, tools, observed
