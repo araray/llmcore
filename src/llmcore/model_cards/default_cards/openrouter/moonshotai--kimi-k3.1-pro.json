@@ -6,7 +6,7 @@
   "architecture": null,
   "context": {
     "max_input_tokens": 1048576,
-    "max_output_tokens": 693000
+    "max_output_tokens": 943718
   },
   "capabilities": {
     "streaming": true,
@@ -33,9 +33,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.207,
-      "output": 8.1,
-      "cached_input": 0.155
+      "input": 0.2298,
+      "output": 8.991,
+      "cached_input": 0.17205
     }
   },
   "lifecycle": {
@@ -54,13 +54,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/moonshotai/kimi-k3.1-pro",
     "match": "exact key match",
-    "fetched_at": "2026-12-19T22:01:31+00:00",
+    "fetched_at": "2026-12-21T15:17:08+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/moonshotai/kimi-k3.1-pro",
-      "fetched_at": "2026-12-19T22:04:45+00:00"
+      "fetched_at": "2026-12-21T15:17:17+00:00"
     }
   }
 }

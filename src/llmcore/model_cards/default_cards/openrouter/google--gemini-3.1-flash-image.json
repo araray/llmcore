@@ -6,7 +6,7 @@
   "architecture": null,
   "context": {
     "max_input_tokens": 131072,
-    "max_output_tokens": 32768
+    "max_output_tokens": 58982
   },
   "capabilities": {
     "streaming": true,
@@ -53,13 +53,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/google/gemini-3.1-flash-image",
     "match": "exact key match",
-    "fetched_at": "2026-12-14T03:17:17+00:00",
+    "fetched_at": "2026-12-21T15:17:08+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/google/gemini-3.1-flash-image",
-      "fetched_at": "2026-12-14T03:18:27+00:00"
+      "fetched_at": "2026-12-21T15:17:17+00:00"
     }
   }
 }
