@@ -110,6 +110,7 @@ class HostedReplay:
     reuse_effect: Callable[[HostedToolRequest], Awaitable[ToolResult]] | None = None
     max_rejected_tool_retries: int = 0
     retry_rejected_tool: Callable[[HostedToolRequest], bool] | None = None
+    direct_rejected_tool_retry: bool = False
 
 
 def _canonical_json(value):

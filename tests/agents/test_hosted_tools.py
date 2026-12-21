@@ -119,8 +119,9 @@ async def test_reused_position_requires_explicit_host_support():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("proved", [False, True])
-async def test_rejected_single_tool_position_keeps_its_bounded_retry_on_replay(proved):
+async def test_rejected_single_tool_position_keeps_its_bounded_retry_on_replay(proved, direct):
     rows, proofs, effects, resumed_requests = [], [], [], []
     policy = {"finalize_on_tool_limit": True}
     options = {
@@ -143,11 +144,12 @@ async def test_rejected_single_tool_position_keeps_its_bounded_retry_on_replay(p
         if request.ordinal == 1:
             assert request.budget.tool_positions == 1
             return HostedToolModelReply("", 4, 2, (PROPOSAL,))
-        assert request.operation == ("cognitive.reflect" if proved else "cognitive.finalize")
+        expected = ("cognitive.think" if direct else "cognitive.reflect") if proved else "cognitive.finalize"
+        assert request.operation == expected
         assert request.budget.tool_positions == int(proved)
         raise AdviceModelRefused("interrupted")
 
-    retry = {"max_rejected_tool_retries": 1, "retry_rejected_tool": no_effect}
+    retry = {"max_rejected_tool_retries": 1, "retry_rejected_tool": no_effect, "direct_rejected_tool_retry": direct}
     first = await run(interrupt, effect, replay=HostedReplay(save, **retry), **options)
     assert first.status == "interrupted" and effects == proofs and len(proofs) == 1
     [initial_effect] = effects
@@ -157,10 +159,10 @@ async def test_rejected_single_tool_position_keeps_its_bounded_retry_on_replay(p
     async def resume(request):
         resumed_requests.append((request.ordinal, request.operation, request.budget.tool_positions))
         if proved and request.operation == "cognitive.reflect":
-            assert request.budget.tool_positions == 1
+            assert not direct and request.budget.tool_positions == 1
             return HostedToolModelReply("Evaluation: Correct the rejection.\nProgress: 20%\nStep_Completed: no", 4, 2)
         if proved and request.operation == "cognitive.plan":
-            assert request.budget.tool_positions == 1
+            assert not direct and request.budget.tool_positions == 1
             return HostedToolModelReply("Plan:\n1. Correct the rejected proposal.\nReasoning:\nThe position is still open.", 4, 2)
         if proved and request.operation == "cognitive.think":
             assert request.budget.tool_positions == 1
@@ -172,6 +174,44 @@ async def test_rejected_single_tool_position_keeps_its_bounded_retry_on_replay(p
     resumed = await run(resume, effect, replay=HostedReplay(save, tuple(rows), effect, **retry), **options)
     assert resumed.status == "returned" and resumed.tool_requests == (2 if proved else 1), resumed_requests
     assert proofs == [initial_effect] and effects[0] == initial_effect
+
+
+@pytest.mark.asyncio
+async def test_direct_tool_retry_preserves_normal_phases_after_the_next_failure():
+    operations, effects = [], []
+    descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, reflection_mode="on_failure")
+
+    async def model(request):
+        operations.append((request.operation, request.budget.tool_positions))
+        if request.ordinal == 1:
+            return HostedToolModelReply("", 4, 2, (PROPOSAL,))
+        if request.ordinal == 2:
+            assert request.operation == "cognitive.think"
+            assert "Rejected before acting" in request.messages[-1].content
+            proposed = PROPOSAL.model_copy(update={"id": "repair", "arguments": {"path": "another.json"}})
+            return HostedToolModelReply("", 4, 2, (proposed,))
+        if request.operation == "cognitive.reflect":
+            return HostedToolModelReply("Evaluation: Inspect the second failure.\nProgress: 20%\nStep_Completed: no", 4, 2)
+        if request.operation == "cognitive.plan":
+            return HostedToolModelReply("Plan:\n1. Report the second failure.\nReasoning:\nThe budget applies.", 4, 2)
+        return HostedToolModelReply("Final Answer: The second effect failed.", 4, 2)
+
+    async def save(_receipt):
+        pass
+
+    async def effect(request):
+        effects.append(request.provider_call_id)
+        result = "Rejected before acting" if request.provider_call_id == PROPOSAL.id else "Could not confirm the effect"
+        return ToolResult(tool_call_id=request.call.id, content=result, is_error=True)
+
+    result = await run(model, effect, descriptor=descriptor, planning_mode="on_failure", reflection_mode="on_failure",
+                       max_iterations=6, replay=HostedReplay(
+                           save, max_rejected_tool_retries=1, retry_rejected_tool=lambda _request: True,
+                           direct_rejected_tool_retry=True,
+                       ))
+    assert result.status == "returned" and effects == [PROPOSAL.id, "repair"]
+    assert operations == [("cognitive.think", 2), ("cognitive.think", 2), ("cognitive.reflect", 1),
+                          ("cognitive.plan", 1), ("cognitive.think", 1)]
 
 
 @pytest.mark.asyncio

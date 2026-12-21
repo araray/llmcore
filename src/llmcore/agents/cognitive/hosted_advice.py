@@ -302,7 +302,7 @@ async def _run_hosted_cycle(
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
     history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False, on_tool_limit=None,
     retry_history_iterations=0, retry_history_excerpt_chars=None, history_result_content=None,
-    project_history_context=None, prepare_history_results=None,
+    project_history_context=None, prepare_history_results=None, optional_phase_gate=None,
 ):
     def tool_limit_reached():
         return finalize_on_tool_limit and tools.remaining == 0
@@ -337,6 +337,8 @@ async def _run_hosted_cycle(
         history_result_content=history_result_content,
         prepare_history_results=prepare_history_results,
     )
+    if optional_phase_gate is not None:
+        cycle = cycle.with_optional_phase_gate(optional_phase_gate)
     state = EnhancedAgentState(goal=question, context=context, session_id=uuid4().hex)
     try:
         async with aclosing(cycle.run_streaming(

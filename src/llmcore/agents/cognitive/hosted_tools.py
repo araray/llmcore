@@ -219,6 +219,7 @@ class _HostTools:
         self.replayed = False
         self._reused_ids = frozenset()
         self._rejected_tool_retries = 0
+        self._direct_retry_ready = False
 
     def get_tool_definitions(self, tool_names=None):
         names = self.definitions if tool_names is None else tool_names
@@ -232,6 +233,12 @@ class _HostTools:
         self.action = self._result = None
         self.replayed = False
         self._reused_ids = frozenset()
+        self._direct_retry_ready = False
+
+    def rejected_tool_retry_phase_gate(self, _phase, _state, _iteration):
+        # REFLECT and the following PLAN precede the new THINK request,
+        # which clears this flag when it resets the proposal.
+        return "host-confirmed preflight rejection" if self._direct_retry_ready else None
 
     def require_capacity(self, count):
         if count > self.remaining:
@@ -348,6 +355,7 @@ class _HostTools:
                     if confirmed:
                         self._rejected_tool_retries += 1
                         self.admitted -= 1
+                        self._direct_retry_ready = self._replay.direct_rejected_tool_retry
         return self._result.model_copy(deep=True)
 
 
@@ -587,6 +595,9 @@ async def run_hosted_darwin_tools(
     to the tool budget. Its proof callback must read settled evidence that
     authorization and effects did not occur, including on replay. The
     callback never runs for a batch or a successful tool result.
+    A host can opt into a direct retry after a confirmed rejection.
+    The cycle records the failed observation and defers optional
+    reflection and planning until after the next decision.
     """
     if descriptor != describe_hosted_darwin_tools(
         registry, replayable=replay is not None, reflection_mode=reflection_mode,
@@ -627,6 +638,8 @@ async def run_hosted_darwin_tools(
                 or type(replay.max_rejected_tool_retries) is not int or replay.max_rejected_tool_retries < 0
                 or (bool(replay.max_rejected_tool_retries) != (replay.retry_rejected_tool is not None))
                 or (replay.retry_rejected_tool is not None and not callable(replay.retry_rejected_tool))
+                or type(replay.direct_rejected_tool_retry) is not bool
+                or (replay.direct_rejected_tool_retry and not replay.max_rejected_tool_retries)
                 or any(not isinstance(row, HostedPhaseReceipt) or row.request_id != f"{normalized_id}/model/{n}"
                        for n, row in enumerate(replay.receipts, 1))):
             raise ValueError("Hosted Darwin replay requires a contiguous model prefix and effect reconciliation")
@@ -639,6 +652,7 @@ async def run_hosted_darwin_tools(
             "provider": provider, "model": model, "tools": [tool.model_dump(mode="json") for tool in host.get_tool_definitions()],
             "limits": [max_iterations, max_model_attempts, max_tool_attempts, planning_mode],
             **({"max_rejected_tool_retries": replay.max_rejected_tool_retries} if replay.max_rejected_tool_retries else {}),
+            **({"direct_rejected_tool_retry": True} if replay.direct_rejected_tool_retry else {}),
         })}
     adapter = _ToolModel(
         provider, model, request_model, max_model_attempts, normalized_id, host, replay=replay, binding=binding,
@@ -700,6 +714,7 @@ async def run_hosted_darwin_tools(
         history_result_content=history_result_content if project_history_result is not None else None,
         project_history_context=history_context_content if project_history_context is not None else None,
         prepare_history_results=prepare_history if prepare_history_results is not None else None,
+        optional_phase_gate=host.rejected_tool_retry_phase_gate if replay and replay.direct_rejected_tool_retry else None,
     )
     if replay is not None and status == "returned" and adapter.replayed != len(replay.receipts):
         status, response = "replay_changed", ""
