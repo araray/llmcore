@@ -37,9 +37,9 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.5,
-      "output": 2.5,
-      "cached_input": 0.15
+      "input": 0.6,
+      "output": 3.0,
+      "cached_input": 0.1
     }
   },
   "provider_extension": {
@@ -83,13 +83,13 @@
     "url": "https://openrouter.ai/api/v1/models",
     "matched_key": "openrouter/moonshotai/kimi-k2.5",
     "match": "exact key match",
-    "fetched_at": "2026-12-20T11:17:03+00:00",
+    "fetched_at": "2026-12-21T15:17:08+00:00",
     "capabilities": {
       "feed": "caps:openrouter",
       "method": "api",
       "url": "https://openrouter.ai/api/v1/models",
       "matched_key": "openrouter/moonshotai/kimi-k2.5",
-      "fetched_at": "2026-12-20T11:18:16+00:00"
+      "fetched_at": "2026-12-21T15:17:17+00:00"
     }
   }
 }
