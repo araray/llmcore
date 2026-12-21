@@ -5,7 +5,15 @@ All notable changes to **llmcore** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## v0.57.0 · Responses, recovery and hosted decisions
+
+- Resume accepted OpenAI Responses using the original stream cursor.
+  Replayed queue notifications and reused tool results preserve the
+  recorded outcome.
+- Hosted Darwin can defer a decision, scope the tools visible to a task
+  and retry a request after a confirmed preflight rejection.
+- Refresh the provider model cards and separate queue admission timing
+  from provider dispatch.
 
 - The OpenAI extra now requires SDK 3.74.1 or later in the 3.x series,
   Realtime support and JSON Schema validation. `get_openai_provider()`

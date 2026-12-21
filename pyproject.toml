@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 # an unrelated package, so "pip install llmcore" installs something else. Only
 # the distribution name differs: the import name is still "llmcore".
 name = "namandu-llmcore"
-version = "0.56.0"
+version = "0.57.0"
 description = "A unified, flexible, and extensible interface for interacting with various Large Language Models (LLMs)."
 readme = "README.md"
 requires-python = ">=3.11"
