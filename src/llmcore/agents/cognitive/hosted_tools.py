@@ -28,6 +28,7 @@ from .hosted_replay import (
     _canonical_json,
     _fingerprint,
     _portable_text,
+    valid_reused_calls,
 )
 from .models import NativeBatchItem, NativeBatchResult
 
@@ -77,6 +78,7 @@ class HostedToolModelRequest:
 class HostedToolModelReply(AdviceModelReply):
     tool_calls: tuple[ToolCall, ...] = ()
     proposal_rejection: HostedProposalRejection | None = None
+    reused_call_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -215,6 +217,7 @@ class _HostTools:
         self.deferred = None
         self._result = None
         self.replayed = False
+        self._reused_ids = frozenset()
 
     def get_tool_definitions(self, tool_names=None):
         names = self.definitions if tool_names is None else tool_names
@@ -227,6 +230,7 @@ class _HostTools:
         self.pending = ()
         self.action = self._result = None
         self.replayed = False
+        self._reused_ids = frozenset()
 
     def require_capacity(self, count):
         if count > self.remaining:
@@ -236,7 +240,7 @@ class _HostTools:
     def remaining(self):
         return self._cap - self.admitted
 
-    def offer(self, request_id, calls, *, replayed):
+    def offer(self, request_id, calls, *, replayed, reused_call_ids=()):
         grouped = len(calls) > 1
         self.pending = tuple(
             HostedToolRequest(request_id, call.id, call.model_copy(
@@ -248,12 +252,16 @@ class _HostTools:
             id=f"{hosted_effect_id(request_id)}/batch", name=_BATCH_ACTION, arguments={},
         ) if grouped else self.pending[0].call
         self.replayed = replayed
+        self._reused_ids = frozenset(reused_call_ids)
         return self.action.model_dump()
 
     async def _dispatch_effect(self, pending):
         try:
-            dispatch = self._replay.reconcile_effect if self.replayed else self._request_tool
-            self.count += 1
+            if pending.provider_call_id in self._reused_ids:
+                dispatch = self._replay.reuse_effect
+            else:
+                dispatch = self._replay.reconcile_effect if self.replayed else self._request_tool
+                self.count += 1
             result = await dispatch(HostedToolRequest(
                 pending.model_request_id, pending.provider_call_id, pending.call.model_copy(deep=True),
             ))
@@ -317,8 +325,9 @@ class _HostTools:
         # Darwin retries failed ACTs internally. Reuse the original result
         # without repeating a dispatched or skipped position.
         if self._result is None:
-            self.require_capacity(len(self.pending))
-            self.admitted += len(self.pending)
+            fresh = len(self.pending) - len(self._reused_ids)
+            self.require_capacity(fresh)
+            self.admitted += fresh
             self._result = await self._execute_batch() if len(self.pending) > 1 else await self._dispatch_effect(self.pending[0])
         return self._result.model_copy(deep=True)
 
@@ -384,6 +393,7 @@ class _ToolModel(_HostModel):
         self.replayed += 1
         return HostedToolModelReply(
             prior.text, prior.prompt_tokens, prior.completion_tokens, prior.tool_calls, prior.proposal_rejection,
+            prior.reused_call_ids,
         )
 
     def _prepare_request(self, operation, context, tools, number):
@@ -429,7 +439,7 @@ class _ToolModel(_HostModel):
         receipt = HostedPhaseReceipt(
             request_id=request.request_id, input_sha256=request.input_sha256, operation=request.operation,
             text=reply.text, prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens,
-            tool_calls=tuple(calls), proposal_rejection=reply.proposal_rejection,
+            tool_calls=tuple(calls), proposal_rejection=reply.proposal_rejection, reused_call_ids=reply.reused_call_ids,
         )
         try:
             await self._replay.record_model(receipt.model_copy(deep=True))
@@ -452,7 +462,8 @@ class _ToolModel(_HostModel):
                 or any(type(value) is not int or value < 0 for value in (reply.prompt_tokens, reply.completion_tokens))):
             raise _StopAdvice("invalid_model_reply")
         if reply.proposal_rejection is not None:
-            if not isinstance(reply.proposal_rejection, HostedProposalRejection) or reply.tool_calls or reply.text:
+            if (not isinstance(reply.proposal_rejection, HostedProposalRejection)
+                    or reply.tool_calls or reply.text or reply.reused_call_ids):
                 raise _StopAdvice("invalid_model_reply")
             await self._reject_proposal(request, reply, reply.proposal_rejection)
         if len(reply.tool_calls) > self._batch_cap:
@@ -480,19 +491,25 @@ class _ToolModel(_HostModel):
                 # the live and reopened proposal identical after JSON storage.
                 proposed = proposed.model_copy(update={"arguments": json.loads(_canonical_json(proposed.arguments))})
             calls.append(proposed)
+        if (not valid_reused_calls(reply.reused_call_ids, calls)
+                or (reply.reused_call_ids and not (self._replay and self._replay.reuse_effect))):
+            raise _StopAdvice("invalid_model_reply")
+        fresh = len(calls) - len(reply.reused_call_ids)
         if calls and self._batch_cap > 1:
-            if 0 < self._tool_host.remaining < len(calls):
+            if 0 < self._tool_host.remaining < fresh:
                 await self._reject_proposal(request, reply, HostedProposalRejection(
                     status="tool_attempt_limit",
                     detail=f"Only {self._tool_host.remaining} tool positions remain. Select the next necessary calls.",
                 ))
-            self._tool_host.require_capacity(len(calls))
+            self._tool_host.require_capacity(fresh)
         if self._replay is not None and not replayed:
             reply = replace(reply, text=_portable_text(request.operation, reply.text, self._binding["goal"], bool(calls)))
             await self._record_reply(request, reply, calls)
         payload = _reply_payload(reply)
         if calls:
-            payload["tool_calls"] = [self._tool_host.offer(request.request_id, calls, replayed=replayed)]
+            payload["tool_calls"] = [self._tool_host.offer(
+                request.request_id, calls, replayed=replayed, reused_call_ids=reply.reused_call_ids,
+            )]
         return payload
 
 
@@ -583,6 +600,7 @@ async def run_hosted_darwin_tools(
                 or (replay.receipts and not callable(replay.reconcile_effect))
                 or (max_calls_per_reply > 1 and not callable(replay.record_skipped))
                 or (replay.finish_batch is not None and not callable(replay.finish_batch))
+                or (replay.reuse_effect is not None and not callable(replay.reuse_effect))
                 or any(not isinstance(row, HostedPhaseReceipt) or row.request_id != f"{normalized_id}/model/{n}"
                        for n, row in enumerate(replay.receipts, 1))):
             raise ValueError("Hosted Darwin replay requires a contiguous model prefix and effect reconciliation")

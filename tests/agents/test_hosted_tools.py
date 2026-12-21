@@ -49,6 +49,76 @@ async def run(model, effect, **overrides):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reuse_fails", [False, True])
+async def test_reused_batch_position_keeps_the_native_order_and_budget_on_replay(reuse_fails):
+    cached = PROPOSAL.model_copy(update={"id": "cached"})
+    fresh = PROPOSAL.model_copy(update={"id": "fresh", "arguments": {"path": "later.json"}})
+    rows, events = [], []
+    policy = {"max_calls_per_reply": 2, "finalize_on_tool_limit": True}
+    options = {
+        "descriptor": describe_hosted_darwin_tools(Prompts(), replayable=True, **policy),
+        "max_tool_attempts": 1, "planning_mode": "on_failure", **policy,
+    }
+
+    async def model(request):
+        if request.ordinal == 1:
+            assert request.budget.tool_positions == 1
+            return HostedToolModelReply("", 4, 2, (cached, fresh), reused_call_ids=("cached",))
+        assert request.operation == "cognitive.finalize" and request.budget.tool_positions == 0
+        assert "saved source" in request.messages[-1].content
+        raise AdviceModelRefused("interrupted")
+
+    async def save(receipt):
+        rows.append(HostedPhaseReceipt.model_validate_json(receipt.model_dump_json()))
+
+    async def reuse(request):
+        events.append(("reuse", request.provider_call_id, request.call.id))
+        return ToolResult(tool_call_id=request.call.id, content="saved source", is_error=reuse_fails)
+
+    async def effect(request):
+        events.append(("fresh", request.provider_call_id, request.call.id))
+        return ToolResult(tool_call_id=request.call.id, content="fresh source", is_error=False)
+
+    async def skipped(request, blocker):
+        assert blocker == events[-1][2]
+        events.append(("skipped", request.provider_call_id, request.call.id))
+
+    first = await run(model, effect, replay=HostedReplay(save, record_skipped=skipped, reuse_effect=reuse), **options)
+    assert first.status == "interrupted" and first.tool_requests == int(not reuse_fails)
+    assert len(rows) == 1 and rows[0].reused_call_ids == ("cached",)
+    assert [(verb, call) for verb, call, _ in events] == [
+        ("reuse", "cached"), ("skipped" if reuse_fails else "fresh", "fresh"),
+    ]
+    original = events[:]
+    events.clear()
+
+    async def resume(request):
+        assert request.ordinal == 2 and request.budget.tool_positions == 0
+        assert "saved source" in request.messages[-1].content
+        return HostedToolModelReply("Final Answer: Evidence observed.", 4, 2)
+
+    resumed = await run(resume, effect, replay=HostedReplay(
+        save, tuple(rows), effect, record_skipped=skipped, reuse_effect=reuse,
+    ), **options)
+    assert resumed.status == "returned" and resumed.tool_requests == first.tool_requests
+    assert events == original
+
+
+@pytest.mark.asyncio
+async def test_reused_position_requires_explicit_host_support():
+    async def model(_request):
+        return HostedToolModelReply("", 4, 2, (PROPOSAL,), reused_call_ids=(PROPOSAL.id,))
+
+    async def unexpected(_event):
+        pytest.fail("An unsupported reuse must not save or dispatch a tool")
+
+    descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True)
+    result = await run(model, unexpected, descriptor=descriptor, replay=HostedReplay(unexpected),
+                       planning_mode="on_failure")
+    assert result.status == "invalid_model_reply" and result.tool_requests == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("last_effect_failed", [False, True])
 async def test_native_tool_limit_finalization_replays_the_settled_last_effect(last_effect_failed):
     rows, effects, requests = [], [], []

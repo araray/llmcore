@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from ...models import ToolCall, ToolResult
 from .hosted_advice import _StopAdvice
@@ -69,6 +69,30 @@ class HostedPhaseReceipt(BaseModel):
     completion_tokens: int = Field(ge=0)
     tool_calls: tuple[ToolCall, ...] = ()
     proposal_rejection: HostedProposalRejection | None = None
+    reused_call_ids: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def check_reused_calls(self):
+        if self.reused_call_ids and (
+            self.operation != "cognitive.think" or self.proposal_rejection is not None
+            or not valid_reused_calls(self.reused_call_ids, self.tool_calls)
+        ):
+            raise ValueError("Reused positions must identify admitted native calls in proposal order")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        data = handler(self)
+        if not self.reused_call_ids:
+            data.pop("reused_call_ids", None)
+        return data
+
+
+def valid_reused_calls(ids, calls):
+    if not isinstance(ids, tuple) or any(not isinstance(item, str) or not item.strip() for item in ids):
+        return False
+    selected = set(ids)
+    return len(selected) == len(ids) and ids == tuple(call.id for call in calls if call.id in selected)
 
 
 @dataclass(frozen=True)
@@ -83,6 +107,7 @@ class HostedReplay:
         [tuple[HostedToolRequest, ...], tuple[ToolResult | None, ...]],
         Awaitable[tuple[ToolResult | None, ...]],
     ] | None = None
+    reuse_effect: Callable[[HostedToolRequest], Awaitable[ToolResult]] | None = None
 
 
 def _canonical_json(value):
