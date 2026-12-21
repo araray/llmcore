@@ -108,6 +108,8 @@ class HostedReplay:
         Awaitable[tuple[ToolResult | None, ...]],
     ] | None = None
     reuse_effect: Callable[[HostedToolRequest], Awaitable[ToolResult]] | None = None
+    max_rejected_tool_retries: int = 0
+    retry_rejected_tool: Callable[[HostedToolRequest], bool] | None = None
 
 
 def _canonical_json(value):

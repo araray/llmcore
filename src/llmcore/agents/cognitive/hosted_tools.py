@@ -218,6 +218,7 @@ class _HostTools:
         self._result = None
         self.replayed = False
         self._reused_ids = frozenset()
+        self._rejected_tool_retries = 0
 
     def get_tool_definitions(self, tool_names=None):
         names = self.definitions if tool_names is None else tool_names
@@ -328,7 +329,25 @@ class _HostTools:
             fresh = len(self.pending) - len(self._reused_ids)
             self.require_capacity(fresh)
             self.admitted += fresh
-            self._result = await self._execute_batch() if len(self.pending) > 1 else await self._dispatch_effect(self.pending[0])
+            if len(self.pending) > 1:
+                self._result = await self._execute_batch()
+            else:
+                [pending] = self.pending
+                self._result = await self._dispatch_effect(pending)
+                if (fresh and self._result.is_error and self._replay is not None
+                        and self._rejected_tool_retries < self._replay.max_rejected_tool_retries):
+                    try:
+                        confirmed = self._replay.retry_rejected_tool(HostedToolRequest(
+                            pending.model_request_id, pending.provider_call_id, pending.call.model_copy(deep=True),
+                        ))
+                        if type(confirmed) is not bool:
+                            raise ValueError("Rejected tool proof must return a boolean")
+                    except Exception:
+                        self.deferred = pending
+                        raise _StopAdvice("effect_unconfirmed") from None
+                    if confirmed:
+                        self._rejected_tool_retries += 1
+                        self.admitted -= 1
         return self._result.model_copy(deep=True)
 
 
@@ -564,6 +583,10 @@ async def run_hosted_darwin_tools(
     inputs or a new snapshot for a later prompt.
     An admitted handoff callback can return control at a settled tool limit
     before synthesis. A previously recorded synthesis still replays.
+    A replay host can return a limited number of failed single-tool positions
+    to the tool budget. Its proof callback must read settled evidence that
+    authorization and effects did not occur, including on replay. The
+    callback never runs for a batch or a successful tool result.
     """
     if descriptor != describe_hosted_darwin_tools(
         registry, replayable=replay is not None, reflection_mode=reflection_mode,
@@ -601,6 +624,9 @@ async def run_hosted_darwin_tools(
                 or (max_calls_per_reply > 1 and not callable(replay.record_skipped))
                 or (replay.finish_batch is not None and not callable(replay.finish_batch))
                 or (replay.reuse_effect is not None and not callable(replay.reuse_effect))
+                or type(replay.max_rejected_tool_retries) is not int or replay.max_rejected_tool_retries < 0
+                or (bool(replay.max_rejected_tool_retries) != (replay.retry_rejected_tool is not None))
+                or (replay.retry_rejected_tool is not None and not callable(replay.retry_rejected_tool))
                 or any(not isinstance(row, HostedPhaseReceipt) or row.request_id != f"{normalized_id}/model/{n}"
                        for n, row in enumerate(replay.receipts, 1))):
             raise ValueError("Hosted Darwin replay requires a contiguous model prefix and effect reconciliation")
@@ -612,6 +638,7 @@ async def run_hosted_darwin_tools(
             "descriptor": descriptor, "run_id": normalized_id, "goal": question, "context": context,
             "provider": provider, "model": model, "tools": [tool.model_dump(mode="json") for tool in host.get_tool_definitions()],
             "limits": [max_iterations, max_model_attempts, max_tool_attempts, planning_mode],
+            **({"max_rejected_tool_retries": replay.max_rejected_tool_retries} if replay.max_rejected_tool_retries else {}),
         })}
     adapter = _ToolModel(
         provider, model, request_model, max_model_attempts, normalized_id, host, replay=replay, binding=binding,
