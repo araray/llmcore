@@ -347,6 +347,20 @@ def _provider_accepts_tool_choice(provider: Any) -> bool:
     )
 
 
+def synthesis_answer(provider: Any, response: Any, *, convergence: Any = None) -> str | None:
+    """Read a synthesis reply with the same acceptance policy as the cycle."""
+    if convergence is None:
+        convergence = _resolve_convergence(None)
+    content = provider.extract_response_content(response)
+    native = _extract_native_tool_call(response if isinstance(response, dict) else None)
+    answer = ""
+    if native is not None and native.name in _finish_tool_names(convergence):
+        answer = _finish_answer_from_arguments(native.arguments)
+    if not answer.strip():
+        answer = str(content or "").strip()
+    return answer if _finish_answer_acceptable(answer, convergence) else None
+
+
 # =============================================================================
 # COGNITIVE CYCLE ORCHESTRATOR
 # =============================================================================
@@ -426,6 +440,7 @@ class CognitiveCycle:
     supports_native_decision_resume = True
     supports_observe_resume = True
     supports_unregistered_observe_resume = True
+    supports_synthesis_resume = True
     supports_prompt_source_checks = True
 
     def __init__(
@@ -1461,6 +1476,7 @@ class CognitiveCycle:
         observe_resume: ObserveResumeCheckpoint | None = None,
         *,
         reflect_initial_context: bool = False,
+        synthesis_resume: TerminationReason | None = None,
     ) -> AsyncIterator[StreamingIterationResult]:
         """
         Run cognitive iterations with streaming updates after each iteration.
@@ -1482,6 +1498,7 @@ class CognitiveCycle:
             decision_resume: Buffered native decision validated during the first iteration.
             observe_resume: Settled native result observed during the first iteration.
             reflect_initial_context: Include the state's admitted context in REFLECT.
+            synthesis_resume: Resume a saved synthesis phase without running another iteration.
 
         Yields:
             StreamingIterationResult after each iteration
@@ -1523,6 +1540,31 @@ class CognitiveCycle:
         agent_state.set_completion_policy(
             require_final_answer=_resolve_convergence(self.agents_config).require_final_answer,
         )
+        if synthesis_resume is not None:
+            if (not isinstance(synthesis_resume, TerminationReason)
+                    or synthesis_resume not in {TerminationReason.FORCED_FINALIZE, TerminationReason.SYNTHESIS_FALLBACK,
+                                                TerminationReason.PROGRESS_STALL_FINALIZED}
+                    or any((act_resume, decision_resume, observe_resume))
+                    or agent_state.awaiting_human_approval or agent_state.current_iteration is not None
+                    or agent_state.is_finished):
+                raise ValueError("Resuming synthesis requires an unfinished state at a settled iteration boundary")
+            completed = await self._force_finalize(
+                agent_state, reason=synthesis_resume, convergence=convergence,
+                provider_name=provider_name, model_name=model_name,
+            )
+            yield StreamingIterationResult(
+                iteration=0,
+                max_iterations=max_iterations,
+                progress=1.0 if completed else agent_state.progress_estimate,
+                is_complete=completed,
+                is_final=True,
+                status="complete" if completed else "error",
+                current_phase="finalize",
+                message=agent_state.final_answer or "Saved synthesis did not produce an answer.",
+                stop_reason=agent_state.termination_reason,
+                termination_reason=agent_state.termination_reason,
+            )
+            return
         # See run_until_complete: single-iteration budgets (wairu's bounded
         # outer-loop driving pattern) keep legacy semantics.
         convergence_active = max_iterations > max(1, convergence.finalize_when_remaining)
@@ -2015,7 +2057,7 @@ class CognitiveCycle:
                     **call_kwargs,
                 )
 
-            response_content = provider.extract_response_content(response)
+            answer = synthesis_answer(provider, response, convergence=convergence)
 
             # Usage accounting (2.7): the finalize pass has no phase output
             # to carry usage, so it rolls straight into the state totals.
@@ -2025,19 +2067,7 @@ class CognitiveCycle:
                 if finalize_usage.cost:
                     agent_state.total_cost += finalize_usage.cost
 
-            # Prefer a native finish call; fall back to the full text.
-            answer = ""
-            native_tool_call = _extract_native_tool_call(
-                response if isinstance(response, dict) else None
-            )
-            if native_tool_call is not None and native_tool_call.name in _finish_tool_names(
-                convergence
-            ):
-                answer = _finish_answer_from_arguments(native_tool_call.arguments)
-            if not answer.strip():
-                answer = str(response_content or "").strip()
-
-            if not _finish_answer_acceptable(answer, convergence):
+            if answer is None:
                 logger.error("Forced finalization produced an empty answer (%s)", reason.value)
                 agent_state.termination_reason = TerminationReason.ERROR.value
                 return False

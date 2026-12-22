@@ -1513,6 +1513,17 @@ async def stream_agent_progress(
     # (Implementation details omitted for brevity)
 ```
 
+When a host has saved the unfinished state at a settled iteration
+boundary and recorded its original synthesis reason, call
+`CognitiveCycle.run_streaming(..., synthesis_resume=reason)` to resume
+only that synthesis request. Supported reasons are
+`TerminationReason.FORCED_FINALIZE`, `SYNTHESIS_FALLBACK` and
+`PROGRESS_STALL_FINALIZED`. The resumed segment yields one terminal update
+and consumes zero ordinary iterations. The host supplies its original route,
+approved context and provider-attempt policy. For a host that retains
+synthesis replies, `synthesis_answer` applies the cycle's native finish-tool
+and text acceptance rules to the raw reply.
+
 ### 10.5 Custom Sandbox Images
 
 ```dockerfile

@@ -597,6 +597,42 @@ class TestForceFinalizeUnit:
         assert state.final_answer == "Direct"
         assert state.termination_reason == TerminationReason.FORCED_FINALIZE.value
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", [
+        TerminationReason.FORCED_FINALIZE, TerminationReason.SYNTHESIS_FALLBACK,
+        TerminationReason.PROGRESS_STALL_FINALIZED,
+    ])
+    async def test_resume_synthesis_without_another_iteration(self, bundled_prompt_registry, agents_config, reason):
+        provider = _mock_provider(_finalize_native_response("Read the settled evidence."), content="")
+        cycle = _make_cycle(provider, bundled_prompt_registry)
+        cycle.run_iteration = AsyncMock(side_effect=AssertionError("synthesis ran another iteration"))
+        state = EnhancedAgentState(goal="Summarize", session_id="s")
+        settled = CycleIteration(iteration_number=1)
+        settled.mark_completed(success=True)
+        state.add_iteration(settled)
+        restored = EnhancedAgentState.from_resume_snapshot(state.to_resume_snapshot())
+
+        [update] = [event async for event in cycle.run_streaming(
+            restored, "s", max_iterations=1, agents_config=agents_config, synthesis_resume=reason,
+        )]
+        assert update.is_complete and update.is_final and update.iteration == 0
+        assert restored.iteration_count == 1 and restored.termination_reason == reason.value
+        assert restored.final_answer == "Read the settled evidence."
+        provider.chat_completion.assert_awaited_once()
+        cycle.run_iteration.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_resume_synthesis_rejects_an_unsettled_iteration(self, bundled_prompt_registry, agents_config):
+        provider = _mock_provider(_finalize_native_response("Unadmitted answer"))
+        cycle = _make_cycle(provider, bundled_prompt_registry)
+        state = EnhancedAgentState(goal="Summarize", session_id="s")
+        state.start_iteration(1)
+        with pytest.raises(ValueError, match="settled iteration boundary"):
+            await anext(cycle.run_streaming(
+                state, "s", agents_config=agents_config, synthesis_resume=TerminationReason.FORCED_FINALIZE,
+            ))
+        provider.chat_completion.assert_not_called()
+
 
 # =============================================================================
 # remaining_steps plumbing
