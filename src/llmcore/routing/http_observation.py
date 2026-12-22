@@ -260,6 +260,7 @@ class ScheduledChatRequest:
     tool_results: NativeToolResultCapture | None = None
     seen: bool = False
     stored_openai_response: bool = False
+    expected_model: str | None = None
 
     @contextmanager
     def scope(self):
@@ -290,8 +291,13 @@ class ScheduledChatRequest:
                 or body.get("stream") is not True):
             raise StreamCompletionUnconfirmed("Tool-result evidence requires a native streaming message list")
         if api == RESPONSES_API:
+            if self.expected_model is not None and body.get("model") != self.expected_model:
+                raise StreamCompletionUnconfirmed("Scheduled Responses requires its pinned model")
             if (body.get("store") is not self.stored_openai_response or body.get("truncation") not in (None, "disabled")
-                    or any(body.get(field) is not None for field in ("previous_response_id", "conversation", "prompt"))
+                    or any(body.get(field) is not None for field in (
+                        "previous_response_id", "conversation", "prompt", "context_management",
+                    ))
+                    or any(item.get("type") == "item_reference" for item in messages)
                     or (body.get("background") is not True if self.stored_openai_response else body.get("background"))):
                 mode = "stored background" if self.stored_openai_response else "stateless"
                 raise StreamCompletionUnconfirmed(

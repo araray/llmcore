@@ -124,6 +124,7 @@ except ImportError:
     OpenAIAPIConnectionError = Exception  # type: ignore
     OpenAIAPITimeoutError = Exception  # type: ignore
 
+from ..context.native_input import CHAT_COMPLETIONS_API, RESPONSES_API
 from ..context.recovery import ContextRecoveryDispatch, ContextRequestRejected, ContextRetryRefused
 from ..exceptions import ConfigError, ContextLengthError, ProviderDependencyError, ProviderError
 from ..model_cards.registry import get_model_card_registry
@@ -792,6 +793,10 @@ class KimiProvider(BaseProvider):
         return self.responses_api != "always"
 
     @property
+    def supports_guarded_buffered_chat(self) -> bool:
+        return self.supports_guarded_chat_stream
+
+    @property
     def supports_guarded_context_recovery(self) -> bool:
         return self.supports_guarded_chat_stream
 
@@ -799,9 +804,8 @@ class KimiProvider(BaseProvider):
         return {"verify_stream_terminal": True} if self.responses_api == "always" else {}
 
     def chat_destination_revision(self) -> str | None:
-        if self.responses_api == "always":
-            return None
-        return native_chat_revision(self._client)
+        api = RESPONSES_API if self.responses_api == "always" else CHAT_COMPLETIONS_API
+        return native_chat_revision(self._client, api=api)
 
     async def chat_completion(
         self,

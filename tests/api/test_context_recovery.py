@@ -1843,6 +1843,78 @@ async def test_scheduled_stream_saves_only_tool_results_on_its_one_native_reques
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+@pytest.mark.parametrize("case", [
+    "complete", "changed-feedback", "missing-terminal", "redirect", "busy", "changed-api", "changed-model", "server-state",
+])
+async def test_scheduled_responses_records_only_verified_native_tool_feedback(native, monkeypatch, provider, case):
+    from llmcore.providers import openai_responses as rsp
+
+    llm, sent, failures = native
+    adapter = llm.get_provider(provider)
+    model = f"{provider}-fixture"
+    target = f"{provider}:{model}#{provider}"
+    monkeypatch.setattr(adapter, "responses_api", "always")
+    assert llm.can_observe_scheduled_stream_results(target)
+    assert not llm.can_recover_guarded_tool_cutoff(target)
+    with pytest.raises(SpendError, match="lacks guarded transport"):
+        llm.preview_chat_target(target, guarded_output_tokens=12)
+    revision = llm.preview_chat_destination(target).revision
+    assert revision
+    pin, [_, (request, result)] = await feedback_session(llm, "responses-worker")
+    key = "1" * 32
+    if case == "redirect":
+        failures.append((307, "/v1/other"))
+    elif case == "busy":
+        failures.append((503, "busy"))
+    elif case in {"changed-feedback", "changed-model", "server-state"}:
+        build = rsp.build_responses_request
+
+        def change(*args, **options):
+            body = build(*args, **options)
+            if case == "changed-feedback":
+                current = next(row for row in body["input"] if row.get("output") == result.content)
+                current["output"] = "Changed native feedback"
+            elif case == "changed-model":
+                body["model"] = "unadmitted-model"
+            else:
+                body["context_management"] = [{"type": "compaction", "compact_threshold": 512}]
+            return body
+
+        monkeypatch.setattr(rsp, "build_responses_request", change)
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, instance, selected):
+            assert (instance, selected) == (provider, model) and not sent
+            if case == "changed-api":
+                monkeypatch.setattr(adapter, "responses_api", "never")
+            yield
+
+    stream = await llm.chat(
+        "recorded missing terminal" if case == "missing-terminal" else "Check the native feedback.",
+        target=target, session_id=pin.session_id, stream=True, request_schedule=Schedule(),
+        completion_key=key, session_input_pin=pin, retain_tool_requests=True,
+        expected_destinations={target: revision}, extra_messages=[result], required_tool_result_ids=(result.id,),
+        observe_tool_results=(result.id,),
+    )
+    assert not sent and await llm.get_saved_chat_completion(pin, key) is None
+    if case in {"complete", "changed-feedback"}:
+        assert "".join([delta async for delta in stream]) == "Saved Responses reply."
+        saved = await llm.get_saved_chat_completion(pin, key)
+        expected = (ObservedToolResult(
+            result.id, request.id, "reused", hashlib.sha256(result.content.encode()).hexdigest(),
+        ),) if case == "complete" else ()
+        assert saved.usage.tool_results == expected and saved.usage.destination_revision == revision
+    else:
+        with pytest.raises(LLMCoreError):
+            _ = [delta async for delta in stream]
+        assert await llm.get_saved_chat_completion(pin, key) is None
+    assert len(sent) == (0 if case in {"changed-api", "changed-model", "server-state"} else 1)
+    if sent:
+        assert sent[0]["stream"] is True and sent[0]["store"] is False and "messages" not in sent[0]
+
+
 @pytest.mark.parametrize("fail_charge", [False, True])
 async def test_managed_native_tool_stream_saves_only_a_settled_proposal(native, monkeypatch, fail_charge):
     from llmcore.providers.openrouter_endpoint_prices import OpenRouterEndpointPrice
@@ -2356,7 +2428,7 @@ async def test_recorded_direct_responses_requires_a_verified_native_reply(native
     key = "7" * 32
     assert llm.can_record_tool_stream(target=target)
     assert llm.can_record_context_stream(target=target)
-    assert not llm.can_observe_scheduled_stream_results(target)
+    assert llm.can_observe_scheduled_stream_results(target)
     reply = await llm.chat(
         prompt, target=target, stream=True, session_id=pin.session_id, session_input_pin=pin,
         completion_key=key, retain_tool_requests=True,

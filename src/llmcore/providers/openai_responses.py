@@ -35,9 +35,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from ..context.recovery import ContextRecoveryDispatch
+from ..context.recovery import ContextRecoveryDispatch, send_pinned_responses
 from ..exceptions import ProviderError, StreamCompletionUnconfirmed
 from ..models import Message, Tool
+from ..routing.http_observation import has_scheduled_chat_request
 
 #: Chat-style keyword -> Responses field, for parameters that only differ by name.
 _RENAMED: dict[str, str] = {
@@ -890,10 +891,12 @@ async def sdk_create(
             raise ProviderError(provider, f"Response failed: {exc}", model_name=model) from None
 
     with mapped_errors():
-        if context_recovery is None:
-            result = await client.responses.create(**sdk_kwargs(body))
-        else:
+        if context_recovery is not None:
             result = await context_recovery.send_responses(client, body, stream=stream, input_indices=input_indices)
+        elif has_scheduled_chat_request():
+            result = await send_pinned_responses(client, body, stream=stream)
+        else:
+            result = await client.responses.create(**sdk_kwargs(body))
         if not stream:
             return normalize_response(result.model_dump(exclude_none=True))
 

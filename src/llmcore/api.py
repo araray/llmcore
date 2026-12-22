@@ -2359,6 +2359,7 @@ class LLMCore:
                 **({"deferred_stream_open": True} if scheduled_recorded_stream else {}),
                 **({"scheduled_request": ScheduledChatRequest(
                     destination_revision, tool_result_capture, stored_openai_response=stored_response or stored_text,
+                    expected_model=actual_model,
                 )}
                    if native_scheduled_request else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
