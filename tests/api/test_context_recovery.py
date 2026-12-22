@@ -301,11 +301,16 @@ def _responses_fixture_reply(response, payload):
          "content_index": 0, "delta": text},
     ]
     prompt = payload["input"][-1].get("content")
-    if prompt == "guarded cutoff":
-        arguments = '{"file":'
+    if prompt in {"guarded cutoff", "recorded tool", "recorded conflicting proposal", "recorded undrained proposal"}:
+        cutoff = prompt == "guarded cutoff"
+        arguments = '{"file":' if cutoff else '{"file":"fixture.txt"}'
         function = {"id": "fc_fixture", "type": "function_call", "name": "read", "call_id": "call_fixture",
-                    "arguments": arguments, "status": "incomplete"}
-        result.update(status="incomplete", output=[function], incomplete_details={"reason": "max_output_tokens"})
+                    "arguments": arguments, "status": "incomplete" if cutoff else "completed"}
+        result["output"] = [function]
+        if cutoff:
+            result.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+        elif prompt == "recorded conflicting proposal":
+            function["arguments"] = '{"file":"different.txt"}'
         events[-1:] = [
             {"type": "response.output_item.added", "output_index": 0, "item": {**function, "arguments": ""}},
             {"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_fixture",
@@ -323,8 +328,11 @@ def _responses_fixture_reply(response, payload):
         events.append({"type": "response.failed", "response": {
             **result, "status": "failed", "error": {"code": "context_length_exceeded", "message": "late failure"},
         }})
-    else:
+    elif prompt != "recorded missing terminal":
         events.append({"type": f"response.{result['status']}", "response": result})
+    if prompt == "recorded undrained proposal":
+        events.append({"type": "response.output_text.delta", "item_id": "msg_fixture", "output_index": 1,
+                       "content_index": 0, "delta": "Late output."})
     frames = "".join(
         f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': index})}\n\n"
         for index, event in enumerate(events)
@@ -2308,7 +2316,7 @@ async def test_ambiguous_native_stream_never_saves_call_fragments(native, scenar
     assert await llm.get_saved_chat_completion(pin, key) is None and len(sent) == 1
 
 
-async def test_streamed_native_tool_receipts_require_direct_chat_completions(native, monkeypatch):
+async def test_streamed_native_tool_receipts_require_a_direct_route(native):
     llm, sent, _ = native
     pin = await llm.get_session_input_pin("stream-routes")
     tool = Tool(name="read", description="Read a value.", parameters={"type": "object"})
@@ -2319,10 +2327,46 @@ async def test_streamed_native_tool_receipts_require_direct_chat_completions(nat
     assert llm.can_record_tool_stream("kimi") is False  # Fixture config uses a default pool.
     with pytest.raises(ValueError, match="direct configured"):
         await llm.chat("Read.", **call)
-    monkeypatch.setattr(llm.get_provider("kimi"), "responses_api", "always")
-    with pytest.raises(ValueError, match="native Chat Completions|terminal stream receipts"):
-        await llm.chat("Read.", **call, target="kimi:kimi-fixture")
     assert not sent
+
+
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+@pytest.mark.parametrize("prompt", [
+    "recorded text", "recorded tool", "recorded missing terminal", "recorded conflicting proposal",
+    "recorded undrained proposal", "guarded missing count",
+])
+async def test_recorded_direct_responses_requires_a_verified_native_reply(native, monkeypatch, provider, prompt):
+    llm, sent, _ = native
+    target = f"{provider}:{provider}-fixture#{provider}"
+    monkeypatch.setattr(llm.get_provider(provider), "responses_api", "always")
+    pin = await llm.get_session_input_pin("recorded-direct-responses")
+    key = "7" * 32
+    assert llm.can_record_tool_stream(target=target)
+    assert not llm.can_record_context_stream(target=target)
+    assert not llm.can_observe_scheduled_stream_results(target)
+    reply = await llm.chat(
+        prompt, target=target, stream=True, session_id=pin.session_id, session_input_pin=pin,
+        completion_key=key, retain_tool_requests=True,
+        tools=[Tool(name="read", description="Read a file.", parameters={"type": "object"})],
+    )
+    if prompt in {"recorded text", "recorded tool"}:
+        parts = [part async for part in reply]
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved is not None and saved.usage.provider_usage["prompt_tokens"] == 20
+        if prompt == "recorded text":
+            assert "".join(parts) == saved.assistant.content == "Saved Responses reply."
+        else:
+            [call] = saved.assistant.tool_calls
+            assert call["id"] == "call_fixture"
+            assert call["function"] == {"name": "read", "arguments": '{"file":"fixture.txt"}'}
+    else:
+        with pytest.raises((ProviderError, StreamCompletionUnconfirmed)):
+            async for _ in reply:
+                pass
+        assert await llm.get_saved_chat_completion(pin, key) is None
+    [wire] = sent
+    assert wire["stream"] is True and wire["store"] is False
+    assert "verify_stream_terminal" not in wire
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])

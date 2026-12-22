@@ -201,10 +201,8 @@ class DeepSeekProvider(BaseProvider):
 
     supports_stream_completion_receipts = True
     supports_usage_trailer_replay = True
-    supports_guarded_chat_stream = True
     supports_guarded_tool_cutoff_receipts = True
     supports_guarded_context_recovery = True
-    supports_native_stream_context_recovery = True
 
     default_model: str
     _client: AsyncOpenAI | None
@@ -617,6 +615,20 @@ class DeepSeekProvider(BaseProvider):
     def supports_chat_http_observation(self) -> bool:
         return True
 
+    def supports_recorded_stream(self, model: str | None = None) -> bool:
+        return self.supports_stream_completion_receipts
+
+    @property
+    def supports_guarded_chat_stream(self) -> bool:
+        return self.responses_api != "always"
+
+    @property
+    def supports_native_stream_context_recovery(self) -> bool:
+        return self.responses_api != "always"
+
+    def stream_receipt_options(self) -> dict[str, Any]:
+        return {"verify_stream_terminal": True} if self.responses_api == "always" else {}
+
     def chat_destination_revision(self) -> str | None:
         if self.responses_api == "always":
             return None
@@ -633,6 +645,7 @@ class DeepSeekProvider(BaseProvider):
         disable_sdk_retries: bool = False,
         context_recovery: ContextRecoveryDispatch | None = None,
         http_capture: HttpCapture | None = None,
+        verify_stream_terminal: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Perform a chat completion against the DeepSeek API.
@@ -691,7 +704,7 @@ class DeepSeekProvider(BaseProvider):
                 return await self._responses_completion(
                     context, model_name, stream=stream, tools=tools, tool_choice=tool_choice,
                     builtin_tools=builtin_tools, thinking=thinking_obj, effort=effort, params=kwargs,
-                    disable_sdk_retries=disable_sdk_retries,
+                    disable_sdk_retries=disable_sdk_retries, verify_stream_terminal=verify_stream_terminal,
                 )
 
         # --- Tool schema ---
@@ -1122,6 +1135,7 @@ class DeepSeekProvider(BaseProvider):
         effort: str | None,
         params: dict[str, Any],
         disable_sdk_retries: bool = False,
+        verify_stream_terminal: bool = False,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Chat through DeepSeek's native ``/responses`` (Codex-compatible).
 
@@ -1151,6 +1165,7 @@ class DeepSeekProvider(BaseProvider):
         client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
         return await rsp.sdk_create(
             client, body, stream=stream, provider=self.get_name(), map_error=self._map_error,
+            verify_terminal=verify_stream_terminal,
         )
 
     # =========================================================================

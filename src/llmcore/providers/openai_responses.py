@@ -35,7 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from ..exceptions import ProviderError
+from ..exceptions import ProviderError, StreamCompletionUnconfirmed
 from ..models import Message, Tool
 
 #: Chat-style keyword -> Responses field, for parameters that only differ by name.
@@ -867,7 +867,7 @@ def sdk_kwargs(body: Mapping[str, Any]) -> dict[str, Any]:
 
 async def sdk_create(
     client: Any, body: Mapping[str, Any], *, stream: bool, provider: str,
-    map_error: Callable[[Exception, str], ProviderError],
+    map_error: Callable[[Exception, str], ProviderError], verify_terminal: bool = False,
 ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
     """``client.responses.create`` normalised to the Chat Completions shape.
 
@@ -896,11 +896,18 @@ async def sdk_create(
         try:
             # Arm the close handler before the caller can close an unread stream.
             yield {}
-            normalizer = ResponsesStreamNormalizer()
+            normalizer = ResponsesStreamNormalizer(
+                verify_terminal=verify_terminal, require_reported_usage=verify_terminal,
+            )
             with mapped_errors():
                 async for event in result:
-                    for chunk in normalizer.feed(event.model_dump(exclude_none=True)):
+                    data = event.model_dump(exclude_none=True)
+                    if data.get("type") == "keepalive":
+                        continue
+                    for chunk in normalizer.feed(data):
                         yield chunk
+                if verify_terminal and not normalizer.finished:
+                    raise StreamCompletionUnconfirmed("The Responses stream ended without a verified terminal reply")
         finally:
             await result.close()
 
