@@ -616,6 +616,12 @@ saved reply. The ordinary usage envelope includes cached and reasoning token
 counts when the provider reports them. The spend guard uses the card's
 conservative input and output tariff to settle the totals.
 
+The same preview and saved completion apply to direct Kimi and DeepSeek
+SDK instances configured with `responses_api = "always"`. These routes
+use a priced model card's full input window for the reservation. With
+`ContextRecovery`, bind `expected_destinations` to the original revision
+so that any smaller retry uses the same native route.
+
 Set `guarded_responses_input_count = true` on the OpenAI instance to size
 the input reservation from the prepared request. The count goes to the same
 OpenAI destination before generation. It includes the instructions, input
