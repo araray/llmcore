@@ -769,6 +769,7 @@ python -m tools.cardctl [options] <command> ...
 |---|---|
 | `generate` | Fetch models from API and write/update cards. |
 | `validate` | Validate cards against ModelCard schema. |
+| `check-wheel` | Compare a wheel's model cards with the checkout. |
 | `diff` | Compare local cards vs live API (read-only). |
 | `cleanup` | Remove stale/invalid cards. |
 | `stats` | Dashboard of card coverage and health. |
@@ -805,6 +806,18 @@ python -m tools.cardctl validate [provider]
 | Argument | Value | Default | Description |
 |---|---|---|---|
 | `provider` | text, optional |  | Provider name (or all if omitted). |
+
+### `python -m tools.cardctl check-wheel`
+
+Compare a wheel's model cards with the checkout.
+
+```text
+python -m tools.cardctl check-wheel <wheel>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `wheel` | path |  | Path to the wheel to check. |
 
 ### `python -m tools.cardctl diff`
 

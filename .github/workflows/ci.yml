@@ -94,6 +94,12 @@ jobs:
           assert llmcore.__version__ == meta == pyproject, "version drift detected"
           EOF
 
+      - name: Check packaged model cards
+        if: matrix.python-version == '3.11'
+        run: |
+          pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/llmcore-wheel" .
+          python -m tools.cardctl check-wheel "$RUNNER_TEMP"/llmcore-wheel/namandu_llmcore-*.whl
+
       # Coverage is measured on this run and the job fails below the floor in
       # pyproject.toml ([tool.coverage.report] fail_under). The last lines of
       # the log give the total.

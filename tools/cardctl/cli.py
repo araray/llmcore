@@ -17,8 +17,10 @@ import asyncio
 import json
 import logging
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
+from zipfile import ZipFile
 
 from .adapters import get_adapter, list_providers
 from .core.builder import CardBuilder
@@ -60,6 +62,9 @@ def main(argv: list[str] | None = None) -> int:
     # --- validate ---
     val = sub.add_parser("validate", help="Validate cards against ModelCard schema.")
     val.add_argument("provider", nargs="?", help="Provider name (or all if omitted).")
+
+    wheel = sub.add_parser("check-wheel", help="Compare a wheel's model cards with the checkout.")
+    wheel.add_argument("wheel", type=Path, help="Path to the wheel to check.")
 
     # --- diff ---
     dif = sub.add_parser("diff", help="Compare local cards vs live API (read-only).")
@@ -106,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_generate(args, cards_root)
         elif args.command == "validate":
             return _cmd_validate(args, cards_root)
+        elif args.command == "check-wheel":
+            return _cmd_check_wheel(args.wheel, cards_root or DEFAULT_CARDS_ROOT)
         elif args.command == "diff":
             return _cmd_diff(args, cards_root)
         elif args.command == "cleanup":
@@ -127,6 +134,35 @@ def main(argv: list[str] | None = None) -> int:
 # ======================================================================
 # Subcommand implementations
 # ======================================================================
+
+
+def _cmd_check_wheel(wheel: Path, cards_root: Path) -> int:
+    """Reject missing, stale or changed packaged cards before installing a wheel."""
+    prefix = DEFAULT_CARDS_ROOT.relative_to("src").as_posix() + "/"
+    suffixes = (".json", ".py")
+    source = {path.relative_to(cards_root).as_posix(): path for path in cards_root.rglob("*")
+              if path.suffix in suffixes and path.is_file()}
+    if not source:
+        print(f"No model-card files found in {cards_root}", file=sys.stderr)
+        return 1
+
+    with ZipFile(wheel) as archive:
+        entries = Counter(name.removeprefix(prefix) for name in archive.namelist()
+                          if name.startswith(prefix) and name.endswith(suffixes))
+        issues = {
+            "Extra in wheel": entries.keys() - source.keys(),
+            "Missing from wheel": source.keys() - entries.keys(),
+            "Duplicate in wheel": {name for name, count in entries.items() if count > 1},
+            "Content differs": {name for name in entries.keys() & source.keys()
+                                if archive.read(prefix + name) != source[name].read_bytes()},
+        }
+    for label, paths in issues.items():
+        for name in sorted(paths):
+            print(f"{label} {name}", file=sys.stderr)
+    if any(issues.values()):
+        return 1
+    print(f"{len(source)} model-card files match {wheel.name}")
+    return 0
 
 
 def _cmd_generate(args: argparse.Namespace, cards_root: Path | None) -> int:

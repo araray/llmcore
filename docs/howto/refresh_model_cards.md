@@ -6,8 +6,8 @@ them when a vendor adds or retires models or changes prices. Run every command
 from the root of a checkout. All options are in the
 [command-line reference](../reference/cli.md#python--m-toolscardctl).
 
-`cardctl` needs the vendor's key in the environment (for example
-`OPENAI_API_KEY`), or `--api-key`.
+Live catalog commands use the vendor's key from the environment (for example
+`OPENAI_API_KEY`), or `--api-key`. Schema and wheel checks run offline.
 
 ## The usual sequence
 
@@ -31,6 +31,20 @@ What each step is for:
 | 3–4 | `generate <provider>` | Creates and updates cards. `--all` does every provider. `--include-deprecated` keeps models the vendor marks deprecated |
 | 5–6 | `cleanup <provider>` | Deletes nothing without `--write`. `--remove-unlisted` targets cards the vendor no longer lists; `--remove-invalid` targets cards that fail the schema |
 | 7 | `validate [provider]` | With no provider, checks every card |
+
+## Check the wheel before installing
+
+Build the preview wheel in a fresh checkout or source export. A reused build
+directory can carry cards that were removed from the source tree into a new
+wheel. Compare the resulting wheel with the source directory that built it.
+
+```bash
+python -m tools.cardctl check-wheel dist/namandu_llmcore-0.57.0-py3-none-any.whl
+```
+
+The check compares file names and bytes, including the catalog manifest. An
+extra, missing, duplicate or changed file returns exit code 1 and identifies
+the path. The command reads the wheel archive directly.
 
 ## What `generate` will not touch
 

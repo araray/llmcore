@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -30,6 +31,7 @@ from tools.cardctl.adapters import (  # noqa: E402
 )
 from tools.cardctl.adapters.base import NormalizedModel  # noqa: E402
 from tools.cardctl.adapters.curated import CuratedAdapter, CuratedModel  # noqa: E402
+from tools.cardctl.cli import main  # noqa: E402
 from tools.cardctl.core.common import (  # noqa: E402
     canonical_provider_dir_name,
     cards_dir_for_provider,
@@ -50,6 +52,34 @@ def _canonical_providers() -> set[str]:
         if name not in _PROVIDER_INSTANCE_ALIASES
         and getattr(cls, "__module__", "").startswith("llmcore.providers")
     }
+
+
+def test_check_wheel_detects_stale_missing_and_changed_cards(tmp_path, capsys):
+    source = tmp_path / "cards"
+    (source / "kimi").mkdir(parents=True)
+    (source / "kimi" / "kimi-k2.json").write_bytes(b'{"model_id":"kimi-k2"}')
+    (source / "manifest.json").write_bytes(b'{"providers":{}}')
+    wheel = tmp_path / "llmcore.whl"
+    prefix = "llmcore/model_cards/default_cards/"
+    command = ["--cards-root", str(source), "check-wheel", str(wheel)]
+
+    with ZipFile(wheel, "w") as archive:
+        archive.writestr(prefix + "moonshot/kimi-k2.json", b'{"model_id":"kimi-k2"}')
+        archive.writestr(prefix + "manifest.json", b"{}")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr(prefix + "manifest.json", b"{}")
+    assert main(command) == 1
+    errors = capsys.readouterr().err
+    assert "Extra in wheel moonshot/kimi-k2.json" in errors
+    assert "Missing from wheel kimi/kimi-k2.json" in errors
+    assert "Duplicate in wheel manifest.json" in errors
+    assert "Content differs manifest.json" in errors
+
+    with ZipFile(wheel, "w") as archive:
+        for path in source.rglob("*.json"):
+            archive.write(path, prefix + path.relative_to(source).as_posix())
+    assert main(command) == 0
+    assert "2 model-card files match" in capsys.readouterr().out
 
 
 class TestEveryProviderHasAnAdapter:
