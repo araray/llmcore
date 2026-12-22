@@ -30,6 +30,13 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 SQLITE_JOURNAL_MODES = ("preserve", "wal", "delete")
+SQLITE_DEFAULT_BUSY_TIMEOUT_MS = 5000
+SQLITE_MAX_BUSY_TIMEOUT_MS = 2**31 - 1
+SQLITE_BUSY_TIMEOUT_ERROR = f"Use an integer from 0 to {SQLITE_MAX_BUSY_TIMEOUT_MS} milliseconds"
+
+
+def valid_sqlite_busy_timeout_ms(value: object) -> bool:
+    return type(value) is int and 0 <= value <= SQLITE_MAX_BUSY_TIMEOUT_MS
 
 
 # =============================================================================
@@ -292,11 +299,16 @@ class StorageConfigValidator:
                 result.add_issue(ValidationIssue(
                     ValidationSeverity.ERROR, "storage.sqlite", "SQLite options must be a table",
                 ))
-            elif sqlite_config.get("journal_mode", "preserve") not in SQLITE_JOURNAL_MODES:
-                result.add_issue(ValidationIssue(
-                    ValidationSeverity.ERROR, "storage.sqlite.journal_mode",
-                    "Choose preserve, wal, or delete",
-                ))
+            else:
+                if sqlite_config.get("journal_mode", "preserve") not in SQLITE_JOURNAL_MODES:
+                    result.add_issue(ValidationIssue(
+                        ValidationSeverity.ERROR, "storage.sqlite.journal_mode",
+                        "Choose preserve, wal, or delete",
+                    ))
+                if not valid_sqlite_busy_timeout_ms(sqlite_config.get("busy_timeout_ms", SQLITE_DEFAULT_BUSY_TIMEOUT_MS)):
+                    result.add_issue(ValidationIssue(
+                        ValidationSeverity.ERROR, "storage.sqlite.busy_timeout_ms", SQLITE_BUSY_TIMEOUT_ERROR,
+                    ))
 
         # Validate vector storage
         vector_config = storage_config.get("vector", {})

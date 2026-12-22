@@ -51,7 +51,12 @@ from .base_session import (
     embed_tool_fields_in_metadata,
     extract_tool_fields_from_metadata,
 )
-from .config_validator import SQLITE_JOURNAL_MODES
+from .config_validator import (
+    SQLITE_BUSY_TIMEOUT_ERROR,
+    SQLITE_DEFAULT_BUSY_TIMEOUT_MS,
+    SQLITE_JOURNAL_MODES,
+    valid_sqlite_busy_timeout_ms,
+)
 
 if TYPE_CHECKING:
     from ..sessions.input_pin import SessionInputPin
@@ -129,6 +134,9 @@ class SqliteSessionStorage(BaseSessionStorage):
         journal_mode = config.get("journal_mode", "preserve")
         if journal_mode not in SQLITE_JOURNAL_MODES:
             raise ConfigError("Choose preserve, wal, or delete", fields=("storage.sqlite.journal_mode",))
+        busy_timeout_ms = config.get("busy_timeout_ms", SQLITE_DEFAULT_BUSY_TIMEOUT_MS)
+        if not valid_sqlite_busy_timeout_ms(busy_timeout_ms):
+            raise ConfigError(SQLITE_BUSY_TIMEOUT_ERROR, fields=("storage.sqlite.busy_timeout_ms",))
 
         self._db_path = pathlib.Path(os.path.expanduser(db_path_str))
         self._sessions_table_name = config.get("sessions_table_name", DEFAULT_SESSIONS_TABLE)
@@ -148,6 +156,8 @@ class SqliteSessionStorage(BaseSessionStorage):
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = await aiosqlite.connect(self._db_path)
             self._conn.row_factory = aiosqlite.Row
+            async with self._conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms};"):
+                pass
             await self._conn.execute("PRAGMA foreign_keys = ON;")
             if journal_mode != "preserve":
                 await self._select_journal_mode(journal_mode)

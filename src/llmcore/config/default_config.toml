@@ -2611,6 +2611,11 @@ affinity = "session"
   # Environment Variable: LLMCORE_STORAGE__SQLITE__JOURNAL_MODE
   journal_mode = "preserve"
 
+  # Milliseconds to wait for SQLite session locks when opening or using the store.
+  # Set to 0 to report contention immediately.
+  # Environment Variable: LLMCORE_STORAGE__SQLITE__BUSY_TIMEOUT_MS
+  busy_timeout_ms = 5000
+
   # --- Vector Storage for RAG (Semantic Memory) ---
   # Configures the vector store for RAG documents and their embeddings.
   [storage.vector]

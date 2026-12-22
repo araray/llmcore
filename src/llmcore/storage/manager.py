@@ -43,7 +43,7 @@ from .base_vector import BaseVectorStorage
 from .chromadb_vector import ChromaVectorStorage
 
 # Phase 1 imports: Config validation, health monitoring, schema management
-from .config_validator import StorageConfigValidator, ValidationResult
+from .config_validator import SQLITE_DEFAULT_BUSY_TIMEOUT_MS, StorageConfigValidator, ValidationResult
 from .events import EventLogger, EventLoggerConfig
 from .health import (
     HealthConfig,
@@ -362,7 +362,9 @@ class StorageManager:
         if self._session_storage_type == "sqlite":
             sqlite_config = self._config.get("storage.sqlite", {})
             self._session_storage_config = {
-                **session_storage_config, "journal_mode": sqlite_config.get("journal_mode", "preserve"),
+                **session_storage_config,
+                "journal_mode": sqlite_config.get("journal_mode", "preserve"),
+                "busy_timeout_ms": sqlite_config.get("busy_timeout_ms", SQLITE_DEFAULT_BUSY_TIMEOUT_MS),
             }
         logger.debug(f"Session storage type '{session_storage_type}' configured.")
 

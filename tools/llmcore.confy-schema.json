@@ -2579,6 +2579,16 @@
           "condition": "storage.session.type == 'sqlite'"
         },
         {
+          "key": "storage.sqlite.busy_timeout_ms",
+          "title": "SQLite session busy timeout",
+          "type": "integer",
+          "required": false,
+          "description": "Milliseconds to wait for SQLite session locks. Set to 0 to report contention immediately.",
+          "default": 5000,
+          "condition": "storage.session.type == 'sqlite'",
+          "validation": {"min": 0, "max": 2147483647}
+        },
+        {
           "key": "storage.vector.type",
           "title": "Type",
           "type": "enum",

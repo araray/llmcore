@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from llmcore.exceptions import SessionInputChanged, SessionStorageError
+from llmcore.exceptions import ConfigError, SessionInputChanged, SessionStorageError
 from llmcore.models import ChatSession, ContextItem, Episode, Message
 from llmcore.sessions.input_pin import SessionInputPin
 from llmcore.storage.config_validator import StorageConfigValidator
@@ -142,6 +142,41 @@ def test_invalid_sqlite_journal_mode_reports_its_configuration_path(tmp_path):
     })
     assert not result.valid
     assert [issue.field for issue in result.errors] == ["storage.sqlite.journal_mode"]
+
+
+@pytest.mark.parametrize("timeout_ms", [0, 1234])
+async def test_sqlite_busy_timeout_environment_override_reaches_connection(tmp_path, monkeypatch, timeout_ms):
+    from confy.loader import Config
+
+    from llmcore.storage.manager import StorageManager
+
+    monkeypatch.setenv("LLMCORE_STORAGE__SQLITE__BUSY_TIMEOUT_MS", str(timeout_ms))
+    config = Config(prefix="LLMCORE", load_dotenv_file=False, defaults={"storage": {
+        "session": {"type": "sqlite", "path": str(tmp_path / "sessions.db")},
+        "sqlite": {"busy_timeout_ms": 5000},
+    }})
+    manager = StorageManager(config)
+    try:
+        await manager.initialize_storages(
+            enable_health_monitoring=False, run_initial_health_check=False, enable_observability=False,
+        )
+        async with manager.session_storage._conn.execute("PRAGMA busy_timeout") as cursor:
+            assert tuple(await cursor.fetchone()) == (timeout_ms,)
+    finally:
+        await manager.close_storages()
+
+
+@pytest.mark.parametrize("invalid", [-1, True, 10.5, 2**31])
+async def test_invalid_sqlite_timeout_is_rejected_before_connecting(tmp_path, invalid):
+    path = tmp_path / "sessions.db"
+    result = StorageConfigValidator().validate({"storage": {
+        "session": {"type": "sqlite", "path": str(path)},
+        "sqlite": {"busy_timeout_ms": invalid},
+    }})
+    assert [issue.field for issue in result.errors] == ["storage.sqlite.busy_timeout_ms"]
+    with pytest.raises(ConfigError, match="milliseconds"):
+        await SqliteSessionStorage().initialize({"path": str(path), "busy_timeout_ms": invalid})
+    assert not path.exists()
 
 
 @pytest.mark.asyncio
