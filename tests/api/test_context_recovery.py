@@ -293,14 +293,14 @@ def _responses_fixture_reply(response, payload):
             "cache_write_tokens_details": {"ttl_30m_tokens": 4, "ttl_12h_tokens": 2},
         }},
     }
-    if not payload["stream"]:
-        return response(200, json=result)
     events = [
         {"type": "response.created", "response": {**result, "status": "in_progress", "output": [], "usage": None}},
         {"type": "response.output_text.delta", "item_id": "msg_fixture", "output_index": 0,
          "content_index": 0, "delta": text},
     ]
     prompt = payload["input"][-1].get("content")
+    if not isinstance(prompt, str):
+        prompt = ""
     if prompt in {"guarded cutoff", "recorded tool", "recorded conflicting proposal", "recorded undrained proposal"}:
         cutoff = prompt == "guarded cutoff"
         arguments = '{"file":' if cutoff else '{"file":"fixture.txt"}'
@@ -324,6 +324,8 @@ def _responses_fixture_reply(response, payload):
         result["id"] = "resp_other"
     elif prompt == "guarded overrun":
         result["usage"].update(output_tokens=41, total_tokens=61)
+    if not payload["stream"]:
+        return response(200, json=result)
     if prompt == "late rejection":
         events.append({"type": "response.failed", "response": {
             **result, "status": "failed", "error": {"code": "context_length_exceeded", "message": "late failure"},
@@ -1210,26 +1212,31 @@ async def test_guarded_responses_saves_the_original_charge_at_high_effort(native
 
 
 @pytest.mark.parametrize("provider", ["openai", "kimi", "deepseek"])
-@pytest.mark.parametrize("case", ["complete", "missing-usage", "overrun", "stage-failure"])
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize("case", ["complete", "missing-usage", "overrun", "stage-failure", "unsolicited-tool", "redirect"])
 async def test_guarded_responses_stages_stateless_text_on_its_original_charge(native, priced_guard, monkeypatch,
-                                                                              provider, case):
+                                                                              provider, stream, case):
     from llmcore.routing.reservations import VerifiedTextReply
 
-    llm, sent, _ = native
+    llm, sent, failures = native
     adapter = llm.get_provider(provider)
     monkeypatch.setattr(adapter, "_responses_policy" if provider == "openai" else "responses_api", "always")
     model = f"{provider}-fixture"
     target = f"{provider}:{model}#{provider}"
     revision = llm.preview_chat_destination(target).revision
     assert revision
+    assert llm.preview_chat_target(target, guarded_output_tokens=40, guarded_stream=stream).spec() == target
     priced_guard.verified_text_reply_limit = 128
     if case == "stage-failure":
         priced_guard.stage_verified_text_reply.side_effect = OSError("Staging unavailable")
-    prompt = {"missing-usage": "guarded missing count", "overrun": "guarded overrun"}.get(case, "Vote on the proposal.")
+    if case == "redirect":
+        failures.append((307, "/v1/chat/completions"))
+    prompt = {"missing-usage": "guarded missing count", "overrun": "guarded overrun",
+              "unsolicited-tool": "recorded tool"}.get(case, "Vote on the proposal.")
 
     async def submit():
         return await llm.chat_with_usage(
-            prompt, target=target, stream=True, save_session=False, spend_guard=priced_guard,
+            prompt, target=target, stream=stream, save_session=False, spend_guard=priced_guard,
             expected_destinations={target: revision},
         )
 
@@ -1242,6 +1249,7 @@ async def test_guarded_responses_stages_stateless_text_on_its_original_charge(na
 
     [wire] = sent
     assert wire["model"] == model and wire["max_output_tokens"] == 40 and wire["store"] is False
+    assert wire["stream"] is stream
     assert "tools" not in wire and "messages" not in wire
     attempt, _ = priced_guard.admit.await_args.args
     if case in {"complete", "stage-failure"}:
@@ -1253,8 +1261,30 @@ async def test_guarded_responses_stages_stateless_text_on_its_original_charge(na
         assert calls.index("stage_verified_text_reply") < calls.index("finish")
     else:
         priced_guard.stage_verified_text_reply.assert_not_awaited()
-    expected = None if case == "missing-usage" else {"prompt_tokens": 20, "completion_tokens": 41 if case == "overrun" else 4}
+    expected = {"prompt_tokens": 20, "completion_tokens": 41 if case == "overrun" else 4}
+    if case in {"missing-usage", "redirect"} or (stream and case == "unsolicited-tool"):
+        expected = None
     priced_guard.finish.assert_awaited_once_with(attempt, model=model if expected else None, usage=expected)
+
+
+@pytest.mark.parametrize("protected", [False, True])
+async def test_guarded_buffered_responses_counts_input_under_the_same_policy(native, priced_guard, monkeypatch, protected):
+    llm, sent, _ = native
+    provider = llm.get_provider("openai")
+    monkeypatch.setattr(provider, "_responses_policy", "always")
+    monkeypatch.setitem(provider.config, "guarded_responses_input_count", True)
+    priced_guard.requires_admission_before_input = protected
+    sent.input_counts.append({"object": "response.input_tokens", "input_tokens": 20})
+    text, _usage = await llm.chat_with_usage("Inspect.", target=OPENAI_TARGET, save_session=False, spend_guard=priced_guard)
+    assert text == "Saved Responses reply."
+    attempt, quote = priced_guard.admit.await_args.args
+    assert quote.input_limit == (8192 if protected else 20)
+    assert len(sent) == (1 if protected else 2) and sent[-1]["stream"] is False
+    if not protected:
+        assert sent[0] == {name: sent[1][name] for name in sent[0]}
+    priced_guard.finish.assert_awaited_once_with(
+        attempt, usage={"prompt_tokens": 20, "completion_tokens": 4}, model=sent[-1]["model"],
+    )
 
 
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
@@ -1493,8 +1523,9 @@ async def test_guarded_responses_refuses_unsupported_admission_before_send(nativ
     if fault == "denied":
         priced_guard.admit.side_effect = SpendError("fixture budget refused")
     if fault == "buffered":
-        with pytest.raises(SpendError, match="lacks guarded transport"):
-            await llm.chat("Inspect the request.", target=route, spend_guard=priced_guard)
+        with pytest.raises(SpendError, match="stateless tool-free text"):
+            await llm.chat("Inspect the request.", target=route, spend_guard=priced_guard,
+                           tools=[Tool(name="read", description="Read a fixture.", parameters={"type": "object"})])
     else:
         with pytest.raises(SpendError):
             stream = await llm.chat(
@@ -1652,8 +1683,7 @@ def test_guarded_stream_preview_qualifies_configured_transport(native, priced_gu
         llm.preview_chat_target(target, guarded_stream=True)
     monkeypatch.setattr(llm.get_provider("kimi"), "responses_api", "always")
     assert llm.preview_chat_target(target, guarded_output_tokens=40, guarded_stream=True).spec() == target
-    with pytest.raises(SpendError, match="lacks guarded transport"):
-        llm.preview_chat_target(target, guarded_output_tokens=40)
+    assert llm.preview_chat_target(target, guarded_output_tokens=40).spec() == target
     assert not sent
     priced_guard.admit.assert_not_awaited()
 
@@ -1975,8 +2005,7 @@ async def test_scheduled_responses_records_only_verified_native_tool_feedback(na
     monkeypatch.setattr(adapter, "responses_api", "always")
     assert llm.can_observe_scheduled_stream_results(target)
     assert not llm.can_recover_guarded_tool_cutoff(target)
-    with pytest.raises(SpendError, match="lacks guarded transport"):
-        llm.preview_chat_target(target, guarded_output_tokens=12)
+    assert llm.preview_chat_target(target, guarded_output_tokens=12).spec() == target
     revision = llm.preview_chat_destination(target).revision
     assert revision
     pin, [_, (request, result)] = await feedback_session(llm, "responses-worker")

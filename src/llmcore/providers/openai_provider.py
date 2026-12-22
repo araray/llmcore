@@ -555,6 +555,9 @@ class OpenAIProvider(BaseProvider):
 
     supports_guarded_buffered_chat = False
 
+    def supports_guarded_buffered_chat_for_model(self, model: str) -> bool:
+        return self.supports_guarded_stream_for_model(model)
+
     def supports_guarded_stream_for_model(self, model: str) -> bool:
         return type(self) is OpenAIProvider and self.chat_destination_for_model(model) is not None
 
@@ -1851,9 +1854,9 @@ class OpenAIProvider(BaseProvider):
 
     async def _guarded_responses(self, context, model, stream, tools, tool_choice, native_search, prefer, kwargs,
                                  attempt, *, context_recovery, read_override):
-        if (not self.supports_guarded_stream_for_model(model) or not stream or native_search or read_override
+        if (not self.supports_guarded_stream_for_model(model) or native_search or read_override
                 or not self._use_responses(model, kwargs, context, prefer) or kwargs.get("extra_body")):
-            raise SpendError("Shared spending requires the configured native OpenAI Responses stream")
+            raise SpendError("Shared spending requires the configured native OpenAI Responses route")
         reasoning = kwargs.get("reasoning")
         requested = [kwargs.get("effort"), kwargs.get("reasoning_effort")]
         if isinstance(reasoning, Mapping):
@@ -1927,10 +1930,16 @@ class OpenAIProvider(BaseProvider):
             require_reported_usage=guarded_attempt is not None or record_stored_response is not None,
         ) if stream else None
         if guarded_attempt is not None:
+            count_input = self.config.get("guarded_responses_input_count") is True
+            if not stream:
+                return await guarded_attempt.create_responses(
+                    self._client, body, map_error=self._guarded_responses_sdk_error,
+                    context_recovery=native_recovery, count_input=count_input,
+                )
             return guarded_attempt.stream_responses(
                 self._client, body, chunks=lambda events: self._responses_stream_sdk(events, model_name, normalizer),
                 extract_text=self.extract_delta_content, map_error=self._guarded_responses_sdk_error,
-                context_recovery=native_recovery, count_input=self.config.get("guarded_responses_input_count") is True,
+                context_recovery=native_recovery, count_input=count_input,
             )
         if self._transport == "httpx":
             if normalizer is not None:

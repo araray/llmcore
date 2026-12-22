@@ -452,9 +452,11 @@ class GuardedAttempt:
                     rejected_before_response=isinstance(exc, APIStatusError),
                 ) from exc
             raise
-        await self._stage_buffered_text_reply(attempt, body, raw, usage)
-        await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage,
-                                 model=model if isinstance(model, str) else None)
+        try:
+            await self._stage_buffered_text_reply(attempt, body, raw, usage)
+        finally:
+            await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage,
+                                     model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
         self._confirm_pool_usage(usage)
@@ -497,9 +499,11 @@ class GuardedAttempt:
         except BaseException:
             await self._finish(attempt, usage=None, model=None)
             raise
-        await self._stage_buffered_text_reply(attempt, body, raw, usage)
-        await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage,
-                                 model=model if isinstance(model, str) else None)
+        try:
+            await self._stage_buffered_text_reply(attempt, body, raw, usage)
+        finally:
+            await self._finish_reply(attempt, body=body, digest=digest, raw=raw, usage=usage,
+                                     model=model if isinstance(model, str) else None)
         if model != self.quote.model:
             raise SpendUnconfirmed("Provider response did not confirm the selected model")
         self._confirm_pool_usage(usage)
@@ -560,30 +564,87 @@ class GuardedAttempt:
             map_error=map_error, context_evidence=context_evidence, allow_usage_trailer=allow_usage_trailer, sdk=True,
         )
 
-    def stream_responses(self, client, body, *, chunks, extract_text, map_error, context_recovery=None, count_input=False):
-        """Admit the prepared, destination-bound Responses SDK request once."""
+    def _responses_body(self, body, *, stream, context_recovery=None):
         allowed = {"model", "input", "instructions", "stream", "tools", "tool_choice", "reasoning", "text",
                    "include", "store", "max_output_tokens", "temperature", "top_p", "parallel_tool_calls", "truncation"}
         if (not self.expected_destination_revision or self.verified_chat_capture is not None
                 or getattr(self.quote, "charge_basis", None) is not None):
             raise SpendError("Guarded Responses requires a pinned destination and card-priced text")
-        if (set(body) - allowed or body.get("model") != self.quote.model or body.get("stream") is not True
+        if (set(body) - allowed or body.get("model") != self.quote.model or body.get("stream") is not stream
                 or body.get("store") is not False or body.get("truncation") not in (None, "disabled")
                 or body.get("include", []) not in ([], ["reasoning.encrypted_content"])
                 or not isinstance(body.get("instructions", ""), str)
                 or not all(_guarded_responses_input(item) for item in body["input"])
                 or any(tool.get("type") != "function" for tool in body.get("tools", ()))):
             raise SpendError("Guarded Responses requires stateless text and local function tools")
-        if self.completion_key is None and (
+        if (not stream or self.completion_key is None) and (
             body.get("tools") or body.get("tool_choice") not in (None, "none")
             or context_recovery is not None
             or any(item.get("type", "message") != "message" for item in body["input"])
         ):
+            if not stream:
+                raise SpendError("Guarded buffered Responses requires stateless tool-free text")
             raise SpendError("Guarded Responses tool and context recovery streams require a pinned completion")
+        if not stream and self.completion_key is not None:
+            raise SpendError("Guarded buffered Responses requires a request without a saved completion key")
         limit = body.get("max_output_tokens", self.quote.output_limit)
         if type(limit) is not int or limit <= 0:
             raise SpendError("Invalid guarded Responses output limit")
-        body = {**body, "max_output_tokens": min(limit, self.quote.output_limit)}
+        return {**body, "max_output_tokens": min(limit, self.quote.output_limit)}
+
+    async def create_responses(self, client, body, *, map_error, context_recovery=None, count_input=False):
+        """Admit a stateless buffered SDK request and settle the original charge."""
+        from openai import APIStatusError
+
+        from llmcore.providers.openai_responses import guarded_response_usage, normalize_guarded_response_text
+
+        body = self._responses_body(body, stream=False, context_recovery=context_recovery)
+        if count_input and getattr(self.guard, "requires_admission_before_input", False) is not True:
+            body = json.loads(json.dumps(body, allow_nan=False))
+            tokens = await self._count_responses_input(client, body)
+            attempt_scope = replace(self, quote=self._responses_input_quote(tokens))
+        else:
+            attempt_scope = self
+
+        send = self._sdk_sender(client, api=RESPONSES_API)
+        attempt = await attempt_scope._admit()
+        usage = None
+        try:
+            try:
+                with http_scope(self.observation.http_capture if self.observation is not None else None):
+                    response = await send("/responses", cast_to=dict, body=body, options={"follow_redirects": False})
+            except Exception as exc:
+                rejected = isinstance(exc, APIStatusError)
+                mapped = map_error(exc, self.quote.model) if rejected else None
+                raise SpendUnconfirmed(
+                    "Dispatched Responses request could not confirm its outcome", provider_error=mapped,
+                    rejected_before_response=rejected,
+                ) from exc
+            reported = guarded_response_usage(response, self.quote.model)
+            usage = reported_token_counts({"usage": reported})
+            if usage is None:
+                raise SpendUnconfirmed("Responses reply did not confirm its model and terminal usage")
+            if self.observation is not None:
+                self.observation.received({"model": self.quote.model, "usage": reported}, sdk=True)
+            if (usage["prompt_tokens"] > attempt_scope.quote.input_limit
+                    or usage["completion_tokens"] > body["max_output_tokens"]):
+                raise SpendUnconfirmed("The guarded Responses request exceeded its admitted token limits")
+            raw = normalize_guarded_response_text(response)
+            await attempt_scope._stage_buffered_text_reply(attempt, body, raw, usage)
+            return raw
+        finally:
+            await attempt_scope._finish(attempt, usage=usage, model=self.quote.model if usage is not None else None)
+
+    def _responses_input_quote(self, tokens):
+        if tokens is None:
+            return self.quote
+        if tokens > self.quote.input_limit:
+            raise SpendError("The counted Responses input exceeds the model card's input limit")
+        return replace(self.quote, input_limit=tokens)
+
+    def stream_responses(self, client, body, *, chunks, extract_text, map_error, context_recovery=None, count_input=False):
+        """Admit the prepared, destination-bound Responses SDK request once."""
+        body = self._responses_body(body, stream=True, context_recovery=context_recovery)
         count_input = count_input and getattr(self.guard, "requires_admission_before_input", False) is not True
         if count_input:
             # Take a private JSON snapshot before the first await. The same ordered
@@ -619,9 +680,7 @@ class GuardedAttempt:
             tokens = await self._count_responses_input(client, body)
             if context_recovery is not None:
                 context_recovery.check_counted_input(context_evidence, tokens)
-            if tokens is not None and tokens > self.quote.input_limit:
-                raise SpendError("The counted Responses input exceeds the model card's input limit")
-            quote = replace(self.quote, input_limit=tokens) if tokens is not None else self.quote
+            quote = self._responses_input_quote(tokens)
             async with aclosing(verified(replace(self, quote=quote))) as source:
                 async for chunk in source:
                     yield chunk

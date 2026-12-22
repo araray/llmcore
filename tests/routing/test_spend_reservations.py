@@ -1,6 +1,6 @@
 import hashlib
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -278,7 +278,7 @@ async def test_pinned_streamed_text_reply_is_staged_before_settlement(outcome, s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sdk", [False, True], ids=["httpx", "sdk"])
-@pytest.mark.parametrize("terminal", [True, False])
+@pytest.mark.parametrize("mode", ["terminal", "tool", "staging-error"])
 @pytest.mark.parametrize(("cache_usage", "expected_cached"), [
     ({"prompt_cache_hit_tokens": 2}, 2),
     ({"cache_read_input_tokens": 1}, 1),
@@ -287,7 +287,7 @@ async def test_pinned_streamed_text_reply_is_staged_before_settlement(outcome, s
     ({"prompt_cache_hit_tokens": True}, None),
     ({}, None),
 ], ids=["cache-hit", "cache-read", "zero", "excessive", "invalid", "missing"])
-async def test_pinned_buffered_text_reply_only_stages_terminal_text(terminal, cache_usage, expected_cached, sdk):
+async def test_pinned_buffered_text_reply_only_stages_terminal_text(mode, cache_usage, expected_cached, sdk):
     import httpx
 
     from llmcore.routing.destination import native_chat_request_revision
@@ -298,6 +298,8 @@ async def test_pinned_buffered_text_reply_only_stages_terminal_text(terminal, ca
     guard.admit = AsyncMock()
     guard.verified_text_reply_limit = 128
     guard.stage_verified_text_reply = AsyncMock()
+    if mode == "staging-error":
+        guard.stage_verified_text_reply.side_effect = OSError("Journal unavailable")
     guard.finish = AsyncMock()
     usage = {"prompt_tokens": 2, "completion_tokens": 1}
 
@@ -306,20 +308,22 @@ async def test_pinned_buffered_text_reply_only_stages_terminal_text(terminal, ca
         return httpx.Response(200, json={
             "id": "response", "object": "chat.completion", "created": 0, "model": "review",
             "usage": {"total_tokens": 3, **usage, **cache_usage},
-            "choices": [{"index": 0, "message": reply, "finish_reason": "stop" if terminal else "tool_calls"}],
+            "choices": [{"index": 0, "message": reply, "finish_reason": "tool_calls" if mode == "tool" else "stop"}],
         })
 
-    async with httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(request)) as client:
-        dispatch = GuardedAttempt(guard, quote(), expected_destination_revision=revision)
-        if sdk:
-            openai = pytest.importorskip("openai")
-            sdk_client = openai.AsyncOpenAI(api_key="fixture", base_url=base_url, http_client=client)
-            await dispatch.create(sdk_client, [], {}, output_key="max_tokens")
-        else:
-            await dispatch.create_httpx(client, [], {}, output_key="max_tokens", check_response=MagicMock())
+    outcome = pytest.raises(SpendUnconfirmed, match="could not be saved") if mode == "staging-error" else nullcontext()
+    with outcome:
+        async with httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(request)) as client:
+            dispatch = GuardedAttempt(guard, quote(), expected_destination_revision=revision)
+            if sdk:
+                openai = pytest.importorskip("openai")
+                sdk_client = openai.AsyncOpenAI(api_key="fixture", base_url=base_url, http_client=client)
+                await dispatch.create(sdk_client, [], {}, output_key="max_tokens")
+            else:
+                await dispatch.create_httpx(client, [], {}, output_key="max_tokens", check_response=MagicMock())
     attempt = guard.admit.await_args.args[0]
     guard.finish.assert_awaited_once_with(attempt, usage=usage, model="review")
-    if terminal:
+    if mode != "tool":
         guard.stage_verified_text_reply.assert_awaited_once_with(
             attempt, VerifiedTextReply("a", "stop", "review", revision, 2, 1, output_limit=2,
                                        cached_prompt_tokens=expected_cached),

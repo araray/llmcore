@@ -2848,6 +2848,7 @@ class LLMCore:
             else:
                 quote = self._quote_chat_request(
                     active_provider, actual_model, min(limit, spend_guard.output_limit), stream=stream,
+                    in_pool=pool_member is not None,
                 )
                 quote = replace(quote, configured_instance=active_instance)
             spend_attempt = completion_key
@@ -3272,7 +3273,7 @@ class LLMCore:
                 not stream or getattr(provider, "supports_guarded_context_recovery", False) is not True
             ):
                 raise SpendError("Every pool member must support guarded stream context recovery")
-            quote = self._quote_chat_request(provider, member.model, guarded_output_tokens, stream=stream)
+            quote = self._quote_chat_request(provider, member.model, guarded_output_tokens, stream=stream, in_pool=True)
             members.append((
                 Target(provider=adapter_name(provider), instance=instance, model=member.model),
                 replace(quote, configured_instance=instance),
@@ -3542,13 +3543,18 @@ class LLMCore:
             raise ConfigError("The configured route does not support native context recovery")
         return selected
 
-    def _quote_chat_request(self, provider: BaseProvider, model: str, limit: int, *, stream: bool = False) -> SpendQuote:
+    def _quote_chat_request(
+        self, provider: BaseProvider, model: str, limit: int, *, stream: bool = False, in_pool: bool = False,
+    ) -> SpendQuote:
         name = provider.get_name()
         if getattr(provider, "requires_explicit_managed_quote", False) is True:
             raise SpendError(f"Provider {name} lacks guarded transport without an explicit managed OpenRouter quote")
-        if ("guarded_attempt" not in inspect.signature(provider.chat_completion).parameters
-                or (not stream and getattr(provider, "supports_guarded_buffered_chat", True) is not True)):
+        if "guarded_attempt" not in inspect.signature(provider.chat_completion).parameters:
             raise SpendError(f"Provider {name} lacks guarded transport")
+        if not stream and getattr(provider, "supports_guarded_buffered_chat", True) is not True:
+            direct = getattr(provider, "supports_guarded_buffered_chat_for_model", None)
+            if in_pool or not callable(direct) or direct(model) is not True:
+                raise SpendError(f"Provider {name} lacks guarded transport")
         card = self.get_chat_tariff_card(provider, model)
         return SpendQuote.from_card(card.provider if card else name, model, card, limit)
 

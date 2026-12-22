@@ -795,6 +795,9 @@ class KimiProvider(BaseProvider):
     def supports_guarded_buffered_chat(self) -> bool:
         return self.responses_api != "always"
 
+    def supports_guarded_buffered_chat_for_model(self, model: str) -> bool:
+        return self.responses_api == "always" and self.chat_destination_for_model(model) is not None
+
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True} if self.responses_api == "always" else {}
 

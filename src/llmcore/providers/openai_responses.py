@@ -41,7 +41,7 @@ from ..exceptions import ProviderError, StreamCompletionUnconfirmed
 from ..models import Message, Tool
 from ..routing.destination import native_chat_revision
 from ..routing.http_observation import has_scheduled_chat_request
-from ..routing.reservations import GuardedAttempt, SpendError
+from ..routing.reservations import GuardedAttempt, SpendError, SpendUnconfirmed
 
 #: Chat-style keyword -> Responses field, for parameters that only differ by name.
 _RENAMED: dict[str, str] = {
@@ -847,6 +847,46 @@ def _valid_terminal_usage(usage: object) -> bool:
     return True
 
 
+def guarded_response_usage(response: Any, model: str) -> dict[str, Any] | None:
+    """Read raw counts only from an identified terminal Responses envelope."""
+    if (not isinstance(response, dict) or response.get("object") != "response"
+            or not isinstance(response.get("id"), str) or not response["id"].strip()
+            or response.get("model") != model or response.get("status") not in ("completed", "incomplete")
+            or response.get("error") is not None or not _valid_terminal_usage(response.get("usage"))):
+        return None
+    return normalize_usage(response["usage"])
+
+
+def _guarded_text_item(item: Any, *, capped: bool) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if item.get("type") == "reasoning":
+        return True
+    content = item.get("content")
+    return (item.get("type") == "message" and item.get("role") == "assistant"
+            and item.get("status") in ((None, "completed", "incomplete") if capped else (None, "completed"))
+            and isinstance(content, list) and all(
+                isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str)
+                for part in content
+            ))
+
+
+def normalize_guarded_response_text(response: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a terminal, tool-free reply whose native usage was already verified."""
+    capped = response["status"] == "incomplete"
+    details, output = response.get("incomplete_details"), response.get("output")
+    if ((capped and (not isinstance(details, dict) or details.get("reason") != "max_output_tokens"))
+            or not isinstance(output, list) or not all(_guarded_text_item(item, capped=capped) for item in output)):
+        raise SpendUnconfirmed("Responses did not return a verified text reply")
+    try:
+        raw = normalize_response(response)
+    except (AttributeError, TypeError, ValueError, ResponsesFailed) as exc:
+        raise SpendUnconfirmed("Responses did not return a verified text reply") from exc
+    if not capped and not raw["choices"][0]["message"]["content"]:
+        raise SpendUnconfirmed("Completed Responses reply contained no visible text")
+    return raw
+
+
 # ---------------------------------------------------------------------------
 # Calling /responses through an OpenAI-SDK client (OpenAI, DeepSeek, Kimi)
 # ---------------------------------------------------------------------------
@@ -917,10 +957,13 @@ async def sdk_create(
             await events.close()
 
     if guarded_attempt is not None:
-        if not stream or extract_text is None:
-            raise SpendError("Guarded Responses requires a native SDK stream")
         if not guarded_attempt.expected_destination_revision:
             guarded_attempt = replace(guarded_attempt, expected_destination_revision=native_chat_revision(client, api=RESPONSES_API))
+        if not stream:
+            return await guarded_attempt.create_responses(client, body, map_error=map_error,
+                                                          context_recovery=context_recovery)
+        if extract_text is None:
+            raise SpendError("Guarded Responses requires a native text extractor")
         return guarded_attempt.stream_responses(
             client, body, chunks=read_chunks, extract_text=extract_text, map_error=map_error,
             context_recovery=context_recovery,
