@@ -661,11 +661,12 @@ decision or generation dispatch. Hosts that need to resume should consult
 their durable ledger. The exception alone does not prove that a reservation
 is absent.
 
-For a pinned guarded OpenAI, Kimi or DeepSeek Responses tool stream,
-`accept_truncated_tool_stream` lets the caller recover a verified
-`max_output_tokens` terminal. Use `can_recover_guarded_tool_cutoff(target)`
-to check the route. For Kimi and DeepSeek, pass the canonical target and
-its native Responses revision in `expected_destinations`. The guard
+For a pinned guarded OpenAI, Kimi or DeepSeek Responses tool stream, or a
+guarded Kimi or DeepSeek Chat Completions tool stream,
+`accept_truncated_tool_stream` lets the caller recover a verified output
+cutoff. Use `can_recover_guarded_tool_cutoff(target)` to check the route.
+For Kimi and DeepSeek, pass the canonical target and its native API
+revision in `expected_destinations`. The guard
 settles its usage, and the saved assistant contains no callable fragments
 from the truncated reply. An ambiguous terminal preserves the admitted hold.
 

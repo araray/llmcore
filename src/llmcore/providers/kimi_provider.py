@@ -790,10 +790,7 @@ class KimiProvider(BaseProvider):
 
     supports_guarded_chat_stream = True
     supports_guarded_context_recovery = True
-
-    @property
-    def supports_guarded_tool_cutoff_receipts(self) -> bool:
-        return self.responses_api == "always"
+    supports_guarded_tool_cutoff_receipts = True
 
     @property
     def supports_guarded_buffered_chat(self) -> bool:

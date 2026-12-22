@@ -1900,17 +1900,19 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
     assert validations == ([2] if scenario in {"rejected-tool-schema", "tool-schema-bound", "tool-schema-type"} else [])
 
 
+@pytest.mark.parametrize("provider", ["deepseek", "kimi"])
 @pytest.mark.parametrize("scenario", [
     "tool-cap", "tool-cap-opt-out", "tool-cap-no-usage", "tool-cap-collision", "tool-cap-no-finish",
     "tool-cap-transport-failure",
 ])
-async def test_guarded_deepseek_discards_clipped_tool_arguments_with_terminal_usage(native, priced_guard, scenario):
+async def test_guarded_chat_discards_clipped_tool_arguments_with_terminal_usage(native, priced_guard, scenario, provider):
     from llmcore.sessions.completion import TRUNCATED_NATIVE_TOOL_STREAM
 
     llm, sent, _ = native
-    target = "deepseek:deepseek-fixture#deepseek"
+    model = f"{provider}-fixture"
+    target = f"{provider}:{model}#{provider}"
     assert llm.can_recover_guarded_tool_cutoff(target)
-    pin = await llm.get_session_input_pin("guarded-deepseek-tool-cutoff")
+    pin = await llm.get_session_input_pin("guarded-chat-tool-cutoff")
     key = "d5" * 16
     stream = await llm.chat(
         scenario, target=target, session_id=pin.session_id, stream=True, spend_guard=priced_guard,
@@ -1930,7 +1932,7 @@ async def test_guarded_deepseek_discards_clipped_tool_arguments_with_terminal_us
     else:
         assert "".join([chunk async for chunk in stream]) == "Two reads."
         priced_guard.finish.assert_awaited_once_with(key, usage={"prompt_tokens": 11, "completion_tokens": 2},
-                                                    model="deepseek-fixture")
+                                                    model=model)
         saved = await llm.get_saved_chat_completion(pin, key)
         assert saved.spend_attempt_id == key and saved.stream_finish_reason == "length"
         assert saved.assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] is True and not saved.assistant.tool_calls
@@ -1942,11 +1944,12 @@ async def test_guarded_deepseek_discards_clipped_tool_arguments_with_terminal_us
 @pytest.mark.parametrize(("binding", "error"), [
     ("absent", SpendError), ("stale", DestinationChanged), ("unsupported-transport", ValueError),
 ])
-async def test_guarded_chat_tool_cutoff_requires_a_supported_native_destination(native, priced_guard, binding, error):
+async def test_guarded_chat_tool_cutoff_requires_a_supported_native_destination(native, priced_guard, monkeypatch, binding, error):
     llm, sent, _ = native
     target = "kimi:kimi-fixture#kimi" if binding == "unsupported-transport" else "deepseek:deepseek-fixture#deepseek"
     revision = llm.preview_chat_destination(target).revision
     if binding == "unsupported-transport":
+        monkeypatch.setattr(llm.get_provider("kimi"), "supports_guarded_tool_cutoff_receipts", False)
         assert not llm.can_recover_guarded_tool_cutoff(target)
     pin = await llm.get_session_input_pin("guarded-deepseek-tool-cutoff")
     expected = {target: "0" * 64 if binding == "stale" else revision}
