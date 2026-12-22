@@ -370,11 +370,15 @@ class GuardedAttempt:
         return 0
 
     async def _stage_text_reply(self, attempt, text, reason, usage, body, reported_usage):
+        limit = body.get(
+            "max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens", self.quote.output_limit)),
+        )
         if (reason not in ("stop", "length") or usage is None
-                or usage["prompt_tokens"] > self.quote.input_limit or usage["completion_tokens"] > self.quote.output_limit):
+                or type(limit) is not int or limit <= 0
+                or usage["prompt_tokens"] > self.quote.input_limit
+                or usage["completion_tokens"] > min(limit, self.quote.output_limit)):
             return
         try:
-            limit = body.get("max_completion_tokens", body.get("max_tokens", self.quote.output_limit))
             thinking = body.get("thinking_token_budget")
             cached = reported_cache_read_tokens(reported_usage)
             await self.guard.stage_verified_text_reply(attempt, VerifiedTextReply(
@@ -560,9 +564,9 @@ class GuardedAttempt:
         """Admit the prepared, destination-bound Responses SDK request once."""
         allowed = {"model", "input", "instructions", "stream", "tools", "tool_choice", "reasoning", "text",
                    "include", "store", "max_output_tokens", "temperature", "top_p", "parallel_tool_calls", "truncation"}
-        if (self.completion_key is None or not self.expected_destination_revision or self.verified_chat_capture is not None
+        if (not self.expected_destination_revision or self.verified_chat_capture is not None
                 or getattr(self.quote, "charge_basis", None) is not None):
-            raise SpendError("Guarded Responses requires a pinned completion and card-priced text")
+            raise SpendError("Guarded Responses requires a pinned destination and card-priced text")
         if (set(body) - allowed or body.get("model") != self.quote.model or body.get("stream") is not True
                 or body.get("store") is not False or body.get("truncation") not in (None, "disabled")
                 or body.get("include", []) not in ([], ["reasoning.encrypted_content"])
@@ -570,6 +574,12 @@ class GuardedAttempt:
                 or not all(_guarded_responses_input(item) for item in body["input"])
                 or any(tool.get("type") != "function" for tool in body.get("tools", ()))):
             raise SpendError("Guarded Responses requires stateless text and local function tools")
+        if self.completion_key is None and (
+            body.get("tools") or body.get("tool_choice") not in (None, "none")
+            or context_recovery is not None
+            or any(item.get("type", "message") != "message" for item in body["input"])
+        ):
+            raise SpendError("Guarded Responses tool and context recovery streams require a pinned completion")
         limit = body.get("max_output_tokens", self.quote.output_limit)
         if type(limit) is not int or limit <= 0:
             raise SpendError("Invalid guarded Responses output limit")
@@ -697,7 +707,7 @@ class GuardedAttempt:
                 self.tool_result_capture.observe_openai_responses(body)
             else:
                 self.tool_result_capture.observe(body["messages"])
-        size_limit = self._text_reply_limit(body) if api == CHAT_COMPLETIONS_API else 0
+        size_limit = self._text_reply_limit(body)
         digest = self._capture_request(body)
         capture_limit = self.verified_chat_capture.max_bytes if self.verified_chat_capture else 0
 
@@ -774,8 +784,6 @@ class GuardedAttempt:
             if self.observation is not None:
                 self.observation.mark_stream_drained()
                 self.observation.received({"model": self.quote.model, "usage": reported_usage}, sdk=sdk)
-            if size_limit and text_parts is not None and size <= size_limit:
-                await self._stage_text_reply(attempt, "".join(text_parts), reason, usage, body, reported_usage)
             raw = None
             if digest is not None and text_parts is not None and size <= capture_limit:
                 message = {"role": "assistant", "content": "".join(text_parts)}
@@ -784,6 +792,8 @@ class GuardedAttempt:
                 raw = {"id": evidence.response_id, "usage": reported_usage,
                        "choices": [{"message": message, "finish_reason": reason}]}
             try:
+                if size_limit and text_parts is not None and size <= size_limit:
+                    await self._stage_text_reply(attempt, "".join(text_parts), reason, usage, body, reported_usage)
                 limit = min(self.quote.output_limit, body.get("max_output_tokens", self.quote.output_limit))
                 if (self.stage_native_card and usage["prompt_tokens"] <= self.quote.input_limit
                         and usage["completion_tokens"] <= limit):

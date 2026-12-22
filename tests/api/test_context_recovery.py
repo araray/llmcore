@@ -1209,6 +1209,54 @@ async def test_guarded_responses_saves_the_original_charge_at_high_effort(native
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("provider", ["openai", "kimi", "deepseek"])
+@pytest.mark.parametrize("case", ["complete", "missing-usage", "overrun", "stage-failure"])
+async def test_guarded_responses_stages_stateless_text_on_its_original_charge(native, priced_guard, monkeypatch,
+                                                                              provider, case):
+    from llmcore.routing.reservations import VerifiedTextReply
+
+    llm, sent, _ = native
+    adapter = llm.get_provider(provider)
+    monkeypatch.setattr(adapter, "_responses_policy" if provider == "openai" else "responses_api", "always")
+    model = f"{provider}-fixture"
+    target = f"{provider}:{model}#{provider}"
+    revision = llm.preview_chat_destination(target).revision
+    assert revision
+    priced_guard.verified_text_reply_limit = 128
+    if case == "stage-failure":
+        priced_guard.stage_verified_text_reply.side_effect = OSError("Staging unavailable")
+    prompt = {"missing-usage": "guarded missing count", "overrun": "guarded overrun"}.get(case, "Vote on the proposal.")
+
+    async def submit():
+        return await llm.chat_with_usage(
+            prompt, target=target, stream=True, save_session=False, spend_guard=priced_guard,
+            expected_destinations={target: revision},
+        )
+
+    if case == "complete":
+        answer, usage = await submit()
+        assert answer == "Saved Responses reply." and usage.destination_revision == revision
+    else:
+        with pytest.raises(SpendUnconfirmed):
+            await submit()
+
+    [wire] = sent
+    assert wire["model"] == model and wire["max_output_tokens"] == 40 and wire["store"] is False
+    assert "tools" not in wire and "messages" not in wire
+    attempt, _ = priced_guard.admit.await_args.args
+    if case in {"complete", "stage-failure"}:
+        priced_guard.stage_verified_text_reply.assert_awaited_once_with(
+            attempt, VerifiedTextReply("Saved Responses reply.", "stop", model, revision, 20, 4,
+                                       output_limit=40, cached_prompt_tokens=10),
+        )
+        calls = [call[0] for call in priced_guard.mock_calls]
+        assert calls.index("stage_verified_text_reply") < calls.index("finish")
+    else:
+        priced_guard.stage_verified_text_reply.assert_not_awaited()
+    expected = None if case == "missing-usage" else {"prompt_tokens": 20, "completion_tokens": 41 if case == "overrun" else 4}
+    priced_guard.finish.assert_awaited_once_with(attempt, model=model if expected else None, usage=expected)
+
+
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
 @pytest.mark.parametrize("case", ["complete", "denied", "context", "missing-usage", "redirect", "changed-destination"])
 async def test_guarded_native_sdk_responses_preserves_the_budget_and_required_feedback(

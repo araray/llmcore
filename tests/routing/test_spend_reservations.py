@@ -39,6 +39,22 @@ def quote():
     return SpendQuote.from_card("deepseek", "review", card(), 2)
 
 
+@pytest.mark.parametrize("options", [
+    {"tools": [{"type": "function", "name": "read"}]},
+    {"tool_choice": "required"},
+    {"input": [{"type": "function_call_output", "call_id": "call", "output": "fixture"}]},
+])
+def test_guarded_responses_requires_a_completion_key_for_native_tools(options):
+    guard, sdk = AsyncMock(), MagicMock()
+    dispatch = GuardedAttempt(guard, quote(), expected_destination_revision="destination")
+    body = {"model": "review", "stream": True, "store": False,
+            "input": [{"type": "message", "role": "user", "content": "Review."}], **options}
+    with pytest.raises(SpendError, match="require a pinned completion"):
+        dispatch.stream_responses(sdk, body, chunks=MagicMock(), extract_text=MagicMock(), map_error=MagicMock())
+    guard.admit.assert_not_awaited()
+    sdk.with_options.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("destination,key", [(None, "0" * 32), ("pinned", None), ("pinned", "invalid")])
 async def test_native_chat_capture_requires_exact_attempt_and_destination(destination, key):

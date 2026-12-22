@@ -622,6 +622,16 @@ use a priced model card's full input window for the reservation. With
 `ContextRecovery`, bind `expected_destinations` to the original revision
 so that any smaller retry uses the same native route.
 
+For tool-free text or structured output, the same pinned SDK routes also
+support `chat_with_usage(..., stream=True, save_session=False)`. A spend
+guard with a positive `verified_text_reply_limit` and a
+`stage_verified_text_reply` hook receives the visible reply, finish reason,
+and verified counts before settlement. The fully drained stream must match
+the priced model and fit the wire token and host byte limits. The guard
+still settles measured provider usage if storing the reply fails. Native
+tool calls, function feedback, and context recovery require the saved
+completion key.
+
 Set `guarded_responses_input_count = true` on the OpenAI instance to size
 the input reservation from the prepared request. The count goes to the same
 OpenAI destination before generation. It includes the instructions, input
