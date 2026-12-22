@@ -269,6 +269,7 @@ has no `replayable` argument and takes `replay=` instead.
 | `compact_observation_actions` | `False` | applies to an iteration whose tool-call arguments were cut in the history (for example, a string argument over 1000 characters is cut). `compact_context` alone keeps that iteration's observation text whole. With this option the text is replaced by `action_description`, the tool call with its full arguments, and the repeated result is dropped | `compact_context=True` |
 | `max_calls_per_reply` | `1` | most native tool calls accepted in one model reply (section 6, Batches) | `replayable=True` |
 | `history_limits` | `None` | bounds on the history JSON in prompts. Keys, all optional, each a positive int: `iterations` (default 3) and `excerpt_chars` (default 3000) for think requests; `finalize_iterations` (default: the larger of 5 and `iterations`) and `finalize_excerpt_chars` (default: the larger of 4000 and `excerpt_chars`) for the finalize request | |
+| `retry_history_iterations` | `0` | expose a shorter history projection to the host for an eligible phase. The optional `history_limits["retry_excerpt_chars"]` caps output excerpts in that projection, including when only one iteration remains | `replayable=True` when enabled |
 | `max_proposal_repairs` | `0` | how many rejected tool proposals the run may send back to the model for correction (section 6, Proposal repairs) | `replayable=True` |
 | `finalize_on_tool_limit` | `False` | when the last tool position is used, ask the model for a final report instead of another think request (section 7) | `replayable=True` |
 | `allow_host_handoff` | `False` | at that same point, first ask the host whether it wants control back (section 7). The run must be given `request_handoff=` | `finalize_on_tool_limit=True` |
@@ -280,6 +281,14 @@ With `require_final_answer=False` a run can end with status
 `engine_incomplete` right after a successful tool call, before the model is
 asked for an answer: a one-step plan is complete at that point. Pass `True`
 when the host needs an answer.
+
+Hosts preparing their own decision prompts can use
+`llmcore.agents.cognitive.history_projection.clip_retry_history(rows, max_chars, keep_tail=True)`.
+Pass disposable rows from the rendered history. The function clips result,
+observation and expected-outcome text in place and reports whether it changed
+anything. With enough room it keeps both ends of the text and marks the
+omission. Native call positions, arguments, statuses and host receipt IDs
+remain available. Hosted engine replay uses the original prefix projection.
 
 ---
 

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from ...config.agents_config import AgentsConfig
 from ...models import Message
+from .history_projection import clip_retry_history
 from .models import EnhancedAgentState, TerminationReason
 from .phases.cycle import CognitiveCycle
 
@@ -128,7 +129,7 @@ class _PinnedPrompts:
         retained = rows[-limit:]
         omitted = len(rows) - len(retained)
         changed = (
-            _clip_retry_history(retained, self._retry_history_excerpt_chars)
+            clip_retry_history(retained, self._retry_history_excerpt_chars)
             if self._retry_history_excerpt_chars is not None else False
         )
         if not omitted and not changed:
@@ -264,30 +265,6 @@ def _reply_payload(reply):
     return {"content": reply.text, "usage": {"prompt_tokens": reply.prompt_tokens,
                                             "completion_tokens": reply.completion_tokens,
                                             "total_tokens": reply.prompt_tokens + reply.completion_tokens}}
-
-
-def _clip_retry_history(rows, chars):
-    """Clip result and observation text without removing native call positions."""
-    def clip(record, field, marker, limit):
-        if not isinstance(record, dict) or not isinstance(value := record.get(field), str) or len(value) <= limit:
-            return False
-        record[field] = value[:limit]
-        record[marker] = True
-        return True
-
-    changed = False
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        observation, result = row.get("observation"), row.get("tool_result")
-        changed |= clip(observation, "content", "truncated", chars)
-        changed |= clip(observation, "expected_outcome", "expected_outcome_truncated", chars)
-        changed |= clip(result, "content", "truncated", chars)
-        if isinstance(result, dict) and isinstance(calls := result.get("calls"), list) and calls:
-            limit = max(1, chars // len(calls))
-            for call in calls:
-                changed |= clip(call, "content", "truncated", limit)
-    return changed
 
 
 def _check_host_inputs(question, context, provider, model, max_iterations, max_model_attempts, request_model):
