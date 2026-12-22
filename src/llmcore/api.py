@@ -1908,6 +1908,7 @@ class LLMCore:
                 A guarded pool records the serving member's separate reservation ID.
             accept_truncated_tool_stream: In a supported pinned native tool stream, save text and
                 discard tool fragments after a verified output-limit ending and clean drain.
+                Guarded DeepSeek Chat Completions also requires `expected_destinations`.
             accept_tools_disabled_stream_rejection: Seal an unsolicited function proposal
                 from a recorded, direct, unguarded native stream when tool use is
                 disabled, including a declared catalog with `tool_choice="none"`.
@@ -2224,6 +2225,7 @@ class LLMCore:
             active_provider, actual_model, provider_kwargs, spend_guard,
             target=target, active_instance=active_instance, destination_revision=destination_revision,
             completion_key=completion_key, validate_tool_proposal=validate_tool_proposal,
+            accept_truncated_tool_stream=accept_truncated_tool_stream,
             openrouter_quote=openrouter_quote, pool_member=_guarded_pool_member, stream=stream,
             stage_native_card=bool(stage_native_card and stream_receipt and active_instance and destination_revision),
             stage_native_openrouter=stage_native_openrouter,
@@ -2759,10 +2761,10 @@ class LLMCore:
         if guarded_stream:
             if openrouter_quote is None:
                 self._require_guarded_stream_provider(active_provider, actual_model)
-            if accept_truncated_tool_stream:
-                supports = getattr(active_provider, "supports_guarded_stream_for_model", None)
-                if not (target and callable(supports) and supports(actual_model) is True):
-                    raise SpendError("Guarded tool cutoff recovery requires a pinned OpenAI Responses stream")
+            if accept_truncated_tool_stream and not (target and self._can_recover_guarded_tool_cutoff(
+                active_provider, actual_model, destination_bound=expected_destinations is not None,
+            )):
+                raise SpendError("Guarded tool cutoff recovery requires a supported pinned stream and destination binding")
             if completion_key is not None and not stream_receipt:
                 raise SpendError("The selected adapter cannot save a guarded stream")
             if (context_recovery is not None
@@ -2825,6 +2827,7 @@ class LLMCore:
         openrouter_quote: OpenRouterTextQuote | None,
         pool_member: _GuardedPoolMember | None,
         stream: bool,
+        accept_truncated_tool_stream: bool = False,
         stage_native_card: bool = False,
         stage_native_openrouter: bool = False,
     ) -> GuardedAttempt | None:
@@ -2863,6 +2866,7 @@ class LLMCore:
                 spend_guard, quote, completion_key=spend_attempt,
                 expected_destination_revision=destination_revision,
                 allow_tool_proposal_rejection=validate_tool_proposal is not None,
+                accept_truncated_tool_stream=accept_truncated_tool_stream,
                 stage_native_card=stage_native_card,
                 stage_native_openrouter=stage_native_openrouter,
             )
@@ -3642,6 +3646,22 @@ class LLMCore:
         """Check for terminal receipts and a pinned native request boundary."""
         provider = self._pinned_chat_provider(target, None, None)
         return provider is not None and self._can_observe_scheduled_stream_results(provider, Target.parse(target).model)
+
+    @classmethod
+    def _can_recover_guarded_tool_cutoff(cls, provider: BaseProvider, model: str, *, destination_bound: bool) -> bool:
+        native_responses = getattr(provider, "supports_guarded_stream_for_model", None)
+        return (callable(native_responses) and native_responses(model) is True) or (
+            destination_bound
+            and getattr(provider, "supports_guarded_tool_cutoff_receipts", False) is True
+            and cls._can_observe_scheduled_stream_results(provider, model)
+        )
+
+    def can_recover_guarded_tool_cutoff(self, target: str) -> bool:
+        """Check a pinned route offline before opting in with its expected destination revision."""
+        provider = self._pinned_chat_provider(target, None, None)
+        return provider is not None and self._can_recover_guarded_tool_cutoff(
+            provider, Target.parse(target).model, destination_bound=True,
+        )
 
     def can_record_context_stream(
         self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,

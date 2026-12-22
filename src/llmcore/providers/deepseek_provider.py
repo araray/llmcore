@@ -202,6 +202,7 @@ class DeepSeekProvider(BaseProvider):
     supports_stream_completion_receipts = True
     supports_usage_trailer_replay = True
     supports_guarded_chat_stream = True
+    supports_guarded_tool_cutoff_receipts = True
     supports_guarded_context_recovery = True
     supports_native_stream_context_recovery = True
 

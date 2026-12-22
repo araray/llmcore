@@ -146,6 +146,7 @@ FACADE_GROUPS: list[tuple[str, str, list[str]]] = [
             "can_record_tool_stream",
             "can_record_context_stream",
             "can_observe_scheduled_stream_results",
+            "can_recover_guarded_tool_cutoff",
             "get_session_input_pin",
             "get_saved_chat_completion",
             "recover_openai_completion",

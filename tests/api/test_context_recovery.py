@@ -72,7 +72,7 @@ def _tool_stream_choices(scenario):
     index_one = fragment(1, '{"co', type="function")
     if scenario == "tool-conflict":
         index_one["function"]["name"] = "different"
-    index_zero = fragment(0, '{ "key": ', id="second" if scenario == "tool-collision" else "first")
+    index_zero = fragment(0, '{ "key": ', id="second" if scenario in {"tool-collision", "tool-cap-collision"} else "first")
     index_zero["function"]["name"] = "read"
     end = 'lor": 25}' if scenario == "tool-schema-bound" else 'lor": "green"}'
     end_index_one = fragment(1, end, id="second")
@@ -88,8 +88,9 @@ def _tool_stream_choices(scenario):
     if scenario != "tool-sparse":
         end = '"value", "key": 2}' if scenario == "tool-json" else '"value" }'
         chunks.append(choice(tool_calls=[fragment(0, end)]))
-    reason = "length" if scenario == "tool-cap" else "tool_calls"
-    chunks.append({**choice(), "finish_reason": reason})
+    reason = "length" if scenario.startswith("tool-cap") else "tool_calls"
+    if scenario != "tool-cap-no-finish":
+        chunks.append({**choice(), "finish_reason": reason})
     if scenario == "tool-after":
         chunks.append(choice(tool_calls=[fragment(0, " ")]))
     return chunks
@@ -169,7 +170,7 @@ async def native(tmp_path, monkeypatch, request):
                 receipt["choices"] = [
                     {"index": 0, "delta": {"replay_reasoning_content": "Changed replay state."}, "finish_reason": None},
                 ]
-            if scenario != "no-usage":
+            if scenario not in ("no-usage", "tool-cap-no-usage"):
                 chunks.append(receipt)
             if scenario == "context-error-after-text":
                 chunks = [
@@ -180,7 +181,7 @@ async def native(tmp_path, monkeypatch, request):
                 ]
             frames = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
             headers = {"Content-Type": "text/event-stream"}
-            if scenario in ("transport-failure", "waiting-for-tail"):
+            if scenario in ("transport-failure", "waiting-for-tail", "tool-cap-transport-failure"):
                 byte_stream, failure = transports[type(request)]
 
                 class InterruptedBody(byte_stream):
@@ -1676,6 +1677,68 @@ async def test_saved_guarded_tool_stream_uses_the_completion_key_as_spend_id(nat
     assert priced_guard.admit.await_args.args[0] == key
     assert len(sent) == 1 and sent[0]["stream_options"] == {"include_usage": True}
     assert validations == ([2] if scenario in {"rejected-tool-schema", "tool-schema-bound", "tool-schema-type"} else [])
+
+
+@pytest.mark.parametrize("scenario", [
+    "tool-cap", "tool-cap-opt-out", "tool-cap-no-usage", "tool-cap-collision", "tool-cap-no-finish",
+    "tool-cap-transport-failure",
+])
+async def test_guarded_deepseek_discards_clipped_tool_arguments_with_terminal_usage(native, priced_guard, scenario):
+    from llmcore.sessions.completion import TRUNCATED_NATIVE_TOOL_STREAM
+
+    llm, sent, _ = native
+    target = "deepseek:deepseek-fixture#deepseek"
+    assert llm.can_recover_guarded_tool_cutoff(target)
+    pin = await llm.get_session_input_pin("guarded-deepseek-tool-cutoff")
+    key = "d5" * 16
+    stream = await llm.chat(
+        scenario, target=target, session_id=pin.session_id, stream=True, spend_guard=priced_guard,
+        tools=[Tool(name="read", description="Inspect fixture data", parameters={"type": "object"})],
+        expected_destinations={target: llm.preview_chat_destination(target).revision},
+        retain_tool_requests=True, completion_key=key, session_input_pin=pin,
+        accept_truncated_tool_stream=scenario != "tool-cap-opt-out",
+        validate_tool_proposal=lambda _: pytest.fail("A clipped proposal must never reach validation"),
+    )
+    priced_guard.admit.assert_not_awaited()
+    if scenario != "tool-cap":
+        with pytest.raises(SpendUnconfirmed):
+            [chunk async for chunk in stream]
+        priced_guard.finish.assert_awaited_once_with(key, usage=None, model=None)
+        assert await llm.get_session_input_pin(pin.session_id) == pin
+        assert await llm.get_saved_chat_completion(pin, key) is None
+    else:
+        assert "".join([chunk async for chunk in stream]) == "Two reads."
+        priced_guard.finish.assert_awaited_once_with(key, usage={"prompt_tokens": 11, "completion_tokens": 2},
+                                                    model="deepseek-fixture")
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.spend_attempt_id == key and saved.stream_finish_reason == "length"
+        assert saved.assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] is True and not saved.assistant.tool_calls
+        assert "Fixture replay state." not in saved.assistant.model_dump_json()
+        assert '"green"' not in (await llm.get_session(pin.session_id)).model_dump_json()
+    assert len(sent) == 1 and sent[0]["stream_options"] == {"include_usage": True}
+
+
+@pytest.mark.parametrize(("binding", "error"), [
+    ("absent", SpendError), ("stale", DestinationChanged), ("unsupported-transport", ValueError),
+])
+async def test_guarded_deepseek_cutoff_requires_the_native_destination(native, priced_guard, monkeypatch, binding, error):
+    llm, sent, _ = native
+    target = "deepseek:deepseek-fixture#deepseek"
+    revision = llm.preview_chat_destination(target).revision
+    if binding == "unsupported-transport":
+        monkeypatch.setattr(llm._provider_manager.get_provider("deepseek"), "responses_api", "always")
+        assert not llm.can_recover_guarded_tool_cutoff(target)
+    pin = await llm.get_session_input_pin("guarded-deepseek-tool-cutoff")
+    expected = {target: "0" * 64 if binding == "stale" else revision}
+    with pytest.raises(error):
+        await llm.chat(
+            "tool-cap", target=target, session_id=pin.session_id, stream=True, spend_guard=priced_guard,
+            tools=[Tool(name="read", description="Inspect fixture data", parameters={"type": "object"})],
+            expected_destinations=None if binding == "absent" else expected,
+            retain_tool_requests=True, completion_key="d6" * 16, session_input_pin=pin, accept_truncated_tool_stream=True,
+        )
+    assert not sent and await llm.get_session_input_pin(pin.session_id) == pin
+    priced_guard.admit.assert_not_awaited()
 
 
 async def feedback_session(llm, session_id):

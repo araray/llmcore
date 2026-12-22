@@ -244,6 +244,7 @@ class GuardedAttempt:
     stage_native_openrouter: bool = False
     verified_chat_capture: VerifiedChatCapture | None = None
     stage_native_card: bool = False
+    accept_truncated_tool_stream: bool = False
 
     def __post_init__(self):
         if self.verified_chat_capture is not None and getattr(self.quote, "charge_basis", None) is not None:
@@ -743,7 +744,9 @@ class GuardedAttempt:
                         yield chunk
                 reason, calls = evidence.require_terminal(
                     allow_rejection=self.allow_tool_proposal_rejection,
-                    accept_truncated_tools=api == RESPONSES_API,
+                    accept_truncated_tools=api == RESPONSES_API or (
+                        self.accept_truncated_tool_stream and self.expected_destination_revision is not None
+                    ),
                 )
                 if usage is None:
                     raise SpendUnconfirmed("Stream ended without a provider usage receipt")

@@ -493,6 +493,7 @@ Inspect a configured route, pin the stored session input, and reopen a verified 
 | `can_record_tool_stream` | sync | Check direct stream receipts without planning, dispatching or provisioning a target. |
 | `can_record_context_stream` | sync | Check whether a configured text route can seal and recover saved streams. |
 | `can_observe_scheduled_stream_results` | sync | Check for terminal receipts and a pinned native request boundary. |
+| `can_recover_guarded_tool_cutoff` | sync | Check a pinned route offline before opting in with its expected destination revision. |
 | `get_session_input_pin` | async | Inspect the stored input without creating a session or sending a model request. |
 | `get_saved_chat_completion` | async | Read the matching session head, or return None for the unchanged input. |
 | `recover_openai_completion` | async | Read a saved completion or recover the original OpenAI response with a single GET. |
@@ -536,6 +537,7 @@ can_record_context_stream(
     model_name: str | None = None,
 ) -> bool
 can_observe_scheduled_stream_results(target: str) -> bool
+can_recover_guarded_tool_cutoff(target: str) -> bool
 async get_session_input_pin(session_id: str) -> SessionInputPin
 async get_saved_chat_completion(
     input_pin: SessionInputPin,
