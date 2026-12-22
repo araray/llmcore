@@ -81,9 +81,16 @@
     "url": "https://platform.claude.com/docs/en/about-claude/pricing",
     "matched_key": "claude-fable-5-2",
     "match": "display-name slug match",
-    "fetched_at": "2026-12-22T15:17:06+00:00",
+    "fetched_at": "2026-12-22T19:17:05+00:00",
     "preserved_from_packaged_card": [
       "batch_discount_percent"
-    ]
+    ],
+    "specs": {
+      "feed": "specs:anthropic",
+      "method": "scrape",
+      "url": "https://platform.claude.com/docs/en/models/overview",
+      "matched_key": "claude-fable-5-2",
+      "fetched_at": "2026-12-22T19:17:09+00:00"
+    }
   }
 }
