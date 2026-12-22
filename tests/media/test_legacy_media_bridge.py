@@ -108,7 +108,11 @@ async def test_gemini_transcription_reads_the_audio_transcription_part():
     part = SimpleNamespace(audio_transcription=SimpleNamespace(text="Gemini transcribes this."), text=None)
     response = SimpleNamespace(
         candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))],
-        usage_metadata=SimpleNamespace(prompt_token_count=129, candidates_token_count=13),
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=129, candidates_token_count=13, total_token_count=142,
+            prompt_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=125),
+                                   SimpleNamespace(modality="TEXT", token_count=4)],
+        ),
         model_version="gemini-3.5-transcribe", response_id="r1",
     )
     p._client = MagicMock()
@@ -117,3 +121,5 @@ async def test_gemini_transcription_reads_the_audio_transcription_part():
     call = p._client.aio.models.generate_content.await_args.kwargs
     assert call["model"] == "gemini-3.5-transcribe" and len(call["contents"]) == 2
     assert result.text == "Gemini transcribes this." and result.usage.input_tokens == 129
+    assert (result.usage.input_audio_tokens, result.usage.input_text_tokens,
+            result.usage.output_tokens, result.usage.total_tokens) == (125, 4, 13, 142)

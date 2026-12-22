@@ -703,6 +703,11 @@ preview["final_token_count"], preview["max_context_length"]
 
 Each is optional and does nothing until configured or called.
 
+Gemini transcription through `llm.media.audio.transcribe()` returns
+provider-reported input, output, total and input-modality token counts
+in `MediaResult.usage` when Gemini supplies those fields.
+[Gemini usage fields](https://aistudio.google.com/api-reference/generate-content#Resource:GenerateContentResponse)
+
 | You want to | Use | Guide |
 |---|---|---|
 | Generate or edit images, video, speech, music; transcribe audio | `llm.media` | [README, Generative media](../README.md#-generative-media) and the provider guides in the [index](README.md) |

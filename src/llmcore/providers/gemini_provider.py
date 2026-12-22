@@ -2423,6 +2423,9 @@ class GeminiProvider(BaseProvider):
                 elif getattr(part, "text", None):
                     pieces.append(part.text)
         usage = getattr(response, "usage_metadata", None)
+        input_tokens_by_modality = {
+            detail.modality: detail.token_count for detail in (getattr(usage, "prompt_tokens_details", None) or ())
+        }
         transcript = TranscriptionResult(
             text=" ".join(p.strip() for p in pieces if p.strip()),
             language=language,
@@ -2440,6 +2443,9 @@ class GeminiProvider(BaseProvider):
                 basis="per_token",
                 input_tokens=getattr(usage, "prompt_token_count", None),
                 output_tokens=getattr(usage, "candidates_token_count", None),
+                input_audio_tokens=input_tokens_by_modality.get("AUDIO"),
+                input_text_tokens=input_tokens_by_modality.get("TEXT"),
+                total_tokens=getattr(usage, "total_token_count", None),
             ),
         )
 
