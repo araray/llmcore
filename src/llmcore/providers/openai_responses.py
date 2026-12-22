@@ -926,6 +926,9 @@ async def sdk_create(
 
     model = body["model"]
     require_terminal = verify_terminal or guarded_attempt is not None
+    accept_truncated_tools = bool(
+        guarded_attempt and guarded_attempt.accept_truncated_tool_stream and guarded_attempt.expected_destination_revision
+    )
 
     @contextmanager
     def mapped_errors():
@@ -943,6 +946,7 @@ async def sdk_create(
                 yield {}
             normalizer = ResponsesStreamNormalizer(
                 verify_terminal=require_terminal, require_reported_usage=require_terminal,
+                accept_truncated_tools=accept_truncated_tools,
             )
             with mapped_errors():
                 async for event in events:

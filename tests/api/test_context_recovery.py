@@ -301,8 +301,8 @@ def _responses_fixture_reply(response, payload):
     prompt = payload["input"][-1].get("content")
     if not isinstance(prompt, str):
         prompt = ""
-    if prompt in {"guarded cutoff", "recorded tool", "recorded conflicting proposal", "recorded undrained proposal"}:
-        cutoff = prompt == "guarded cutoff"
+    if prompt.startswith("guarded cutoff") or prompt in {"recorded tool", "recorded conflicting proposal", "recorded undrained proposal"}:
+        cutoff = prompt.startswith("guarded cutoff")
         arguments = '{"file":' if cutoff else '{"file":"fixture.txt"}'
         function = {"id": "fc_fixture", "type": "function_call", "name": "read", "call_id": "call_fixture",
                     "arguments": arguments, "status": "incomplete" if cutoff else "completed"}
@@ -316,6 +316,10 @@ def _responses_fixture_reply(response, payload):
             {"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_fixture",
              "delta": arguments},
         ]
+        if prompt == "guarded cutoff conflicting item":
+            function["call_id"] = "different_call"
+        elif prompt == "guarded cutoff missing usage":
+            result.pop("usage")
     if prompt == "guarded missing count":
         result["usage"].pop("output_tokens")
     elif prompt == "guarded conflicting count":
@@ -1511,6 +1515,54 @@ async def test_guarded_responses_requires_an_identified_terminal_usage_receipt(n
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+@pytest.mark.parametrize("case", ["cutoff", "opt-out", "conflicting item", "missing usage", "unbound", "changed destination"])
+async def test_guarded_sdk_responses_discards_clipped_tool_arguments(native, priced_guard, monkeypatch, provider, case):
+    from llmcore.sessions.completion import TRUNCATED_NATIVE_TOOL_STREAM
+
+    llm, sent, _ = native
+    monkeypatch.setattr(llm.get_provider(provider), "responses_api", "always")
+    model = f"{provider}-fixture"
+    target = f"{provider}:{model}#{provider}"
+    revision = llm.preview_chat_destination(target).revision
+    pin = await llm.get_session_input_pin("guarded-responses-tool-cutoff")
+    key = "b6" * 16
+    binding = None if case == "unbound" else {target: "0" * 64 if case == "changed destination" else revision}
+    prompt = f"guarded cutoff {case}" if case in {"conflicting item", "missing usage"} else "guarded cutoff"
+
+    async def collect():
+        stream = await llm.chat(
+            prompt, target=target, stream=True, session_id=pin.session_id, session_input_pin=pin,
+            completion_key=key, spend_guard=priced_guard, expected_destinations=binding,
+            tools=[Tool(name="read", description="Inspect fixture data", parameters={"type": "object"})],
+            retain_tool_requests=True, accept_truncated_tool_stream=case != "opt-out",
+            validate_tool_proposal=lambda _: pytest.fail("A clipped proposal must never reach validation"),
+        )
+        return [chunk async for chunk in stream]
+
+    if case in {"unbound", "changed destination"}:
+        error = SpendError if case == "unbound" else DestinationChanged
+        with pytest.raises(error):
+            await collect()
+        priced_guard.admit.assert_not_awaited()
+        assert not sent
+    elif case != "cutoff":
+        with pytest.raises(SpendUnconfirmed):
+            await collect()
+        priced_guard.finish.assert_awaited_once_with(key, usage=None, model=None)
+    else:
+        assert await collect() == []
+        assert llm.can_recover_guarded_tool_cutoff(target)
+        priced_guard.finish.assert_awaited_once_with(key, usage={"prompt_tokens": 20, "completion_tokens": 4}, model=model)
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.spend_attempt_id == key and saved.stream_finish_reason == "length"
+        assert saved.assistant.metadata[TRUNCATED_NATIVE_TOOL_STREAM] is True and not saved.assistant.tool_calls
+        assert "call_fixture" not in saved.assistant.model_dump_json()
+        assert sent[0]["store"] is False and sent[0]["stream"] is True
+    if case != "cutoff":
+        assert await llm.get_saved_chat_completion(pin, key) is None
+
+
 @pytest.mark.parametrize("fault", ["effort", "destination", "tier", "buffered", "denied"])
 async def test_guarded_responses_refuses_unsupported_admission_before_send(native, priced_guard, monkeypatch, fault):
     llm, sent, _ = native
@@ -1890,12 +1942,11 @@ async def test_guarded_deepseek_discards_clipped_tool_arguments_with_terminal_us
 @pytest.mark.parametrize(("binding", "error"), [
     ("absent", SpendError), ("stale", DestinationChanged), ("unsupported-transport", ValueError),
 ])
-async def test_guarded_deepseek_cutoff_requires_the_native_destination(native, priced_guard, monkeypatch, binding, error):
+async def test_guarded_chat_tool_cutoff_requires_a_supported_native_destination(native, priced_guard, binding, error):
     llm, sent, _ = native
-    target = "deepseek:deepseek-fixture#deepseek"
+    target = "kimi:kimi-fixture#kimi" if binding == "unsupported-transport" else "deepseek:deepseek-fixture#deepseek"
     revision = llm.preview_chat_destination(target).revision
     if binding == "unsupported-transport":
-        monkeypatch.setattr(llm._provider_manager.get_provider("deepseek"), "responses_api", "always")
         assert not llm.can_recover_guarded_tool_cutoff(target)
     pin = await llm.get_session_input_pin("guarded-deepseek-tool-cutoff")
     expected = {target: "0" * 64 if binding == "stale" else revision}
@@ -2004,7 +2055,7 @@ async def test_scheduled_responses_records_only_verified_native_tool_feedback(na
     target = f"{provider}:{model}#{provider}"
     monkeypatch.setattr(adapter, "responses_api", "always")
     assert llm.can_observe_scheduled_stream_results(target)
-    assert not llm.can_recover_guarded_tool_cutoff(target)
+    assert llm.can_recover_guarded_tool_cutoff(target)
     with pytest.raises(SpendError, match="No supported USD text tariff"):
         llm.preview_chat_target(target, guarded_output_tokens=12)
     revision = llm.preview_chat_destination(target).revision
