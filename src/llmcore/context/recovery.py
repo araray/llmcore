@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any, NoReturn
 
@@ -55,7 +55,7 @@ class ChatInputRejection:
             or type(self.reserved_tokens) is not int
             or self.reserved_tokens < 0
             or self.api not in (CHAT_COMPLETIONS_API, RESPONSES_API, ANTHROPIC_MESSAGES_API)
-            or (self.api == RESPONSES_API and self.provider != "openai")
+            or (self.api == RESPONSES_API and self.provider not in ("openai", "kimi", "deepseek"))
             or (self.api == ANTHROPIC_MESSAGES_API and self.provider not in ("anthropic", "commandcode"))
         ):
             raise ValueError("Invalid native context rejection receipt")
@@ -324,6 +324,17 @@ class ContextRecoveryDispatch:
             raise ContextRetryRefused(reason)
         raise ConfigError(reason)
 
+    def prepare_responses_input(self, params: Mapping[str, Any]) -> list[int] | None:
+        """Fence prepared fields and collect item origins when media needs verification."""
+        extensions = params.get("extra_body")
+        protected = {
+            "model", "stream", "messages", "input", "instructions", "tools", "tool_choice", "text", "response_format",
+        }
+        if ({"input", "instructions"} & params.keys()
+                or (isinstance(extensions, Mapping) and protected & extensions.keys())):
+            self.refuse_configuration("Context recovery requires the prepared Responses fields")
+        return [] if self.policy.image_limits or self.prepared_media else None
+
     def check(
         self, body: dict, *, api: str = CHAT_COMPLETIONS_API, input_indices: tuple[int, ...] = (),
         guarded_output_tokens: int | None = None,
@@ -341,7 +352,9 @@ class ContextRecoveryDispatch:
         if api == RESPONSES_API:
             messages = body["input"]
             if (
-                any(body.get(key) is not None for key in ("previous_response_id", "conversation"))
+                any(body.get(key) is not None for key in (
+                    "previous_response_id", "conversation", "prompt", "context_management",
+                ))
                 or body.get("background")
                 or body.get("truncation") not in (None, "disabled")
                 or any(item.get("type") == "item_reference" for item in messages)

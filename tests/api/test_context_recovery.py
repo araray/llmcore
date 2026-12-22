@@ -341,10 +341,15 @@ def _responses_fixture_reply(response, payload):
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "recorded-stream"])
-async def test_responses_recovery_pins_the_api_and_preserves_native_exchange(native, monkeypatch, stream):
+@pytest.mark.parametrize("provider", ["openai", "kimi", "deepseek"])
+async def test_responses_recovery_pins_the_api_and_preserves_native_exchange(native, monkeypatch, stream, provider):
     llm, sent, failures = native
-    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
-    assert llm.can_record_context_stream(target=OPENAI_TARGET)
+    adapter = llm.get_provider(provider)
+    setting = "_responses_policy" if provider == "openai" else "responses_api"
+    target = f"{provider}:{provider}-fixture#{provider}"
+    monkeypatch.setattr(adapter, setting, "always")
+    assert llm.can_record_context_stream(target=target)
+    assert llm.preview_context_retry_target(target).spec() == target
     old = [Message(role="user", content="Prior request"), Message(role="assistant", content="Old detail. " * 800)]
     call = Message(role="assistant", content="")
     call.tool_calls = [{"id": "keep-call", "type": "function",
@@ -375,7 +380,7 @@ async def test_responses_recovery_pins_the_api_and_preserves_native_exchange(nat
 
     failures.append((400, "context_length_exceeded"))
     with pytest.raises(ContextRequestRejected) as rejected:
-        await send(target=OPENAI_TARGET, context_recovery=ContextRecovery())
+        await send(target=target, context_recovery=ContextRecovery())
     proof = rejected.value.receipt
     assert proof.api == "responses" and proof.record()["api"] == "responses"
     canonical = json.dumps(
@@ -389,8 +394,10 @@ async def test_responses_recovery_pins_the_api_and_preserves_native_exchange(nat
     with pytest.raises(ContextRetryRefused, match="did not shrink"):
         await send(context_recovery=retry)
     cut = HistoryHandoff(tuple(message.id for message in old), history_handoff_digest(old), "Prior work summarized.")
-    with pytest.raises(ContextRetryRefused, match="native API changed"):
-        await send(context_recovery=retry, history_handoff=cut, responses=False)
+    with monkeypatch.context() as changed_route:
+        changed_route.setattr(adapter, setting, "never")
+        with pytest.raises(ContextRetryRefused, match="native API changed"):
+            await send(context_recovery=retry, history_handoff=cut)
     assert len(sent) == 1
     assert await send(context_recovery=retry, history_handoff=cut) == "Saved Responses reply."
     rejected_wire, retried_wire = sent
@@ -416,22 +423,28 @@ async def test_responses_recovery_pins_the_api_and_preserves_native_exchange(nat
     assert estimate.total_cost == pytest.approx(0.000069)
 
 
-async def test_responses_state_and_late_failure_cannot_authorize_context_retry(native, monkeypatch):
+@pytest.mark.parametrize("provider", ["openai", "kimi", "deepseek"])
+async def test_responses_state_and_late_failure_cannot_authorize_context_retry(native, monkeypatch, provider):
     llm, sent, _ = native
-    monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
-    for options in (
-        {"previous_response_id": "prior"},
-        {"truncation": "auto"},
-        {"extra_body": {"conversation": "prior"}},
-        {"extra_body": {"input": ["replacement"]}},
-    ):
-        with pytest.raises(ConfigError, match="Responses recovery requires|requires the prepared Responses fields"):
-            await llm.chat("Check.", target=OPENAI_TARGET, context_recovery=ContextRecovery(), **options)
+    target = f"{provider}:{provider}-fixture#{provider}"
+    setting = "_responses_policy" if provider == "openai" else "responses_api"
+    monkeypatch.setattr(llm.get_provider(provider), setting, "always")
+    if provider == "openai":
+        for options in (
+            {"previous_response_id": "prior"},
+            {"truncation": "auto"},
+            {"extra_body": {"conversation": "prior"}},
+            {"extra_body": {"input": ["replacement"]}},
+            {"extra_body": {"prompt": {"id": "fixture-template"}}},
+            {"extra_body": {"context_management": [{"type": "compaction", "compact_threshold": 512}]}},
+        ):
+            with pytest.raises(ConfigError, match="Responses recovery requires|requires the prepared Responses fields"):
+                await llm.chat("Check.", target=target, context_recovery=ContextRecovery(), **options)
     assert not sent
     pin = await llm.get_session_input_pin("responses-late-error")
     completion = "c" * 32
     stream = await llm.chat(
-        "late rejection", target=OPENAI_TARGET, stream=True, session_id=pin.session_id,
+        "late rejection", target=target, stream=True, session_id=pin.session_id,
         session_input_pin=pin, completion_key=completion, context_recovery=ContextRecovery(),
     )
     assert await anext(stream) == "Saved Responses reply."
@@ -2342,7 +2355,7 @@ async def test_recorded_direct_responses_requires_a_verified_native_reply(native
     pin = await llm.get_session_input_pin("recorded-direct-responses")
     key = "7" * 32
     assert llm.can_record_tool_stream(target=target)
-    assert not llm.can_record_context_stream(target=target)
+    assert llm.can_record_context_stream(target=target)
     assert not llm.can_observe_scheduled_stream_results(target)
     reply = await llm.chat(
         prompt, target=target, stream=True, session_id=pin.session_id, session_input_pin=pin,
@@ -2957,16 +2970,19 @@ async def test_required_responses_image_admits_effort_on_one_pinned_route(native
     ]
 
 
-@pytest.mark.parametrize("provider", ["kimi", "deepseek", "openai"])
+@pytest.mark.parametrize(("provider", "responses"), [
+    ("kimi", False), ("deepseek", False), ("openai", True), ("kimi", True), ("deepseek", True),
+])
 @pytest.mark.parametrize("bound", ["count", "encoded_bytes"])
-async def test_native_image_limit_refuses_before_transport_and_verifies_retry(native, monkeypatch, provider, bound):
+async def test_native_image_limit_refuses_before_transport_and_verifies_retry(native, monkeypatch, provider, responses, bound):
     from llmcore.context import ImageLimitRejection, ImageRequestLimits
 
     llm, sent, _ = native
     target = f"{provider}:{provider}-fixture"
     prefix = []
-    if provider == "openai":
-        monkeypatch.setattr(llm.get_provider("openai"), "_responses_policy", "always")
+    if responses:
+        setting = "_responses_policy" if provider == "openai" else "responses_api"
+        monkeypatch.setattr(llm.get_provider(provider), setting, "always")
         prefix = [
             Message(role="system", content="Keep the system instructions."),
             Message(role="user", content="Review first."),
@@ -2986,7 +3002,7 @@ async def test_native_image_limit_refuses_before_transport_and_verifies_retry(na
     proof = refusal.receipt
     assert isinstance(proof, ImageLimitRejection) and refusal.request_not_sent and refusal.status_code is None
     assert proof.image_count == 2 and proof.offload_count == 1 and proof.image_source_ids == ("older",)
-    assert proof.record().get("api") == ("responses" if provider == "openai" else None)
+    assert proof.record().get("api") == ("responses" if responses else None)
     assert proof.image_encoded_bytes == len("data:image/png;base64,bmV3") + len("data:image/png;base64,b2xkZXI=")
     assert sent == []
     retry = ContextRecovery(retry_after=proof, image_limits=limit)
@@ -2997,12 +3013,12 @@ async def test_native_image_limit_refuses_before_transport_and_verifies_retry(na
     assert sent == []
     placeholder = Message(role="assistant", content="Saved older image. " * 40)
     result = await llm.chat("Test both.", extra_messages=[*prefix, placeholder, images[1]], context_recovery=retry)
-    assert result == ("Saved Responses reply." if provider == "openai" else "Done.")
+    assert result == ("Saved Responses reply." if responses else "Done.")
     [wire] = sent
     assert wire["model"] == f"{provider}-fixture"
     assert "data:image/png;base64,bmV3" in json.dumps(wire)
     assert "data:image/png;base64,b2xkZXI=" not in json.dumps(wire)
-    if provider == "openai":
+    if responses:
         assert wire["instructions"] == prefix[0].content
         assert "input_indices" not in wire and "messages" not in wire
         assert wire["input"][-2]["content"] == [
@@ -3663,13 +3679,15 @@ async def test_guarded_buffered_adapter_checks_native_input_before_spend(native,
 
 
 @pytest.mark.parametrize("provider", ["deepseek", "kimi"])
-async def test_unqualified_responses_route_refuses_a_native_input_policy(native, monkeypatch, provider):
+async def test_responses_route_enforces_the_native_input_policy(native, monkeypatch, provider):
     llm, sent, _ = native
     target = f"{provider}:{provider}-fixture"
     monkeypatch.setattr(llm.get_provider(provider), "responses_api", "always")
-    with pytest.raises(ConfigError, match="requires.*Chat Completions"):
+    with pytest.raises(ContextRequestRejected) as failed:
         await llm.chat("The configured ceiling must still hold.", target=target,
                        context_recovery=ContextRecovery(max_input_tokens=1))
+    assert failed.value.request_not_sent and failed.value.receipt.api == "responses"
+    assert failed.value.receipt.input_limit == 1
     assert not sent
     assert await llm.chat("Ordinary Responses request.", target=target) == "Saved Responses reply."
     assert len(sent) == 1

@@ -3536,7 +3536,6 @@ class LLMCore:
         provider = self._provider_manager.resolve_target(selected, autoprovision=False)
         if (
             not selected.instance or not supports_recovery_dispatch(provider, selected.model)
-            or getattr(provider, "responses_api", None) == "always"
             or (guarded and getattr(provider, "supports_guarded_context_recovery", False) is not True)
         ):
             raise ConfigError("The configured route does not support native context recovery")

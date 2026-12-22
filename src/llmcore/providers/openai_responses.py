@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from ..context.recovery import ContextRecoveryDispatch
 from ..exceptions import ProviderError, StreamCompletionUnconfirmed
 from ..models import Message, Tool
 
@@ -866,8 +867,9 @@ def sdk_kwargs(body: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def sdk_create(
-    client: Any, body: Mapping[str, Any], *, stream: bool, provider: str,
+    client: Any, body: dict[str, Any], *, stream: bool, provider: str,
     map_error: Callable[[Exception, str], ProviderError], verify_terminal: bool = False,
+    context_recovery: ContextRecoveryDispatch | None = None, input_indices: tuple[int, ...] = (),
 ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
     """``client.responses.create`` normalised to the Chat Completions shape.
 
@@ -888,7 +890,10 @@ async def sdk_create(
             raise ProviderError(provider, f"Response failed: {exc}", model_name=model) from None
 
     with mapped_errors():
-        result = await client.responses.create(**sdk_kwargs(body))
+        if context_recovery is None:
+            result = await client.responses.create(**sdk_kwargs(body))
+        else:
+            result = await context_recovery.send_responses(client, body, stream=stream, input_indices=input_indices)
         if not stream:
             return normalize_response(result.model_dump(exclude_none=True))
 

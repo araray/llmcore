@@ -202,7 +202,8 @@ class DeepSeekProvider(BaseProvider):
     supports_stream_completion_receipts = True
     supports_usage_trailer_replay = True
     supports_guarded_tool_cutoff_receipts = True
-    supports_guarded_context_recovery = True
+    supports_native_context_recovery = True
+    supports_native_stream_context_recovery = True
 
     default_model: str
     _client: AsyncOpenAI | None
@@ -623,8 +624,8 @@ class DeepSeekProvider(BaseProvider):
         return self.responses_api != "always"
 
     @property
-    def supports_native_stream_context_recovery(self) -> bool:
-        return self.responses_api != "always"
+    def supports_guarded_context_recovery(self) -> bool:
+        return self.supports_guarded_chat_stream
 
     def stream_receipt_options(self) -> dict[str, Any]:
         return {"verify_stream_terminal": True} if self.responses_api == "always" else {}
@@ -698,13 +699,12 @@ class DeepSeekProvider(BaseProvider):
         if self.responses_api == "always":
             if guarded_attempt is not None:
                 raise SpendError("Guarded transport requires the chat completions API")
-            if context_recovery is not None:
-                context_recovery.refuse_configuration("DeepSeek context recovery requires native Chat Completions")
             with http_scope(http_capture):
                 return await self._responses_completion(
                     context, model_name, stream=stream, tools=tools, tool_choice=tool_choice,
                     builtin_tools=builtin_tools, thinking=thinking_obj, effort=effort, params=kwargs,
                     disable_sdk_retries=disable_sdk_retries, verify_stream_terminal=verify_stream_terminal,
+                    context_recovery=context_recovery,
                 )
 
         # --- Tool schema ---
@@ -1136,6 +1136,7 @@ class DeepSeekProvider(BaseProvider):
         params: dict[str, Any],
         disable_sdk_retries: bool = False,
         verify_stream_terminal: bool = False,
+        context_recovery: ContextRecoveryDispatch | None = None,
     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
         """Chat through DeepSeek's native ``/responses`` (Codex-compatible).
 
@@ -1148,6 +1149,7 @@ class DeepSeekProvider(BaseProvider):
         params.pop("stream_options", None)
         safety_check = params.pop("safety_check", None)
         thinking_off = bool(thinking) and thinking.get("type") == "disabled"
+        input_indices = context_recovery.prepare_responses_input(params) if context_recovery is not None else None
         body = rsp.build_responses_request(
             model_name,
             context,
@@ -1155,6 +1157,7 @@ class DeepSeekProvider(BaseProvider):
             tools=tools,
             tool_choice=tool_choice,
             extra_tools=builtin_tools,
+            input_indices=input_indices,
             reasoning={"effort": "none" if thinking_off else (effort or self._default_reasoning_effort)},
             **params,
         )
@@ -1165,7 +1168,8 @@ class DeepSeekProvider(BaseProvider):
         client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
         return await rsp.sdk_create(
             client, body, stream=stream, provider=self.get_name(), map_error=self._map_error,
-            verify_terminal=verify_stream_terminal,
+            verify_terminal=verify_stream_terminal, context_recovery=context_recovery,
+            input_indices=tuple(input_indices or ()),
         )
 
     # =========================================================================

@@ -1476,15 +1476,10 @@ class OpenAIProvider(BaseProvider):
             if responses_recovery and self._responses_policy == "never":
                 native_recovery.refuse_configuration("Context recovery requires a compatible native Chat Completions route")
             extensions = kwargs.get("extra_body")
-            if isinstance(extensions, Mapping):
+            if not responses_recovery and isinstance(extensions, Mapping):
                 protected = {"model", "stream", "tools", "tool_choice", "messages", "response_format"}
-                if responses_recovery:
-                    protected.update(("input", "instructions", "text"))
                 if protected & extensions.keys():
-                    api = "Responses" if responses_recovery else "Chat Completions"
-                    native_recovery.refuse_configuration(f"Context recovery requires the prepared {api} fields")
-            if responses_recovery and "instructions" in kwargs:
-                native_recovery.refuse_configuration("Responses recovery requires the prepared system instructions")
+                    native_recovery.refuse_configuration("Context recovery requires the prepared Chat Completions fields")
             kwargs["_context_recovery"] = native_recovery
             attempts = 1
         last_error: ProviderError | None = None
@@ -1906,10 +1901,7 @@ class OpenAIProvider(BaseProvider):
             extra_tools.append({"type": "web_search"})
         elif native_search and (profile := self._profile()) is not None and profile.search_route == "responses":
             extra_tools.extend(dict(t) for t in profile.search_tools)
-        input_indices: list[int] | None = (
-            [] if native_recovery is not None and (native_recovery.policy.image_limits or native_recovery.prepared_media)
-            else None
-        )
+        input_indices = native_recovery.prepare_responses_input(kwargs) if native_recovery is not None else None
         body = rsp.build_responses_request(
             model_name,
             context,
