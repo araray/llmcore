@@ -2005,7 +2005,8 @@ async def test_scheduled_responses_records_only_verified_native_tool_feedback(na
     monkeypatch.setattr(adapter, "responses_api", "always")
     assert llm.can_observe_scheduled_stream_results(target)
     assert not llm.can_recover_guarded_tool_cutoff(target)
-    assert llm.preview_chat_target(target, guarded_output_tokens=12).spec() == target
+    with pytest.raises(SpendError, match="No supported USD text tariff"):
+        llm.preview_chat_target(target, guarded_output_tokens=12)
     revision = llm.preview_chat_destination(target).revision
     assert revision
     pin, [_, (request, result)] = await feedback_session(llm, "responses-worker")
