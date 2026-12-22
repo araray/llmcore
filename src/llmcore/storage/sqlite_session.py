@@ -267,7 +267,7 @@ class SqliteSessionStorage(BaseSessionStorage):
         if not self._conn:
             raise SessionStorageError("Database connection not initialized.")
         try:
-            await self._conn.execute("BEGIN IMMEDIATE" if input_pin is not None else "BEGIN;")
+            await self._conn.execute("BEGIN IMMEDIATE;")
             if input_pin is not None:
                 current = await self._get_session(session.id)
                 if SessionInputPin.from_session(session.id, current) != input_pin:
@@ -388,8 +388,16 @@ class SqliteSessionStorage(BaseSessionStorage):
 
     @_connection_operation
     async def get_session(self, session_id: str) -> ChatSession | None:
-        """Retrieves a complete session from SQLite."""
-        return await self._get_session(session_id)
+        """Read the parent, messages and context from one SQLite snapshot."""
+        if not self._conn:
+            raise SessionStorageError("Database connection not initialized.")
+        try:
+            await self._conn.execute("BEGIN;")
+            session = await self._get_session(session_id)
+            await self._conn.rollback()
+            return session
+        except aiosqlite.Error as exc:
+            raise SessionStorageError(f"Database error retrieving session '{session_id}': {exc}") from exc
 
     async def _get_session(self, session_id: str) -> ChatSession | None:
         if not self._conn:

@@ -2,7 +2,7 @@
 
 import asyncio
 import sqlite3
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -18,6 +18,77 @@ pytest.importorskip("aiosqlite")
 
 def _session(name, reply):
     return ChatSession(id=name, messages=[Message(role="assistant", content=reply)])
+
+
+async def test_snapshot_read_stays_consistent_when_another_connection_saves(tmp_path, monkeypatch):
+    profile = {"path": str(tmp_path / "sessions.db"), "journal_mode": "wal"}
+    reader, writer = SqliteSessionStorage(), SqliteSessionStorage()
+    await reader.initialize(profile)
+    await writer.initialize(profile)
+    original = _session("worker", "original reply")
+    original.name = "original"
+    original.context_items.append(ContextItem(type="user_text", content="original context"))
+    successor = original.model_copy(deep=True)
+    successor.name = "published"
+    successor.messages[0].content = "published reply"
+    successor.context_items[0].content = "published context"
+    execute = reader._conn.execute
+    published = False
+
+    @asynccontextmanager
+    async def read_messages(sql, *args, **kwargs):
+        nonlocal published
+        if not published:
+            await writer.save_session(successor)
+            published = True
+        async with execute(sql, *args, **kwargs) as cursor:
+            yield cursor
+
+    def interleave(sql, *args, **kwargs):
+        if sql.startswith("SELECT * FROM messages WHERE"):
+            return read_messages(sql, *args, **kwargs)
+        return execute(sql, *args, **kwargs)
+
+    try:
+        await writer.save_session(original)
+        before = await reader.get_session(original.id)
+        monkeypatch.setattr(reader._conn, "execute", interleave)
+
+        assert await reader.get_session(original.id) == before
+        assert published and not reader._conn.in_transaction
+        current = await reader.get_session(original.id)
+        assert current.name == "published"
+        assert current.messages[0].content == "published reply"
+        assert current.context_items[0].content == "published context"
+    finally:
+        await asyncio.gather(reader.close(), writer.close())
+
+
+async def test_snapshot_save_reserves_the_writer_before_the_first_upsert(tmp_path, monkeypatch):
+    path = tmp_path / "sessions.db"
+    storage = SqliteSessionStorage()
+    await storage.initialize({"path": str(path), "journal_mode": "wal"})
+    execute = storage._conn.execute
+    saw_upsert = False
+
+    def check_before_upsert(sql, *args, **kwargs):
+        nonlocal saw_upsert
+        if sql.lstrip().startswith("INSERT INTO sessions"):
+            with closing(sqlite3.connect(path, timeout=0)) as competing_writer:
+                with pytest.raises(sqlite3.OperationalError) as error:
+                    competing_writer.execute("BEGIN IMMEDIATE")
+                assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            saw_upsert = True
+        return execute(sql, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(storage._conn, "execute", check_before_upsert)
+            await storage.save_session(_session("worker", "saved reply"))
+        assert saw_upsert
+        assert (await storage.get_session("worker")).messages[0].content == "saved reply"
+    finally:
+        await storage.close()
 
 
 @pytest.mark.asyncio

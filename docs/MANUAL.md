@@ -355,8 +355,10 @@ await llm.chat("What is my favourite colour? One word.", session_id="demo")
 
 Sessions are saved by the backend in `[storage.session]`. The default is SQLite
 at `~/.llmcore/sessions.db`; `json` and `postgres` are the alternatives.
-With SQLite, saving an updated conversation preserves its recorded episodes.
-Deleting the conversation also deletes its episodes.
+With SQLite, a session read sees the conversation header, messages and context
+from one snapshot. A session save acquires the write transaction before the
+first change and preserves recorded episodes. Deleting the conversation also
+deletes its episodes.
 
 ```python
 session = await llm.get_session("demo")       # a ChatSession
