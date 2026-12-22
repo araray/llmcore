@@ -188,6 +188,11 @@ class BaseProvider(abc.ABC):
         """Return the native destination revision for an exact configured model."""
         return self.chat_destination_revision()
 
+    def buffered_chat_destination_for_model(self, model: str) -> str | None:
+        """Return the destination that can certify an unsent buffered request."""
+        preview = getattr(self, "buffered_chat_destination_revision", None)
+        return preview() if callable(preview) else None
+
     def assistant_replay_metadata(self, response: dict[str, Any]) -> dict[str, Any]:
         """Metadata to attach to the next assistant ``Message`` built from ``response``.
 

@@ -3418,6 +3418,20 @@ async def test_saved_guarded_completion_preserves_its_destination_revision(nativ
     assert len(sent) == 1
 
 
+async def test_buffered_retry_preview_excludes_responses_on_a_custom_openai_endpoint(native):
+    from llmcore.providers.openai_provider import OpenAIProvider
+
+    llm, sent, _ = native
+    adapter = llm._provider_manager._providers["openai-custom"] = OpenAIProvider({
+        "api_key": "fixture-key", "base_url": "https://offline.invalid/v1", "transport": "httpx",
+        "default_model": "gpt-6-luna", "responses_api": "auto",
+    })
+    assert llm.preview_buffered_retry_destination(target="openai:gpt-6-luna#openai-custom") is None
+    chat = llm.preview_buffered_retry_destination(target="openai:gpt-4o#openai-custom")
+    assert chat is not None and chat.revision == adapter.buffered_chat_destination_revision()
+    assert not sent
+
+
 @pytest.mark.parametrize("change", ["none", "before_prepare", "after_prepare", "in_adapter", "missing_pin"])
 async def test_direct_buffered_recording_requires_its_original_destination(native, monkeypatch, change):
     from llmcore.providers.vllm_provider import VLLMProvider

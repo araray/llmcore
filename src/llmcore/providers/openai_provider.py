@@ -843,6 +843,11 @@ class OpenAIProvider(BaseProvider):
                 return native_chat_revision(client)
         return None
 
+    def buffered_chat_destination_for_model(self, model: str) -> str | None:
+        if self._use_responses(model, {}, [], None):
+            return None
+        return self.buffered_chat_destination_revision()
+
     def _is_context_overflow(self, status: int | None, text: str, code: str | None) -> bool:
         """OpenAI's prompt-too-long error, by code first and wording second.
 

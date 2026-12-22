@@ -1319,6 +1319,7 @@ What `llm.get_provider(name)` returns. Every provider implements this interface;
 | `get_name` | sync | Return the unique identifier name for this provider. |
 | `chat_destination_revision` | sync | Return the default native guarded chat destination identity, if supported. |
 | `chat_destination_for_model` | sync | Return the native destination revision for an exact configured model. |
+| `buffered_chat_destination_for_model` | sync | Return the destination that can certify an unsent buffered request. |
 | `assistant_replay_metadata` | sync | Metadata to attach to the next assistant `Message` built from `response`. |
 | `warm_up` | async | Optionally prepare provider resources before the first real request. |
 | `supports_native_search` | sync | Whether this provider can attach a native web-search/grounding config. |
@@ -1343,6 +1344,7 @@ supports_chat_response_schema(model: str) -> bool
 get_name() -> str
 chat_destination_revision() -> str | None
 chat_destination_for_model(model: str) -> str | None
+buffered_chat_destination_for_model(model: str) -> str | None
 assistant_replay_metadata(response: dict[str, Any]) -> dict[str, Any]
 async warm_up() -> None
 supports_native_search(model: str | None = None) -> bool

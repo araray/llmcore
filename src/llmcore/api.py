@@ -2794,8 +2794,7 @@ class LLMCore:
         if expected_destinations is not None or native_scheduled_request:
             resolved = Target(provider=adapter_name(active_provider), instance=active_instance, model=actual_model)
             if buffered_destination:
-                preview = getattr(active_provider, "buffered_chat_destination_revision", None)
-                destination_revision = preview() if callable(preview) else None
+                destination_revision = active_provider.buffered_chat_destination_for_model(actual_model)
             else:
                 destination_revision = active_provider.chat_destination_for_model(actual_model)
             if not destination_revision or (
@@ -3527,8 +3526,7 @@ class LLMCore:
             provider = self._provider_manager.get_provider(provider_name)
             instance = self._provider_manager.configured_name(provider, provider_name)
             model = model_name or provider.default_model
-        preview = getattr(provider, "buffered_chat_destination_revision", None)
-        if instance and model and callable(preview) and (revision := preview()):
+        if instance and model and (revision := provider.buffered_chat_destination_for_model(model)):
             return ChatDestination(adapter_name(provider), instance, model, "resolved", revision)
         return None
 
