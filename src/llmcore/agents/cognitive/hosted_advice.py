@@ -96,7 +96,8 @@ def _describe_hosted(registry, prompts) -> dict:
 class _PinnedPrompts:
     def __init__(
         self, registry, identities, *, native_tools=False, replayable=False, compact_context=False,
-        retry_history_iterations=0, retry_history_excerpt_chars=None, project_history_context=None,
+        retry_history_iterations=0, retry_history_excerpt_chars=None, retry_excerpt_keep_tail=False,
+        project_history_context=None,
     ):
         self._registry = registry
         self._identities = identities
@@ -105,6 +106,7 @@ class _PinnedPrompts:
         self._compact_context = compact_context
         self._retry_history_iterations = retry_history_iterations
         self._retry_history_excerpt_chars = retry_history_excerpt_chars
+        self._retry_excerpt_keep_tail = retry_excerpt_keep_tail
         self._project_history_context = project_history_context
         self._reduced_history = None
 
@@ -129,7 +131,7 @@ class _PinnedPrompts:
         retained = rows[-limit:]
         omitted = len(rows) - len(retained)
         changed = (
-            clip_retry_history(retained, self._retry_history_excerpt_chars)
+            clip_retry_history(retained, self._retry_history_excerpt_chars, keep_tail=self._retry_excerpt_keep_tail)
             if self._retry_history_excerpt_chars is not None else False
         )
         if not omitted and not changed:
@@ -278,7 +280,7 @@ async def _run_hosted_cycle(
     *, registry, descriptor, question, context, provider, model, max_iterations, planning_mode, adapter, tools,
     native_tools=False, replayable=False, reflection_mode="on_action", require_final_answer=False, compact_context=False,
     history_options=None, compact_observation_actions=False, finalize_on_tool_limit=False, on_tool_limit=None,
-    retry_history_iterations=0, retry_history_excerpt_chars=None, history_result_content=None,
+    retry_history_iterations=0, retry_history_excerpt_chars=None, retry_excerpt_keep_tail=False, history_result_content=None,
     project_history_context=None, prepare_history_results=None, optional_phase_gate=None,
 ):
     def tool_limit_reached():
@@ -301,7 +303,8 @@ async def _run_hosted_cycle(
     prompts = _PinnedPrompts(
         registry, descriptor["prompt_hashes"], native_tools=native_tools, replayable=replayable,
         compact_context=compact_context, retry_history_iterations=retry_history_iterations,
-        retry_history_excerpt_chars=retry_history_excerpt_chars, project_history_context=project_history_context,
+        retry_history_excerpt_chars=retry_history_excerpt_chars, retry_excerpt_keep_tail=retry_excerpt_keep_tail,
+        project_history_context=project_history_context,
     )
     if retry_history_iterations:
         adapter.take_reduced_history = prompts.take_reduced_history

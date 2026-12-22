@@ -559,8 +559,8 @@ async def test_hosted_proposal_repair_limit_survives_a_successful_effect():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_excerpt", [None, 48])
-async def test_native_history_limits_are_projected_and_pin_replay(retry_excerpt):
+@pytest.mark.parametrize(("retry_excerpt", "keep_tail"), [(None, False), (48, False), (64, True)])
+async def test_native_history_limits_are_projected_and_pin_replay(retry_excerpt, keep_tail):
     rows, phases, effects = [], [], []
     limits = {"iterations": 1, "excerpt_chars": 96, "finalize_iterations": 2, "finalize_excerpt_chars": 240}
     if retry_excerpt is not None:
@@ -583,7 +583,7 @@ async def test_native_history_limits_are_projected_and_pin_replay(retry_excerpt)
                 else:
                     assert retained["older_iterations_omitted"] == 1
                     [row] = retained["recent_iterations"]
-                    assert row["tool_result"]["content"] == feedback[:retry_excerpt]
+                    assert_excerpt(row["tool_result"]["content"], feedback)
                     assert row["tool_result"]["truncated"] is True
                     assert row["tool_result"]["tool_call_id"] == history[-1]["tool_result"]["tool_call_id"]
                 assert shortened == {key: value for key, value in prompt.items() if key != "history"}
@@ -596,7 +596,7 @@ async def test_native_history_limits_are_projected_and_pin_replay(retry_excerpt)
                 retained = json.loads(retry["history"])
                 assert retained["older_iterations_omitted"] == 0
                 [row] = retained["recent_iterations"]
-                assert row["tool_result"]["content"] == feedback[:retry_excerpt]
+                assert_excerpt(row["tool_result"]["content"], history[0]["tool_result"]["content"])
                 assert row["action"] == history[0]["action"]
                 return HostedToolModelReply("", tool_calls=(PROPOSAL,))
         assert request.reduced_history_prompt is None
@@ -612,11 +612,23 @@ async def test_native_history_limits_are_projected_and_pin_replay(retry_excerpt)
     async def reconcile(request):
         return ToolResult(tool_call_id=request.call.id, content=feedback)
 
+    def assert_excerpt(content, rendered):
+        if keep_tail:
+            assert len(content) == retry_excerpt
+            head, marker, tail = content.partition("\n[... omitted ...]\n")
+            assert marker and head and tail
+            assert rendered.startswith(head) and rendered.endswith(tail)
+            assert content.endswith(" explicit ending") if rendered == feedback else " explicit ending" not in content
+        else:
+            assert content == feedback[:retry_excerpt]
+
     policy = {
         "require_final_answer": True, "reflection_mode": "on_failure", "history_limits": limits,
         "retry_history_iterations": 1,
+        "retry_excerpt_keep_tail": keep_tail,
     }
     descriptor = describe_hosted_darwin_tools(Prompts(), replayable=True, **policy)
+    assert descriptor.get("retry_excerpt_keep_tail", False) is keep_tail
     options = {"descriptor": descriptor, "max_iterations": 3, "planning_mode": "on_failure", **policy}
     result = await run(model, effect, replay=HostedReplay(save), **options)
     assert result.status == "returned"

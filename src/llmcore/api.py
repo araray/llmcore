@@ -719,6 +719,7 @@ class LLMCore:
         finalize_on_tool_limit: bool = False,
         allow_host_handoff: bool = False,
         retry_history_iterations: int = 0,
+        retry_excerpt_keep_tail: bool = False,
         reflect_initial_context: bool = False,
         project_history_results: bool = False,
         project_history_context: bool = False,
@@ -738,7 +739,8 @@ class LLMCore:
             compact_observation_actions=compact_observation_actions,
             finalize_on_tool_limit=finalize_on_tool_limit,
             allow_host_handoff=allow_host_handoff,
-            retry_history_iterations=retry_history_iterations, reflect_initial_context=reflect_initial_context,
+            retry_history_iterations=retry_history_iterations, retry_excerpt_keep_tail=retry_excerpt_keep_tail,
+            reflect_initial_context=reflect_initial_context,
             project_history_results=project_history_results, project_history_context=project_history_context,
             prepare_history_results=prepare_history_results,
         )

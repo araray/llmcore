@@ -149,6 +149,8 @@ LLMCore.describe_hosted_tool_engine(
     compact_observation_actions: bool = False,
     finalize_on_tool_limit: bool = False,
     allow_host_handoff: bool = False,
+    retry_history_iterations: int = 0,
+    retry_excerpt_keep_tail: bool = False,
 ) -> dict
 ```
 
@@ -270,6 +272,7 @@ has no `replayable` argument and takes `replay=` instead.
 | `max_calls_per_reply` | `1` | most native tool calls accepted in one model reply (section 6, Batches) | `replayable=True` |
 | `history_limits` | `None` | bounds on the history JSON in prompts. Keys, all optional, each a positive int: `iterations` (default 3) and `excerpt_chars` (default 3000) for think requests; `finalize_iterations` (default: the larger of 5 and `iterations`) and `finalize_excerpt_chars` (default: the larger of 4000 and `excerpt_chars`) for the finalize request | |
 | `retry_history_iterations` | `0` | expose a shorter history projection to the host for an eligible phase. The optional `history_limits["retry_excerpt_chars"]` caps output excerpts in that projection, including when only one iteration remains | `replayable=True` when enabled |
+| `retry_excerpt_keep_tail` | `False` | retain both ends of the already prepared tool result or observation within the excerpt limit when there is room. The descriptor pins the choice for replay | `retry_history_iterations > 0` and `history_limits["retry_excerpt_chars"]` |
 | `max_proposal_repairs` | `0` | how many rejected tool proposals the run may send back to the model for correction (section 6, Proposal repairs) | `replayable=True` |
 | `finalize_on_tool_limit` | `False` | when the last tool position is used, ask the model for a final report instead of another think request (section 7) | `replayable=True` |
 | `allow_host_handoff` | `False` | at that same point, first ask the host whether it wants control back (section 7). The run must be given `request_handoff=` | `finalize_on_tool_limit=True` |
@@ -539,6 +542,8 @@ async def run_hosted_darwin_tools(
     ] | None = None,
     allow_host_handoff: bool = False,
     request_handoff: Callable[[HostedToolLimit], Awaitable[bool]] | None = None,
+    retry_history_iterations: int = 0,
+    retry_excerpt_keep_tail: bool = False,
 ) -> HostedToolRunResult
 ```
 
@@ -556,6 +561,7 @@ async def run_hosted_darwin_tools(
 | `planning_mode` | see section 3 |
 | `replay` | `None`, or a `HostedReplay` when the descriptor was made with `replayable=True` (section 6) |
 | `reflection_mode`, `require_final_answer`, `compact_context`, `max_calls_per_reply`, `history_limits`, `max_proposal_repairs`, `compact_observation_actions`, `finalize_on_tool_limit`, `allow_host_handoff` | the options of section 2, with the values given to the describe method |
+| `retry_history_iterations`, `retry_excerpt_keep_tail` | retry projection options with the values given to the describe method |
 | `select_tool_names` | optional callback that narrows the tools offered in each think request, below |
 | `request_handoff` | the handoff callback (section 7). Required when `allow_host_handoff=True`, refused otherwise |
 
@@ -1444,6 +1450,7 @@ options:
 | `Hosted tool limit finalization requires a boolean and recorded replay` | `finalize_on_tool_limit` is not a `bool`, or is `True` without replay |
 | `Hosted handoff requires recorded tool limit finalization` | `allow_host_handoff` is not a `bool`, or is `True` without `finalize_on_tool_limit=True` |
 | `Hosted history limits require known fields and positive integers` | `history_limits` is not a dict of the four known keys to positive ints |
+| `Keeping the hosted retry tail requires a boolean and a retry excerpt limit` | `retry_excerpt_keep_tail` is not a bool, or it is enabled without `retry_excerpt_chars` |
 
 Fix the options. "Without replay" means `replayable=False` in the describe
 method and `replay=None` in the run method.

@@ -119,7 +119,8 @@ def describe_hosted_darwin_tools(
     registry, *, replayable=False, reflection_mode=ReflectMode.ON_ACTION, require_final_answer=False,
     compact_context=False, max_calls_per_reply=1, history_limits=None, max_proposal_repairs=0,
     compact_observation_actions=False, finalize_on_tool_limit=False, allow_host_handoff=False,
-    retry_history_iterations=0, reflect_initial_context=False, project_history_results=False, project_history_context=False,
+    retry_history_iterations=0, retry_excerpt_keep_tail=False, reflect_initial_context=False,
+    project_history_results=False, project_history_context=False,
     prepare_history_results=False,
 ) -> dict:
     reflection = ReflectMode(reflection_mode)
@@ -160,6 +161,10 @@ def describe_hosted_darwin_tools(
         raise ValueError("Hosted history limits require known fields and positive integers")
     if history_limits and _RETRY_HISTORY_EXCERPT in history_limits and not retry_history_iterations:
         raise ValueError("Hosted retry excerpts require a retry history iteration limit")
+    if type(retry_excerpt_keep_tail) is not bool or (
+        retry_excerpt_keep_tail and _RETRY_HISTORY_EXCERPT not in (history_limits or {})
+    ):
+        raise ValueError("Keeping the hosted retry tail requires a boolean and a retry excerpt limit")
     prompts = tuple(_NATIVE_THINK_PROMPT if name == "thinking_prompt" else name for name in _PROMPTS)
     return {
         **_describe_hosted(registry, prompts),
@@ -183,6 +188,7 @@ def describe_hosted_darwin_tools(
         **({"finalize_on_tool_limit": True} if finalize_on_tool_limit else {}),
         **({"allow_host_handoff": True} if allow_host_handoff else {}),
         **({"retry_history_iterations": retry_history_iterations} if retry_history_iterations else {}),
+        **({"retry_excerpt_keep_tail": True} if retry_excerpt_keep_tail else {}),
     }
 
 
@@ -569,6 +575,7 @@ async def run_hosted_darwin_tools(
     allow_host_handoff: bool = False,
     request_handoff: Callable[[HostedToolLimit], Awaitable[bool]] | None = None,
     retry_history_iterations: int = 0,
+    retry_excerpt_keep_tail: bool = False,
     reflect_initial_context: bool = False,
     project_history_result: Callable[[int, str, ToolResult], str | None] | None = None,
     project_history_context: Callable[[int, str, str], str | None] | None = None,
@@ -605,7 +612,8 @@ async def run_hosted_darwin_tools(
         history_limits=history_limits, max_proposal_repairs=max_proposal_repairs,
         compact_observation_actions=compact_observation_actions,
         finalize_on_tool_limit=finalize_on_tool_limit, allow_host_handoff=allow_host_handoff,
-        retry_history_iterations=retry_history_iterations, reflect_initial_context=reflect_initial_context,
+        retry_history_iterations=retry_history_iterations, retry_excerpt_keep_tail=retry_excerpt_keep_tail,
+        reflect_initial_context=reflect_initial_context,
         project_history_results=project_history_result is not None,
         project_history_context=project_history_context is not None,
         prepare_history_results=prepare_history_results is not None,
@@ -709,6 +717,7 @@ async def run_hosted_darwin_tools(
         history_options={option: history_limits[key] for key, option in _HISTORY_OPTIONS.items() if key in (history_limits or {})},
         retry_history_iterations=retry_history_iterations,
         retry_history_excerpt_chars=(history_limits or {}).get(_RETRY_HISTORY_EXCERPT),
+        retry_excerpt_keep_tail=retry_excerpt_keep_tail,
         finalize_on_tool_limit=finalize_on_tool_limit,
         on_tool_limit=on_tool_limit if allow_host_handoff else None,
         history_result_content=history_result_content if project_history_result is not None else None,

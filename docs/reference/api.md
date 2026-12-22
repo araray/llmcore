@@ -784,6 +784,7 @@ describe_hosted_tool_engine(
     finalize_on_tool_limit: bool = False,
     allow_host_handoff: bool = False,
     retry_history_iterations: int = 0,
+    retry_excerpt_keep_tail: bool = False,
     reflect_initial_context: bool = False,
     project_history_results: bool = False,
     project_history_context: bool = False,
