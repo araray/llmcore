@@ -30,10 +30,12 @@ Conventions it adds on top of the Chat Completions shape:
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from ..exceptions import ProviderError
 from ..models import Message, Tool
 
 #: Chat-style keyword -> Responses field, for parameters that only differ by name.
@@ -864,21 +866,44 @@ def sdk_kwargs(body: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def sdk_create(
-    client: Any, body: Mapping[str, Any], *, stream: bool
+    client: Any, body: Mapping[str, Any], *, stream: bool, provider: str,
+    map_error: Callable[[Exception, str], ProviderError],
 ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
     """``client.responses.create`` normalised to the Chat Completions shape.
 
-    SDK exceptions propagate (callers map them), as does
-    :class:`ResponsesFailed` for a failed response or stream event.
+    Keep the request eager so SDK errors during dispatch can be routed before
+    a stream is returned. Closing the returned generator releases that stream.
     """
-    result = await client.responses.create(**sdk_kwargs(body))
-    if not stream:
-        return normalize_response(result.model_dump(exclude_none=True))
+    from openai import OpenAIError
+
+    model = body["model"]
+
+    @contextmanager
+    def mapped_errors():
+        try:
+            yield
+        except OpenAIError as exc:
+            raise map_error(exc, model) from exc
+        except ResponsesFailed as exc:
+            raise ProviderError(provider, f"Response failed: {exc}", model_name=model) from None
+
+    with mapped_errors():
+        result = await client.responses.create(**sdk_kwargs(body))
+        if not stream:
+            return normalize_response(result.model_dump(exclude_none=True))
 
     async def _chunks() -> AsyncGenerator[dict[str, Any], None]:
-        normalizer = ResponsesStreamNormalizer()
-        async for event in result:
-            for chunk in normalizer.feed(event.model_dump(exclude_none=True)):
-                yield chunk
+        try:
+            # Arm the close handler before the caller can close an unread stream.
+            yield {}
+            normalizer = ResponsesStreamNormalizer()
+            with mapped_errors():
+                async for event in result:
+                    for chunk in normalizer.feed(event.model_dump(exclude_none=True)):
+                        yield chunk
+        finally:
+            await result.close()
 
-    return _chunks()
+    chunks = _chunks()
+    await anext(chunks)
+    return chunks

@@ -360,7 +360,7 @@ class KimiProvider(BaseProvider):
                 api_key=api_key,
                 base_url=self._base_url,
                 timeout=timeout,
-                http_client=native_chat_http_client(timeout),
+                http_client=native_chat_http_client(timeout, observe_responses=True),
             )
             # Raw httpx client for Moonshot-specific endpoints.  The origin is
             # the base_url without the trailing ``/v1`` so we can address
@@ -783,7 +783,7 @@ class KimiProvider(BaseProvider):
 
     @property
     def supports_chat_http_observation(self) -> bool:
-        return self.responses_api != "always"
+        return True
 
     def chat_destination_revision(self) -> str | None:
         if self.responses_api == "always":
@@ -856,10 +856,11 @@ class KimiProvider(BaseProvider):
                 raise SpendError("Guarded transport requires the chat completions API")
             if context_recovery is not None:
                 context_recovery.refuse_configuration("Kimi context recovery requires native Chat Completions")
-            return await self._responses_completion(
-                context, model_name, stream=stream, tools=tools, tool_choice=tool_choice, params=kwargs,
-                disable_sdk_retries=disable_sdk_retries,
-            )
+            with http_scope(http_capture):
+                return await self._responses_completion(
+                    context, model_name, stream=stream, tools=tools, tool_choice=tool_choice, params=kwargs,
+                    disable_sdk_retries=disable_sdk_retries,
+                )
 
         # --- Build API kwargs ---
         api_kwargs: dict[str, Any] = {}
@@ -1128,28 +1129,10 @@ class KimiProvider(BaseProvider):
         )
         if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
             logger.debug("RAW KIMI RESPONSES REQUEST: %s", json.dumps(body, default=str))
-        try:
-            client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
-            result = await rsp.sdk_create(client, body, stream=stream)
-        except OpenAIError as e:
-            raise self._map_error(e, model_name) from e
-        except rsp.ResponsesFailed as exc:
-            raise ProviderError(self.get_name(), f"Response failed: {exc}", model_name=model_name) from None
-        if not stream:
-            return result
-
-        async def _events() -> AsyncGenerator[dict[str, Any], None]:
-            try:
-                async for chunk in result:  # type: ignore[union-attr]
-                    yield chunk
-            except OpenAIError as e:
-                raise self._map_error(e, model_name) from e
-            except rsp.ResponsesFailed as exc:
-                raise ProviderError(
-                    self.get_name(), f"Response failed: {exc}", model_name=model_name
-                ) from None
-
-        return _events()
+        client = self._client.with_options(max_retries=0) if disable_sdk_retries else self._client
+        return await rsp.sdk_create(
+            client, body, stream=stream, provider=self.get_name(), map_error=self._map_error,
+        )
 
     def assistant_replay_metadata(self, response: dict[str, Any]) -> dict[str, Any]:
         """The reasoning to send back with the next assistant turn.

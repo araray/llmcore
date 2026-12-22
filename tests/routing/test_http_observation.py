@@ -366,21 +366,40 @@ async def test_kimi_negotiation_keeps_each_serialized_request_under_one_attempt(
 
 
 @pytest.mark.asyncio
-async def test_kimi_responses_path_keeps_semantic_observation_without_a_body_sink(monkeypatch):
-    targets = []
+@pytest.mark.parametrize("name", ["kimi", "deepseek"])
+@pytest.mark.parametrize("mode", ["json", "sse", "close_after_delta", "close_before_delta", "failed_sse"])
+async def test_native_responses_http_observation(monkeypatch, name, mode):
+    requests, targets, closed = [], [], asyncio.Event()
     body = {
-        "id": "responses", "object": "response", "status": "completed", "created_at": 1, "model": MODELS["kimi"],
+        "id": "responses", "object": "response", "status": "completed", "created_at": 1, "model": MODELS[name],
         "output": [{"id": "message", "type": "message", "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": "Verified.", "annotations": []}]}],
         "usage": {"input_tokens": 9, "output_tokens": 4, "total_tokens": 13},
     }
+    streaming = mode != "json"
+    early_close = mode.startswith("close_")
+    delta = {"type": "response.output_text.delta", "item_id": "message", "output_index": 0,
+             "content_index": 0, "sequence_number": 1, "delta": "Verified."}
+    terminal = {"type": "response.completed", "sequence_number": 2, "response": body}
+    if mode == "failed_sse":
+        terminal = {**terminal, "type": "response.failed", "response": {
+            **body, "status": "failed", "error": {"code": "server_error", "message": "Fixture rejected."},
+        }}
+    first_frame = b"data: " + json.dumps(delta).encode() + b"\n\n"
+    sse = first_frame + b"data: " + json.dumps(terminal).encode() + b"\n\n"
+    content_type = b"text/event-stream" if streaming else b"application/json"
+    response = sse if streaming else json.dumps(body).encode()
 
     async def peer(reader, writer):
         try:
             targets.append(await reader.readline())
-            await _request(reader)
-            writer.write(_response(b"200 OK", json.dumps(body).encode()))
+            requests.append(await _request(reader))
+            served = first_frame if early_close else response
+            writer.write(_response(b"200 OK", served, content_type=content_type, length=len(response)))
             await writer.drain()
+            if early_close:
+                assert await reader.read() == b""
+                closed.set()
         finally:
             writer.close()
             await writer.wait_closed()
@@ -388,19 +407,51 @@ async def test_kimi_responses_path_keeps_semantic_observation_without_a_body_sin
     attempts, exchanges, frames = [], [], []
     server = await asyncio.start_server(peer, "127.0.0.1", 0)
     async with server:
-        provider = _provider(server, monkeypatch, "kimi", responses_api="always")
+        provider = _provider(server, monkeypatch, name, responses_api="always")
         try:
             request = ObservationRequest(attempts.append, None, AttemptContextPolicy(
                 KEY, http_observer=exchanges.append, http_body_observer=frames.append,
             ))
-            output = await _call(provider, observations=request)
+            output = await _call(provider, stream=streaming, observations=request)
+            assert attempts[1].http_observation == "enabled"
+            if streaming:
+                async with aclosing(output):
+                    if mode != "close_before_delta":
+                        first = await anext(output)
+                        assert first["choices"][0]["delta"]["content"] == "Verified."
+                    if mode == "sse":
+                        chunks = [chunk async for chunk in output]
+                        assert chunks[-1]["usage"]["total_tokens"] == 13
+                    elif mode == "failed_sse":
+                        with pytest.raises(ProviderError, match="Fixture rejected"):
+                            await anext(output)
+            else:
+                assert output["choices"][0]["message"]["content"] == "Verified."
+                assert output["usage"]["total_tokens"] == 13
+            if early_close:
+                await asyncio.wait_for(closed.wait(), 3)
+            elif mode != "failed_sse":
+                baseline = await _call(provider, stream=streaming)
+                if streaming:
+                    assert [chunk async for chunk in baseline] == [first, *chunks]
+                else:
+                    assert baseline == output
         finally:
             await provider.close()
-    assert targets == [b"POST /v1/responses HTTP/1.1\r\n"]
-    assert output["choices"][0]["message"]["content"] == "Verified."
-    assert [row.phase for row in attempts] == ["resolved", "adapter_entered", "finished"]
-    assert attempts[1].http_observation == "unsupported" and attempts[-1].outcome == "returned"
-    assert exchanges == frames == []
+    assert targets == [b"POST /v1/responses HTTP/1.1\r\n"] * (2 if mode in {"json", "sse"} else 1)
+    if mode in {"json", "sse"}:
+        assert requests[0] == requests[1]
+    assert json.loads(requests[0])["store"] is False
+    assert [(row.exchange, row.endpoint) for row in exchanges if row.phase == "request"] == [(1, "responses")]
+    assert {row.attempt_id for row in exchanges} == {attempts[0].attempt_id}
+    retained = {"close_before_delta": b"", "close_after_delta": first_frame}.get(mode, response)
+    drained = mode in {"json", "sse"}
+    expected_outcome = {"request": "buffered", "response": "eof" if drained else "closed"}
+    for direction, expected in (("request", requests[0]), ("response", retained)):
+        *parts, seal = [row for row in frames if row.direction == direction]
+        assert b"".join(row.data for row in parts) == expected
+        assert seal.offset == len(expected)
+        assert seal.outcome == expected_outcome[direction]
 
 
 @pytest.mark.asyncio
