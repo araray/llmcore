@@ -1209,6 +1209,75 @@ async def test_guarded_responses_saves_the_original_charge_at_high_effort(native
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+@pytest.mark.parametrize("case", ["complete", "denied", "context", "missing-usage", "redirect", "changed-destination"])
+async def test_guarded_native_sdk_responses_preserves_the_budget_and_required_feedback(
+    native, priced_guard, monkeypatch, provider, case,
+):
+    llm, sent, failures = native
+    adapter = llm.get_provider(provider)
+    model = f"{provider}-fixture"
+    target = f"{provider}:{model}#{provider}"
+    monkeypatch.setattr(adapter, "responses_api", "always")
+    assert llm.preview_chat_target(target, guarded_output_tokens=40, guarded_stream=True).spec() == target
+    assert llm.preview_context_retry_target(target, guarded=True).spec() == target
+    revision = llm.preview_chat_destination(target).revision
+    assert revision
+    if case == "denied":
+        priced_guard.admit.side_effect = SpendError("Fixture budget denied")
+    elif case == "redirect":
+        failures.append((307, "/v1/chat/completions"))
+    elif case == "context":
+        failures.append((400, "context_length_exceeded"))
+    elif case == "changed-destination":
+        monkeypatch.setattr(adapter._client, "base_url", "https://new-destination.invalid/v1")
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, instance, selected):
+            assert (instance, selected) == (provider, model) and not sent
+            yield
+
+    pin, [_, (request, result)] = await feedback_session(llm, "budgeted-responses-worker")
+    key = "a2" * 16
+
+    async def consume():
+        stream = await llm.chat(
+            "guarded missing count" if case == "missing-usage" else "Check the saved evidence.",
+            target=target, session_id=pin.session_id, stream=True, request_schedule=Schedule(),
+            completion_key=key, session_input_pin=pin, retain_tool_requests=True, spend_guard=priced_guard,
+            expected_destinations={target: revision}, extra_messages=[result], required_tool_result_ids=(result.id,),
+            observe_tool_results=(result.id,), context_recovery=ContextRecovery(),
+        )
+        return "".join([delta async for delta in stream])
+
+    if case == "complete":
+        assert await consume() == "Saved Responses reply."
+        saved = await llm.get_saved_chat_completion(pin, key)
+        assert saved.spend_attempt_id == key and saved.usage.destination_revision == revision
+        assert saved.usage.tool_results == (
+            ObservedToolResult(result.id, request.id, "reused", hashlib.sha256(result.content.encode()).hexdigest()),
+        )
+        priced_guard.finish.assert_awaited_once_with(key, model=model, usage={"prompt_tokens": 20, "completion_tokens": 4})
+    else:
+        error = {
+            "context": ContextRequestRejected, "changed-destination": DestinationChanged, "denied": SpendError,
+            "missing-usage": SpendUnconfirmed, "redirect": SpendUnconfirmed,
+        }[case]
+        with pytest.raises(error) as rejected:
+            await consume()
+        assert await llm.get_saved_chat_completion(pin, key) is None
+        if case == "context":
+            assert rejected.value.receipt.api == "responses"
+    assert priced_guard.admit.await_count == (0 if case == "changed-destination" else 1)
+    assert len(sent) == (0 if case in {"denied", "changed-destination"} else 1)
+    if sent:
+        [wire] = sent
+        assert wire["model"] == model and wire["max_output_tokens"] == 40
+        assert wire["store"] is False and "messages" not in wire
+        assert any(item.get("output") == result.content for item in wire["input"])
+
+
 async def test_spending_store_unavailable_preserves_the_error_without_a_denial_or_send(native, priced_guard):
     from llmcore.routing.reservations import SpendAdmissionUnavailable
 
@@ -1534,8 +1603,9 @@ def test_guarded_stream_preview_qualifies_configured_transport(native, priced_gu
     with pytest.raises(SpendError, match="requires an output cap"):
         llm.preview_chat_target(target, guarded_stream=True)
     monkeypatch.setattr(llm.get_provider("kimi"), "responses_api", "always")
-    with pytest.raises(SpendError, match="native Chat Completions"):
-        llm.preview_chat_target(target, guarded_output_tokens=40, guarded_stream=True)
+    assert llm.preview_chat_target(target, guarded_output_tokens=40, guarded_stream=True).spec() == target
+    with pytest.raises(SpendError, match="lacks guarded transport"):
+        llm.preview_chat_target(target, guarded_output_tokens=40)
     assert not sent
     priced_guard.admit.assert_not_awaited()
 

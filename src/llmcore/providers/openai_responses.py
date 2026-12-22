@@ -32,13 +32,16 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
+from ..context.native_input import RESPONSES_API
 from ..context.recovery import ContextRecoveryDispatch, send_pinned_responses
 from ..exceptions import ProviderError, StreamCompletionUnconfirmed
 from ..models import Message, Tool
+from ..routing.destination import native_chat_revision
 from ..routing.http_observation import has_scheduled_chat_request
+from ..routing.reservations import GuardedAttempt, SpendError
 
 #: Chat-style keyword -> Responses field, for parameters that only differ by name.
 _RENAMED: dict[str, str] = {
@@ -871,6 +874,8 @@ async def sdk_create(
     client: Any, body: dict[str, Any], *, stream: bool, provider: str,
     map_error: Callable[[Exception, str], ProviderError], verify_terminal: bool = False,
     context_recovery: ContextRecoveryDispatch | None = None, input_indices: tuple[int, ...] = (),
+    guarded_attempt: GuardedAttempt | None = None,
+    extract_text: Callable[[dict[str, Any]], str] | None = None,
 ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
     """``client.responses.create`` normalised to the Chat Completions shape.
 
@@ -880,6 +885,7 @@ async def sdk_create(
     from openai import OpenAIError
 
     model = body["model"]
+    require_terminal = verify_terminal or guarded_attempt is not None
 
     @contextmanager
     def mapped_errors():
@@ -889,6 +895,36 @@ async def sdk_create(
             raise map_error(exc, model) from exc
         except ResponsesFailed as exc:
             raise ProviderError(provider, f"Response failed: {exc}", model_name=model) from None
+
+    async def read_chunks(events: Any, *, arm_close: bool = False) -> AsyncGenerator[dict[str, Any], None]:
+        try:
+            # Arm the close handler before the caller can close an unread stream.
+            if arm_close:
+                yield {}
+            normalizer = ResponsesStreamNormalizer(
+                verify_terminal=require_terminal, require_reported_usage=require_terminal,
+            )
+            with mapped_errors():
+                async for event in events:
+                    data = event.model_dump(exclude_none=True)
+                    if data.get("type") == "keepalive":
+                        continue
+                    for chunk in normalizer.feed(data):
+                        yield chunk
+                if require_terminal and not normalizer.finished:
+                    raise StreamCompletionUnconfirmed("The Responses stream ended without a verified terminal reply")
+        finally:
+            await events.close()
+
+    if guarded_attempt is not None:
+        if not stream or extract_text is None:
+            raise SpendError("Guarded Responses requires a native SDK stream")
+        if not guarded_attempt.expected_destination_revision:
+            guarded_attempt = replace(guarded_attempt, expected_destination_revision=native_chat_revision(client, api=RESPONSES_API))
+        return guarded_attempt.stream_responses(
+            client, body, chunks=read_chunks, extract_text=extract_text, map_error=map_error,
+            context_recovery=context_recovery,
+        )
 
     with mapped_errors():
         if context_recovery is not None:
@@ -900,25 +936,6 @@ async def sdk_create(
         if not stream:
             return normalize_response(result.model_dump(exclude_none=True))
 
-    async def _chunks() -> AsyncGenerator[dict[str, Any], None]:
-        try:
-            # Arm the close handler before the caller can close an unread stream.
-            yield {}
-            normalizer = ResponsesStreamNormalizer(
-                verify_terminal=verify_terminal, require_reported_usage=verify_terminal,
-            )
-            with mapped_errors():
-                async for event in result:
-                    data = event.model_dump(exclude_none=True)
-                    if data.get("type") == "keepalive":
-                        continue
-                    for chunk in normalizer.feed(data):
-                        yield chunk
-                if verify_terminal and not normalizer.finished:
-                    raise StreamCompletionUnconfirmed("The Responses stream ended without a verified terminal reply")
-        finally:
-            await result.close()
-
-    chunks = _chunks()
+    chunks = read_chunks(result, arm_close=True)
     await anext(chunks)
     return chunks
