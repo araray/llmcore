@@ -80,14 +80,14 @@ def stored_responses(monkeypatch):
     return config, requests, options
 
 
-async def _record_interrupted(provider):
+async def _record_interrupted(provider, tools=None):
     receipts = []
 
     async def record(receipt):
         receipts.append(receipt)
 
     stream = await provider.chat_completion([Message(role=Role.USER, content="Read notes.txt.")],
-                                            stream=True, _record_stored_response=record)
+                                            stream=True, tools=tools, _record_stored_response=record)
     with pytest.raises(StreamCompletionUnconfirmed, match="expected checkpoint or reply"):
         await anext(stream)
     assert len(receipts) == 1
@@ -95,13 +95,51 @@ async def _record_interrupted(provider):
 
 
 @pytest.mark.asyncio
-async def test_resume_original_openai_tool_stream(stored_responses):
-    config, requests, _ = stored_responses
+@pytest.mark.parametrize("normalize", [None, True, False])
+async def test_native_openai_preserves_optional_tool_arguments(stored_responses, monkeypatch, normalize):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    config, requests, options = stored_responses
+    if normalize is not None:
+        config["responses_normalize_tool_schemas"] = normalize
+    options["complete_post"] = True
+    parameters = {"type": "object", "properties": {"files": {"type": "array", "items": {
+        "type": "object", "properties": {"path": {"type": "string"}, "edits": {"type": "array"},
+                                         "line_edits": {"type": "array"}}, "required": ["path"],
+    }}}, "required": ["files"]}
+    raw = {"type": "function", "name": "explicit", "strict": True,
+           "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
     provider = OpenAIProvider(config)
     try:
-        receipt = await _record_interrupted(provider)
+        stream = await provider.chat_completion(
+            [Message(role=Role.USER, content="Patch the kept file.")], stream=True,
+            tools=[Tool(name="patch_files", description="Patch files", parameters=parameters)], extra_tools=[raw],
+        )
+        chunks = [chunk async for chunk in stream]
+        assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+        [generated, explicit] = requests[0][2]["tools"]
+        assert generated["parameters"] == parameters
+        if normalize is True:
+            assert "strict" not in generated
+        else:
+            assert generated["strict"] is False
+        assert explicit == raw
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_original_openai_tool_stream(stored_responses):
+    config, requests, _ = stored_responses
+    reader = Tool(name="read_file", description="Read a file", parameters={
+        "type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+        "required": ["path"],
+    })
+    provider = OpenAIProvider({**config, "responses_normalize_tool_schemas": True})
+    try:
+        receipt = await _record_interrupted(provider, tools=[reader])
         assert [method for method, _, _ in requests] == ["POST"]
         assert requests[0][2]["background"] is requests[0][2]["store"] is requests[0][2]["stream"] is True
+        assert "strict" not in requests[0][2]["tools"][0]
         assert config["api_key"] not in repr(receipt)
     finally:
         await provider.close()

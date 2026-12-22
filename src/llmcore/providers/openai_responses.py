@@ -221,8 +221,8 @@ def retains_user_media(original: Message, item: Mapping[str, Any]) -> bool:
     return content == [*caption, *expected]
 
 
-def tools_to_responses(tools: Iterable[Tool]) -> list[dict[str, Any]]:
-    """llmcore tools as Responses function tools (flat, not nested in ``function``)."""
+def tools_to_responses(tools: Iterable[Tool], *, preserve_schema: bool = False) -> list[dict[str, Any]]:
+    """Flatten function tools and optionally disable server-side schema normalization."""
     out: list[dict[str, Any]] = []
     for tool in tools:
         spec = tool.model_dump() if hasattr(tool, "model_dump") else dict(tool)
@@ -232,6 +232,7 @@ def tools_to_responses(tools: Iterable[Tool]) -> list[dict[str, Any]]:
                 "name": spec.get("name"),
                 "description": spec.get("description") or "",
                 "parameters": spec.get("parameters") or {"type": "object", "properties": {}},
+                **({"strict": False} if preserve_schema else {}),
             }
         )
     return out
@@ -282,6 +283,7 @@ def build_responses_request(
     tools: Iterable[Tool] | None = None,
     tool_choice: Any = None,
     extra_tools: Iterable[Mapping[str, Any]] | None = None,
+    preserve_tool_schemas: bool = False,
     input_indices: list[int] | None = None,
     **params: Any,
 ) -> dict[str, Any]:
@@ -303,7 +305,7 @@ def build_responses_request(
     elif params.get("instructions"):
         body["instructions"] = params.pop("instructions")
 
-    all_tools = tools_to_responses(tools or []) + [dict(t) for t in extra_tools or []]
+    all_tools = tools_to_responses(tools or [], preserve_schema=preserve_tool_schemas) + [dict(t) for t in extra_tools or []]
     if all_tools:
         body["tools"] = all_tools
     choice = tool_choice_to_responses(tool_choice)

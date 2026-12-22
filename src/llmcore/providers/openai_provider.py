@@ -535,6 +535,7 @@ class OpenAIProvider(BaseProvider):
     _VENDOR_PROFILE_NAME: ClassVar[str | None] = None
     _vendor: _VendorProfile | None = None
     _responses_policy: str = "never"
+    _responses_preserve_tool_schemas: bool = False
     _adaptive_params: bool = False
     _model_rules: dict[str, _ModelRules] | None = None
 
@@ -772,6 +773,12 @@ class OpenAIProvider(BaseProvider):
             )
             policy = "auto"
         self._responses_policy = policy
+        # Generic Tool schemas use ordinary optional JSON Schema fields.
+        # Native Responses can make those fields required unless told otherwise.
+        normalize_tools = config.get("responses_normalize_tool_schemas", not self._native_openai)
+        if type(normalize_tools) is not bool:
+            raise ConfigError("responses_normalize_tool_schemas must be true or false.")
+        self._responses_preserve_tool_schemas = not normalize_tools
         param_policy = str(
             config.get("param_policy") or ("adapt" if self._native_openai else "strict")
         ).lower()
@@ -1912,6 +1919,7 @@ class OpenAIProvider(BaseProvider):
             tools=tools,
             tool_choice=tool_choice,
             extra_tools=extra_tools,
+            preserve_tool_schemas=self._responses_preserve_tool_schemas,
             input_indices=input_indices,
             **kwargs,
         )

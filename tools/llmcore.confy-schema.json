@@ -1159,6 +1159,13 @@
           ]
         },
         {
+          "key": "providers.openai.responses_normalize_tool_schemas",
+          "title": "Normalize Responses tool schemas",
+          "type": "bool",
+          "required": false,
+          "description": "Native OpenAI defaults to false and preserves optional llmcore function parameters. Compatible endpoints omit strict by default. Set true to use the server's tool schema normalization."
+        },
+        {
           "key": "providers.openai.guarded_responses_input_count",
           "title": "Count guarded Responses input",
           "type": "bool",

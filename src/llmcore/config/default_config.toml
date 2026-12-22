@@ -406,6 +406,11 @@ max_retries = 2
   # OpenAI-compatible endpoints (a non-OpenAI base_url) default to "never".
   # responses_api = "auto"
 
+  # Native OpenAI Responses keeps optional fields in llmcore function schemas
+  # optional. Set true to use the server's schema normalization. Compatible
+  # endpoints default to true, leaving their tool declarations unchanged.
+  # responses_normalize_tool_schemas = false
+
   # Before reserving a guarded native SDK Responses request, count its prepared
   # input on OpenAI. If counting is unavailable, use the full input window.
   # guarded_responses_input_count = false
