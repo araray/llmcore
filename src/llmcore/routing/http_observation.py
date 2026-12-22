@@ -293,7 +293,10 @@ class ScheduledChatRequest:
             if (body.get("store") is not self.stored_openai_response or body.get("truncation") not in (None, "disabled")
                     or any(body.get(field) is not None for field in ("previous_response_id", "conversation", "prompt"))
                     or (body.get("background") is not True if self.stored_openai_response else body.get("background"))):
-                raise StreamCompletionUnconfirmed("Scheduled Responses requires untruncated input and its admitted storage policy")
+                mode = "stored background" if self.stored_openai_response else "stateless"
+                raise StreamCompletionUnconfirmed(
+                    f"Scheduled Responses requires untruncated input and its admitted {mode} storage policy"
+                )
             if self.tool_results is not None:
                 self.tool_results.observe_openai_responses(body)
         elif api == ANTHROPIC_MESSAGES_API:

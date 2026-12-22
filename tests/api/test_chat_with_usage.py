@@ -740,6 +740,22 @@ def test_scheduled_responses_refuses_server_state_even_without_observed_results(
         scheduled.check("https://api.openai.com/v1/responses", "responses", json.dumps(body).encode())
 
 
+def test_scheduled_stored_response_explains_the_required_background_mode():
+    import json
+    from types import SimpleNamespace
+
+    from llmcore.context.native_input import RESPONSES_API
+    from llmcore.exceptions import StreamCompletionUnconfirmed
+    from llmcore.routing.destination import native_chat_revision
+    from llmcore.routing.http_observation import ScheduledChatRequest
+
+    revision = native_chat_revision(SimpleNamespace(base_url="https://api.openai.com/v1/"), api=RESPONSES_API)
+    scheduled = ScheduledChatRequest(revision, stored_openai_response=True)
+    body = {"input": [{"role": "user", "content": "Review"}], "stream": True, "store": True}
+    with pytest.raises(StreamCompletionUnconfirmed, match="stored background"):
+        scheduled.check("https://api.openai.com/v1/responses", "responses", json.dumps(body).encode())
+
+
 def test_openai_scheduled_destination_selects_the_exact_model_protocol():
     from types import SimpleNamespace
 
