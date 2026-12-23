@@ -32,8 +32,8 @@
   "pricing": {
     "currency": "USD",
     "per_million_tokens": {
-      "input": 0.2,
-      "output": 2.5
+      "input": 0.15,
+      "output": 1.875
     }
   },
   "lifecycle": {
@@ -69,13 +69,13 @@
     "url": "https://api.deepinfra.com/models/list",
     "matched_key": "deepinfra/Qwen/Qwen3.8-27B",
     "match": "exact key match",
-    "fetched_at": "2026-12-19T22:01:32+00:00",
+    "fetched_at": "2026-12-23T23:17:03+00:00",
     "capabilities": {
       "feed": "caps:deepinfra",
       "method": "api",
       "url": "https://api.deepinfra.com/models/list",
       "matched_key": "deepinfra/Qwen/Qwen3.8-27B",
-      "fetched_at": "2026-12-19T22:04:46+00:00"
+      "fetched_at": "2026-12-23T23:18:54+00:00"
     }
   }
 }
